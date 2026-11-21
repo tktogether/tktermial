@@ -1,9 +1,10 @@
-//! 终端视图：xterm.js 终端本体（渲染回退 + 会话 IPC 绑定 + 生命周期管理）。
+//! 终端视图：xterm.js 终端本体（渲染回退 + 会话 IPC 绑定 + 生命周期管理
+//! + 断线横幅与重连）。
 //!
-//! 职责边界（Task 9）：只做终端本体——页签/图签/书签树在 T11/T12。
-//! 会话由上层经 session_open 打开后以 `sessionId` 传入；本组件不负责开
-//! 会话，也不在卸载时 close（会话生命周期归上层所有），卸载仅解除监听
-//! 与 xterm（dispose）。
+//! 职责边界（Task 9/10）：只做终端本体与会话通路——页签/图签/书签树在
+//! T11/T12。会话由上层经 session_open 打开后以 `sessionId` 传入；本组件
+//! 不在卸载时 close（会话生命周期归上层所有），卸载仅解除监听与 xterm
+//! （dispose）。
 //!
 //! 数据通路：
 //! - 输出：`session://output/{id}` → `term.write(Uint8Array)` 字节透传；
@@ -11,15 +12,30 @@
 //!   `session_write` 回传；
 //! - 尺寸：容器 ResizeObserver → fit addon → `term.onResize` →
 //!   `session_resize`；
-//! - 关闭：`session://closed/{id}` → `onClose(reason)` 由上层决策
-//!   （断线横幅/重连在 T10）。
+//! - 关闭：`session://closed/{id}` → 终端上方断线横幅（图签状态格语法，
+//!   Review Focus 1），同时 `onClose(reason)` 上抛供上层记状态。
+//!
+//! 断线处理（Task 10，依据 T9 移交要点）：
+//! - 横幅以"收到 closed 事件"为准（open→attach 窗口的盲区场景由 T14
+//!   真实环境验证）；文案 = 分类标签（i18n）+ 后端原因原文；
+//! - 重连 = 以相同 kind（bookmark）参数再次 `session_open`，新 sessionId
+//!   经 [activeId] 依赖复用组件重绑；旧会话不重复 close（后端幂等且已
+//!   结束）。上层未传 `kind` 时只展示横幅，不提供重连。
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
-import { bindSession, type TerminalSessionBinding } from './session'
+import {
+  bindSession,
+  classifyDisconnect,
+  openSession,
+  type DisconnectInfo,
+  type SessionKind,
+  type TerminalSessionBinding,
+} from './session'
 import { pickRenderer } from './renderer'
 
 // 终端主题：色值先按设计规范 --bg/--text 写死，待 T13 tokens 接管。
@@ -34,20 +50,91 @@ const TERMINAL_THEME = {
 const TERMINAL_FONT_STACK =
   '"Sarasa Mono SC", "Cascadia Mono", Consolas, "Courier New", monospace'
 
+// 断线横幅：图签状态格语法（design-spec §4/§6）——直角 0 圆角、1px danger
+// 描边、状态值 --danger 色、原因详情 --dim-strong；色值待 T13 tokens 接管。
+const DISCONNECT_BANNER_STYLES = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: 8,
+  padding: '6px 12px',
+  background: '#242E28', // spec --cell
+  border: '1px solid #B03A4A', // spec --danger
+  borderRadius: 0,
+} as const
+
+const DISCONNECT_DOT_STYLES = {
+  width: 10,
+  height: 10,
+  flexShrink: 0,
+  background: '#B03A4A', // spec --danger：状态点颜色即状态
+} as const
+
+const DISCONNECT_LABEL_STYLES = {
+  color: '#B03A4A', // spec --danger（失败/断开状态值）
+  fontSize: 13,
+  whiteSpace: 'nowrap',
+} as const
+
+const DISCONNECT_REASON_STYLES = {
+  color: '#97A29A', // spec --dim-strong（图签备注/错误详情）
+  fontSize: 12,
+  // 原文可能很长：单行截断，详情完整文本留在 title 提示。
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+} as const
+
+const RECONNECT_BUTTON_STYLES = {
+  marginLeft: 'auto',
+  padding: '4px 14px',
+  background: '#A8481F', // spec --accent-strong（主按钮：重连）
+  color: '#CBD3CB', // spec --text（对比 5.0:1）
+  border: '1px solid #A8481F',
+  borderRadius: 0,
+  fontFamily: 'inherit',
+  fontSize: 13,
+  cursor: 'pointer',
+} as const
+
+const RECONNECT_BUTTON_DISABLED_STYLES = {
+  background: '#4C574F', // spec --disabled
+  border: '1px solid #4C574F',
+  cursor: 'default',
+} as const
+
 export interface TerminalViewProps {
   /** 会话 id（session_open 返回 u64 的十进制字符串）。 */
   sessionId: string
+  /** 会话来源（session_open 的 kind）。提供后断线横幅带"重连"，以相同
+   * 参数重开；缺省（如 T9 本地冒烟挂载）只展示横幅。 */
+  kind?: SessionKind
   /** 会话退出（session://closed）回调；reason 为后端原因文本。 */
   onClose: (reason: string) => void
 }
 
-export default function TerminalView({ sessionId, onClose }: TerminalViewProps) {
+export default function TerminalView({ sessionId, kind, onClose }: TerminalViewProps) {
+  const { t } = useTranslation()
   const hostRef = useRef<HTMLDivElement>(null)
   // onClose 经 ref 转发：回调身份变化不触发会话重绑。
   const onCloseRef = useRef(onClose)
   useEffect(() => {
     onCloseRef.current = onClose
   }, [onClose])
+
+  // 会话状态：当前生效会话 id（重连成功后切换）与断线信息（null=存活）。
+  const [activeId, setActiveId] = useState(sessionId)
+  const [disconnect, setDisconnect] = useState<DisconnectInfo | null>(null)
+  // 重连进行中：禁用按钮，防止双击开出两个会话（旧会话已结束，无法回收）。
+  const [reconnecting, setReconnecting] = useState(false)
+
+  // 上层传入的 sessionId 变化（页签重开等）时在渲染期同步内部会话状态
+  // （React 官方"渲染期间调整状态"模式： prop 变化重置 state，不用 Effect）。
+  const [syncedSessionId, setSyncedSessionId] = useState(sessionId)
+  if (syncedSessionId !== sessionId) {
+    setSyncedSessionId(sessionId)
+    setActiveId(sessionId)
+    setDisconnect(null)
+  }
 
   useEffect(() => {
     const host = hostRef.current
@@ -89,11 +176,13 @@ export default function TerminalView({ sessionId, onClose }: TerminalViewProps) 
       }
     }
 
-    void bindSession(sessionId, {
+    void bindSession(activeId, {
       onOutput: (data) => {
         term.write(data)
       },
       onClosed: (reason) => {
+        // 断线横幅（以收到 closed 事件为准）+ 上层回调（页签状态源）。
+        setDisconnect({ category: classifyDisconnect(reason), reason })
         onCloseRef.current(reason)
       },
     }).then((bound) => {
@@ -126,12 +215,68 @@ export default function TerminalView({ sessionId, onClose }: TerminalViewProps) 
       binding = null
       term.dispose()
     }
-  }, [sessionId])
+  }, [activeId])
+
+  /** 重连：以相同 kind 参数再次 session_open；成功则换绑新会话并清横幅，
+   * 失败则横幅保留、原因按本次失败更新（旧会话不重复 close）。 */
+  const handleReconnect = () => {
+    if (!kind || reconnecting) return
+    setReconnecting(true)
+    void openSession(kind)
+      .then((id) => {
+        setDisconnect(null)
+        setActiveId(id)
+      })
+      .catch((error: unknown) => {
+        // Tauri 命令错误为 AppError 序列化字符串；兜底兼容 Error/其他。
+        const reason =
+          typeof error === 'string'
+            ? error
+            : error instanceof Error
+              ? error.message
+              : String(error)
+        setDisconnect({ category: classifyDisconnect(reason), reason })
+      })
+      .finally(() => {
+        setReconnecting(false)
+      })
+  }
 
   return (
     <div
-      ref={hostRef}
-      style={{ width: '100%', height: '100%', overflow: 'hidden' }}
-    />
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        width: '100%',
+        height: '100%',
+        overflow: 'hidden',
+      }}
+    >
+      {disconnect !== null && (
+        <div role="alert" style={DISCONNECT_BANNER_STYLES}>
+          <span style={DISCONNECT_DOT_STYLES} aria-hidden="true" />
+          <span style={DISCONNECT_LABEL_STYLES}>
+            {t(`terminal.disconnect.${disconnect.category}`)}
+          </span>
+          <span style={DISCONNECT_REASON_STYLES} title={disconnect.reason}>
+            {disconnect.reason}
+          </span>
+          {kind !== undefined && (
+            <button
+              type="button"
+              onClick={handleReconnect}
+              disabled={reconnecting}
+              style={{
+                ...RECONNECT_BUTTON_STYLES,
+                ...(reconnecting ? RECONNECT_BUTTON_DISABLED_STYLES : {}),
+              }}
+            >
+              {t('terminal.reconnect')}
+            </button>
+          )}
+        </div>
+      )}
+      <div ref={hostRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }} />
+    </div>
   )
 }

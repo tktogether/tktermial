@@ -56,6 +56,44 @@ export interface TerminalSessionBinding {
 
 const TEXT_ENCODER = new TextEncoder()
 
+/** 断线原因分类（图签状态格语义，design-spec §6：失败/断开=danger）。 */
+export type DisconnectCategory =
+  /** 认证失败（core `SshError::Auth`）。 */
+  | 'auth'
+  /** 主机指纹变更（core `SshError::HostKeyChanged`）。 */
+  | 'hostKeyChanged'
+  /** 认证材料无效（core `SshError::Credential`）。 */
+  | 'credential'
+  /** 连接建立/握手失败（core `SshError::Connect`）。 */
+  | 'connect'
+  /** 远端进程退出（会话泵退出文案）。 */
+  | 'exited'
+  /** 未识别原因，按通用断开展示。 */
+  | 'generic'
+
+/** 断线信息：分类 + 后端原因原文（断线横幅渲染）。 */
+export interface DisconnectInfo {
+  category: DisconnectCategory
+  reason: string
+}
+
+/**
+ * 后端原因文本分类。`session://closed` 的原因与 `session_open` 拒绝文案
+ * （AppError 序列化字符串）共用本分类，匹配对象为后端已知文案
+ * （core `SshError` Display 前缀、src-tauri session.rs 会话泵退出文案）：
+ * `ssh authentication failed` / `ssh host key fingerprint changed` /
+ * `invalid ssh credential: …` / `ssh connect failed: …` /
+ * `process exited …` / `remote channel closed`。未识别原因归入 generic。
+ */
+export function classifyDisconnect(reason: string): DisconnectCategory {
+  if (reason.includes('authentication failed')) return 'auth'
+  if (reason.includes('fingerprint changed')) return 'hostKeyChanged'
+  if (reason.includes('invalid ssh credential')) return 'credential'
+  if (reason.includes('connect failed')) return 'connect'
+  if (reason.includes('process exited')) return 'exited'
+  return 'generic'
+}
+
 /** 会话 id 约定：session_open 返回的 u64 的十进制字符串。 */
 function toSessionIdNumber(sessionId: string): number {
   const id = Number(sessionId)

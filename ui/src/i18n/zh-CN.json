@@ -1,0 +1,13 @@
+{
+  "terminal": {
+    "disconnect": {
+      "generic": "连接已断开",
+      "auth": "认证失败",
+      "hostKeyChanged": "主机指纹变更",
+      "credential": "凭证无效",
+      "connect": "连接失败",
+      "exited": "进程已退出"
+    },
+    "reconnect": "重连"
+  }
+}
