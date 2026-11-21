@@ -94,6 +94,9 @@ export default function LedgerTable(props: LedgerTableProps) {
       moveSelection(-1, true)
     } else if (e.key === 'Enter') {
       e.preventDefault()
+      // 阻断冒泡至 window 全局 Enter 处理器（App runTitleAction），避免
+      // 行内接通与图签动作双触发一次按键开两会话。
+      e.stopPropagation()
       props.onConnect(bookmark)
     }
   }

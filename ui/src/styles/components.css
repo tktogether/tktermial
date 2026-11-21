@@ -432,11 +432,12 @@
   text-overflow: ellipsis;
 }
 .tb-cell.grow { flex: 1; }
-/* 状态格翻转（fix wave A5，spec §8 状态变更提示）：状态值变化时 React 挂
- * flash 类 200ms——keyframes 从 sel 底回落透明，duration 与 React 侧
- * STATUS_FLASH_MS 一致。 */
+/* 状态格翻转（fix wave A5，spec §8 状态变更提示；micro-fix 改 accent 首帧）：
+ * 状态值变化时 React 挂 flash 类 200ms——keyframes 从 accent 底 200ms 回落
+ * 透明（§7.2"格底 accent 闪 200ms 回落"，§8 全页唯一 accent 面积变化），
+ * duration 与 React 侧 STATUS_FLASH_MS 一致。 */
 @keyframes status-flash {
-  from { background: var(--sel); }
+  from { background: var(--accent); }
   to { background: transparent; }
 }
 .tb-cell.status.flash { animation: status-flash 200ms ease-out; }

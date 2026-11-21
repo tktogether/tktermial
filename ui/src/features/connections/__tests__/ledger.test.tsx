@@ -121,6 +121,31 @@ describe('LedgerTable 台账', () => {
     expect(normal.className).not.toContain('row-failed')
   })
 
+  it('micro-fix 行 Enter 阻断冒泡：window 级 Enter 监听不触发（App 全局处理器不双开）', () => {
+    const onConnect = vi.fn()
+    render(<Harness onConnect={onConnect} />)
+
+    // 模拟 App.tsx 的 window 全局 Enter 处理器（真实 DOM 冒泡路径计数）。
+    let windowEnterCount = 0
+    const onWindowKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Enter') windowEnterCount += 1
+    }
+    window.addEventListener('keydown', onWindowKeyDown)
+
+    // ↓ 选中一行后行内 Enter：行内 onConnect 恰一次，window 监听未收到
+    //（stopPropagation 阻断，runTitleAction 不再双开）。
+    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除')
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    const row = document.querySelector('.ledger-table tbody tr.selected') as HTMLElement
+    row.focus()
+    fireEvent.keyDown(row, { key: 'Enter' })
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0].id).toBe('b1')
+    expect(windowEnterCount).toBe(0)
+
+    window.removeEventListener('keydown', onWindowKeyDown)
+  })
+
   it('筛选无结果时显示空态文案；Enter 无选中不触发接通', () => {
     const onConnect = vi.fn()
     render(<Harness onConnect={onConnect} />)

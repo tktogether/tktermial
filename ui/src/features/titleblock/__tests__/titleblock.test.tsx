@@ -1,10 +1,13 @@
-//! 图签栏测试（fix wave 补充）：
+//! 图签栏测试（fix wave 补充；micro-fix 补 CSS 内容断言）：
 //! - A5 状态格翻转：phase 变化挂 `flash` 类 200ms 后移除（首挂不闪）；
+//!   keyframes 首帧 accent 底、to 帧回落透明（micro-fix，spec §7.2/§8）；
 //! - B3 失败态落位：状态格只放短词"失败"，完整原因在备注格；
 //! - C1 新开按钮：已建立态动作位为描边普通按钮（.btn），状态恢复类动作
 //!   （接通/重试/重连）保持主按钮（.btn.btn-primary）；
 //! - C3 动作位文案带 ↵（接通↵/新开↵/重试↵/重连↵；协商中禁用无 ↵）。
 
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import TitleBlock, { type TitleBlockFields, type TitlePhase } from '../TitleBlock'
@@ -33,6 +36,19 @@ afterEach(() => {
 })
 
 describe('TitleBlock 图签栏', () => {
+  it('A5/micro-fix 状态格 keyframes：首帧 accent 底，to 帧回落透明（§7.2 闪 200ms 回落）', () => {
+    // jsdom 不解析 CSS：直接读 components.css 断言 keyframes 内容
+    //（micro-fix：首帧由 --sel 改 --accent，§8 全页唯一 accent 面积变化）。
+    const css = readFileSync(
+      join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
+      'utf-8',
+    ).replace(/\/\*[\s\S]*?\*\//g, '')
+    const match = css.match(/@keyframes status-flash\s*\{([\s\S]*?)\n\}/)
+    expect(match).not.toBeNull()
+    expect(match![1]).toMatch(/from\s*\{\s*background:\s*var\(--accent\)/)
+    expect(match![1]).toMatch(/to\s*\{\s*background:\s*transparent/)
+  })
+
   it('A5 状态格翻转：phase 变化挂 flash 类，200ms 后移除；首挂不闪', () => {
     const view = renderBlock('negotiating')
     const cell = () => document.querySelector('.tb-cell.status')!
