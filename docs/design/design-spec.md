@@ -47,7 +47,7 @@
 | --sel | #26312A | 选中行底 |
 | --line | #35413A | 1px 描边、图签分隔线 |
 | --accent | #C75B2E | 选中条、当前页签指示、编号激活态——**仅作图形，不承载文字**（面积 ≤5%） |
-| --accent-strong | #A8481F | 承载文字的 accent 面（接通/重试/重连按钮底），配 --text 文字，对比 5.0:1 |
+| --accent-strong | #A8481F | 承载文字的 accent 面（接通/重试/重连按钮底），**配 --bg 深色文字，对比 5.0:1** |
 | --green | #529E6E | 状态点图形 |
 | --green-text | #63B57F | "已建立"等绿色文字（对 --cell 5.6:1） |
 | --warn | #B98A3C | 警示/握手中 |
@@ -57,9 +57,9 @@
 | --dim-strong | #97A29A | 图签标签与值（对 --cell ≥4.5:1） |
 | --disabled | #4C574F | 禁用 |
 
-来源：墨绿灰底=晒图车间深色工作面；朱红=工程师审图红笔。对比度规则：**凡承载 13px 正常文字的底色一律用 strong 变体配对**；已核：text/bg 7.5:1、dim/bg 5.5:1、accent-strong+text 5.0:1、green-text/cell 5.6:1、dim-strong/cell 5.3:1。
+来源：墨绿灰底=晒图车间深色工作面；朱红=工程师审图红笔。对比度规则：**凡承载 13px 正常文字的底色一律用 strong 变体配对**；已核（2026-11-22 实测订正）：text/bg 7.5:1、dim/bg 5.5:1、bg 文字/accent-strong 5.0:1（暗色主按钮为深字非浅字）、green-text/cell 5.6:1、dim-strong/cell 5.3:1。
 
-浅色主题（同语法，晒图白）：bg #F2F4F1 / panel #E9EDE8 / cell #DFE5DE / sel #D5DFD3 / line #B4C0B4 / accent 同值 / text #1F2924 / dim #55604F。M1 起即以 token 切换实现，不做第三主题。
+浅色主题（同语法，晒图白；对比度规则优先于初版快查表）：bg #F2F4F1 / panel #E9EDE8 / cell #DFE5DE / sel #D5DFD3 / line #B4C0B4 / accent #C75B2E（图形）/ **accent-strong #DA8662**（承载文字，配深字 5.4:1）/ green-text 按规则配对 / text #1F2924 / dim 按规则配对。M1 起即以 token 切换实现，不做第三主题。
 
 ## 5. 字体
 
