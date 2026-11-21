@@ -22,6 +22,7 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       commands::session_open,
+      commands::session_attach,
       commands::session_write,
       commands::session_resize,
       commands::session_close,

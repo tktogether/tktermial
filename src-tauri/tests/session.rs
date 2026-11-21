@@ -6,7 +6,9 @@
 //! 2. 高吞吐：python 子进程输出 100 MiB，模式串出现次数守恒 + 耗时记录；
 //! 3. UTF-8 边界：连续中文字节流按任意 3 字节分块增量解码无损；
 //! 4. resize 不报错；
-//! 5. 进程退出产生 closed 事件（带原因），session_close 幂等。
+//! 5. 进程退出产生 closed 事件（带原因），session_close 幂等；
+//! 6. 输出闸门：attach 前缓冲、attach 后按序冲刷（Task 9 冒烟发现的
+//!    ConPTY DSR 竞态回归测试）。
 //!
 //! ConPTY 握手：ConPTY 启动即发出 DSR 光标查询（`\x1b[6n`）并等待终端应答
 //! 后才开始渲染输出。真终端（xterm.js）会自动应答；测试以助手模拟同一
@@ -71,6 +73,9 @@ async fn open_shell(service: &SessionService) -> (u64, Receiver<SessionEvent>) {
         .open(SessionKind::Local { shell })
         .await
         .expect("open local shell session");
+    // 与前端一致：注册完事件消费（此处为通道接收端）后再放行输出闸门，
+    // ConPTY 启动探测（DSR）等首批输出由缓冲按序冲刷。
+    service.attach(id);
     let mut replied = false;
     let mut seen: Vec<u8> = Vec::new();
     let deadline = Instant::now();
@@ -535,4 +540,55 @@ async fn close_on_live_session_emits_closed_once() {
 #[test]
 fn channel_blocks_constant_matches_brief() {
     assert_eq!(CHANNEL_BLOCKS, 64);
+}
+
+// ---------------------------------------------------------------------------
+// ⑥ 输出闸门（Task 9 冒烟发现的 DSR 竞态）：attach 前缓冲、attach 后按序冲刷
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[tokio::test]
+async fn output_buffered_until_attach_then_flushed_in_order() {
+    let dir = test_dir("gate");
+    let service = make_service(&dir);
+    let shell = Some("cmd.exe".into());
+    let (id, mut rx) = service
+        .open(SessionKind::Local { shell })
+        .await
+        .expect("open local shell session");
+
+    // attach 前：ConPTY 启动探测（DSR \x1b[6n，open 返回后数毫秒内到达）被
+    // 缓冲，接收端收不到任何事件。
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "no output may be delivered before attach"
+    );
+
+    // attach 后：缓冲事件按序冲刷——首块即启动探测 DSR。
+    service.attach(id);
+    let first = tokio::time::timeout(SHORT_TIMEOUT, rx.recv())
+        .await
+        .expect("timed out waiting for flushed output")
+        .expect("event channel dropped after attach");
+    match first {
+        SessionEvent::Output(data) => {
+            assert!(
+                data.windows(4).any(|w| w == b"\x1b[6n"),
+                "first flushed chunk must be the ConPTY DSR probe, got {data:02x?}"
+            );
+        }
+        other => panic!("expected output event after attach, got {other:?}"),
+    }
+
+    service.close(id).await.expect("close");
+    let _ = rx;
+}
+
+/// 未知会话的 attach 为无操作（幂等，不报错）。
+#[tokio::test]
+async fn attach_unknown_session_is_noop() {
+    let dir = test_dir("gate-noop");
+    let service = make_service(&dir);
+    service.attach(999_999);
 }

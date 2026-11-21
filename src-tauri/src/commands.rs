@@ -4,6 +4,10 @@
 //! 事件面（前端唯一入口，Task 9 消费）：
 //! - `session://output/{id}`，payload `Vec<u8>`（固定 256 KiB 分块）；
 //! - `session://closed/{id}`，payload `String`（退出原因）。
+//!
+//! 启动握手：ConPTY 在 `session_open` 返回后数毫秒即发 DSR 探测，早于前端
+//! 监听注册——前端须在注册完事件监听后调用 [`session_attach`] 放行输出闸门，
+//! 此前的输出按序冲刷（详见 session.rs `forward_until_attach`）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -70,6 +74,15 @@ pub async fn session_open(
     let (id, rx) = state.service.open(kind).await?;
     spawn_emitter(app, id, rx);
     Ok(id)
+}
+
+/// 放行会话输出闸门：前端注册完 `session://output/{id}` / `session://closed/{id}`
+/// 监听后调用；此前产生的输出（ConPTY 启动 DSR 探测等）按序冲刷。会话不存在
+/// 时为无操作（幂等）。
+#[tauri::command]
+pub async fn session_attach(id: SessionId, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.service.attach(id);
+    Ok(())
 }
 
 /// 向会话写入输入字节。

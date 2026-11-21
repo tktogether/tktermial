@@ -27,6 +27,7 @@ use tk_core::ssh::{
 };
 use tk_core::store::BookmarkStore;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 /// 输出分块上限：256 KiB（brief 固定，前端事件 payload 逐块不超过此值）。
@@ -110,7 +111,15 @@ struct SshIo {
 }
 
 /// 会话条目；命令层与泵经 `Arc` 共享。
-enum SessionIo {
+struct SessionIo {
+    /// 具体来源句柄。
+    kind: SessionIoKind,
+    /// 输出闸门发送端：`attach` 置真后，缓冲的输出事件按序冲刷并实时转发。
+    gate_tx: watch::Sender<bool>,
+}
+
+/// 会话来源句柄。
+enum SessionIoKind {
     Local(LocalIo),
     Ssh(SshIo),
 }
@@ -158,8 +167,8 @@ impl SessionService {
     /// 向会话写入输入字节。会话不存在时返回 [`AppError::SessionNotFound`]。
     pub async fn write(&self, id: SessionId, data: Vec<u8>) -> Result<(), AppError> {
         let io = self.get(id)?;
-        match io.as_ref() {
-            SessionIo::Local(local) => {
+        match &io.kind {
+            SessionIoKind::Local(local) => {
                 // 阻塞写放独立线程池，避免占住异步执行器。
                 let writer = Arc::clone(&local.writer);
                 tokio::task::spawn_blocking(move || {
@@ -174,7 +183,7 @@ impl SessionService {
                 .map_err(|e| AppError::Pty(format!("pty writer task failed: {e}")))?
                 .map_err(AppError::from)
             }
-            SessionIo::Ssh(ssh) => {
+            SessionIoKind::Ssh(ssh) => {
                 ssh.write
                     .data(&data[..])
                     .await
@@ -183,12 +192,25 @@ impl SessionService {
         }
     }
 
+    /// 放行会话的输出闸门：attach 前产生的输出事件按序冲刷给已注册的
+    /// 监听方，此后实时转发。会话不存在时为无操作（幂等）。
+    pub fn attach(&self, id: SessionId) {
+        if let Some(io) = self
+            .sessions
+            .lock()
+            .expect("session map poisoned")
+            .get(&id)
+        {
+            let _ = io.gate_tx.send(true);
+        }
+    }
+
     /// 调整会话终端尺寸（cols × rows）。会话不存在时返回
     /// [`AppError::SessionNotFound`]。
     pub async fn resize(&self, id: SessionId, cols: u16, rows: u16) -> Result<(), AppError> {
         let io = self.get(id)?;
-        match io.as_ref() {
-            SessionIo::Local(local) => {
+        match &io.kind {
+            SessionIoKind::Local(local) => {
                 let guard = local.master.lock().expect("pty master lock poisoned");
                 let master = guard
                     .as_ref()
@@ -197,7 +219,7 @@ impl SessionService {
                     .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
                     .map_err(|e| AppError::Pty(e.to_string()))
             }
-            SessionIo::Ssh(ssh) => ssh
+            SessionIoKind::Ssh(ssh) => ssh
                 .write
                 .window_change(u32::from(cols), u32::from(rows), 0, 0)
                 .await
@@ -211,8 +233,8 @@ impl SessionService {
     pub async fn close(&self, id: SessionId) -> Result<(), AppError> {
         let io = self.sessions.lock().expect("session map poisoned").remove(&id);
         let Some(io) = io else { return Ok(()) };
-        match io.as_ref() {
-            SessionIo::Local(local) => {
+        match &io.kind {
+            SessionIoKind::Local(local) => {
                 // 用独立终止句柄 kill（不与退出监视线程的 `wait` 锁竞争）；
                 // 已退出的进程 kill 会失败，忽略。随后丢弃写入端；退出监视线程
                 // 取走主端后读取端 EOF，泵发送 Closed。
@@ -220,7 +242,7 @@ impl SessionService {
                 *local.writer.lock().expect("pty writer lock poisoned") = None;
                 Ok(())
             }
-            SessionIo::Ssh(ssh) => {
+            SessionIoKind::Ssh(ssh) => {
                 let _ = ssh.write.close().await;
                 ssh.session
                     .lock()
@@ -304,16 +326,25 @@ impl SessionService {
             .spawn(move || pump_local(reader, tx, killer_for_pump, master_for_pump, status_rx))
             .map_err(AppError::Io)?;
 
+        // 输出闸门：attach 前缓冲（ConPTY 启动探测早于前端监听注册），attach
+        // 后按序冲刷并实时转发。
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let (tx_out, rx_out) = mpsc::channel(CHANNEL_BLOCKS);
+        tokio::spawn(forward_until_attach(rx, tx_out, gate_rx));
+
         let id = self.alloc_id();
         self.sessions.lock().expect("session map poisoned").insert(
             id,
-            Arc::new(SessionIo::Local(LocalIo {
-                master: master_cell,
-                killer,
-                writer: Arc::new(Mutex::new(Some(writer))),
-            })),
+            Arc::new(SessionIo {
+                kind: SessionIoKind::Local(LocalIo {
+                    master: master_cell,
+                    killer,
+                    writer: Arc::new(Mutex::new(Some(writer))),
+                }),
+                gate_tx,
+            }),
         );
-        Ok((id, rx))
+        Ok((id, rx_out))
     }
 
     /// 打开 SSH 会话：书签 → 凭证 → 连接 → shell 通道，汇入同一事件管线。
@@ -353,15 +384,72 @@ impl SessionService {
         let (tx, rx) = mpsc::channel::<SessionEvent>(CHANNEL_BLOCKS);
         tokio::spawn(pump_ssh(read_half, tx));
 
+        // 输出闸门：与 Local 同一语义（attach 前缓冲、attach 后放行）。
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let (tx_out, rx_out) = mpsc::channel(CHANNEL_BLOCKS);
+        tokio::spawn(forward_until_attach(rx, tx_out, gate_rx));
+
         let id = self.alloc_id();
         self.sessions.lock().expect("session map poisoned").insert(
             id,
-            Arc::new(SessionIo::Ssh(SshIo {
-                write: write_half,
-                session: tokio::sync::Mutex::new(session),
-            })),
+            Arc::new(SessionIo {
+                kind: SessionIoKind::Ssh(SshIo {
+                    write: write_half,
+                    session: tokio::sync::Mutex::new(session),
+                }),
+                gate_tx,
+            }),
         );
-        Ok((id, rx))
+        Ok((id, rx_out))
+    }
+}
+
+/// attach 前缓冲输出事件、attach 后按序冲刷并实时转发。
+///
+/// ConPTY 启动即发 DSR 光标查询（`\x1b[6n`）并等待终端应答后才渲染；该探测
+/// 在 `session_open` 返回后数毫秒内到达，早于前端事件监听注册——直接转发会
+/// 使首批字节（含 DSR）丢失，ConPTY 因等不到应答而永久停滞。前端注册完
+/// 监听后调用 `attach`，缓冲事件按序冲刷，随后实时转发（字节不丢、顺序不变）。
+/// 缓冲达上限（与既有背压窗口一致）后暂停消费泵通道，泵侧自然阻塞，不丢字节。
+async fn forward_until_attach(
+    mut rx: mpsc::Receiver<SessionEvent>,
+    tx: mpsc::Sender<SessionEvent>,
+    mut gate: watch::Receiver<bool>,
+) {
+    let mut buffered: Vec<SessionEvent> = Vec::new();
+    loop {
+        if *gate.borrow_and_update() {
+            for event in std::mem::take(&mut buffered) {
+                if tx.send(event).await.is_err() {
+                    return; // 接收端已丢弃
+                }
+            }
+            match rx.recv().await {
+                Some(event) => {
+                    if tx.send(event).await.is_err() {
+                        return;
+                    }
+                }
+                None => break,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                changed = gate.changed() => {
+                    if changed.is_err() {
+                        // 闸门随会话条目移除而丢弃（已 close 且从未 attach）：
+                        // 缓冲与后续事件均无处投递，直接收尾。
+                        break;
+                    }
+                }
+                event = rx.recv(), if buffered.len() < CHANNEL_BLOCKS => {
+                    match event {
+                        Some(event) => buffered.push(event),
+                        None => break, // 泵已结束且未 attach：缓冲随转发器丢弃
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -1,0 +1,144 @@
+//! 会话 IPC 绑定层：Task 8 命令与事件的前端唯一封装。
+//!
+//! - 命令：`session_open` / `session_attach` / `session_write` /
+//!   `session_resize` / `session_close`；
+//! - 事件：`session://output/{id}`（后端 `Vec<u8>` 经 JSON 送达为数字数组）、
+//!   `session://closed/{id}`（String 原因）。
+//!
+//! 字节纪律（计划固定）：JS 层不做跨块重组/缓冲——输出事件到一次交付一次，
+//! UTF-8 截断由 xterm.js 统一解码；输入侧把 xterm `onData`（含 ConPTY DSR
+//! `\x1b[6n` 的自动应答）原样经 `session_write` 回传（TS 字符串经
+//! TextEncoder 编码为 UTF-8 字节）。
+//!
+//! 序列化说明：Tauri invoke 的对象参数走 JSON 序列化，嵌套 TypedArray 不会
+//! 被序列化为字节数组，故 `session_write` 的 data 以普通数字数组承载——键击级
+//! 负载体量下开销可忽略。
+
+import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+
+/** 会话来源，与 src-tauri `SessionKind` 的 serde 外部标签序列化一一对应。 */
+export type SessionKind =
+  | { Local: { shell: string | null } }
+  | { Ssh: { bookmark_id: string } }
+
+/** 会话事件处理器。 */
+export interface SessionEventHandlers {
+  /** 输出分块：payload 原样转 Uint8Array 上抛（不做跨块重组）。 */
+  onOutput: (data: Uint8Array) => void
+  /** 会话退出原因（`session://closed` payload 原文）。 */
+  onClosed: (reason: string) => void
+}
+
+/** 输入源的最小结构类型（xterm `term.onData` 为可调用 IEvent，测试桩亦可）。 */
+export interface TerminalInputSource {
+  onData(listener: (data: string) => void): { dispose(): void }
+}
+
+/** 已绑定的会话通路：输出/关闭监听 + 输入/尺寸/关闭命令。 */
+export interface TerminalSessionBinding {
+  /** 绑定的会话 id（十进制字符串）。 */
+  readonly sessionId: string
+  /** 放行输出闸门（session_attach）：注册完监听并确认本绑定将被使用后调用；
+   * 此前缓冲的输出（ConPTY 启动 DSR 探测等）按序冲刷给本绑定。 */
+  attach(): Promise<void>
+  /** 输入回传（session_write）。 */
+  write(data: string | Uint8Array): void
+  /** 尺寸同步（session_resize）。 */
+  resize(cols: number, rows: number): void
+  /** 绑定输入源（xterm onData；重复绑定先解除旧的）。 */
+  attachInput(source: TerminalInputSource): void
+  /** 解除事件监听与输入绑定（不影响会话本身，会话生命周期归上层所有）。 */
+  dispose(): void
+  /** 关闭会话（session_close，后端幂等）。 */
+  close(): Promise<void>
+}
+
+const TEXT_ENCODER = new TextEncoder()
+
+/** 会话 id 约定：session_open 返回的 u64 的十进制字符串。 */
+function toSessionIdNumber(sessionId: string): number {
+  const id = Number(sessionId)
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new Error(`invalid session id: "${sessionId}"`)
+  }
+  return id
+}
+
+/** 打开会话，返回字符串 id（供上层 UI 使用；TerminalView 只消费已开的 sessionId）。 */
+export async function openSession(kind: SessionKind): Promise<string> {
+  const id = await invoke<number>('session_open', { kind })
+  return String(id)
+}
+
+/** 关闭会话（幂等）。 */
+export async function closeSession(sessionId: string): Promise<void> {
+  await invoke('session_close', { id: toSessionIdNumber(sessionId) })
+}
+
+/** 事件 payload 规整为 Uint8Array：Tauri JSON 事件送达数字数组，兼容 Uint8Array。 */
+function toBytes(payload: unknown): Uint8Array {
+  if (payload instanceof Uint8Array) return payload
+  return new Uint8Array(payload as ArrayLike<number>)
+}
+
+/** 绑定会话：监听输出/关闭事件并暴露输入、尺寸与关闭通路。 */
+export async function bindSession(
+  sessionId: string,
+  handlers: SessionEventHandlers,
+): Promise<TerminalSessionBinding> {
+  const id = toSessionIdNumber(sessionId)
+
+  const unlistenOutput: UnlistenFn = await listen<unknown>(
+    `session://output/${sessionId}`,
+    (event) => {
+      handlers.onOutput(toBytes(event.payload))
+    },
+  )
+  let unlistenClosed: UnlistenFn
+  try {
+    unlistenClosed = await listen<string>(`session://closed/${sessionId}`, (event) => {
+      handlers.onClosed(event.payload)
+    })
+  } catch (error) {
+    unlistenOutput()
+    throw error
+  }
+
+  let inputDisposer: { dispose(): void } | null = null
+
+  const write = (data: string | Uint8Array): void => {
+    const bytes = typeof data === 'string' ? TEXT_ENCODER.encode(data) : data
+    // 写失败（会话已结束）按无操作处理：Closed 事件随后到达。
+    void invoke('session_write', { id, data: Array.from(bytes) }).catch(() => {})
+  }
+
+  const binding: TerminalSessionBinding = {
+    sessionId,
+    // 由调用方在确认本绑定存活后调用（React StrictMode 双挂载下，首个
+    // 绑定会被立即弃用——闸门必须由最终存活的绑定放行，否则冲刷的首批
+    // 字节会投递给即将销毁的实例而丢失）。
+    attach() {
+      return invoke('session_attach', { id }).then(() => undefined)
+    },
+    write,
+    resize(cols, rows) {
+      // 尺寸同步失败按无操作处理（resize 不参与数据完整性）。
+      void invoke('session_resize', { id, cols, rows }).catch(() => {})
+    },
+    attachInput(source) {
+      inputDisposer?.dispose()
+      inputDisposer = source.onData(write)
+    },
+    dispose() {
+      unlistenOutput()
+      unlistenClosed()
+      inputDisposer?.dispose()
+      inputDisposer = null
+    },
+    close() {
+      return invoke('session_close', { id }).then(() => undefined)
+    },
+  }
+  return binding
+}
