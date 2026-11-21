@@ -130,6 +130,45 @@ describe('BookmarkTree 编号目录', () => {
     expect(document.body.textContent).not.toContain('tree.')
   })
 
+  it('B1 书签叶子两行布局：第一行"编号 名称"，第二行主机地址（不再三段同行省略截断）', () => {
+    renderTree()
+    const row = screen.getByTestId('bookmark-b1')
+    // 两行布局类与结构：编号 + 主行（名称行 / 主机行）。
+    expect(row.className).toContain('two-line')
+    const main = row.querySelector('.tree-main')!
+    expect(main.querySelector('.tree-name')!.textContent).toBe('web-01')
+    expect(main.querySelector('.tree-host')!.textContent).toBe('10.0.0.1:22')
+    // 编号仍在行首（第一行前缀），主机地址不再是与名称争宽的行尾段。
+    expect(row.querySelector('.tree-number')).toBeTruthy()
+    expect(main.contains(row.querySelector('.tree-host')!)).toBe(true)
+    // 分组行保持单行（不受书签两行布局影响）。
+    const groupRow = screen.getByTestId('group-g1').querySelector('.tree-row') as HTMLElement
+    expect(groupRow.className).not.toContain('two-line')
+  })
+
+  it('B1 长主机地址不截断：完整 host:port 原样渲染在主机行', () => {
+    const long: Bookmark[] = [
+      { id: 'bl', name: 'web-01', group_id: null, host: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff', port: 22022, username: 'ops', credential_id: null, color: null },
+    ]
+    render(
+      <BookmarkTree
+        groups={[]}
+        bookmarks={long}
+        selectedId={null}
+        onSelectBookmark={vi.fn()}
+        onOpenLocal={vi.fn()}
+        onOpenCredentials={vi.fn()}
+        onNewBookmark={vi.fn()}
+        onNewGroup={vi.fn()}
+        onEditBookmark={vi.fn()}
+        onDeleteBookmark={vi.fn()}
+        onDeleteGroup={vi.fn()}
+      />,
+    )
+    const row = screen.getByTestId('bookmark-bl')
+    expect(row.querySelector('.tree-host')!.textContent).toBe('2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff:22022')
+  })
+
   it('评审修复 #1：删除含子分组的分组——子分组升级为根分组，其书签保持渲染可达', () => {
     // 组 A（根）含子组 B，B 含书签 bB：core 只置空 A 组内书签的 group_id、
     // 不处理 B 的 parent_id——删除前必须把 B 升级为根分组（App.removeGroup

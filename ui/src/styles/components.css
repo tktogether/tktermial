@@ -145,6 +145,8 @@
 }
 .tree-row:hover { background: var(--sel); }
 .tree-row.selected { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
+/* 目录激活项编号 accent 色（fix wave C4）：编号激活态 token 既有语义 */
+.tree-row.selected .tree-number { color: var(--accent); }
 .tree-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .tree-number { font: 12px/1 var(--font-mono); color: var(--dim); flex-shrink: 0; min-width: 20px; }
 .tree-name { overflow: hidden; text-overflow: ellipsis; }
@@ -157,7 +159,36 @@
 }
 .tree-row .row-actions { visibility: hidden; display: inline-flex; gap: 2px; margin-left: auto; }
 .tree-row:hover .row-actions { visibility: visible; }
-.tree-row:hover .tree-host { display: none; }
+.tree-row:hover:not(.two-line) .tree-host { display: none; }
+
+/* 书签叶子两行布局（fix wave B1）：第一行"编号 名称"（加重），第二行主机
+ * 地址（等宽、dim）。200px 列内三段同行是验收截图 03 的 "w…" 截断来源；
+ * 两行各自占满行宽，超宽换行生长（不用省略号），行高随内容扩展。 */
+.tree-row.two-line {
+  height: auto;
+  min-height: 28px;
+  padding: 3px 10px;
+}
+.tree-row.two-line .tree-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tree-row.two-line .tree-name {
+  font: 600 13px/1.25 var(--font-ui);
+  color: var(--text);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tree-row.two-line .tree-host {
+  margin-left: 0;
+  font: 12px/1.25 var(--font-mono);
+  color: var(--dim);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .row-btn {
   display: inline-flex;
   align-items: center;
@@ -251,7 +282,11 @@
 /* 失败行（fix wave A5）：行首 2px danger 细线（首列 inset 承载；后于
  * selected 规则声明，同选中时 danger 优先——失败警示高于选中指示）。 */
 .ledger-table tbody tr.row-failed td:first-child { box-shadow: inset 2px 0 0 var(--danger); }
-.ledger-table .ops { display: inline-flex; gap: 2px; }
+/* 操作列悬停浮现（fix wave C2）：默认隐藏，行悬停或行内聚焦（键盘可达）
+ * 时显示。 */
+.ledger-table .ops { display: inline-flex; gap: 2px; visibility: hidden; }
+.ledger-table tbody tr:hover .ops,
+.ledger-table tbody tr:focus-within .ops { visibility: visible; }
 .ledger-empty {
   padding: 48px 0;
   text-align: center;
@@ -324,6 +359,12 @@
   overflow: hidden;
 }
 .pane-terminal { flex: 1; min-height: 0; }
+/* 终端容器（fix wave B2）：容器顶部 8px 留白，首行字形不再被上缘裁切
+ * （验收截图 04 问题）。fit addon 的行数 = 容器 computed height − .xterm
+ * 自身 padding——底部对称 8px 留白抵消 Chromium 对 border-box 容器高度
+ * 的口径差，保证 padding 不挤掉末行。 */
+.terminal-host { padding-top: 8px; }
+.terminal-host .xterm { padding-bottom: 8px; }
 .split-divider {
   background: var(--line);
   cursor: col-resize;

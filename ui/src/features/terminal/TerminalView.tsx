@@ -299,7 +299,10 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
           )}
         </div>
       )}
-      <div ref={hostRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }} />
+      {/* 终端容器（fix wave B2）：顶部 8px 留白防首行字形被上缘裁切；
+       * fit addon 以容器 computed height 减 .xterm 自身 padding 计行数，
+       * 配套的 .terminal-host .xterm 底部对称留白见 components.css。 */}
+      <div ref={hostRef} className="terminal-host" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }} />
     </div>
   )
 }

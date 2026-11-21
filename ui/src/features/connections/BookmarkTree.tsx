@@ -1,8 +1,10 @@
 //! 编号目录（design-spec §3/§9）：分组嵌套层级 + 书签叶子 + 右键菜单
 //! （新建/删除）+ 底部常驻动作行 + 附录区（本机 / 凭证库）。
 //!
-//! 编辑/删除收进行悬停与右键（§2 降级规则）；选中行 = --sel 底 + 左缘 3px
-//! accent 竖条（§6）。删除操作经确认后上抛，数据操作归上层（App）。
+//! 书签叶子为两行布局（fix wave B1）：第一行"编号 名称"、第二行主机地址，
+//! 超宽换行生长、不省略号截断。编辑/删除收进行悬停与右键（§2 降级规则）；
+//! 选中行 = --sel 底 + 左缘 3px accent 竖条（§6）+ 编号转 accent 色
+//! （fix wave C4）。删除操作经确认后上抛，数据操作归上层（App）。
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -109,16 +111,24 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   const bookmarksOf = (groupId: string | null): Bookmark[] =>
     bookmarks.filter((b) => b.group_id === groupId)
 
+  /** 书签叶子（fix wave B1 两行布局）：第一行"编号 名称"（加重），第二行
+   * 主机地址（等宽、dim）。200px 列内不再与操作按钮争宽——名称/地址超宽
+   * 时换行生长，消除 "…" 截断（验收截图 03 问题）。 */
   const renderBookmark = (bookmark: Bookmark): React.ReactNode => (
     <div
       key={bookmark.id}
       data-testid={`bookmark-${bookmark.id}`}
-      className={`tree-row${selectedId === bookmark.id ? ' selected' : ''}`}
+      className={`tree-row two-line${selectedId === bookmark.id ? ' selected' : ''}`}
       onClick={() => props.onSelectBookmark(bookmark)}
       onContextMenu={(e) => bookmarkMenu(bookmark, e)}
     >
       <span className="tree-number">{numbers.get(bookmark.id)}</span>
-      <span className="tree-name">{bookmark.name}</span>
+      <span className="tree-main">
+        <span className="tree-name">{bookmark.name}</span>
+        <span className="tree-host">
+          {bookmark.host}:{bookmark.port}
+        </span>
+      </span>
       <span className="row-actions">
         <button
           type="button"
@@ -144,9 +154,6 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         >
           <Trash2 size={14} strokeWidth={1.5} />
         </button>
-      </span>
-      <span className="tree-host">
-        {bookmark.host}:{bookmark.port}
       </span>
     </div>
   )
