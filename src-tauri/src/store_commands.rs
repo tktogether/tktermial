@@ -1,0 +1,106 @@
+//! Task 11：台账/目录/凭证库的 Tauri 薄封装命令（tk_core store 直通）。
+//!
+//! 业务逻辑一律在 tk_core（书签/分组共享 StoreDoc；凭证 age 加密库），本层
+//! 不新增语义：
+//! - 书签/分组：`BookmarkStore` / `GroupStore` 方法直通（upsert/delete 立即
+//!   原子落盘；id 由前端生成，编辑复用原 id）；
+//! - 凭证：经 [`AppState`] 的 vault 槽位（解锁后可用）——`credentials_add`
+//!   后端生成 id（避免前端注入已存在 id 覆盖既有凭证），秘密仅本次上行写入
+//!   加密库；`credentials_list` 只回传 summary（名称 + 认证类别名），
+//!   **秘密永不回传前端**。
+
+use tauri::State;
+use tk_core::credentials::{Credential, CredentialKind};
+use tk_core::model::{Bookmark, Group};
+use zeroize::Zeroizing;
+
+use crate::commands::{AppState, CredentialSummary, store_error};
+use crate::session::AppError;
+
+/// 凭证新增载荷：秘密仅本次保存上行（Password secret / Key pem + 可选
+/// passphrase），经加密库落盘，读取侧永不回传。
+#[derive(serde::Deserialize)]
+pub struct CredentialInput {
+    pub name: String,
+    pub kind: CredentialInputKind,
+}
+
+/// 与 core `CredentialKind` 对应的上行形态（外部标签序列化，与 SessionKind
+/// 前端约定一致）；秘密字段为明文字符串，转字节后由 core 的 Zeroizing 承载。
+#[derive(serde::Deserialize)]
+pub enum CredentialInputKind {
+    Password { secret: String },
+    Key { pem: String, passphrase: Option<String> },
+}
+
+// —— 书签 ——
+
+/// 全部书签（插入顺序）。
+#[tauri::command]
+pub fn bookmarks_list(state: State<'_, AppState>) -> Vec<Bookmark> {
+    state.bookmarks.list()
+}
+
+/// 新增或按 id 覆盖书签，并立即原子落盘。
+#[tauri::command]
+pub fn bookmarks_upsert(bookmark: Bookmark, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.bookmarks.upsert(bookmark).map_err(store_error)
+}
+
+/// 按 id 删除书签（幂等）。
+#[tauri::command]
+pub fn bookmarks_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.bookmarks.delete(id).map_err(store_error)
+}
+
+// —— 分组 ——
+
+/// 全部分组（插入顺序；`parent_id` 嵌套）。
+#[tauri::command]
+pub fn groups_list(state: State<'_, AppState>) -> Vec<Group> {
+    state.groups.list()
+}
+
+/// 新增或按 id 覆盖分组，并立即原子落盘。
+#[tauri::command]
+pub fn groups_upsert(group: Group, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.groups.upsert(group).map_err(store_error)
+}
+
+/// 按 id 删除分组（组内书签的 `group_id` 由 core 置空；幂等）。
+#[tauri::command]
+pub fn groups_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.groups.delete(id).map_err(store_error)
+}
+
+// —— 凭证 ——
+
+/// 凭证列表：**不含任何秘密字段**（秘密仅保存时写入，永不回传前端）。
+#[tauri::command]
+pub fn credentials_list(state: State<'_, AppState>) -> Result<Vec<CredentialSummary>, AppError> {
+    state.vault_list()
+}
+
+/// 追加凭证（后端生成 id 并返回）；秘密一次性写入加密库并原子落盘。
+#[tauri::command]
+pub fn credentials_add(
+    credential: CredentialInput,
+    state: State<'_, AppState>,
+) -> Result<uuid::Uuid, AppError> {
+    let kind = match credential.kind {
+        CredentialInputKind::Password { secret } => {
+            CredentialKind::Password { secret: Zeroizing::new(secret.into_bytes()) }
+        }
+        CredentialInputKind::Key { pem, passphrase } => CredentialKind::Key {
+            pem: Zeroizing::new(pem.into_bytes()),
+            passphrase: passphrase.map(|p| Zeroizing::new(p.into_bytes())),
+        },
+    };
+    state.vault_add(Credential { id: uuid::Uuid::nil(), name: credential.name, kind })
+}
+
+/// 按 id 删除凭证（幂等）。
+#[tauri::command]
+pub fn credentials_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.vault_delete(id)
+}

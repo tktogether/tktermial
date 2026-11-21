@@ -12,3 +12,5 @@ target/
 # 本地环境
 .env
 .env.*
+.oil-ui/
+.smoke/

@@ -51,14 +51,15 @@ const TERMINAL_FONT_STACK =
   '"Sarasa Mono SC", "Cascadia Mono", Consolas, "Courier New", monospace'
 
 // 断线横幅：图签状态格语法（design-spec §4/§6）——直角 0 圆角、1px danger
-// 描边、状态值 --danger 色、原因详情 --dim-strong；色值待 T13 tokens 接管。
+// 描边、状态值 --danger 色、原因详情 --dim-strong。色值经 T11 tokens.css
+// 骨架变量引用（T13 收尾浅色主题）。
 const DISCONNECT_BANNER_STYLES = {
   display: 'flex',
   alignItems: 'center',
   gap: 8,
   padding: '6px 12px',
-  background: '#242E28', // spec --cell
-  border: '1px solid #B03A4A', // spec --danger
+  background: 'var(--cell)',
+  border: '1px solid var(--danger)',
   borderRadius: 0,
 } as const
 
@@ -66,17 +67,17 @@ const DISCONNECT_DOT_STYLES = {
   width: 10,
   height: 10,
   flexShrink: 0,
-  background: '#B03A4A', // spec --danger：状态点颜色即状态
+  background: 'var(--danger)', // 状态点颜色即状态
 } as const
 
 const DISCONNECT_LABEL_STYLES = {
-  color: '#B03A4A', // spec --danger（失败/断开状态值）
+  color: 'var(--danger)', // 失败/断开状态值
   fontSize: 13,
   whiteSpace: 'nowrap',
 } as const
 
 const DISCONNECT_REASON_STYLES = {
-  color: '#97A29A', // spec --dim-strong（图签备注/错误详情）
+  color: 'var(--dim-strong)', // 图签备注/错误详情
   fontSize: 12,
   // 原文可能很长：单行截断，详情完整文本留在 title 提示。
   overflow: 'hidden',
@@ -87,9 +88,9 @@ const DISCONNECT_REASON_STYLES = {
 const RECONNECT_BUTTON_STYLES = {
   marginLeft: 'auto',
   padding: '4px 14px',
-  background: '#A8481F', // spec --accent-strong（主按钮：重连）
-  color: '#CBD3CB', // spec --text（对比 5.0:1）
-  border: '1px solid #A8481F',
+  background: 'var(--accent-strong)', // 主按钮：重连
+  color: 'var(--text)', // 对比 5.0:1
+  border: '1px solid var(--accent-strong)',
   borderRadius: 0,
   fontFamily: 'inherit',
   fontSize: 13,
@@ -97,8 +98,8 @@ const RECONNECT_BUTTON_STYLES = {
 } as const
 
 const RECONNECT_BUTTON_DISABLED_STYLES = {
-  background: '#4C574F', // spec --disabled
-  border: '1px solid #4C574F',
+  background: 'var(--disabled)',
+  border: '1px solid var(--disabled)',
   cursor: 'default',
 } as const
 

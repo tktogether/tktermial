@@ -1,0 +1,178 @@
+//! Task 11 表单测试：ConnectionForm（书签）与 CredentialForm（凭证）。
+//!
+//! brief Step 1 断言：host/username 必填校验（zod）、认证方式切换（密码/密钥）
+//! 渲染对应字段、全部文案走 i18n key（渲染 zh-CN 值，不出现原始 key）。
+//!
+//! 表单是纯展示组件：保存经 onSave 回调上抛（IPC 由 App 层处理），测试无需
+//! 桩 Tauri invoke。
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import ConnectionForm from '../ConnectionForm'
+import CredentialForm from '../CredentialForm'
+import type { BookmarkFormInput, CredentialFormInput } from '../ConnectionForm'
+import '../../../i18n'
+
+const GROUPS = [
+  { id: 'g1', name: '生产机', parent_id: null },
+  { id: 'g2', name: '华东', parent_id: 'g1' },
+]
+
+const CREDENTIALS = [{ id: 'c1', name: '跳板机口令', kind: 'password' as const }]
+
+beforeEach(() => {
+  vi.stubGlobal('crypto', {
+    ...globalThis.crypto,
+    randomUUID: () => '11111111-2222-3333-4444-555555555555',
+  })
+})
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
+
+describe('ConnectionForm 书签表单', () => {
+  it('空表单提交：host/username（及名称）必填校验错误可见，onSave 不被调用', async () => {
+    const onSave = vi.fn()
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={onSave} onCancel={() => {}} />)
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    // zod 校验错误以 i18n 文案渲染。
+    expect(await screen.findByText('主机必填')).toBeTruthy()
+    expect(screen.getByText('用户名必填')).toBeTruthy()
+    expect(screen.getByText('名称必填')).toBeTruthy()
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it('认证方式切换：口令渲染口令输入（type=password），密钥渲染私钥域与密钥口令域，口令输入消失', () => {
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
+
+    // 默认不使用凭证：无认证字段。
+    expect(screen.queryByLabelText('登录口令')).toBeNull()
+
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证' }))
+    const secret = screen.getByLabelText('登录口令')
+    expect(secret).toBeTruthy()
+    expect(secret.getAttribute('type')).toBe('password')
+    expect(screen.queryByLabelText('私钥（OpenSSH PEM）')).toBeNull()
+
+    fireEvent.click(screen.getByRole('radio', { name: '密钥认证' }))
+    expect(screen.getByLabelText('私钥（OpenSSH PEM）')).toBeTruthy()
+    expect(screen.getByLabelText('密钥口令（可选）')).toBeTruthy()
+    expect(screen.queryByLabelText('登录口令')).toBeNull()
+  })
+
+  it('合法提交：onSave 收到 host/username/port 与认证载荷；端口非法时被校验拦截', async () => {
+    const onSave = vi.fn()
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={onSave} onCancel={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'web-01' } })
+    fireEvent.change(screen.getByLabelText('主机'), { target: { value: '10.0.0.8' } })
+    fireEvent.change(screen.getByLabelText('端口'), { target: { value: '2222' } })
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'ops' } })
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证' }))
+    fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledTimes(1)
+    })
+    const input = onSave.mock.calls[0][0] as BookmarkFormInput
+    expect(input.name).toBe('web-01')
+    expect(input.host).toBe('10.0.0.8')
+    expect(input.port).toBe(2222)
+    expect(input.username).toBe('ops')
+    expect(input.auth).toEqual({ type: 'password', secret: 's3cret' })
+
+    // 端口越界：清空重填为 0 → 校验拦截，不再触发 onSave。
+    fireEvent.change(screen.getByLabelText('端口'), { target: { value: '0' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(await screen.findByText('端口须为 1-65535')).toBeTruthy()
+    expect(onSave).toHaveBeenCalledTimes(1)
+  })
+
+  it('编辑模式：既有书签字段回填，认证方式显示已有凭证选项', () => {
+    const bookmark = {
+      id: 'b1',
+      name: 'db-01',
+      group_id: 'g1',
+      host: '10.0.0.9',
+      port: 22,
+      username: 'root',
+      credential_id: 'c1',
+      color: null,
+    }
+    render(<ConnectionForm bookmark={bookmark} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={() => {}} />)
+
+    expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('db-01')
+    expect((screen.getByLabelText('主机') as HTMLInputElement).value).toBe('10.0.0.9')
+    expect((screen.getByLabelText('用户名') as HTMLInputElement).value).toBe('root')
+    // 已有凭证选项存在且默认选中（credential_id 命中）。
+    expect(screen.getByRole('radio', { name: '已有凭证' })).toBeTruthy()
+    expect((screen.getByLabelText('已有凭证') as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('全部文案走 i18n：不渲染原始 key', () => {
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
+    expect(document.body.textContent).not.toContain('form.')
+  })
+})
+
+describe('CredentialForm 凭证表单', () => {
+  it('类型切换：口令渲染密码输入（type=password，秘密不回显），密钥渲染私钥域', () => {
+    render(<CredentialForm onSave={vi.fn()} onCancel={() => {}} />)
+
+    const secret = screen.getByLabelText('口令')
+    expect(secret.getAttribute('type')).toBe('password')
+
+    fireEvent.click(screen.getByRole('radio', { name: '密钥认证' }))
+    expect(screen.getByLabelText('私钥（OpenSSH PEM）')).toBeTruthy()
+    expect(screen.getByLabelText('密钥口令（可选）')).toBeTruthy()
+    expect(screen.queryByLabelText('口令')).toBeNull()
+  })
+
+  it('空秘密提交被拦截；填写后 onSave 收到 { Password: { secret } } 载荷', async () => {
+    const onSave = vi.fn()
+    render(<CredentialForm onSave={onSave} onCancel={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('凭证名称'), { target: { value: '备份机口令' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(await screen.findByText('口令必填')).toBeTruthy()
+    expect(onSave).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('口令'), { target: { value: 'p@ss' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledTimes(1)
+    })
+    const input = onSave.mock.calls[0][0] as CredentialFormInput
+    expect(input.name).toBe('备份机口令')
+    expect(input.kind).toEqual({ Password: { secret: 'p@ss' } })
+  })
+
+  it('密钥类型：填写 PEM 后 onSave 收到 { Key: { pem, passphrase } } 载荷', async () => {
+    const onSave = vi.fn()
+    render(<CredentialForm onSave={onSave} onCancel={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('凭证名称'), { target: { value: '跳板密钥' } })
+    fireEvent.click(screen.getByRole('radio', { name: '密钥认证' }))
+    fireEvent.change(screen.getByLabelText('私钥（OpenSSH PEM）'), {
+      target: { value: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----' },
+    })
+    fireEvent.change(screen.getByLabelText('密钥口令（可选）'), { target: { value: 'keypass' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledTimes(1)
+    })
+    const input = onSave.mock.calls[0][0] as CredentialFormInput
+    expect(input.kind).toEqual({ Key: { pem: expect.stringContaining('OPENSSH PRIVATE KEY'), passphrase: 'keypass' } })
+  })
+
+  it('全部文案走 i18n：不渲染原始 key', () => {
+    render(<CredentialForm onSave={vi.fn()} onCancel={() => {}} />)
+    expect(document.body.textContent).not.toContain('credentials.')
+  })
+})

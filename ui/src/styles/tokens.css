@@ -1,0 +1,41 @@
+/*
+ * Design tokens 骨架（Task 11 最小集）。
+ *
+ * design-spec §4 全部暗色变量 + §5 字体栈 + §6 交互态派生档位。
+ * 浅色主题映射、字体子集内嵌与最终收尾归 T13；本文件先行统一变量来源，
+ * 使 T11 起组件不再内联色值。
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* —— §4 色彩 token（暗色默认） —— */
+  --bg: #161C19;
+  --panel: #1E2622;
+  --cell: #242E28;
+  --sel: #26312A;
+  --line: #35413A;
+  --accent: #C75B2E;
+  --accent-strong: #A8481F;
+  --green: #529E6E;
+  --green-text: #63B57F;
+  --warn: #B98A3C;
+  --danger: #B03A4A;
+  --text: #CBD3CB;
+  --dim: #8A948B;
+  --dim-strong: #97A29A;
+  --disabled: #4C574F;
+
+  /* —— §6 交互态派生档位（T13 复核色值） —— */
+  /* 次级按钮悬停/按下：底色加深一档（cell）→ 再深一档 */
+  --hover-step: var(--cell);
+  --active-step: #1A211D;
+  /* 主按钮悬停/按下：accent-strong 底加深一档 → 再深一档 */
+  --accent-strong-hover: #8F3D1B;
+  --accent-strong-active: #7A3416;
+
+  /* —— §5 字体栈（字体内嵌随 T13；先以本机已装字体回退） —— */
+  --font-ui: "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-note: "Zhuque Fangsong", FangSong, "Noto Sans SC", serif;
+  --font-mono: "Sarasa Mono SC", "Cascadia Mono", Consolas, "Courier New", monospace;
+}

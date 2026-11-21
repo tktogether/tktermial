@@ -1,6 +1,6 @@
 //! i18n 初始化（design-spec §10：zh-CN 首发，全部字符串走 i18n key，不硬编码）。
-//! 资源内联打包（离线分发，无 CDN / 后端加载）。本骨架仅含 Task 10 断线
-//! 横幅所需 key；T11 起补全台账/图签等其余文案。
+//! 资源内联打包（离线分发，无 CDN / 后端加载）。key 覆盖终端断线横幅（T10）、
+//! 凭证口令覆盖层与连接中心（T11）。
 
 import i18n from 'i18next'
 import { initReactI18next } from 'react-i18next'

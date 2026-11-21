@@ -1,0 +1,131 @@
+//! Task 11 书签树测试：分组嵌套渲染、右键菜单（新建/删除）、底部动作行、
+//! 附录区（本机/凭证库）、选中态；全部文案走 i18n key。
+//!
+//! 删除操作经 window.confirm 确认（App 层统一拦截），测试桩为直接放行。
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import BookmarkTree from '../BookmarkTree'
+import type { Bookmark, Group } from '../store'
+import '../../../i18n'
+
+const GROUPS: Group[] = [
+  { id: 'g1', name: '生产机', parent_id: null },
+  { id: 'g2', name: '华东', parent_id: 'g1' },
+  { id: 'g3', name: '备份机', parent_id: null },
+]
+
+const BOOKMARKS: Bookmark[] = [
+  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null },
+  { id: 'b2', name: 'web-02', group_id: 'g2', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null },
+  { id: 'b3', name: 'standalone', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null },
+]
+
+function renderTree(props: Partial<Parameters<typeof BookmarkTree>[0]> = {}) {
+  return render(
+    <BookmarkTree
+      groups={GROUPS}
+      bookmarks={BOOKMARKS}
+      selectedId={null}
+      onSelectBookmark={vi.fn()}
+      onOpenLocal={vi.fn()}
+      onOpenCredentials={vi.fn()}
+      onNewBookmark={vi.fn()}
+      onNewGroup={vi.fn()}
+      onEditBookmark={vi.fn()}
+      onDeleteBookmark={vi.fn()}
+      onDeleteGroup={vi.fn()}
+      {...props}
+    />,
+  )
+}
+
+afterEach(() => {
+  cleanup()
+})
+
+describe('BookmarkTree 编号目录', () => {
+  it('分组嵌套渲染：子分组与书签位于父分组容器内；未分组书签在根层', () => {
+    renderTree()
+
+    const g1 = screen.getByTestId('group-g1')
+    const g2 = screen.getByTestId('group-g2')
+    const b1 = screen.getByTestId('bookmark-b1')
+    const b2 = screen.getByTestId('bookmark-b2')
+    const b3 = screen.getByTestId('bookmark-b3')
+    const root = screen.getByTestId('tree-root')
+
+    // 嵌套关系：g2（华东）在 g1（生产机）内，b2 在 g2 内，b1 在 g1 内。
+    expect(g1.contains(g2)).toBe(true)
+    expect(g2.contains(b2)).toBe(true)
+    expect(g1.contains(b1)).toBe(true)
+    // 未分组书签直接在根层。
+    expect(root.contains(b3)).toBe(true)
+    expect(g1.contains(b3)).toBe(false)
+  })
+
+  it('右键分组：菜单含新建书签/新建分组/删除分组；点击新建书签回传该分组 id', () => {
+    const onNewBookmark = vi.fn()
+    renderTree({ onNewBookmark })
+
+    fireEvent.contextMenu(screen.getByTestId('group-g1').querySelector('.tree-row')!)
+    expect(screen.getByText('新建书签')).toBeTruthy()
+    expect(screen.getByText('新建分组')).toBeTruthy()
+    expect(screen.getByText('删除分组')).toBeTruthy()
+
+    fireEvent.click(screen.getByText('新建书签'))
+    expect(onNewBookmark).toHaveBeenCalledWith('g1')
+    // 菜单随动作关闭。
+    expect(screen.queryByText('删除分组')).toBeNull()
+  })
+
+  it('右键书签：菜单含编辑/删除；点击删除（确认后）回传该书签', () => {
+    const onDeleteBookmark = vi.fn()
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    renderTree({ onDeleteBookmark })
+
+    fireEvent.contextMenu(screen.getByTestId('bookmark-b1'))
+    expect(screen.getByText('编辑')).toBeTruthy()
+    expect(screen.getByText('删除')).toBeTruthy()
+
+    fireEvent.click(screen.getByText('删除'))
+    expect(onDeleteBookmark).toHaveBeenCalledTimes(1)
+    expect(onDeleteBookmark.mock.calls[0][0].id).toBe('b1')
+    expect(confirm).toHaveBeenCalled()
+  })
+
+  it('选中态：选中行渲染（树内选中样式由 CSS 类承载），点击书签回传 onSelectBookmark', () => {
+    const onSelectBookmark = vi.fn()
+    renderTree({ selectedId: 'b2', onSelectBookmark })
+
+    const row = screen.getByTestId('bookmark-b2')
+    expect(row.className).toContain('selected')
+
+    fireEvent.click(row)
+    expect(onSelectBookmark).toHaveBeenCalledTimes(1)
+    expect(onSelectBookmark.mock.calls[0][0].id).toBe('b2')
+  })
+
+  it('底部动作行：新建书签/新建分组常驻；附录区含本机与凭证库入口', () => {
+    const onNewBookmark = vi.fn()
+    const onNewGroup = vi.fn()
+    const onOpenLocal = vi.fn()
+    const onOpenCredentials = vi.fn()
+    renderTree({ onNewBookmark, onNewGroup, onOpenLocal, onOpenCredentials })
+
+    fireEvent.click(screen.getByRole('button', { name: '＋ 新建书签' }))
+    expect(onNewBookmark).toHaveBeenCalledWith(null)
+    fireEvent.click(screen.getByRole('button', { name: '＋ 新建分组' }))
+    expect(onNewGroup).toHaveBeenCalledWith(null)
+
+    fireEvent.click(screen.getByText('本机'))
+    expect(onOpenLocal).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByText('凭证库'))
+    expect(onOpenCredentials).toHaveBeenCalledTimes(1)
+  })
+
+  it('全部文案走 i18n：不渲染原始 key', () => {
+    renderTree()
+    expect(document.body.textContent).not.toContain('tree.')
+  })
+})

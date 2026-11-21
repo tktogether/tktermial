@@ -1,0 +1,116 @@
+//! 连接中心数据层：Task 11 后端命令（bookmarks_/groups_/credentials_）的
+//! 前端唯一封装 + 领域类型 + 台账/目录共用的编号推导。
+//!
+//! - 领域类型与后端 tk_core serde 序列化一一对应（结构体字段 snake_case 原样）；
+//! - 凭证只以 summary 形态回传（id/name/kind 类别名），秘密永不回传前端；
+//! - 编号：无独立字段，按目录遍历顺序推导（分组 1、1.1…；未分组书签顺延）。
+
+import { invoke } from '@tauri-apps/api/core'
+
+/** 书签（与 tk_core model::Bookmark 一致）。 */
+export interface Bookmark {
+  id: string
+  name: string
+  group_id: string | null
+  host: string
+  port: number
+  username: string
+  credential_id: string | null
+  color: string | null
+}
+
+/** 分组（与 tk_core model::Group 一致）。 */
+export interface Group {
+  id: string
+  name: string
+  parent_id: string | null
+}
+
+/** 凭证列表项：不含任何秘密字段（后端 CredentialSummary 直通）。 */
+export interface CredentialSummary {
+  id: string
+  name: string
+  /** 认证类别名（"password" | "key"），供图签/台账"认证"列展示，不含秘密。 */
+  kind: 'password' | 'key'
+}
+
+/** 新建凭证载荷：秘密仅本次保存上行，后端写入加密库。 */
+export type CredentialInputKind =
+  | { Password: { secret: string } }
+  | { Key: { pem: string; passphrase?: string } }
+
+export interface CredentialInput {
+  name: string
+  kind: CredentialInputKind
+}
+
+// —— 书签 ——
+
+export async function listBookmarks(): Promise<Bookmark[]> {
+  return invoke<Bookmark[]>('bookmarks_list')
+}
+
+export async function upsertBookmark(bookmark: Bookmark): Promise<void> {
+  await invoke('bookmarks_upsert', { bookmark })
+}
+
+export async function deleteBookmark(id: string): Promise<void> {
+  await invoke('bookmarks_delete', { id })
+}
+
+// —— 分组 ——
+
+export async function listGroups(): Promise<Group[]> {
+  return invoke<Group[]>('groups_list')
+}
+
+export async function upsertGroup(group: Group): Promise<void> {
+  await invoke('groups_upsert', { group })
+}
+
+export async function deleteGroup(id: string): Promise<void> {
+  await invoke('groups_delete', { id })
+}
+
+// —— 凭证（summary 形态；秘密只进不出） ——
+
+export async function listCredentials(): Promise<CredentialSummary[]> {
+  return invoke<CredentialSummary[]>('credentials_list')
+}
+
+export async function addCredential(input: CredentialInput): Promise<string> {
+  return invoke<string>('credentials_add', { credential: input })
+}
+
+export async function deleteCredential(id: string): Promise<void> {
+  await invoke('credentials_delete', { id })
+}
+
+// —— 编号推导（目录与台账共用） ——
+
+/**
+ * 按目录层级推导显示编号：分组按声明顺序取根层序号（1、2…），
+ * 子分组/组内书签以点分层级（1.1、1.2…）顺延；未分组书签排在全部分组
+ * 之后取根层序号。返回 id → 编号文本。
+ */
+export function computeNumbers(groups: Group[], bookmarks: Bookmark[]): Map<string, string> {
+  const numbers = new Map<string, string>()
+  const childrenOf = (parentId: string | null): Group[] =>
+    groups.filter((g) => g.parent_id === parentId)
+  const bookmarksOf = (groupId: string | null): Bookmark[] =>
+    bookmarks.filter((b) => b.group_id === groupId)
+
+  let rootNo = 0
+  const walkGroup = (group: Group, prefix: string): void => {
+    numbers.set(group.id, prefix)
+    childrenOf(group.id).forEach((child, i) => walkGroup(child, `${prefix}.${i + 1}`))
+    bookmarksOf(group.id).forEach((b, i) => numbers.set(b.id, `${prefix}.${i + 1}`))
+  }
+
+  const roots = childrenOf(null)
+  const ungrouped = bookmarksOf(null)
+  // 全部根层条目（分组优先，其后未分组书签）共用一套根序号。
+  roots.forEach((g) => walkGroup(g, String(++rootNo)))
+  ungrouped.forEach((b) => numbers.set(b.id, String(++rootNo)))
+  return numbers
+}
