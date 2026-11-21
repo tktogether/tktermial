@@ -1,0 +1,444 @@
+//! 统一会话服务：Local（portable-pty）与 Ssh（tk_core `SshSession`）双源
+//! 汇入同一事件管线。
+//!
+//! - 输出面：每个会话一条有界 mpsc 通道（[`CHANNEL_BLOCKS`] 块 × 单块
+//!   [`OUTPUT_CHUNK_MAX`] 字节），产出 [`SessionEvent`]；`open` 把接收端
+//!   交还调用方——生产环境由 Tauri 命令层（commands.rs）转发为
+//!   `session://output/{id}` / `session://closed/{id}` 事件，测试则直接
+//!   消费通道。本模块不依赖 Tauri 运行时。
+//! - 背压（计划固定）：读取侧（Local 为阻塞读线程、Ssh 为异步任务）把
+//!   输出按固定 256 KiB 分块推入有界 mpsc；通道满时 `send` 等待，从而
+//!   阻塞读取侧——不丢字节、不无限缓冲。
+//! - 生命周期：`open` 返回自增 [`SessionId`]；会话进程/通道退出时恰好
+//!   发送一次 `Closed(原因)`；`close` 幂等（不存在/已关闭为无操作）。
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
+use tk_core::credentials::CredentialStore;
+use tk_core::ssh::{
+    ChannelMsg, HostKeyConfirm, SshAuth, SshChannelReadHalf, SshChannelWriteHalf, SshConfig, SshSession,
+};
+use tk_core::store::BookmarkStore;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+/// 输出分块上限：256 KiB（brief 固定，前端事件 payload 逐块不超过此值）。
+pub const OUTPUT_CHUNK_MAX: usize = 256 * 1024;
+/// 事件通道容量：64 块（brief 固定背压窗口，64 × 256 KiB = 16 MiB 在途上限）。
+pub const CHANNEL_BLOCKS: usize = 64;
+
+/// 会话标识：打开时自增分配（从 1 起）。
+pub type SessionId = u64;
+
+/// 会话来源。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SessionKind {
+    /// 本地 PTY；`shell` 缺省时使用平台默认 shell
+    /// （Windows：ComSpec/cmd.exe，ConPTY 承载；Unix：`$SHELL`，缺省 passwd shell）。
+    Local { shell: Option<String> },
+    /// 远程 SSH：按书签 id 连接（书签解析主机与用户名，凭证库解出认证材料）。
+    Ssh { bookmark_id: Uuid },
+}
+
+/// 会话事件：输出分块或退出原因。
+#[derive(Debug)]
+pub enum SessionEvent {
+    /// 输出分块（长度 ≤ [`OUTPUT_CHUNK_MAX`]）。
+    Output(Vec<u8>),
+    /// 会话退出；恰好发送一次，之后通道关闭。
+    Closed(String),
+}
+
+/// 会话服务错误；Tauri 命令层原样透出（序列化为错误文案）。
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    /// 会话 id 不存在（已被 close 或从未打开）。
+    #[error("session not found: {0}")]
+    SessionNotFound(SessionId),
+    /// 书签 id 不存在。
+    #[error("bookmark not found: {0}")]
+    BookmarkNotFound(Uuid),
+    /// 书签未关联凭证，无法发起 SSH 认证。
+    #[error("bookmark {0} has no credential")]
+    NoCredential(Uuid),
+    /// 存储层（书签/凭证库）错误。
+    #[error("store error: {0}")]
+    Store(String),
+    /// SSH 连接/协议错误。
+    #[error("ssh error: {0}")]
+    Ssh(String),
+    /// 本地 PTY 错误。
+    #[error("pty error: {0}")]
+    Pty(String),
+    /// 本地 IO 错误。
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl Serialize for AppError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+/// 本地 PTY 会话的 IO 句柄。
+struct LocalIo {
+    /// 主端：承载 resize；子进程退出时由退出监视线程取走并丢弃（ConPTY 语义：
+    /// 客户进程退出不会关闭伪控制台输出管道，必须主动丢弃主端才能令读取端
+    /// 收到 EOF）。取走后 resize 报错（会话已死）。
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    /// 独立终止句柄（`clone_killer`）：close 时不与退出监视线程的 `wait` 锁竞争。
+    killer: Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>>,
+    /// 输入写入端（只能取一次）；close 时置空（丢弃写入端向从端发 EOF）。
+    writer: Arc<Mutex<Option<Box<dyn std::io::Write + Send>>>>,
+}
+
+/// SSH 会话的 IO 句柄。
+struct SshIo {
+    /// 通道写半：write/resize/close（russh 侧全部为 `&self` 方法）。
+    write: SshChannelWriteHalf,
+    /// 连接句柄：保持 SSH 连接存活，close 时断开（幂等）。
+    /// 异步锁（guard 需跨 `disconnect().await` 持有，std 锁会使 future 失去 Send）。
+    session: tokio::sync::Mutex<SshSession>,
+}
+
+/// 会话条目；命令层与泵经 `Arc` 共享。
+enum SessionIo {
+    Local(LocalIo),
+    Ssh(SshIo),
+}
+
+/// 统一会话服务。方法只要求 `&self`，可跨线程共享（Tauri State / 测试皆可）。
+pub struct SessionService {
+    bookmarks: Arc<BookmarkStore>,
+    credentials: Arc<CredentialStore>,
+    known_hosts: PathBuf,
+    sessions: Mutex<HashMap<SessionId, Arc<SessionIo>>>,
+    next_id: AtomicU64,
+}
+
+impl SessionService {
+    /// 构造服务：书签库、凭证库与 known_hosts 路径由调用方装配
+    /// （应用侧为 AppState::init，测试侧为临时目录存储）。
+    pub fn new(
+        bookmarks: Arc<BookmarkStore>,
+        credentials: Arc<CredentialStore>,
+        known_hosts: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            bookmarks,
+            credentials,
+            known_hosts: known_hosts.into(),
+            sessions: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// 打开会话，返回 (会话 id, 事件接收端)。
+    ///
+    /// 调用方负责消费接收端（生产环境转发为 Tauri 事件；测试直接断言）。
+    /// 接收端被丢弃时读取侧推块失败，泵随即退出，会话资源随条目回收。
+    pub async fn open(
+        &self,
+        kind: SessionKind,
+    ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
+        match kind {
+            SessionKind::Local { shell } => self.open_local(shell).await,
+            SessionKind::Ssh { bookmark_id } => self.open_ssh(bookmark_id).await,
+        }
+    }
+
+    /// 向会话写入输入字节。会话不存在时返回 [`AppError::SessionNotFound`]。
+    pub async fn write(&self, id: SessionId, data: Vec<u8>) -> Result<(), AppError> {
+        let io = self.get(id)?;
+        match io.as_ref() {
+            SessionIo::Local(local) => {
+                // 阻塞写放独立线程池，避免占住异步执行器。
+                let writer = Arc::clone(&local.writer);
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = writer.lock().expect("pty writer lock poisoned");
+                    let w = guard.as_mut().ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty writer unavailable")
+                    })?;
+                    w.write_all(&data)?;
+                    w.flush()
+                })
+                .await
+                .map_err(|e| AppError::Pty(format!("pty writer task failed: {e}")))?
+                .map_err(AppError::from)
+            }
+            SessionIo::Ssh(ssh) => {
+                ssh.write
+                    .data(&data[..])
+                    .await
+                    .map_err(|e| AppError::Ssh(e.to_string()))
+            }
+        }
+    }
+
+    /// 调整会话终端尺寸（cols × rows）。会话不存在时返回
+    /// [`AppError::SessionNotFound`]。
+    pub async fn resize(&self, id: SessionId, cols: u16, rows: u16) -> Result<(), AppError> {
+        let io = self.get(id)?;
+        match io.as_ref() {
+            SessionIo::Local(local) => {
+                let guard = local.master.lock().expect("pty master lock poisoned");
+                let master = guard
+                    .as_ref()
+                    .ok_or_else(|| AppError::Pty("pty master closed (session ended)".into()))?;
+                master
+                    .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+                    .map_err(|e| AppError::Pty(e.to_string()))
+            }
+            SessionIo::Ssh(ssh) => ssh
+                .write
+                .window_change(u32::from(cols), u32::from(rows), 0, 0)
+                .await
+                .map_err(|e| AppError::Ssh(e.to_string())),
+        }
+    }
+
+    /// 关闭会话：终止本地子进程 / 断开 SSH 连接；泵线程在读取侧收到
+    /// EOF 或通道关闭后发送 `Closed` 事件收尾。幂等：会话不存在时为
+    /// 无操作。
+    pub async fn close(&self, id: SessionId) -> Result<(), AppError> {
+        let io = self.sessions.lock().expect("session map poisoned").remove(&id);
+        let Some(io) = io else { return Ok(()) };
+        match io.as_ref() {
+            SessionIo::Local(local) => {
+                // 用独立终止句柄 kill（不与退出监视线程的 `wait` 锁竞争）；
+                // 已退出的进程 kill 会失败，忽略。随后丢弃写入端；退出监视线程
+                // 取走主端后读取端 EOF，泵发送 Closed。
+                local.killer.lock().expect("pty killer lock poisoned").kill().ok();
+                *local.writer.lock().expect("pty writer lock poisoned") = None;
+                Ok(())
+            }
+            SessionIo::Ssh(ssh) => {
+                let _ = ssh.write.close().await;
+                ssh.session
+                    .lock()
+                    .await
+                    .disconnect()
+                    .await
+                    .map_err(|e| AppError::Ssh(e.to_string()))
+            }
+        }
+    }
+
+    /// 按 id 取会话条目（Arc 克隆，锁不跨 await）。
+    fn get(&self, id: SessionId) -> Result<Arc<SessionIo>, AppError> {
+        self.sessions
+            .lock()
+            .expect("session map poisoned")
+            .get(&id)
+            .cloned()
+            .ok_or(AppError::SessionNotFound(id))
+    }
+
+    /// 分配自增会话 id（从 1 起）。
+    fn alloc_id(&self) -> SessionId {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// 打开本地 PTY 会话。
+    async fn open_local(
+        &self,
+        shell: Option<String>,
+    ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize::default())
+            .map_err(|e| AppError::Pty(e.to_string()))?;
+        // shell 缺省走 portable-pty 的平台默认（Windows: ComSpec；Unix: $SHELL）。
+        let cmd = match shell {
+            Some(prog) => CommandBuilder::new(prog),
+            None => CommandBuilder::new_default_prog(),
+        };
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| AppError::Pty(e.to_string()))?;
+        // 丢弃自身的从端句柄：从端全部关闭后主端才能感知 EOF。
+        drop(pair.slave);
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| AppError::Pty(e.to_string()))?;
+        let writer = pair.master.take_writer().map_err(|e| AppError::Pty(e.to_string()))?;
+
+        let (tx, rx) = mpsc::channel::<SessionEvent>(CHANNEL_BLOCKS);
+        let child = Arc::new(Mutex::new(child));
+        let killer = Arc::new(Mutex::new(
+            child.lock().expect("pty child lock poisoned").clone_killer(),
+        ));
+        let master_cell = Arc::new(Mutex::new(Some(pair.master)));
+
+        // 退出监视线程：阻塞等待子进程退出；退出后取走并丢弃主端，读取端
+        // 随之 EOF（ConPTY 下客户进程退出不会自行关闭输出管道）。
+        let (status_tx, status_rx) = std::sync::mpsc::channel();
+        {
+            let child = Arc::clone(&child);
+            let master_cell = Arc::clone(&master_cell);
+            std::thread::Builder::new()
+                .name("tktermial-pty-exit".into())
+                .spawn(move || {
+                    let status = child.lock().expect("pty child lock poisoned").wait();
+                    drop(master_cell.lock().expect("pty master lock poisoned").take());
+                    let _ = status_tx.send(status);
+                })
+                .map_err(AppError::Io)?;
+        }
+
+        // 读取线程：阻塞读 → 固定 256 KiB 分块 → 有界 mpsc（满则本线程阻塞）。
+        let killer_for_pump = Arc::clone(&killer);
+        let master_for_pump = Arc::clone(&master_cell);
+        std::thread::Builder::new()
+            .name("tktermial-pty-pump".into())
+            .spawn(move || pump_local(reader, tx, killer_for_pump, master_for_pump, status_rx))
+            .map_err(AppError::Io)?;
+
+        let id = self.alloc_id();
+        self.sessions.lock().expect("session map poisoned").insert(
+            id,
+            Arc::new(SessionIo::Local(LocalIo {
+                master: master_cell,
+                killer,
+                writer: Arc::new(Mutex::new(Some(writer))),
+            })),
+        );
+        Ok((id, rx))
+    }
+
+    /// 打开 SSH 会话：书签 → 凭证 → 连接 → shell 通道，汇入同一事件管线。
+    async fn open_ssh(
+        &self,
+        bookmark_id: Uuid,
+    ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
+        let bookmark = self
+            .bookmarks
+            .list()
+            .into_iter()
+            .find(|b| b.id == bookmark_id)
+            .ok_or(AppError::BookmarkNotFound(bookmark_id))?;
+        let credential_id = bookmark.credential_id.ok_or(AppError::NoCredential(bookmark_id))?;
+        let kind = self
+            .credentials
+            .secret(credential_id)
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        let auth = SshAuth::try_from(&kind).map_err(|e| AppError::Ssh(e.to_string()))?;
+        let cfg = SshConfig {
+            host: bookmark.host,
+            port: bookmark.port,
+            username: bookmark.username,
+            auth,
+        };
+        // M0 阶段首连自动信任（TOFU 记录指纹）；首连确认交互随连接管理 UI 引入。
+        let confirm = HostKeyConfirm::auto(&self.known_hosts);
+        let mut session = SshSession::connect(cfg, confirm)
+            .await
+            .map_err(|e| AppError::Ssh(e.to_string()))?;
+        let channel = session
+            .shell_channel()
+            .await
+            .map_err(|e| AppError::Ssh(e.to_string()))?;
+        let (read_half, write_half) = channel.split();
+
+        let (tx, rx) = mpsc::channel::<SessionEvent>(CHANNEL_BLOCKS);
+        tokio::spawn(pump_ssh(read_half, tx));
+
+        let id = self.alloc_id();
+        self.sessions.lock().expect("session map poisoned").insert(
+            id,
+            Arc::new(SessionIo::Ssh(SshIo {
+                write: write_half,
+                session: tokio::sync::Mutex::new(session),
+            })),
+        );
+        Ok((id, rx))
+    }
+}
+
+/// 本地会话泵：阻塞读取 → 固定 256 KiB 分块推入有界 mpsc；EOF/读错误后经
+/// 退出监视线程取子进程退出码，恰好发送一次 `Closed`。接收端被丢弃时直接
+/// 退出。读取端异常中断（子进程仍在运行）时先终止子进程再收退出码。
+fn pump_local(
+    mut reader: Box<dyn Read + Send>,
+    tx: mpsc::Sender<SessionEvent>,
+    killer: Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    status_rx: std::sync::mpsc::Receiver<std::io::Result<portable_pty::ExitStatus>>,
+) {
+    let mut buf = vec![0u8; OUTPUT_CHUNK_MAX];
+    let mut read_error: Option<std::io::Error> = None;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if tx.blocking_send(SessionEvent::Output(buf[..n].to_vec())).is_err() {
+                    // 接收端已丢弃：无处投递，直接退出。
+                    return;
+                }
+            }
+            Err(e) => {
+                read_error = Some(e);
+                break;
+            }
+        }
+    }
+    // 读取端先于子进程退出中断（如 master 被外部提前丢弃）：用独立终止句柄
+    // 终止子进程（不碰退出监视线程持有的子进程锁，避免与 wait 死锁），让
+    // 监视线程完成并交出退出码。
+    if read_error.is_some() {
+        if let Some(m) = master.lock().expect("pty master lock poisoned").take() {
+            drop(m);
+        }
+        killer.lock().expect("pty killer lock poisoned").kill().ok();
+    }
+    let exit_code = status_rx.recv().ok().and_then(|status| status.ok()).map(|s| s.exit_code());
+    let reason = match (read_error, exit_code) {
+        (Some(e), Some(code)) => format!("pty read error: {e}; process exited with code {code}"),
+        (Some(e), None) => format!("pty read error: {e}; process exited"),
+        (None, Some(code)) => format!("process exited with code {code}"),
+        (None, None) => "process exited".to_string(),
+    };
+    let _ = tx.blocking_send(SessionEvent::Closed(reason));
+}
+
+/// SSH 会话泵：通道消息 → 同一事件管线；`ExitStatus` 记录退出码，EOF/Close
+/// 结束读取并恰好发送一次 `Closed`。通道满时 `send().await` 暂停读取
+/// （SSH 流控窗口自然限流，不丢字节）。
+async fn pump_ssh(mut read_half: SshChannelReadHalf, tx: mpsc::Sender<SessionEvent>) {
+    let mut exit_code: Option<u32> = None;
+    loop {
+        match read_half.wait().await {
+            Some(ChannelMsg::Data { data }) => {
+                if tx.send(SessionEvent::Output(data.to_vec())).await.is_err() {
+                    return;
+                }
+            }
+            // stderr（ext=1）并入输出流，终端渲染需要。
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                if tx.send(SessionEvent::Output(data.to_vec())).await.is_err() {
+                    return;
+                }
+            }
+            Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
+            Some(ChannelMsg::Eof) => {}
+            Some(ChannelMsg::Close) => break,
+            Some(_) => {}
+            None => break,
+        }
+    }
+    let reason = match exit_code {
+        Some(code) => format!("remote process exited with code {code}"),
+        None => "remote channel closed".to_string(),
+    };
+    let _ = tx.send(SessionEvent::Closed(reason)).await;
+}

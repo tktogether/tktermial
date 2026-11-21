@@ -22,6 +22,12 @@ pub use sftp::SftpSession;
 /// 供终端层与测试使用而不必直接依赖 russh 路径。
 pub use russh::ChannelMsg;
 
+/// Ssh 会话通道读写半的类型别名（`SshSession::shell_channel` 返回的通道经
+/// `split` 产出读半/写半；读半由事件泵私有，写半供 write/resize/close 使用）。
+/// 以别名重导出使会话服务（Task 8）无需直接依赖 russh。
+pub type SshChannelReadHalf = russh::ChannelReadHalf;
+pub type SshChannelWriteHalf = russh::ChannelWriteHalf<russh::client::Msg>;
+
 use std::fmt;
 use std::sync::Arc;
 
