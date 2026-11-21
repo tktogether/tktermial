@@ -7,8 +7,10 @@
 
 use std::future::Future;
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::keys::ssh_key::PublicKey;
@@ -68,6 +70,9 @@ impl KnownHosts {
     }
 
     /// 写入主机指纹；同主机旧记录被替换，其余记录保留。
+    ///
+    /// 落盘为原子写（同目录临时文件 + 刷盘 + rename 覆盖，与凭证库/store 层
+    /// 同款）：进程中断不留半截文件，防护栏不会因半写而静默失效。
     pub fn record(&self, host: &str, port: u16, fingerprint: &str) -> io::Result<()> {
         let key = entry_key(host, port);
         let mut entries = read_entries(&self.path)?;
@@ -81,7 +86,7 @@ impl KnownHosts {
             buf.push_str(&fp);
             buf.push('\n');
         }
-        std::fs::write(&self.path, buf)
+        write_atomic(&self.path, buf.as_bytes())
     }
 }
 
@@ -90,7 +95,35 @@ fn entry_key(host: &str, port: u16) -> String {
     format!("{host}:{port}")
 }
 
+/// 进程内自增序号，保证同一次调用使用独占的临时文件名。
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 原子写入（与 credentials::write_atomic 同款）：先写同目录临时文件并刷盘，
+/// 再 rename 覆盖目标文件（同目录保证同一卷，rename 在 Windows 上亦可覆盖
+/// 既有文件）。
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "known_hosts path has no file name")
+    })?;
+    let tmp = path.with_file_name(format!(
+        "{}.{}.tmp",
+        file_name.to_string_lossy(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// 读取文件中的全部 `(键, 指纹)` 记录；文件不存在视为空集合。
+///
+/// 解析纪律：注释（`#` 开头）与空行跳过；其余任何不含 `<键> <指纹>` 分隔的
+/// 行视为文件损坏，返回 `InvalidData` 错误（连接失败并暴露给用户），而不是
+/// 静默丢弃——静默重置防护会让中间人替换指纹后"看起来一切正常"。
 fn read_entries(path: &Path) -> io::Result<Vec<(String, String)>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -103,8 +136,18 @@ fn read_entries(path: &Path) -> io::Result<Vec<(String, String)>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((key, fingerprint)) = line.split_once(' ') {
-            entries.push((key.to_string(), fingerprint.to_string()));
+        match line.split_once(' ') {
+            Some((key, fingerprint))
+                if !key.is_empty() && !fingerprint.trim().is_empty() =>
+            {
+                entries.push((key.to_string(), fingerprint.trim().to_string()));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("malformed known_hosts line: {line:?}"),
+                ));
+            }
         }
     }
     Ok(entries)
@@ -154,5 +197,77 @@ pub(super) async fn verify_host_key(
                 Ok(false)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KnownHosts, read_entries};
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+
+    /// 每个用例独占的临时文件路径（uuid 命名，进程内唯一）。
+    fn temp_path(tag: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "tk-known-hosts-{}-{}.txt",
+            tag,
+            uuid::Uuid::new_v4()
+        ));
+        dir
+    }
+
+    /// A2 修复：无分隔符的损坏行不再静默跳过——lookup 返回 InvalidData 错误，
+    /// 让连接失败而非静默重置防护。
+    #[test]
+    fn corrupted_line_is_an_error_not_silently_skipped() {
+        let path = temp_path("corrupt");
+        std::fs::write(
+            &path,
+            "# comment line\n\nhost1:22 SHA256:AAAA\nbroken-line-without-separator\n",
+        )
+        .unwrap();
+        let hosts = KnownHosts::new(&path);
+        let err = hosts.lookup("host1", 22).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("malformed known_hosts line"));
+        // 用例隔离：清掉临时文件。
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A2 修复：record 走原子写——往返一致；同主机替换、异主机保留，
+    /// 全程文件内只有完整行（无半截内容）。
+    #[test]
+    fn record_roundtrip_and_replacement_via_atomic_write() {
+        let path = temp_path("atomic");
+        let hosts = KnownHosts::new(&path);
+        hosts.record("host1", 22, "SHA256:AAAA").unwrap();
+        hosts.record("host2", 2200, "SHA256:BBBB").unwrap();
+        hosts.record("host1", 22, "SHA256:CCCC").unwrap();
+
+        // 往返：读回的记录与写入一致。
+        assert_eq!(hosts.lookup("host1", 22).unwrap().as_deref(), Some("SHA256:CCCC"));
+        assert_eq!(hosts.lookup("host2", 2200).unwrap().as_deref(), Some("SHA256:BBBB"));
+        assert_eq!(hosts.lookup("host3", 22).unwrap(), None);
+
+        // 文件内容契约：注释头 + 两条记录，无临时文件残留。
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# TKtermial known hosts:"));
+        assert_eq!(text.lines().count(), 3);
+        let stale = path.with_file_name(format!(
+            "{}.tmp",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(!stale.exists());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// 严格解析的正向面：空文件/纯注释文件 = 空集合（非错误）。
+    #[test]
+    fn empty_and_comment_only_files_are_empty_sets() {
+        let path = temp_path("comments");
+        std::fs::write(&path, "# only comments\n\n# another\n").unwrap();
+        assert_eq!(read_entries(&path).unwrap(), Vec::new());
+        std::fs::remove_file(&path).unwrap();
     }
 }
