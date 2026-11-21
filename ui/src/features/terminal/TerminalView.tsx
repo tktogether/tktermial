@@ -37,7 +37,7 @@ import {
   type TerminalSessionBinding,
 } from './session'
 import { pickRenderer } from './renderer'
-import { terminalTheme, useTheme } from '../../theme/ThemeProvider'
+import { terminalTheme, useTheme } from '../../theme/theme-utils'
 
 // 终端主题（T13 接管）：xterm theme 不支持 var()，运行时经 getComputedStyle
 // 读取 tokens.css 变量（--bg/--text），主题切换时热更新（见下方跟随 effect）；
@@ -84,15 +84,18 @@ const DISCONNECT_REASON_STYLES = {
   whiteSpace: 'nowrap',
 } as const
 
-// 重连按钮静置描边（T10 minor① 终裁）：按主按钮语义统一——描边与底色同值
-// （accent-strong 实心面），与 components.css .btn-primary 一致；§6 通用
-// "1px 描边（--line）"约束的是描边型控件（次级 .btn），主按钮为实心面，
-// 若叠 --line 描边会在朱红面外再套一圈墨绿灰，色相冲突。聚焦态仍为 accent。
+// 重连按钮（主按钮语义，spec §4/§6 b0b759f 勘误后）：
+// - 文字：--on-accent 面字（对 accent-strong 暗 5.26:1 / 浅 5.40:1，均 ≥4.5；
+//   #A8481F 上深字数学上不可达 4.5，--text 不作面字）；
+// - 静置描边（T10 minor① 终裁）：按主按钮语义统一——描边与底色同值
+//   （accent-strong 实心面），与 components.css .btn-primary 一致；§6 通用
+//   "1px 描边（--line）"约束的是描边型控件（次级 .btn），主按钮为实心面，
+//   若叠 --line 描边会在朱红面外再套一圈墨绿灰，色相冲突。聚焦态仍为 accent。
 const RECONNECT_BUTTON_STYLES = {
   marginLeft: 'auto',
   padding: '4px 14px',
   background: 'var(--accent-strong)', // 主按钮：重连
-  color: 'var(--text)',
+  color: 'var(--on-accent)', // 面字（非 --text，勘误裁定）
   border: '1px solid var(--accent-strong)',
   borderRadius: 0,
   fontFamily: 'inherit',
@@ -103,6 +106,7 @@ const RECONNECT_BUTTON_STYLES = {
 const RECONNECT_BUTTON_DISABLED_STYLES = {
   background: 'var(--disabled)',
   border: '1px solid var(--disabled)',
+  color: 'var(--text)', // 与 .btn-primary:disabled 一致（禁用面用一级文字）
   cursor: 'default',
 } as const
 

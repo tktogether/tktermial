@@ -45,7 +45,8 @@ import { closeSession, openSession, type SessionKind } from './features/terminal
 import { useWorkspace, type PaneInit } from './stores/workspace'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
-import { ThemeProvider, useTheme } from './theme/ThemeProvider'
+import { ThemeProvider } from './theme/ThemeProvider'
+import { useTheme } from './theme/theme-utils'
 
 /** 覆盖层路由。 */
 type Overlay =

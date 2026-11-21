@@ -22,6 +22,9 @@
   --line: #35413A;
   --accent: #C75B2E;
   --accent-strong: #A8481F;
+  /* accent 面上的专用文字色（spec §4 b0b759f 勘误裁定）：对 accent-strong
+   * 5.26:1（§11 ≥4.5）；#A8481F 上深字数学上不可达 4.5，故不取 --text */
+  --on-accent: #F2F4F1;
   --green: #529E6E;
   --green-text: #63B57F;
   --warn: #B98A3C;
@@ -61,9 +64,11 @@
   --sel: #D5DFD3;
   --line: #B4C0B4;
   --accent: #C75B2E;
-  /* 承载文字的按钮面：取 accent 同族浅档（#C75B2E 直接承载 --text 仅
-   * 3.54:1，不达 §11 4.5:1），配深字 --text 5.40:1 */
+  /* 承载文字的按钮面：取 accent 同族浅档（#C75B2E 直接承载文字仅
+   * 3.54:1，不达 §11 4.5:1；spec §4 b0b759f 订正） */
   --accent-strong: #DA8662;
+  /* accent 面上的专用文字色：对 #DA8662 5.40:1（§11 ≥4.5） */
+  --on-accent: #1F2924;
   /* 状态点图形（非文字 ≥3:1：对 cell 3.94:1） */
   --green: #2F7D4E;
   --green-text: #1F6B44;

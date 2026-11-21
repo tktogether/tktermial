@@ -16,7 +16,8 @@ import { join } from 'node:path'
 import { beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import React from 'react'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import ThemeProvider, { THEME_STORAGE_KEY, terminalThemeFromStyle, useTheme } from '../ThemeProvider'
+import { THEME_STORAGE_KEY, terminalThemeFromStyle, useTheme } from '../theme-utils'
+import ThemeProvider from '../ThemeProvider'
 import TerminalView from '../../features/terminal/TerminalView'
 import '../../i18n'
 
@@ -41,7 +42,7 @@ function parseBlockVars(css: string, selector: string): Record<string, string> {
 const darkVars = parseBlockVars(TOKENS_CSS, ':root')
 const lightVars = parseBlockVars(TOKENS_CSS, '[data-theme="light"]')
 
-// design-spec §4 暗色全表（值逐字取自规范）。
+// design-spec §4 暗色全表（值逐字取自规范；--on-accent 见 b0b759f 勘误裁定）。
 const SPEC_DARK: Record<string, string> = {
   '--bg': '#161C19',
   '--panel': '#1E2622',
@@ -50,6 +51,7 @@ const SPEC_DARK: Record<string, string> = {
   '--line': '#35413A',
   '--accent': '#C75B2E',
   '--accent-strong': '#A8481F',
+  '--on-accent': '#F2F4F1',
   '--green': '#529E6E',
   '--green-text': '#63B57F',
   '--warn': '#B98A3C',
@@ -60,7 +62,8 @@ const SPEC_DARK: Record<string, string> = {
   '--disabled': '#4C574F',
 }
 
-// design-spec §4 浅色映射给定值（晒图白）。
+// design-spec §4 浅色映射给定值（晒图白；accent-strong #DA8662 与 on-accent
+// 亦为 spec 订正后的给定值）。
 const SPEC_LIGHT_GIVEN: Record<string, string> = {
   '--bg': '#F2F4F1',
   '--panel': '#E9EDE8',
@@ -68,6 +71,8 @@ const SPEC_LIGHT_GIVEN: Record<string, string> = {
   '--sel': '#D5DFD3',
   '--line': '#B4C0B4',
   '--accent': '#C75B2E',
+  '--accent-strong': '#DA8662',
+  '--on-accent': '#1F2924',
   '--text': '#1F2924',
   '--dim': '#55604F',
 }
@@ -212,8 +217,13 @@ describe('tokens.css（design-spec §4）', () => {
     expectContrastAtLeast(lightVars['--green-text'], lightVars['--cell'], 4.5, 'green-text/cell')
     expectContrastAtLeast(lightVars['--warn'], lightVars['--cell'], 4.5, 'warn/cell')
     expectContrastAtLeast(lightVars['--danger'], lightVars['--cell'], 4.5, 'danger/cell')
-    // §11 抽测项：按钮文字对 accent-strong 面 ≥4.5:1。
-    expectContrastAtLeast(text, lightVars['--accent-strong'], 4.5, 'text/accent-strong(按钮)')
+    // §11 抽测项：按钮文字（--on-accent）对 accent-strong 面 ≥4.5:1
+    // （b0b759f 勘误裁定：暗 5.2 / 浅 5.4，两主题断言）。
+    expectContrastAtLeast(lightVars['--on-accent'], lightVars['--accent-strong'], 4.5, 'on-accent/accent-strong(light 按钮)')
+  })
+
+  it('暗色按钮文字（--on-accent）对 accent-strong ≥4.5:1（§11，b0b759f 勘误后）', () => {
+    expectContrastAtLeast(darkVars['--on-accent'], darkVars['--accent-strong'], 4.5, 'on-accent/accent-strong(dark 按钮)')
   })
 
   it('浅色 --accent 仅作图形，对底色 ≥3:1（非文字）', () => {

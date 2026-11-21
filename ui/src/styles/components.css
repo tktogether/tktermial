@@ -31,10 +31,12 @@
   cursor: default;
 }
 
-/* 主按钮（接通/重试/重连/保存）：--accent-strong 底 + --text 文字（对比 5.0:1） */
+/* 主按钮（接通/重试/重连/保存）：--accent-strong 底 + --on-accent 文字
+ * （spec §4 b0b759f 勘误裁定；暗 5.26:1 / 浅 5.40:1，均 ≥4.5） */
 .btn-primary {
   background: var(--accent-strong);
   border-color: var(--accent-strong);
+  color: var(--on-accent);
 }
 .btn-primary:hover { background: var(--accent-strong-hover); border-color: var(--accent-strong-hover); }
 .btn-primary:active { background: var(--accent-strong-active); border-color: var(--accent-strong-active); }
