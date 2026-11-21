@@ -37,16 +37,15 @@ import {
   type TerminalSessionBinding,
 } from './session'
 import { pickRenderer } from './renderer'
+import { terminalTheme, useTheme } from '../../theme/ThemeProvider'
 
-// 终端主题：色值先按设计规范 --bg/--text 写死，待 T13 tokens 接管。
-const TERMINAL_THEME = {
-  background: '#161C19', // spec --bg
-  foreground: '#CBD3CB', // spec --text
-  cursor: '#CBD3CB', // spec --text
-  cursorAccent: '#161C19', // spec --bg
-}
+// 终端主题（T13 接管）：xterm theme 不支持 var()，运行时经 getComputedStyle
+// 读取 tokens.css 变量（--bg/--text），主题切换时热更新（见下方跟随 effect）；
+// 变量取不到时回退暗色字面量（ThemeProvider.terminalThemeFromStyle）。
 
-// 终端字体：设计规范"机器的词"Sarasa Mono SC（13px），附平台备选字体栈，待 T13 tokens 接管。
+// 终端字体：设计规范"机器的词"Sarasa Mono SC（13px）+ 平台备选字体栈。
+// T13 裁定：字体内嵌/子集化属 M2 发布工程范围（T11 已按系统回退链落地），
+// 字体栈不随主题切换，保持字面量与 tokens.css --font-mono 一致。
 const TERMINAL_FONT_STACK =
   '"Sarasa Mono SC", "Cascadia Mono", Consolas, "Courier New", monospace'
 
@@ -85,11 +84,15 @@ const DISCONNECT_REASON_STYLES = {
   whiteSpace: 'nowrap',
 } as const
 
+// 重连按钮静置描边（T10 minor① 终裁）：按主按钮语义统一——描边与底色同值
+// （accent-strong 实心面），与 components.css .btn-primary 一致；§6 通用
+// "1px 描边（--line）"约束的是描边型控件（次级 .btn），主按钮为实心面，
+// 若叠 --line 描边会在朱红面外再套一圈墨绿灰，色相冲突。聚焦态仍为 accent。
 const RECONNECT_BUTTON_STYLES = {
   marginLeft: 'auto',
   padding: '4px 14px',
   background: 'var(--accent-strong)', // 主按钮：重连
-  color: 'var(--text)', // 对比 5.0:1
+  color: 'var(--text)',
   border: '1px solid var(--accent-strong)',
   borderRadius: 0,
   fontFamily: 'inherit',
@@ -115,7 +118,12 @@ export interface TerminalViewProps {
 
 export default function TerminalView({ sessionId, kind, onClose }: TerminalViewProps) {
   const { t } = useTranslation()
+  // 主题（ThemeProvider 缺省回退暗色）：变化时热更新终端 theme 项（§8 即时生效）。
+  const { theme } = useTheme()
   const hostRef = useRef<HTMLDivElement>(null)
+  // 终端实例经 ref 暴露给主题跟随 effect：实例随会话绑定 effect 生命周期
+  // 创建/销毁，主题切换不重建终端（只换 options.theme，回放区与滚动保持）。
+  const termRef = useRef<Terminal | null>(null)
   // onClose 经 ref 转发：回调身份变化不触发会话重绑。
   const onCloseRef = useRef(onClose)
   useEffect(() => {
@@ -142,11 +150,12 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
     if (!host) return
 
     const term = new Terminal({
-      theme: TERMINAL_THEME,
+      theme: terminalTheme(),
       fontFamily: TERMINAL_FONT_STACK,
       fontSize: 13,
       cursorBlink: true,
     })
+    termRef.current = term
     const fitAddon = new FitAddon()
     term.loadAddon(fitAddon)
     term.open(host)
@@ -214,9 +223,18 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
       resizeObserver = null
       binding?.dispose()
       binding = null
+      termRef.current = null
       term.dispose()
     }
   }, [activeId])
+
+  // 主题跟随（§8 切主题零动效=即时生效）：theme 变化重读 CSS 变量并热更新
+  // 终端 theme 项；不重建终端，xterm 回放区与滚动位置保持。
+  useEffect(() => {
+    if (termRef.current !== null) {
+      termRef.current.options.theme = terminalTheme()
+    }
+  }, [theme])
 
   /** 重连：以相同 kind 参数再次 session_open；成功则换绑新会话并清横幅，
    * 失败则横幅保留、原因按本次失败更新（旧会话不重复 close）。 */

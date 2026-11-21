@@ -1,15 +1,20 @@
 /*
- * Design tokens 骨架（Task 11 最小集）。
+ * Design tokens 定稿（Task 13）：design-spec §4 全部变量 + §5 字体栈 +
+ * §6 交互态派生档位。暗色为默认主题（:root），浅色以 [data-theme="light"]
+ * 覆盖块切换（ThemeProvider 写 documentElement，切换零动效 §8）。
  *
- * design-spec §4 全部暗色变量 + §5 字体栈 + §6 交互态派生档位。
- * 浅色主题映射、字体子集内嵌与最终收尾归 T13；本文件先行统一变量来源，
- * 使 T11 起组件不再内联色值。
+ * 浅色配对规则（§11）：凡承载文字的底色配深字、深字配浅底，≥4.5:1。
+ * 全部配对的对比度计算见 task-13-report.md；测试内置 WCAG 计算防回退
+ * （ui/src/theme/__tests__/tokens.test.ts）。
+ *
+ * 两块 key 集合完全一致（含主题无关的字体栈——镜像仅为保持"两套 key
+ * 集合一致"的可测不变式）；新增 token 必须两块同步。
  */
 
 :root {
   color-scheme: dark;
 
-  /* —— §4 色彩 token（暗色默认） —— */
+  /* —— §4 色彩 token（暗色默认，值逐字取自规范） —— */
   --bg: #161C19;
   --panel: #1E2622;
   --cell: #242E28;
@@ -26,7 +31,7 @@
   --dim-strong: #97A29A;
   --disabled: #4C574F;
 
-  /* —— §6 交互态派生档位（T13 复核色值） —— */
+  /* —— §6 交互态派生档位 —— */
   /* 次级按钮悬停/按下：底色加深一档（cell）→ 再深一档 */
   --hover-step: var(--cell);
   --active-step: #1A211D;
@@ -34,7 +39,53 @@
   --accent-strong-hover: #8F3D1B;
   --accent-strong-active: #7A3416;
 
-  /* —— §5 字体栈（字体内嵌随 T13；先以本机已装字体回退） —— */
+  /* —— 覆盖层（§6 浮层 1 级 8% 投影；scrim 压暗底面） —— */
+  --scrim: rgba(10, 14, 12, 0.55);
+  --shadow-color: rgba(0, 0, 0, 0.08);
+
+  /* —— §5 字体栈（字体内嵌随 M2 发布工程；先以本机已装字体回退） —— */
+  --font-ui: "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-note: "Zhuque Fangsong", FangSong, "Noto Sans SC", serif;
+  --font-mono: "Sarasa Mono SC", "Cascadia Mono", Consolas, "Courier New", monospace;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* —— §4 色彩 token（浅色映射：bg/panel/cell/sel/line/accent/text/dim
+   * 为 spec 给定值；其余按"承载文字的底色配深字、深字配浅底 ≥4.5:1"计算
+   * 确定，计算表见 task-13-report.md） —— */
+  --bg: #F2F4F1;
+  --panel: #E9EDE8;
+  --cell: #DFE5DE;
+  --sel: #D5DFD3;
+  --line: #B4C0B4;
+  --accent: #C75B2E;
+  /* 承载文字的按钮面：取 accent 同族浅档（#C75B2E 直接承载 --text 仅
+   * 3.54:1，不达 §11 4.5:1），配深字 --text 5.40:1 */
+  --accent-strong: #DA8662;
+  /* 状态点图形（非文字 ≥3:1：对 cell 3.94:1） */
+  --green: #2F7D4E;
+  --green-text: #1F6B44;
+  --warn: #7A5A1A;
+  --danger: #9C3342;
+  --text: #1F2924;
+  --dim: #55604F;
+  --dim-strong: #46513F;
+  --disabled: #9AA69B;
+
+  /* —— §6 交互态派生档位（浅色：悬停/按下仍"加深一档"，三态文字对比均
+   * 保持 ≥4.5:1：5.40 / 5.11 / 4.79） —— */
+  --hover-step: var(--cell);
+  --active-step: #CFD7CB;
+  --accent-strong-hover: #D8805A;
+  --accent-strong-active: #D67951;
+
+  /* —— 覆盖层（浅色 scrim 略浅一档） —— */
+  --scrim: rgba(31, 41, 36, 0.4);
+  --shadow-color: rgba(0, 0, 0, 0.08);
+
+  /* —— §5 字体栈（主题无关，镜像保持 key 集合一致） —— */
   --font-ui: "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
   --font-note: "Zhuque Fangsong", FangSong, "Noto Sans SC", serif;
   --font-mono: "Sarasa Mono SC", "Cascadia Mono", Consolas, "Courier New", monospace;

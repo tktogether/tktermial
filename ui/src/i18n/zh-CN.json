@@ -2,7 +2,10 @@
   "app": {
     "product": "TKTERMINAL",
     "workspace": "工作区",
-    "credentials": "凭证库"
+    "credentials": "凭证库",
+    "theme": "主题",
+    "themeDark": "暗",
+    "themeLight": "浅"
   },
   "terminal": {
     "disconnect": {

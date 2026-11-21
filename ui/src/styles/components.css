@@ -1,6 +1,7 @@
 /*
- * 组件样式（Task 11）：design-spec §6 控件语法统一落点——全部直角 0 圆角 +
- * 1px 描边、悬停加深一档、聚焦 accent 描边；交互态以 CSS 类承载，不再内联色值。
+ * 组件样式（Task 11 建骨架，Task 13 收编收尾）：design-spec §6 控件语法统一
+ * 落点——全部直角 0 圆角 + 1px 描边、悬停加深一档、聚焦 accent 描边；全部
+ * 色值走 tokens.css 变量（无内联色值），随 [data-theme="light"] 整体切换。
  * 布局骨架（§3）：文件头 52px / 编号目录 200px / 会话页签 32px / 图签 88px。
  */
 
@@ -64,7 +65,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(10, 14, 12, 0.55);
+  background: var(--scrim);
 }
 .overlay-panel {
   min-width: 400px;
@@ -74,7 +75,7 @@
   padding: 20px;
   background: var(--cell);
   border: 1px solid var(--line);
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 6px 16px var(--shadow-color);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -188,7 +189,7 @@
   min-width: 132px;
   background: var(--cell);
   border: 1px solid var(--line);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 4px 12px var(--shadow-color);
   padding: 4px 0;
 }
 .ctx-item {

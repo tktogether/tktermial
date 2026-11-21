@@ -35,6 +35,10 @@ export default function TabBar({ tabs, activeTabId, onSelect, onClose }: TabBarP
             className={`session-tab${active ? ' active' : ''}`}
             onClick={() => onSelect(tab.id)}
             onKeyDown={(e) => {
+              // T12 minor①：仅页签本体响应激活键。关闭位（tab-close 按钮）
+              // 聚焦时按 Enter/Space，keydown 会冒泡至此——若不排除，父级
+              // preventDefault 会吞掉按钮的原生 click 激活（关闭失效）。
+              if (e.target !== e.currentTarget) return
               if (e.key === 'Enter' || e.key === ' ') {
                 // 页签自己的键盘激活自成一体：阻断冒泡，避免同时触发全局
                 // Enter（图签动作位）造成"激活页签 + 新开/接通"双重动作。

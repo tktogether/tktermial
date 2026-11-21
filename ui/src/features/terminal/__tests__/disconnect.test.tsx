@@ -21,6 +21,8 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
 // xterm 本体以可 new 的类桩替换（jsdom 无 canvas 测量能力，断线行为在 DOM 层断言）。
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
+    // T13 起 TerminalView 会热更新 options.theme（真实 xterm 提供 options）。
+    options: Record<string, unknown> = {}
     loadAddon = vi.fn()
     open = vi.fn()
     write = vi.fn()

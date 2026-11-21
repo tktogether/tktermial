@@ -24,6 +24,8 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
 // xterm 本体以可 new 的类桩替换（jsdom 无 canvas 测量能力，行为在 DOM 层断言）。
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
+    // T13 起 TerminalView 会热更新 options.theme（真实 xterm 提供 options）。
+    options: Record<string, unknown> = {}
     loadAddon = vi.fn()
     open = vi.fn()
     write = vi.fn()
@@ -474,5 +476,34 @@ describe('TabBar 页签行', () => {
     fireEvent.click(closeBtn)
     expect(onClose).toHaveBeenCalledWith(b.tabId)
     expect(onSelect).toHaveBeenCalledTimes(1)
+  })
+
+  it('关闭位键盘激活（T12 minor①）：关闭按钮上的 Enter 不激活页签、不阻断原生 click', () => {
+    const a = openEstablishedTab('web-01', '101', 'bm-1')
+    const b = openEstablishedTab('web-02', '202', 'bm-2')
+    const onSelect = vi.fn()
+    const onClose = vi.fn()
+    render(
+      <TabBar
+        tabs={useWorkspace.getState().tabs}
+        activeTabId={a.tabId}
+        onSelect={onSelect}
+        onClose={onClose}
+      />,
+    )
+
+    const closeBtn = screen
+      .getByTestId(`tab-${b.tabId}`)
+      .querySelector('.tab-close') as HTMLButtonElement
+    closeBtn.focus()
+    // keydown 冒泡到页签 div：target 守卫生效时不激活页签、不 preventDefault。
+    // fireEvent 返回 true = 默认行为未被阻断（真实浏览器中 Enter 的原生按钮
+    // click 激活因此得以触发；修复前父级 preventDefault 吞掉了关闭位键盘激活）。
+    const defaultNotBlocked = fireEvent.keyDown(closeBtn, { key: 'Enter' })
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(defaultNotBlocked).toBe(true)
+    // 原生 click 激活（浏览器对聚焦按钮 Enter 的默认行为）→ 关闭。
+    fireEvent.click(closeBtn)
+    expect(onClose).toHaveBeenCalledWith(b.tabId)
   })
 })

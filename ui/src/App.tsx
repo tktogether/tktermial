@@ -45,6 +45,7 @@ import { closeSession, openSession, type SessionKind } from './features/terminal
 import { useWorkspace, type PaneInit } from './stores/workspace'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
+import { ThemeProvider, useTheme } from './theme/ThemeProvider'
 
 /** 覆盖层路由。 */
 type Overlay =
@@ -60,7 +61,18 @@ function describeError(error: unknown): string {
 }
 
 function App() {
+  // 主题 Provider 包裹全应用（含解锁前的 vault 覆盖层）：暗色默认，
+  // 状态持久化（tk-theme），切换零动效（design-spec §4/§8）。
+  return (
+    <ThemeProvider>
+      <AppShell />
+    </ThemeProvider>
+  )
+}
+
+function AppShell() {
   const { t } = useTranslation()
+  const { theme, setTheme } = useTheme()
   const [vaultStatus, setVaultStatus] = useState<'loading' | VaultStatus>('loading')
   const [groups, setGroups] = useState<Group[]>([])
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([])
@@ -509,6 +521,15 @@ function App() {
         <span className="meta">{headerDate}</span>
         <button type="button" className="btn" style={{ marginLeft: 'auto', minHeight: 32 }} onClick={() => setOverlay({ type: 'credentials' })}>
           {t('app.credentials')}
+        </button>
+        {/* 主题入口（§3 文件头右端）：M1 两主题往返切换，文案显示当前主题。 */}
+        <button
+          type="button"
+          className="btn"
+          style={{ minHeight: 32 }}
+          onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+        >
+          {`${t('app.theme')} · ${theme === 'dark' ? t('app.themeDark') : t('app.themeLight')}`}
         </button>
       </header>
       <div className="app-main">

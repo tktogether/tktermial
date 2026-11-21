@@ -1,0 +1,306 @@
+/// <reference types="node" />
+// 本文件需要 node:fs 读盘（vitest 默认把 CSS import 打桩为空模块），
+// 经三斜线引用仅本文件引入 node 类型，不改 tsconfig 的 types 白名单。
+
+//! Task 13 主题系统测试（TDD 先行，brief Step 1）：
+//! - tokens.css：`:root` 暴露 design-spec §4 全部变量（暗色默认值）；
+//!   浅色覆盖块 key 集合与暗色一致，文字配对满足 §11 ≥4.5:1（本文件内置
+//!   WCAG 2.x 计算，防止后续改值时回退）；
+//! - ThemeProvider：默认 `data-theme="dark"`；切换即改 documentElement 并
+//!   持久化（localStorage tk-theme）；启动恢复持久化值，非法值回退暗色；
+//! - 终端 theme 项跟随：xterm theme 不支持 var()，运行时经 getComputedStyle
+//!   读取 CSS 变量（terminalThemeFromStyle 映射 + 切换即时生效 §8）。
+
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
+import React from 'react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import ThemeProvider, { THEME_STORAGE_KEY, terminalThemeFromStyle, useTheme } from '../ThemeProvider'
+import TerminalView from '../../features/terminal/TerminalView'
+import '../../i18n'
+
+// —— tokens.css 解析（剥离注释后按选择器取块） ——
+
+const TOKENS_CSS = readFileSync(
+  join(import.meta.dirname, '..', '..', 'styles', 'tokens.css'),
+  'utf-8',
+).replace(/\/\*[\s\S]*?\*\//g, '')
+
+function parseBlockVars(css: string, selector: string): Record<string, string> {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`))
+  if (match === null) throw new Error(`tokens.css 缺少 ${selector} 块`)
+  const vars: Record<string, string> = {}
+  for (const m of match[1].matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) {
+    vars[m[1]] = m[2].trim()
+  }
+  return vars
+}
+
+const darkVars = parseBlockVars(TOKENS_CSS, ':root')
+const lightVars = parseBlockVars(TOKENS_CSS, '[data-theme="light"]')
+
+// design-spec §4 暗色全表（值逐字取自规范）。
+const SPEC_DARK: Record<string, string> = {
+  '--bg': '#161C19',
+  '--panel': '#1E2622',
+  '--cell': '#242E28',
+  '--sel': '#26312A',
+  '--line': '#35413A',
+  '--accent': '#C75B2E',
+  '--accent-strong': '#A8481F',
+  '--green': '#529E6E',
+  '--green-text': '#63B57F',
+  '--warn': '#B98A3C',
+  '--danger': '#B03A4A',
+  '--text': '#CBD3CB',
+  '--dim': '#8A948B',
+  '--dim-strong': '#97A29A',
+  '--disabled': '#4C574F',
+}
+
+// design-spec §4 浅色映射给定值（晒图白）。
+const SPEC_LIGHT_GIVEN: Record<string, string> = {
+  '--bg': '#F2F4F1',
+  '--panel': '#E9EDE8',
+  '--cell': '#DFE5DE',
+  '--sel': '#D5DFD3',
+  '--line': '#B4C0B4',
+  '--accent': '#C75B2E',
+  '--text': '#1F2924',
+  '--dim': '#55604F',
+}
+
+// —— WCAG 2.x 相对亮度与对比度（测试内置，防回退） ——
+
+function channel(c8: number): number {
+  const c = c8 / 255
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+function luminance(hex: string): number {
+  const h = hex.replace('#', '')
+  return (
+    0.2126 * channel(parseInt(h.slice(0, 2), 16)) +
+    0.7152 * channel(parseInt(h.slice(2, 4), 16)) +
+    0.0722 * channel(parseInt(h.slice(4, 6), 16))
+  )
+}
+
+function contrast(a: string, b: string): number {
+  const l1 = luminance(a)
+  const l2 = luminance(b)
+  const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1]
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+function expectContrastAtLeast(fg: string, bg: string, min: number, label: string): void {
+  const ratio = contrast(fg, bg)
+  expect(ratio, `${label} ${fg} 对 ${bg}`).toBeGreaterThanOrEqual(min)
+}
+
+// —— 终端主题跟随的测试基建 ——
+
+const { terminalInstances } = vi.hoisted(() => ({
+  terminalInstances: [] as Array<{ options: Record<string, unknown> }>,
+}))
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined) }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => undefined) }))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown>
+    constructor(opts: { theme?: unknown } | undefined) {
+      this.options = { theme: opts?.theme }
+      terminalInstances.push(this)
+    }
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn(() => ({ dispose: vi.fn() }))
+    onResize = vi.fn(() => ({ dispose: vi.fn() }))
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+
+/** jsdom 不解析 CSS 变量：getComputedStyle 按当前 data-theme 返回受控值，
+ * 断言终端拿到的正是 tokens.css 里对应主题的 token 值。（文件级生效：
+ * vitest 按文件隔离环境，无需恢复。） */
+vi.spyOn(window, 'getComputedStyle').mockImplementation(() => {
+  const theme = document.documentElement.getAttribute('data-theme')
+  const source = theme === 'light' ? lightVars : darkVars
+  return {
+    getPropertyValue: (name: string) => source[name] ?? '',
+  } as unknown as CSSStyleDeclaration
+})
+
+/** 主题探针：渲染当前主题值 + 切换按钮（避免在 .ts 文件里写 JSX）。 */
+function ThemeProbe(): React.ReactElement {
+  const { theme, setTheme } = useTheme()
+  return React.createElement(
+    'button',
+    {
+      'data-testid': 'theme-toggle',
+      onClick: () => setTheme(theme === 'dark' ? 'light' : 'dark'),
+    },
+    theme,
+  )
+}
+
+beforeAll(() => {
+  if (typeof globalThis.ResizeObserver === 'undefined') {
+    globalThis.ResizeObserver = class {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    } as unknown as typeof ResizeObserver
+  }
+})
+
+beforeEach(() => {
+  terminalInstances.length = 0
+  window.localStorage.clear()
+  document.documentElement.removeAttribute('data-theme')
+})
+
+afterEach(() => {
+  cleanup()
+  document.documentElement.removeAttribute('data-theme')
+})
+
+// ===== tokens.css =====
+
+describe('tokens.css（design-spec §4）', () => {
+  it(':root 暴露 §4 全部变量，暗色值逐字一致', () => {
+    for (const [name, value] of Object.entries(SPEC_DARK)) {
+      expect(darkVars[name], name).toBeDefined()
+      expect(darkVars[name].toUpperCase(), name).toBe(value.toUpperCase())
+    }
+  })
+
+  it(':root 为默认暗色（color-scheme: dark）', () => {
+    expect(TOKENS_CSS).toMatch(/:root\s*\{[^}]*color-scheme:\s*dark/)
+  })
+
+  it('浅色覆盖块 key 集合与暗色一致', () => {
+    expect(Object.keys(lightVars).sort()).toEqual(Object.keys(darkVars).sort())
+  })
+
+  it('浅色覆盖块采用 spec 给定值（晒图白）', () => {
+    for (const [name, value] of Object.entries(SPEC_LIGHT_GIVEN)) {
+      expect(lightVars[name], name).toBeDefined()
+      expect(lightVars[name].toUpperCase(), name).toBe(value.toUpperCase())
+    }
+  })
+
+  it('浅色文字配对 ≥4.5:1（§11 对比度规则）', () => {
+    const text = lightVars['--text']
+    expectContrastAtLeast(text, lightVars['--bg'], 4.5, 'text/bg')
+    expectContrastAtLeast(text, lightVars['--panel'], 4.5, 'text/panel')
+    expectContrastAtLeast(text, lightVars['--cell'], 4.5, 'text/cell')
+    expectContrastAtLeast(text, lightVars['--sel'], 4.5, 'text/sel')
+    expectContrastAtLeast(lightVars['--dim'], lightVars['--bg'], 4.5, 'dim/bg')
+    expectContrastAtLeast(lightVars['--dim'], lightVars['--panel'], 4.5, 'dim/panel')
+    expectContrastAtLeast(lightVars['--dim-strong'], lightVars['--cell'], 4.5, 'dim-strong/cell')
+    expectContrastAtLeast(lightVars['--green-text'], lightVars['--cell'], 4.5, 'green-text/cell')
+    expectContrastAtLeast(lightVars['--warn'], lightVars['--cell'], 4.5, 'warn/cell')
+    expectContrastAtLeast(lightVars['--danger'], lightVars['--cell'], 4.5, 'danger/cell')
+    // §11 抽测项：按钮文字对 accent-strong 面 ≥4.5:1。
+    expectContrastAtLeast(text, lightVars['--accent-strong'], 4.5, 'text/accent-strong(按钮)')
+  })
+
+  it('浅色 --accent 仅作图形，对底色 ≥3:1（非文字）', () => {
+    expectContrastAtLeast(lightVars['--accent'], lightVars['--bg'], 3, 'accent/bg')
+    expectContrastAtLeast(lightVars['--accent'], lightVars['--cell'], 3, 'accent/cell')
+  })
+
+  it('暗色关键配对复核（green-text、dim-strong 对 cell ≥4.5:1）', () => {
+    expectContrastAtLeast(darkVars['--green-text'], darkVars['--cell'], 4.5, 'green-text/cell(dark)')
+    expectContrastAtLeast(darkVars['--dim-strong'], darkVars['--cell'], 4.5, 'dim-strong/cell(dark)')
+  })
+})
+
+// ===== ThemeProvider =====
+
+describe('ThemeProvider', () => {
+  it('默认 data-theme="dark" 并持久化', () => {
+    render(React.createElement(ThemeProvider, null, React.createElement(ThemeProbe)))
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
+    expect(screen.getByTestId('theme-toggle').textContent).toBe('dark')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark')
+  })
+
+  it('切换即改 documentElement 的 data-theme 并持久化（§8 零动效即时生效）', () => {
+    render(React.createElement(ThemeProvider, null, React.createElement(ThemeProbe)))
+    fireEvent.click(screen.getByTestId('theme-toggle'))
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light')
+    expect(screen.getByTestId('theme-toggle').textContent).toBe('light')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light')
+    fireEvent.click(screen.getByTestId('theme-toggle'))
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark')
+  })
+
+  it('启动恢复持久化主题', () => {
+    window.localStorage.setItem(THEME_STORAGE_KEY, 'light')
+    render(React.createElement(ThemeProvider, null, React.createElement(ThemeProbe)))
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light')
+    expect(screen.getByTestId('theme-toggle').textContent).toBe('light')
+  })
+
+  it('非法存储值回退默认暗色', () => {
+    window.localStorage.setItem(THEME_STORAGE_KEY, 'nuclear-pink')
+    render(React.createElement(ThemeProvider, null, React.createElement(ThemeProbe)))
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
+    expect(screen.getByTestId('theme-toggle').textContent).toBe('dark')
+  })
+})
+
+// ===== 终端主题跟随 =====
+
+describe('终端 theme 项跟随（xterm 不支持 var()，JS 读取）', () => {
+  it('terminalThemeFromStyle 映射 --bg/--text 并去空白；缺失回退暗色字面量', () => {
+    const style = {
+      getPropertyValue: (name: string) => (name === '--bg' ? ' #F2F4F1 ' : name === '--text' ? '#1F2924' : ''),
+    } as unknown as CSSStyleDeclaration
+    expect(terminalThemeFromStyle(style)).toEqual({
+      background: '#F2F4F1',
+      foreground: '#1F2924',
+      cursor: '#1F2924',
+      cursorAccent: '#F2F4F1',
+    })
+    const empty = { getPropertyValue: () => '' } as unknown as CSSStyleDeclaration
+    expect(terminalThemeFromStyle(empty)).toEqual({
+      background: '#161C19',
+      foreground: '#CBD3CB',
+      cursor: '#CBD3CB',
+      cursorAccent: '#161C19',
+    })
+  })
+
+  it('xterm theme 项随主题切换即时更新（暗→浅取对应 token 值）', async () => {
+    render(
+      React.createElement(
+        ThemeProvider,
+        null,
+        React.createElement('div', null, React.createElement(ThemeProbe), React.createElement(TerminalView, { sessionId: '1', onClose: () => undefined })),
+      ),
+    )
+    const term = terminalInstances[0]
+    expect(term).toBeDefined()
+    // 初始（暗色）：终端 background/foreground = :root token 值。
+    expect(term.options.theme).toMatchObject({ background: darkVars['--bg'], foreground: darkVars['--text'] })
+    // 切浅色：终端 theme 项即时跟随（[data-theme="light"] token 值）。
+    fireEvent.click(screen.getByTestId('theme-toggle'))
+    await waitFor(() => {
+      expect(term.options.theme).toMatchObject({ background: lightVars['--bg'], foreground: lightVars['--text'] })
+    })
+  })
+})
