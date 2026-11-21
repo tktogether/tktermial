@@ -1,0 +1,207 @@
+//! russh SSH 连接与认证（协议层）。
+//!
+//! - [`SshSession::connect`]：TCP 连接 → 主机指纹校验（TOFU，见
+//!   [`HostKeyConfirm`]）→ 认证（[`SshAuth`]），三者依次完成，任一失败即返回
+//!   [`SshError`]（认证失败 [`SshError::Auth`]、指纹变更 [`SshError::HostKeyChanged`]、
+//!   连接/握手失败 [`SshError::Connect`] 可区分）。
+//! - [`SshSession::shell_channel`]：申请会话通道并请求 pty + shell，返回的
+//!   `russh::Channel` 供终端层直接读写。
+//! - [`SshSession::disconnect`]：发送断开报文；已断开的会话为无操作。
+//! - 状态语义对齐 design-spec §7 图签状态格（未校验/协商中/已建立/失败/断开）；
+//!   本模块只提供协议层原语，状态推进由上层会话服务（Task 8）驱动。
+
+mod auth;
+mod hostkeys;
+
+pub use auth::{load_key, SshAuth};
+pub use hostkeys::{HostKeyConfirm, KnownHosts};
+
+/// 通道消息类型（`russh::Channel` 的 `wait` 流产出）；从 ssh 模块重导出，
+/// 供终端层与测试使用而不必直接依赖 russh 路径。
+pub use russh::ChannelMsg;
+
+use std::fmt;
+use std::sync::Arc;
+
+use russh::client::{self, Handle};
+use russh::keys::PublicKeyOrCertificate;
+use zeroize::Zeroizing;
+
+use crate::credentials::CredentialKind;
+
+/// SSH 连接配置与认证材料。
+#[derive(Clone)]
+pub struct SshConfig {
+    /// 主机名或 IP。
+    pub host: String,
+    /// 端口（通常 22）。
+    pub port: u16,
+    /// 登录用户名。
+    pub username: String,
+    /// 认证材料。
+    pub auth: SshAuth,
+}
+
+impl fmt::Debug for SshConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 认证材料经 SshAuth 的 Debug 已脱敏；此处仅呈现连接标识。
+        f.debug_struct("SshConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("auth", &self.auth)
+            .finish()
+    }
+}
+
+/// SSH 层错误。
+#[derive(Debug, thiserror::Error)]
+pub enum SshError {
+    /// 认证失败：口令被拒绝或公钥不被服务器接受。
+    #[error("ssh authentication failed")]
+    Auth,
+    /// 服务器主机指纹与 known_hosts 已存记录不符（疑似中间人攻击）。
+    #[error("ssh host key fingerprint changed")]
+    HostKeyChanged,
+    /// 认证材料无效：PEM 解析失败、密钥口令错误、口令非 UTF-8 等。
+    #[error("invalid ssh credential: {0}")]
+    Credential(String),
+    /// 连接建立或 SSH 握手失败（TCP 失败、协议错误、算法协商失败等）。
+    #[error("ssh connect failed: {0}")]
+    Connect(String),
+    /// 本地 IO 错误（known_hosts 文件读写等）。
+    #[error("ssh io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl From<russh::Error> for SshError {
+    fn from(e: russh::Error) -> Self {
+        // russh 协议层错误统一归入连接/握手失败族，原文随 Display 呈现。
+        SshError::Connect(e.to_string())
+    }
+}
+
+/// russh 客户端回调：主机指纹校验走 [`hostkeys`] 策略。
+struct SessionHandler {
+    host: String,
+    port: u16,
+    confirm: HostKeyConfirm,
+}
+
+impl client::Handler for SessionHandler {
+    type Error = SshError;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, SshError> {
+        hostkeys::verify_host_key(&mut self.confirm, &self.host, self.port, server_public_key).await
+    }
+}
+
+/// 一条已认证的 SSH 会话。
+///
+/// 由 [`SshSession::connect`] 建立；句柄持有连接的通道，丢弃前应显式
+/// [`SshSession::disconnect`]（丢弃句柄也会令底层会话任务退出并关闭连接）。
+pub struct SshSession {
+    handle: Handle<SessionHandler>,
+}
+
+impl fmt::Debug for SshSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 会话内部持有认证后的连接；调试输出只呈现存活性，不呈现任何会话内容。
+        f.debug_struct("SshSession")
+            .field("closed", &self.handle.is_closed())
+            .finish()
+    }
+}
+
+impl SshSession {
+    /// 连接服务器并完成主机指纹校验与认证。
+    ///
+    /// - 首连（known_hosts 无记录）：按 [`HostKeyConfirm`] 策略确认后记录指纹；
+    /// - 已存指纹不匹配：直接返回 [`SshError::HostKeyChanged`]；
+    /// - 认证被拒：返回 [`SshError::Auth`]。
+    pub async fn connect(cfg: SshConfig, host_key_confirm: HostKeyConfirm) -> Result<Self, SshError> {
+        let handler = SessionHandler {
+            host: cfg.host.clone(),
+            port: cfg.port,
+            confirm: host_key_confirm,
+        };
+        let mut handle = client::connect(
+            Arc::new(client::Config::default()),
+            (cfg.host.as_str(), cfg.port),
+            handler,
+        )
+        .await?;
+        auth::authenticate(&mut handle, &cfg.username, &cfg.auth).await?;
+        Ok(Self { handle })
+    }
+
+    /// 申请会话通道并请求 pty + shell；返回的通道可立即读写。
+    ///
+    /// 服务器对两个请求的确认在本方法内等待并消费：任一请求被拒或通道在
+    /// 确认前关闭即报错，避免返回一个永远不会产出 shell 数据的通道；
+    /// 后续 `wait()` 流里因此不再出现 Success/Failure 确认消息。
+    pub async fn shell_channel(&mut self) -> Result<russh::Channel<russh::client::Msg>, SshError> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel
+            .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+            .await?;
+        channel.request_shell(true).await?;
+        for what in ["pty", "shell"] {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Success) => {}
+                Some(russh::ChannelMsg::Failure) => {
+                    return Err(SshError::Connect(format!("server rejected {what} request")));
+                }
+                _ => {
+                    return Err(SshError::Connect(format!(
+                        "channel closed while confirming {what} request"
+                    )));
+                }
+            }
+        }
+        Ok(channel)
+    }
+
+    /// 主动断开连接；已断开的会话为无操作（幂等）。
+    pub async fn disconnect(&mut self) -> Result<(), SshError> {
+        if self.handle.is_closed() {
+            return Ok(());
+        }
+        self.handle
+            .disconnect(russh::Disconnect::ByApplication, "user disconnect", "")
+            .await?;
+        Ok(())
+    }
+}
+
+/// 允许从凭证库认证材料（Task 5）构造认证方式，供会话服务桥接使用。
+impl TryFrom<&CredentialKind> for SshAuth {
+    type Error = SshError;
+
+    fn try_from(kind: &CredentialKind) -> Result<Self, SshError> {
+        match kind {
+            CredentialKind::Password { secret } => {
+                Ok(SshAuth::Password(Zeroizing::new(auth::utf8_string(
+                    secret.as_slice(),
+                    "password secret",
+                )?)))
+            }
+            CredentialKind::Key { pem, passphrase } => {
+                let passphrase = match passphrase {
+                    Some(p) => Some(Zeroizing::new(auth::utf8_string(
+                        p.as_slice(),
+                        "key passphrase",
+                    )?)),
+                    None => None,
+                };
+                Ok(SshAuth::Key {
+                    pem: Zeroizing::new(pem.as_slice().to_vec()),
+                    passphrase,
+                })
+            }
+        }
+    }
+}

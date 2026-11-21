@@ -2,4 +2,5 @@
 
 pub mod credentials;
 pub mod model;
+pub mod ssh;
 pub mod store;

@@ -12,8 +12,10 @@ name = "tk_core"
 
 [dependencies]
 age = "0.11"
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
