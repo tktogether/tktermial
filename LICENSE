@@ -1,0 +1,59 @@
+TKtermial Source-Available License
+(Draft 0.1 — 2026-11-21)
+
+Copyright (c) 2026 TKtermial authors. All rights reserved.
+
+STATUS NOTICE
+
+  This is the working license draft of TKtermial. The final binding text
+  will be published before milestone M2 (see the project design document,
+  Section 8). Until then, this draft governs use of the source code and
+  will not change the permissions or restrictions stated below without a
+  visible commit history.
+
+1. DEFINITIONS
+
+  "Software"        The TKtermial source code, assets, and build scripts
+                    published in this repository.
+  "You"             Any individual or organization that obtains the Software.
+  "Internal Build"  A copy of the Software compiled or modified by You and
+                    kept for Your own use only.
+
+2. GRANTED PERMISSIONS
+
+  You may, free of charge:
+
+  2.1  View and audit the Software and its source code.
+  2.2  Modify the Software for Your own purposes.
+  2.3  Compile and run the Software, including Internal Builds, on Your own
+       devices for personal or internal use.
+
+3. RESTRICTIONS
+
+  You may NOT:
+
+  3.1  Redistribute the Software or any Internal Build in source or binary
+       form, in whole or in part, whether for a fee or free of charge.
+  3.2  Publish, sublicense, or otherwise transfer any rights in the Software.
+  3.3  Offer the Software or any Internal Build as a hosted or online
+       service to third parties.
+  3.4  Use the Software, its name, or its branding to imply endorsement or
+       affiliation.
+
+4. NO WARRANTY
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND
+  NON-INFRINGEMENT. YOU ASSUME THE ENTIRE RISK OF USING THE SOFTWARE.
+
+5. LIMITATION OF LIABILITY
+
+  IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES,
+  OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+  ARISING FROM OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+6. TERMINATION
+
+  Any use of the Software outside the permissions above terminates all
+  permissions granted under this license automatically.
