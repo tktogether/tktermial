@@ -1,20 +1,22 @@
-//! 应用壳（Task 11 接管 T9 冒烟挂载）：凭证口令覆盖层 → 主布局
-//! （文件头 / 编号目录 / 台账表 / 会话页签 / 图签栏）。
+//! 应用壳（Task 11 接管 + Task 12 页签化）：凭证口令覆盖层 → 主布局
+//! （文件头 / 编号目录 / 会话页签 / 主区（台账或分屏终端）/ 图签栏）。
 //!
-//! - 两态规则（design-spec §3）：未连接 = 台账表为唯一主角，图签=选中行填充，
-//!   状态格"未校验"，动作位 [接通↵]；已连接 = 页签行出现、主区=终端，
-//!   图签=活动会话字段，状态格"已建立 + 时间"。
-//! - 页签：本任务先用"当前会话"占位单页签（分屏/多页签归 T12）。
-//! - 连接流：目录/台账选中 → 接通（Enter 同效）→ session_open(Ssh) →
-//!   TerminalView 渲染 + 图签状态推进（协商中 → 已建立 / 失败 → 断开）。
-//!   断线横幅展示原因；重连经图签动作位（App 层统一簿记会话 id），
-//!   故 TerminalView 不传 kind（横幅不内置重连，避免上层会话 id 失同步）。
-//! - 竞态守卫（T10 minor③）：App 层以自增代际丢弃在途 open 的晚到 resolve
-//!   ——会话目标变更/被新连接取代时，晚到的 sessionId 立即 close 回收。
+//! - 两态规则（design-spec §3）：无页签 = 台账表为唯一主角，图签=选中行填充，
+//!   状态格"未校验"，动作位 [接通↵]；有页签 = 页签行出现、主区=终端
+//!   （SplitPane 常驻挂载全部页签），图签=活动 pane 字段。
+//! - 连接流：目录/台账选中 → 接通（Enter 同效）→ workspace.openTab +
+//!   session_open → setPaneSession 落位；新开 = 同书签另开页签；重连/重试 =
+//!   原 pane 原位换绑。断线横幅展示原因；TerminalView 不传 kind（横幅不内置
+//!   重连，避免上层会话 id 失同步），重连经图签动作位。
+//! - 竞态守卫（T10 minor③/T11 模式）：App 层按 pane 自增代际丢弃在途 open
+//!   的晚到 resolve——pane 已关闭/被取代时，晚到的 sessionId 立即 close 回收。
+//! - 快捷键（T12）：Ctrl/Cmd+T 新建页签（本机 shell）、Ctrl+W 关闭页签、
+//!   Ctrl/Cmd+\ 分屏（主区纵向二分）；输入框聚焦时仍生效，覆盖层打开时
+//!   不接管（表单优先）。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Plus, Trash2, X } from 'lucide-react'
+import { Plus, Trash2 } from 'lucide-react'
 import BookmarkTree from './features/connections/BookmarkTree'
 import ConnectionForm, { type BookmarkFormInput } from './features/connections/ConnectionForm'
 import CredentialForm from './features/connections/CredentialForm'
@@ -37,8 +39,10 @@ import {
   type Group,
 } from './features/connections/store'
 import TitleBlock, { type TitlePhase } from './features/titleblock/TitleBlock'
-import TerminalView from './features/terminal/TerminalView'
+import TabBar from './features/tabs/TabBar'
+import SplitPane from './features/tabs/SplitPane'
 import { closeSession, openSession, type SessionKind } from './features/terminal/session'
+import { useWorkspace, type PaneInit } from './stores/workspace'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
 
@@ -50,18 +54,9 @@ type Overlay =
   | { type: 'credentials' }
   | { type: 'newCredential' }
 
-/** 当前会话（占位单页签；id 为 null 表示协商中/失败，尚未拿到会话）。 */
-interface ActiveSession {
-  id: string | null
-  kind: SessionKind
-  /** 关联书签（本地会话为 null）。 */
-  bookmarkId: string | null
-  name: string
-  hostPort: string
-  authLabel: string
-  startedAt: Date | null
-  phase: 'negotiating' | 'established' | 'failed' | 'disconnected'
-  reason: string | null
+/** Tauri 命令错误规整为文案（AppError 序列化字符串 / Error / 其他）。 */
+function describeError(error: unknown): string {
+  return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
 }
 
 function App() {
@@ -72,16 +67,12 @@ function App() {
   const [credentials, setCredentials] = useState<CredentialSummary[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
-  const [session, setSession] = useState<ActiveSession | null>(null)
-  // 会话经 ref 同步：异步回调（晚到 resolve/卸载清理）读取最新值。
-  const sessionRef = useRef<ActiveSession | null>(null)
-  const openGenRef = useRef(0)
+  // workspace 页签状态（store 记账，App 簿记会话生命周期）。
+  const tabs = useWorkspace((s) => s.tabs)
+  const activeTabId = useWorkspace((s) => s.activeTabId)
+  // 在途 open 的代际守卫（按 pane 计）：pane 已关闭/被取代时晚到 resolve 回收。
+  const openGenRef = useRef(new Map<string, number>())
   const [headerDate] = useState(() => new Date().toLocaleDateString('zh-CN'))
-
-  const applySession = useCallback((next: ActiveSession | null): void => {
-    sessionRef.current = next
-    setSession(next)
-  }, [])
 
   // —— 数据装载（解锁后） ——
 
@@ -106,64 +97,57 @@ function App() {
     if (vaultStatus === 'unlocked') void refresh().catch(() => {})
   }, [vaultStatus, refresh])
 
-  // —— 会话流 ——
+  // —— 会话流（App 层统一簿记会话 id；workspace store 只记账状态） ——
 
-  /** 接通/新开/重试/重连统一入口：代际守卫丢弃晚到 resolve（T10 minor③）。 */
-  const connect = useCallback(
-    (target: { kind: SessionKind; bookmarkId: string | null; name: string; hostPort: string; authLabel: string }): void => {
-      const gen = ++openGenRef.current
-      const prev = sessionRef.current
-      applySession({
-        id: null,
-        kind: target.kind,
-        bookmarkId: target.bookmarkId,
-        name: target.name,
-        hostPort: target.hostPort,
-        authLabel: target.authLabel,
-        startedAt: null,
-        phase: 'negotiating',
-        reason: null,
-      })
-      void openSession(target.kind)
+  const paneExists = useCallback((paneId: string): boolean => {
+    return useWorkspace
+      .getState()
+      .tabs.some((tab) => tab.panes.some((p) => p.id === paneId))
+  }, [])
+
+  /** 为 pane 发起 session_open：代际守卫丢弃晚到 resolve（T10 minor③/T11
+   * 模式）——pane 已被关闭时晚到的 sessionId 立即 close 回收。 */
+  const beginOpen = useCallback(
+    (tabId: string, paneId: string, kind: SessionKind): void => {
+      const gen = (openGenRef.current.get(paneId) ?? 0) + 1
+      openGenRef.current.set(paneId, gen)
+      void openSession(kind)
         .then((id) => {
-          if (gen !== openGenRef.current) {
-            // 晚到 resolve：目标已变更/被新连接取代 → 丢弃并回收该会话。
+          if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) {
             void closeSession(id).catch(() => {})
             return
           }
-          if (prev !== null && prev.id !== null && prev.id !== id) {
-            // 新开成功后回收旧会话（后端幂等）。
-            void closeSession(prev.id).catch(() => {})
-          }
-          applySession({ ...target, id, startedAt: new Date(), phase: 'established', reason: null })
+          useWorkspace.getState().setPaneSession(tabId, paneId, id)
         })
         .catch((error: unknown) => {
-          if (gen !== openGenRef.current) return
-          const reason =
-            typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
-          if (prev !== null && prev.id !== null && prev.phase === 'established') {
-            // 新开失败：既有会话仍在，回到已建立态。
-            applySession(prev)
-          } else {
-            applySession({ ...target, id: null, startedAt: null, phase: 'failed', reason })
-          }
+          if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) return
+          useWorkspace.getState().setPaneFailed(tabId, paneId, describeError(error))
         })
     },
-    [applySession],
+    [paneExists],
   )
 
-  /** 本地终端入口：目录附录区"本机"（§3）。 */
+  /** 接通/新开统一入口：新建页签（协商中）→ session_open → 落位。 */
+  const openConnection = useCallback(
+    (target: PaneInit): void => {
+      const { tabId, paneId } = useWorkspace.getState().openTab(target)
+      beginOpen(tabId, paneId, target.kind)
+    },
+    [beginOpen],
+  )
+
+  /** 本地终端入口：目录附录区"本机"（§3）与 Ctrl+T 新建页签。 */
   const openLocal = useCallback((): void => {
     const isWindows = navigator.userAgent.includes('Windows')
     const shell = isWindows ? 'powershell' : null
-    connect({
+    openConnection({
       kind: { Local: { shell } },
       bookmarkId: null,
-      name: t('tree.local'),
+      title: t('tree.local'),
       hostPort: shell ?? t('session.localHost'),
       authLabel: t('ledger.authNone'),
     })
-  }, [connect, t])
+  }, [openConnection, t])
 
   const connectBookmark = useCallback(
     (bookmark: Bookmark): void => {
@@ -171,10 +155,10 @@ function App() {
         bookmark.credential_id !== null
           ? credentials.find((c) => c.id === bookmark.credential_id)?.kind
           : undefined
-      connect({
+      openConnection({
         kind: { Ssh: { bookmark_id: bookmark.id } },
         bookmarkId: bookmark.id,
-        name: bookmark.name,
+        title: bookmark.name,
         hostPort: `${bookmark.host}:${bookmark.port}`,
         authLabel:
           kindLabel === 'password'
@@ -184,39 +168,78 @@ function App() {
               : t('ledger.authNone'),
       })
     },
-    [connect, credentials, t],
+    [credentials, openConnection, t],
   )
 
-  // 卸载：终止在途连接并关闭存活会话（StrictMode 双挂载下首挂载无会话）。
+  /** 重连/重试：原 pane 原位换绑（页签保留，TerminalView 以新 sessionId 重绑）。 */
+  const reconnectPane = useCallback(
+    (tabId: string, paneId: string): void => {
+      const pane = useWorkspace
+        .getState()
+        .tabs.find((tab) => tab.id === tabId)
+        ?.panes.find((p) => p.id === paneId)
+      if (pane === undefined) return
+      useWorkspace.getState().setPaneNegotiating(tabId, paneId)
+      beginOpen(tabId, paneId, pane.kind)
+    },
+    [beginOpen],
+  )
+
+  /** 分屏（§3 主区纵向二分）：新 pane 继承活动 pane 元数据并独立开会话。 */
+  const splitActive = useCallback((): void => {
+    const state = useWorkspace.getState()
+    const tab = state.tabs.find((t) => t.id === state.activeTabId)
+    if (tab === undefined) return
+    const source = tab.panes.find((p) => p.id === tab.activePaneId)
+    if (source === undefined) return
+    const paneId = state.split(tab.id, 'vertical')
+    if (paneId !== null) beginOpen(tab.id, paneId, source.kind)
+  }, [beginOpen])
+
+  // 卸载：终止在途连接并关闭全部存活会话（StrictMode 双挂载下首挂载无会话）。
   useEffect(
     () => () => {
-      openGenRef.current++
-      const id = sessionRef.current?.id
-      if (id !== null && id !== undefined) void closeSession(id).catch(() => {})
+      // 清空代际表：在途 open 的晚到 resolve 一律走回收分支。
+      openGenRef.current.clear()
+      for (const tab of useWorkspace.getState().tabs) {
+        for (const pane of tab.panes) {
+          if (pane.sessionId !== null) void closeSession(pane.sessionId).catch(() => {})
+        }
+      }
     },
     [],
   )
 
-  const closeActiveTab = useCallback((): void => {
-    const current = sessionRef.current
-    openGenRef.current++ // 作废在途 open
-    applySession(null)
-    if (current?.id !== null && current?.id !== undefined) {
-      void closeSession(current.id).catch(() => {})
+  /** 关闭页签（页签 X / Ctrl+W）：store 出账 sessionId，App 统一 closeSession。 */
+  const handleCloseTab = useCallback((tabId: string): void => {
+    const tab = useWorkspace.getState().tabs.find((t) => t.id === tabId)
+    const sessionIds = useWorkspace.getState().closeTab(tabId)
+    if (tab !== undefined) {
+      for (const pane of tab.panes) openGenRef.current.delete(pane.id)
     }
-  }, [applySession])
+    for (const id of sessionIds) void closeSession(id).catch(() => {})
+  }, [])
 
-  const handleTerminalClosed = useCallback(
-    (reason: string): void => {
-      const current = sessionRef.current
-      if (current !== null && current.phase === 'established') {
-        applySession({ ...current, phase: 'disconnected', reason })
-      }
-    },
-    [applySession],
-  )
+  /** 关闭分屏 pane：另一 pane 的会话不受影响。 */
+  const handleClosePane = useCallback((tabId: string, paneId: string): void => {
+    const sessionId = useWorkspace.getState().closePane(tabId, paneId)
+    openGenRef.current.delete(paneId)
+    if (sessionId !== null) void closeSession(sessionId).catch(() => {})
+  }, [])
 
-  // —— 图签两态推导（§3：未连接=选中行；已连接=活动会话） ——
+  /** pane 会话退出（session://closed）：established → 断开（页签状态点熄灭）；
+   * 其余状态忽略（重连窗口期旧会话的 closed 不回退新流程）。 */
+  const handleSessionClosed = useCallback((tabId: string, paneId: string, reason: string): void => {
+    const pane = useWorkspace
+      .getState()
+      .tabs.find((tab) => tab.id === tabId)
+      ?.panes.find((p) => p.id === paneId)
+    if (pane !== undefined && pane.status === 'established') {
+      useWorkspace.getState().setPaneDisconnected(tabId, paneId, reason)
+    }
+  }, [])
+
+  // —— 图签两态推导（§3：无页签=选中行；有页签=活动 pane） ——
 
   const selected = useMemo(
     () => bookmarks.find((b) => b.id === selectedId) ?? null,
@@ -244,23 +267,28 @@ function App() {
     [credentials, t],
   )
 
-  const liveSession = session !== null && session.phase !== 'failed' ? session : null
-  const failedSession = session?.phase === 'failed' ? session : null
-  // 失败态跟随选中行展示（选中另一行即离开失败态）。
-  const failureForSelection =
-    failedSession !== null && selected !== null && failedSession.bookmarkId === selected.id
-      ? failedSession
-      : null
+  const activeTab = useMemo(
+    () => tabs.find((tab) => tab.id === activeTabId) ?? null,
+    [activeTabId, tabs],
+  )
+  const activePane = useMemo(
+    () => activeTab?.panes.find((p) => p.id === activeTab.activePaneId) ?? null,
+    [activeTab],
+  )
+  const livePane = activePane !== null && activePane.status !== 'failed' ? activePane : null
 
   const titleFields =
-    liveSession !== null
+    livePane !== null
       ? {
-          name: liveSession.name,
-          hostPort: liveSession.hostPort,
-          authLabel: liveSession.authLabel,
+          name: livePane.title,
+          hostPort: livePane.hostPort,
+          authLabel: livePane.authLabel,
           fingerprint: '—',
-          lastSession: liveSession.startedAt?.toLocaleTimeString('zh-CN', { hour12: false }) ?? '—',
-          note: liveSession.phase === 'disconnected' ? (liveSession.reason ?? '—') : '—',
+          lastSession:
+            livePane.startedAt !== null
+              ? new Date(livePane.startedAt).toLocaleTimeString('zh-CN', { hour12: false })
+              : '—',
+          note: livePane.status === 'disconnected' ? (livePane.reason ?? '—') : '—',
         }
       : selected !== null
         ? {
@@ -269,7 +297,7 @@ function App() {
             authLabel: authLabelOf(selected),
             fingerprint: '—',
             lastSession: '—',
-            note: failureForSelection?.reason ?? '—',
+            note: '—',
           }
         : {
             name: '—',
@@ -280,49 +308,39 @@ function App() {
             note: '—',
           }
 
-  const titlePhase: TitlePhase =
-    liveSession?.phase ?? (failureForSelection !== null ? 'failed' : 'unverified')
+  const titlePhase: TitlePhase = activePane !== null ? activePane.status : 'unverified'
   const titleStatusText =
-    titlePhase === 'established' && liveSession?.startedAt !== undefined && liveSession.startedAt !== null
-      ? `${t('titleblock.statusEstablished')} + ${liveSession.startedAt.toLocaleTimeString('zh-CN', { hour12: false })}`
-      : titlePhase === 'failed' && failureForSelection !== null
-        ? `${t('titleblock.statusFailed')} · ${failureForSelection.reason}`
+    activePane !== null && activePane.status === 'established' && activePane.startedAt !== null
+      ? `${t('titleblock.statusEstablished')} + ${new Date(activePane.startedAt).toLocaleTimeString('zh-CN', { hour12: false })}`
+      : activePane !== null && activePane.status === 'failed'
+        ? `${t('titleblock.statusFailed')} · ${activePane.reason ?? ''}`
         : undefined
 
-  const titleAction = useCallback((): void => {
-    if (liveSession !== null) {
-      if (liveSession.phase === 'established' && liveSession.bookmarkId !== null) {
-        const bookmark = bookmarks.find((b) => b.id === liveSession.bookmarkId)
-        if (bookmark !== undefined) connectBookmark(bookmark) // 新开（T12 起为独立页签）
+  /** 图签动作位（§7.3）与 Enter 同效的唯一实现：
+   * 未连接=[接通选中行] 协商中=禁用 已建立=[新开] 失败/断开=[重连/重试原 pane]。 */
+  const runTitleAction = useCallback((): void => {
+    if (activePane !== null && activeTab !== null) {
+      if (activePane.status === 'established') {
+        // 新开：同书签另开会话（新页签）；本地会话无书签，动作位禁用。
+        const bookmark =
+          activePane.bookmarkId !== null
+            ? bookmarks.find((b) => b.id === activePane.bookmarkId)
+            : undefined
+        if (bookmark !== undefined) connectBookmark(bookmark)
         return
       }
-      if (liveSession.phase === 'disconnected') {
-        if (liveSession.bookmarkId !== null) {
-          const bookmark = bookmarks.find((b) => b.id === liveSession.bookmarkId)
-          if (bookmark !== undefined) connectBookmark(bookmark) // 重连
-          return
-        }
-        openLocal() // 本地会话断开：重开本地终端
+      if (activePane.status === 'disconnected' || activePane.status === 'failed') {
+        reconnectPane(activeTab.id, activePane.id)
         return
       }
+      return // 协商中：禁用
     }
-    if (failureForSelection !== null && selected !== null) {
-      connectBookmark(selected) // 重试
-      return
-    }
-    if (selected !== null) connectBookmark(selected) // 接通
-  }, [bookmarks, connectBookmark, failureForSelection, liveSession, openLocal, selected])
+    if (selected !== null) connectBookmark(selected) // 未连接：接通选中行
+  }, [activePane, activeTab, bookmarks, connectBookmark, reconnectPane, selected])
 
-  // 台账状态列与页签状态点：与图签状态格同源。
-  const statusByBookmark = useMemo(() => {
-    const map = new Map<string, LedgerStatus>()
-    if (liveSession !== null && liveSession.bookmarkId !== null) {
-      map.set(liveSession.bookmarkId, liveSession.phase)
-    } else if (failureForSelection !== null && failureForSelection.bookmarkId !== null) {
-      map.set(failureForSelection.bookmarkId, 'failed')
-    }
-    return map
-  }, [liveSession, failureForSelection])
+  // 台账状态列：页签接管后台账仅在无任何会话（无页签）时可见，此时无在线
+  // 状态可标——保留 prop 以维持台账组件契约。
+  const statusByBookmark = useMemo(() => new Map<string, LedgerStatus>(), [])
 
   // —— 书签/分组/凭证操作 ——
 
@@ -412,35 +430,54 @@ function App() {
     [refresh],
   )
 
-  // —— 全局键位：Ctrl+N 新建书签；Enter 接通/新开（§7.1 键盘动线） ——
+  // —— 全局键位：Ctrl+N 新建书签；页签快捷键（T12）；Enter = 图签动作位 ——
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (vaultStatus !== 'unlocked') return
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+      const ctrl = e.ctrlKey || e.metaKey
+      if (ctrl && e.key.toLowerCase() === 'n') {
         // 覆盖层打开时不接管 Ctrl+N（避免冲掉在编辑的表单）。
         if (overlay !== null) return
         e.preventDefault()
         setOverlay({ type: 'newBookmark', groupId: null })
         return
       }
+      // 页签快捷键（T12）：输入框聚焦时仍生效（与 Enter 不同）；覆盖层打开时
+      // 不接管（表单优先）。
+      if (overlay !== null) return
+      if (ctrl && e.key.toLowerCase() === 't') {
+        e.preventDefault()
+        openLocal() // 新建页签 = 本机 shell（终端惯例的默认 profile）
+        return
+      }
+      if (ctrl && e.key.toLowerCase() === 'w') {
+        e.preventDefault()
+        if (activeTabId !== null) handleCloseTab(activeTabId)
+        return
+      }
+      if (ctrl && e.key === '\\') {
+        e.preventDefault()
+        splitActive() // §3 主区纵向二分
+        return
+      }
       if (e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.altKey) return
       const el = document.activeElement
       const tag = el?.tagName
-      if (overlay !== null || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
-      if (liveSession?.phase === 'established') {
-        const bookmark =
-          liveSession.bookmarkId !== null ? bookmarks.find((b) => b.id === liveSession.bookmarkId) : undefined
-        if (bookmark !== undefined) connectBookmark(bookmark)
-        return
-      }
-      if (session === null || session.phase === 'failed') {
-        if (selected !== null) connectBookmark(selected)
-      }
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      runTitleAction()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [bookmarks, connectBookmark, liveSession, overlay, selected, session, vaultStatus])
+  }, [
+    activeTabId,
+    handleCloseTab,
+    openLocal,
+    overlay,
+    runTitleAction,
+    splitActive,
+    vaultStatus,
+  ])
 
   // —— 渲染 ——
 
@@ -464,8 +501,6 @@ function App() {
     )
   }
 
-  const showTerminal = liveSession !== null && liveSession.id !== null
-
   return (
     <div className="app-root">
       <header className="app-header">
@@ -481,10 +516,7 @@ function App() {
           groups={groups}
           bookmarks={bookmarks}
           selectedId={selectedId}
-          onSelectBookmark={(bookmark) => {
-            setSelectedId(bookmark.id)
-            if (sessionRef.current?.phase === 'failed') applySession(null)
-          }}
+          onSelectBookmark={(bookmark) => setSelectedId(bookmark.id)}
           onOpenLocal={openLocal}
           onOpenCredentials={() => setOverlay({ type: 'credentials' })}
           onNewBookmark={(groupId) => setOverlay({ type: 'newBookmark', groupId })}
@@ -494,36 +526,23 @@ function App() {
           onDeleteGroup={(group) => void removeGroup(group)}
         />
         <section className="content-area">
-          {session !== null && session.phase !== 'failed' && (
-            <div className="tab-row">
-              <div className="session-tab">
-                <span
-                  className={`ledger-status-dot ${
-                    session.phase === 'established'
-                      ? 'status-green'
-                      : session.phase === 'negotiating'
-                        ? 'status-warn'
-                        : session.phase === 'disconnected'
-                          ? 'status-line' /* §7.5：断开 → 页签状态点熄灭 */
-                          : 'status-danger'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span>{t('session.tabCurrent')}</span>
-                {session.id !== null && (
-                  <button type="button" className="tab-close" aria-label={t('session.close')} onClick={closeActiveTab}>
-                    <X size={14} strokeWidth={1.5} />
-                  </button>
-                )}
-              </div>
-            </div>
+          {tabs.length > 0 && (
+            <TabBar
+              tabs={tabs}
+              activeTabId={activeTabId}
+              onSelect={(tabId) => useWorkspace.getState().activateTab(tabId)}
+              onClose={handleCloseTab}
+            />
           )}
-          {showTerminal && liveSession !== null && liveSession.id !== null ? (
-            <div className="session-terminal">
-              <TerminalView sessionId={liveSession.id} onClose={handleTerminalClosed} />
-            </div>
-          ) : session !== null && session.phase === 'negotiating' ? (
-            <div className="session-placeholder">{t('session.negotiating')}</div>
+          {tabs.length > 0 ? (
+            <SplitPane
+              tabs={tabs}
+              activeTabId={activeTabId}
+              onActivatePane={(tabId, paneId) => useWorkspace.getState().activatePane(tabId, paneId)}
+              onClosePane={handleClosePane}
+              onSessionClosed={handleSessionClosed}
+              onRatioChange={(tabId, ratio) => useWorkspace.getState().setSplitRatio(tabId, ratio)}
+            />
           ) : (
             <LedgerTable
               bookmarks={bookmarks}
@@ -532,10 +551,7 @@ function App() {
               authLabels={authLabels}
               selectedId={selectedId}
               statusByBookmark={statusByBookmark}
-              onSelect={(bookmark) => {
-                setSelectedId(bookmark.id)
-                if (sessionRef.current?.phase === 'failed') applySession(null)
-              }}
+              onSelect={(bookmark) => setSelectedId(bookmark.id)}
               onEdit={(bookmark) => setOverlay({ type: 'editBookmark', bookmark })}
               onDelete={(bookmark) => void removeBookmark(bookmark)}
             />
@@ -546,10 +562,12 @@ function App() {
         fields={titleFields}
         phase={titlePhase}
         statusText={titleStatusText}
-        onAction={titleAction}
+        onAction={runTitleAction}
         actionDisabled={
-          (selected === null && liveSession === null) ||
-          (liveSession !== null && liveSession.phase === 'established' && liveSession.bookmarkId === null)
+          activePane !== null
+            ? activePane.status === 'negotiating' ||
+              (activePane.status === 'established' && activePane.bookmarkId === null)
+            : selected === null
         }
       />
 

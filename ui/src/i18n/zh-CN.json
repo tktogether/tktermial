@@ -137,8 +137,11 @@
   },
   "session": {
     "negotiating": "协商中…",
-    "tabCurrent": "当前会话",
     "close": "关闭会话",
+    "closePane": "关闭分屏",
     "localHost": "本机 shell"
+  },
+  "tabs": {
+    "label": "会话页签"
   }
 }

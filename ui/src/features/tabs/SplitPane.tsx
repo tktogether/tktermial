@@ -1,0 +1,139 @@
+//! 主区分屏渲染（design-spec §3/§9：页签与分屏，T12）。
+//!
+//! - 全部页签常驻挂载，仅活动页签可见（display 切换）——终端实例与 xterm
+//!   回放区不因页签切换重建，各页签滚动位置得以保持；
+//! - 分屏 = CSS grid 二分（vertical=左右两列 / horizontal=上下两行），
+//!   比例来自 workspace store（只存内存），分隔条拖动按指针位置回传新比例
+//!   （边界夹紧在 store）；
+//! - 分屏时两半区各带迷你图签行（§3）：状态点 + 会话名 + 主机:端口 + 关闭位；
+//!   单 pane 不渲染迷你行（88px 图签栏承担）；
+//! - pane 点击即激活（图签/页签状态点跟随活动 pane）；pane 会话退出经
+//!   onSessionClosed 上抛，会话生命周期仍归 App 层簿记。
+
+import { Fragment } from 'react'
+import { useTranslation } from 'react-i18next'
+import { X } from 'lucide-react'
+import TerminalView from '../terminal/TerminalView'
+import { paneDotClass, type SplitDir, type Tab } from '../../stores/workspace'
+
+export interface SplitPaneProps {
+  tabs: Tab[]
+  activeTabId: string | null
+  onActivatePane: (tabId: string, paneId: string) => void
+  onClosePane: (tabId: string, paneId: string) => void
+  /** pane 会话退出（session://closed，TerminalView 上抛）。 */
+  onSessionClosed: (tabId: string, paneId: string, reason: string) => void
+  /** 分隔条拖动回传的新比例（0–1 原值，夹紧在 store）。 */
+  onRatioChange: (tabId: string, ratio: number) => void
+}
+
+export default function SplitPane({
+  tabs,
+  activeTabId,
+  onActivatePane,
+  onClosePane,
+  onSessionClosed,
+  onRatioChange,
+}: SplitPaneProps) {
+  const { t } = useTranslation()
+
+  /** 分隔条拖动：pointermove 期间按指针相对主区位置回传比例，pointerup
+   * 解除监听。 */
+  const startDrag = (tabId: string, dir: SplitDir, e: React.PointerEvent<HTMLDivElement>): void => {
+    e.preventDefault()
+    const parent = e.currentTarget.parentElement
+    if (parent === null) return
+    const rect = parent.getBoundingClientRect()
+    if (rect.width === 0 || rect.height === 0) return
+    const move = (ev: PointerEvent): void => {
+      const ratio =
+        dir === 'vertical' ? (ev.clientX - rect.left) / rect.width : (ev.clientY - rect.top) / rect.height
+      if (Number.isFinite(ratio)) onRatioChange(tabId, ratio)
+    }
+    const stop = (): void => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', stop)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', stop)
+  }
+
+  return (
+    <>
+      {tabs.map((tab) => {
+        const active = tab.id === activeTabId
+        const split = tab.panes.length === 2
+        const dir = tab.splitDir ?? 'vertical'
+        const ratio = tab.splitRatio
+        const gridStyle =
+          dir === 'vertical'
+            ? { gridTemplateColumns: `${ratio}fr 4px ${1 - ratio}fr` }
+            : { gridTemplateRows: `${ratio}fr 4px ${1 - ratio}fr` }
+        return (
+          <div
+            key={tab.id}
+            data-testid={`tab-body-${tab.id}`}
+            className="tab-body"
+            style={{
+              display: active ? (split ? 'grid' : 'flex') : 'none',
+              ...(split ? gridStyle : {}),
+            }}
+          >
+            {tab.panes.map((pane, index) => (
+              <Fragment key={pane.id}>
+                {index === 1 && (
+                  <div
+                    className="split-divider"
+                    data-testid={`split-divider-${tab.id}`}
+                    role="separator"
+                    aria-orientation={dir === 'vertical' ? 'vertical' : 'horizontal'}
+                    onPointerDown={(e) => startDrag(tab.id, dir, e)}
+                  />
+                )}
+                <div
+                  className="pane"
+                  data-testid={`pane-${pane.id}`}
+                  onClick={() => onActivatePane(tab.id, pane.id)}
+                >
+                  {split && (
+                    <div className="pane-minibar" data-testid={`pane-minibar-${pane.id}`}>
+                      <span
+                        className={`ledger-status-dot ${paneDotClass(pane.status)}`}
+                        aria-hidden="true"
+                      />
+                      <span className="pane-minibar-title">{pane.title}</span>
+                      <span className="pane-minibar-host">{pane.hostPort}</span>
+                      <button
+                        type="button"
+                        className="tab-close"
+                        aria-label={t('session.closePane')}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onClosePane(tab.id, pane.id)
+                        }}
+                      >
+                        <X size={14} strokeWidth={1.5} />
+                      </button>
+                    </div>
+                  )}
+                  {pane.sessionId !== null ? (
+                    <div className="pane-terminal" data-testid={`pane-terminal-${pane.id}`}>
+                      <TerminalView
+                        sessionId={pane.sessionId}
+                        onClose={(reason) => onSessionClosed(tab.id, pane.id, reason)}
+                      />
+                    </div>
+                  ) : (
+                    <div className="session-placeholder">
+                      {pane.status === 'failed' ? (pane.reason ?? '') : t('session.negotiating')}
+                    </div>
+                  )}
+                </div>
+              </Fragment>
+            ))}
+          </div>
+        )
+      })}
+    </>
+  )
+}
