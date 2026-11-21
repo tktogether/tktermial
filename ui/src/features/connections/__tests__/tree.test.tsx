@@ -4,9 +4,10 @@
 //! 删除操作经 window.confirm 确认（App 层统一拦截），测试桩为直接放行。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { useState } from 'react'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import BookmarkTree from '../BookmarkTree'
-import type { Bookmark, Group } from '../store'
+import { reparentChildrenOnDelete, type Bookmark, type Group } from '../store'
 import '../../../i18n'
 
 const GROUPS: Group[] = [
@@ -127,5 +128,65 @@ describe('BookmarkTree 编号目录', () => {
   it('全部文案走 i18n：不渲染原始 key', () => {
     renderTree()
     expect(document.body.textContent).not.toContain('tree.')
+  })
+
+  it('评审修复 #1：删除含子分组的分组——子分组升级为根分组，其书签保持渲染可达', () => {
+    // 组 A（根）含子组 B，B 含书签 bB：core 只置空 A 组内书签的 group_id、
+    // 不处理 B 的 parent_id——删除前必须把 B 升级为根分组（App.removeGroup
+    // 与本测试共用真实的 reparentChildrenOnDelete）。
+    const initialGroups: Group[] = [
+      { id: 'gA', name: '生产机', parent_id: null },
+      { id: 'gB', name: '华东', parent_id: 'gA' },
+    ]
+    const initialBookmarks: Bookmark[] = [
+      { id: 'bB', name: 'web-02', group_id: 'gB', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null },
+    ]
+
+    // 内存版 App.removeGroup：升级回写（upsert 等价）→ 删除组 → 组内书签置空（core 语义）。
+    function Harness() {
+      const [groups, setGroups] = useState(initialGroups)
+      const [bookmarks, setBookmarks] = useState(initialBookmarks)
+      const onDeleteGroup = (group: Group): void => {
+        const promoted = reparentChildrenOnDelete(groups, group.id)
+        setGroups((prev) =>
+          prev
+            .map((g) => promoted.find((p) => p.id === g.id) ?? g)
+            .filter((g) => g.id !== group.id),
+        )
+        setBookmarks((prev) =>
+          prev.map((b) => (b.group_id === group.id ? { ...b, group_id: null } : b)),
+        )
+      }
+      return (
+        <BookmarkTree
+          groups={groups}
+          bookmarks={bookmarks}
+          selectedId={null}
+          onSelectBookmark={vi.fn()}
+          onOpenLocal={vi.fn()}
+          onOpenCredentials={vi.fn()}
+          onNewBookmark={vi.fn()}
+          onNewGroup={vi.fn()}
+          onEditBookmark={vi.fn()}
+          onDeleteBookmark={vi.fn()}
+          onDeleteGroup={onDeleteGroup}
+        />
+      )
+    }
+
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<Harness />)
+
+    // 右键组 A → 删除分组。
+    fireEvent.contextMenu(screen.getByTestId('group-gA').querySelector('.tree-row')!)
+    fireEvent.click(screen.getByText('删除分组'))
+
+    // 子组 B 仍渲染（已是根分组），其书签 bB 仍在 B 内可达；A 消失。
+    expect(screen.queryByTestId('group-gA')).toBeNull()
+    const gB = screen.getByTestId('group-gB')
+    const bB = screen.getByTestId('bookmark-bB')
+    const root = screen.getByTestId('tree-root')
+    expect(root.contains(gB)).toBe(true)
+    expect(gB.contains(bB)).toBe(true)
   })
 })

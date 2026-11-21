@@ -86,6 +86,22 @@ export async function deleteCredential(id: string): Promise<void> {
   await invoke('credentials_delete', { id })
 }
 
+// —— 分组删除的再挂接（评审修复 #1） ——
+
+/**
+ * 删除分组前取回其直接子分组的升级形态（`parent_id` 置空 → 升为根分组）。
+ *
+ * core `GroupStore::delete` 只把本组书签的 `group_id` 置空、不处理子分组
+ * `parent_id`（core 冻结不改）；若不先升级，子分组及其后代书签会因父链断裂
+ * 从目录与台账消失（不可达）。调用方逐个 `groups_upsert` 回写升级结果后再
+ * `groups_delete`（App.removeGroup 与树测试共用本函数）。
+ */
+export function reparentChildrenOnDelete(groups: Group[], groupId: string): Group[] {
+  return groups
+    .filter((g) => g.parent_id === groupId)
+    .map((g) => ({ ...g, parent_id: null }))
+}
+
 // —— 编号推导（目录与台账共用） ——
 
 /**

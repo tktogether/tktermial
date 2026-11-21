@@ -40,7 +40,7 @@
     "local": "本机",
     "credentials": "凭证库",
     "confirmDeleteBookmark": "删除书签「{{name}}」？",
-    "confirmDeleteGroup": "删除分组「{{name}}」？组内书签将移至未分组。"
+    "confirmDeleteGroup": "删除分组「{{name}}」？组内书签将移至未分组，子分组将升级为根分组。"
   },
   "group": {
     "newTitle": "新建分组",

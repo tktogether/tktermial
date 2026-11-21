@@ -29,6 +29,7 @@ import {
   listBookmarks,
   listCredentials,
   listGroups,
+  reparentChildrenOnDelete,
   upsertBookmark,
   upsertGroup,
   type Bookmark,
@@ -382,10 +383,16 @@ function App() {
 
   const removeGroup = useCallback(
     async (group: Group): Promise<void> => {
+      // 评审修复 #1：core 只置空本组书签 group_id，不处理子分组 parent_id——
+      // 删除前先把直接子分组升级为根分组并逐个回写，保证整棵子树保持可达。
+      const promoted = reparentChildrenOnDelete(groups, group.id)
+      for (const child of promoted) {
+        await upsertGroup(child)
+      }
       await apiDeleteGroup(group.id)
       await refresh()
     },
-    [refresh],
+    [groups, refresh],
   )
 
   const removeCredential = useCallback(
