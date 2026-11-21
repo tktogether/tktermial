@@ -129,3 +129,64 @@ fn corrupt_json_reports_corrupt() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bookmark_store_save_after_group_delete_keeps_nulled_group_id() {
+    let dir = temp_dir("stale-save");
+    let path = dir.join("store.json");
+
+    let group = Group {
+        id: Uuid::new_v4(),
+        name: String::from("doomed"),
+        parent_id: None,
+    };
+    let member = sample_bookmark(Uuid::new_v4(), Some(group.id));
+
+    // 先加载 BookmarkStore 与 GroupStore（同一文档路径）。
+    let bookmarks = BookmarkStore::load(&path).expect("load bookmarks");
+    bookmarks.upsert(member.clone()).expect("upsert member");
+    let groups = GroupStore::load(&path).expect("load groups");
+    groups.upsert(group.clone()).expect("upsert group");
+
+    groups.delete(group.id).expect("delete group");
+
+    // 既有 BookmarkStore 实例随后 save，不得把已置空的 group_id 写回。
+    bookmarks.save().expect("save from existing bookmark store");
+
+    // 释放全部实例使共享文档条目失效，重新加载必须真实读盘。
+    drop(bookmarks);
+    drop(groups);
+    let reloaded = BookmarkStore::load(&path).expect("reload after instances dropped");
+    let listed = reloaded.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, member.id);
+    assert_eq!(
+        listed[0].group_id,
+        None,
+        "nulled group_id must survive the existing bookmark store's save"
+    );
+
+    // 独立于进程内共享文档：直接解析磁盘文件核对落盘内容。
+    #[derive(serde::Deserialize)]
+    struct DiskBookmark {
+        id: Uuid,
+        group_id: Option<Uuid>,
+    }
+    #[derive(serde::Deserialize)]
+    struct DiskDoc {
+        bookmarks: Vec<DiskBookmark>,
+    }
+    let on_disk: DiskDoc = serde_json::from_str(
+        &fs::read_to_string(&path).expect("read store file"),
+    )
+    .expect("parse store file");
+    assert_eq!(on_disk.bookmarks.len(), 1);
+    assert_eq!(on_disk.bookmarks[0].id, member.id);
+    assert_eq!(
+        on_disk.bookmarks[0].group_id,
+        None,
+        "disk must keep the nulled group_id after the existing bookmark store's save"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
