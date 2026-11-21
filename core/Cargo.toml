@@ -3,4 +3,15 @@ name = "core"
 version = "0.1.0"
 edition = "2024"
 
+# lib 目标名与包名解耦：包名 "core"（Task 2 既定，workspace 成员与 T8 依赖重命名均依赖此名），
+# 与标准库核心 crate 同名，会使 doctest 编译阶段 rustdoc 传入的 --extern core=<本 crate>
+# 遮蔽标准库 core，破坏 thiserror 等宏生成的 ::core:: 绝对路径。改为 tk_core 后
+# doctest 正常；该名亦是 Task 8 计划中的外部引用名（tk_core = { package = "core" }）。
+[lib]
+name = "tk_core"
+
 [dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
