@@ -2,8 +2,14 @@
 //! （编号/名称/主机:端口/认证/上次连接/状态/操作），表头常驻筛选框，
 //! 行悬停浮现编辑/删除操作，选中行 = --sel 底 + 左缘 3px accent 竖条。
 //! 状态列与图签状态格共享同一状态源（上层经 statusByBookmark 下发）。
+//!
+//! 键盘动线（spec §7.1/§11，fix wave A4）：筛选框聚焦时 ↑/↓ 在筛选结果中
+//! 移动选中行（选中即图签填充），Enter 接通选中行，Esc 清除筛选（§7.1）；
+//! 台账行可聚焦（roving tabindex：选中行 tabIndex=0，其余 -1），行内
+//! ↑/↓/Enter 同效——Tab 即可进入表格，键盘路径闭环。
+//! 失败行（fix wave A5）：行首 2px danger 细线（tr.row-failed，CSS 承载）。
 
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Pencil, Trash2 } from 'lucide-react'
 import type { Bookmark, Group } from './store'
@@ -29,6 +35,8 @@ export interface LedgerTableProps {
   selectedId: string | null
   statusByBookmark: Map<string, LedgerStatus>
   onSelect: (bookmark: Bookmark) => void
+  /** 接通选中行（筛选框 Enter / 行 Enter；§7.1 键盘动线）。 */
+  onConnect: (bookmark: Bookmark) => void
   onEdit: (bookmark: Bookmark) => void
   onDelete: (bookmark: Bookmark) => void
 }
@@ -37,6 +45,8 @@ export default function LedgerTable(props: LedgerTableProps) {
   const { t } = useTranslation()
   const { bookmarks, numbers, authLabels, selectedId, statusByBookmark } = props
   const [filter, setFilter] = useState('')
+  // 行元素引用表：键盘移动选中行后按 roving tabindex 跟随焦点。
+  const rowRefs = useRef(new Map<string, HTMLTableRowElement>())
 
   const rows = useMemo(() => {
     const needle = filter.trim().toLowerCase()
@@ -54,6 +64,40 @@ export default function LedgerTable(props: LedgerTableProps) {
     })
   }, [bookmarks, filter, numbers, props.groups])
 
+  /** 筛选结果内移动选中行（§7.1）：↑/↓ 相对当前选中行步进（无选中则
+   * 分别取末行/首行，到边停住）；选中即上抛 onSelect（图签填充）。
+   * moveFocus=true 时焦点随行（行内按键路径）；false 保持当前焦点
+   * （筛选框路径，继续打字不受影响）。 */
+  const moveSelection = (delta: 1 | -1, moveFocus: boolean): void => {
+    if (rows.length === 0) return
+    const index = rows.findIndex((b) => b.id === selectedId)
+    const nextIndex =
+      index === -1 ? (delta === 1 ? 0 : rows.length - 1) : Math.min(rows.length - 1, Math.max(0, index + delta))
+    if (nextIndex === index) return
+    const next = rows[nextIndex]
+    props.onSelect(next)
+    if (moveFocus) rowRefs.current.get(next.id)?.focus()
+  }
+
+  /** Enter 接通：仅当选中行在筛选结果内（§7.1 Enter 接通选中行）。 */
+  const connectSelected = (): void => {
+    const selected = rows.find((b) => b.id === selectedId)
+    if (selected !== undefined) props.onConnect(selected)
+  }
+
+  const onRowKeyDown = (e: React.KeyboardEvent, bookmark: Bookmark): void => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      moveSelection(1, true)
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      moveSelection(-1, true)
+    } else if (e.key === 'Enter') {
+      e.preventDefault()
+      props.onConnect(bookmark)
+    }
+  }
+
   return (
     <div className="ledger-wrap">
       <div className="ledger-filter">
@@ -62,10 +106,21 @@ export default function LedgerTable(props: LedgerTableProps) {
           type="text"
           placeholder={t('ledger.filterPlaceholder')}
           aria-label={t('ledger.filterPlaceholder')}
+          aria-controls="ledger-table-body"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Escape') setFilter('')
+            if (e.key === 'Escape') {
+              setFilter('')
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              moveSelection(1, false)
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault()
+              moveSelection(-1, false)
+            } else if (e.key === 'Enter') {
+              connectSelected()
+            }
           }}
         />
       </div>
@@ -86,15 +141,27 @@ export default function LedgerTable(props: LedgerTableProps) {
                 <th style={{ width: 80 }} aria-hidden="true" />
               </tr>
             </thead>
-            <tbody>
+            <tbody id="ledger-table-body">
               {rows.map((b) => {
                 const status = statusByBookmark.get(b.id) ?? 'unverified'
+                const rowClass = [selectedId === b.id ? 'selected' : '', status === 'failed' ? 'row-failed' : '']
+                  .filter(Boolean)
+                  .join(' ')
                 return (
                   <tr
                     key={b.id}
-                    className={selectedId === b.id ? 'selected' : undefined}
+                    ref={(el) => {
+                      if (el === null) {
+                        rowRefs.current.delete(b.id)
+                      } else {
+                        rowRefs.current.set(b.id, el)
+                      }
+                    }}
+                    className={rowClass === '' ? undefined : rowClass}
                     data-testid={`ledger-${b.id}`}
+                    tabIndex={selectedId === b.id ? 0 : -1}
                     onClick={() => props.onSelect(b)}
+                    onKeyDown={(e) => onRowKeyDown(e, b)}
                   >
                     <td className="mono">{numbers.get(b.id)}</td>
                     <td>{b.name}</td>

@@ -4,6 +4,10 @@
 //! - 两态规则（design-spec §3）：无页签 = 台账表为唯一主角，图签=选中行填充，
 //!   状态格"未校验"，动作位 [接通↵]；有页签 = 页签行出现、主区=终端
 //!   （SplitPane 常驻挂载全部页签），图签=活动 pane 字段。
+//! - 台账键盘动线（§7.1/§11）：筛选框 ↑/↓ 在筛选结果中移动选中行（图签
+//!   随选中填充）、Enter 接通选中行、Esc 清除筛选。
+//! - 图签失败态落位（§7.4）：状态格只放短词，完整原因写备注格（与断线态
+//!   同构）。
 //! - 连接流：目录/台账选中 → 接通（Enter 同效）→ workspace.openTab +
 //!   session_open → setPaneSession 落位；新开 = 同书签另开页签；重连/重试 =
 //!   原 pane 原位换绑。断线横幅展示原因；TerminalView 不传 kind（横幅不内置
@@ -288,20 +292,25 @@ function AppShell() {
     () => activeTab?.panes.find((p) => p.id === activeTab.activePaneId) ?? null,
     [activeTab],
   )
-  const livePane = activePane !== null && activePane.status !== 'failed' ? activePane : null
 
+  // 图签字段填充（§3 两态；fix wave B3）：失败态与断线态同构——状态格只放
+  // 短词（"失败"/"断开"），完整原因写备注格（验收截图 03 旧形态"失败 · 长
+  // 原因"挤在状态格截断，对齐 05 屏的正确落位）。
   const titleFields =
-    livePane !== null
+    activePane !== null
       ? {
-          name: livePane.title,
-          hostPort: livePane.hostPort,
-          authLabel: livePane.authLabel,
+          name: activePane.title,
+          hostPort: activePane.hostPort,
+          authLabel: activePane.authLabel,
           fingerprint: '—',
           lastSession:
-            livePane.startedAt !== null
-              ? new Date(livePane.startedAt).toLocaleTimeString('zh-CN', { hour12: false })
+            activePane.startedAt !== null
+              ? new Date(activePane.startedAt).toLocaleTimeString('zh-CN', { hour12: false })
               : '—',
-          note: livePane.status === 'disconnected' ? (livePane.reason ?? '—') : '—',
+          note:
+            activePane.status === 'failed' || activePane.status === 'disconnected'
+              ? (activePane.reason ?? '—')
+              : '—',
         }
       : selected !== null
         ? {
@@ -325,9 +334,7 @@ function AppShell() {
   const titleStatusText =
     activePane !== null && activePane.status === 'established' && activePane.startedAt !== null
       ? `${t('titleblock.statusEstablished')} + ${new Date(activePane.startedAt).toLocaleTimeString('zh-CN', { hour12: false })}`
-      : activePane !== null && activePane.status === 'failed'
-        ? `${t('titleblock.statusFailed')} · ${activePane.reason ?? ''}`
-        : undefined
+      : undefined
 
   /** 图签动作位（§7.3）与 Enter 同效的唯一实现：
    * 未连接=[接通选中行] 协商中=禁用 已建立=[新开] 失败/断开=[重连/重试原 pane]。 */
@@ -520,16 +527,11 @@ function AppShell() {
         <span className="product">{t('app.product')}</span>
         <span className="meta">{t('app.workspace')}</span>
         <span className="meta">{headerDate}</span>
-        <button type="button" className="btn" style={{ marginLeft: 'auto', minHeight: 32 }} onClick={() => setOverlay({ type: 'credentials' })}>
+        <button type="button" className="btn" style={{ marginLeft: 'auto' }} onClick={() => setOverlay({ type: 'credentials' })}>
           {t('app.credentials')}
         </button>
         {/* 主题入口（§3 文件头右端）：M1 两主题往返切换，文案显示当前主题。 */}
-        <button
-          type="button"
-          className="btn"
-          style={{ minHeight: 32 }}
-          onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-        >
+        <button type="button" className="btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
           {`${t('app.theme')} · ${theme === 'dark' ? t('app.themeDark') : t('app.themeLight')}`}
         </button>
       </header>
@@ -574,6 +576,7 @@ function AppShell() {
               selectedId={selectedId}
               statusByBookmark={statusByBookmark}
               onSelect={(bookmark) => setSelectedId(bookmark.id)}
+              onConnect={connectBookmark}
               onEdit={(bookmark) => setOverlay({ type: 'editBookmark', bookmark })}
               onDelete={(bookmark) => void removeBookmark(bookmark)}
             />

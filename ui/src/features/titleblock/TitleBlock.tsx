@@ -2,7 +2,16 @@
 //! 上次会话/状态/备注）+ 动作位；动作语义随会话状态切换（§7.3）：
 //! 未校验=[接通↵] 协商中=禁用 已建立=[新开↵] 失败=[重试↵] 断开=[重连↵]。
 //! 字段由上层按两态规则填充（未连接=选中行；已连接=活动会话）。
+//!
+//! 样式语义（fix wave C1）：状态恢复类动作（接通/重试/重连）走主按钮
+//! （accent-strong 面）；[新开] 是常规/安全动作（原会话保持、另开一签），
+//! 用普通描边按钮语法——同时与"禁用=灰实心"形态区分开（禁用歧义是
+//! 验收截图 04 的问题来源）。
+//!
+//! 状态格翻转（fix wave A5，spec §8）：状态值变化时格底 accent 闪 200ms
+//! 回落——phase 变更时挂 `flash` 类 200ms 后移除（CSS keyframes 承载闪落）。
 
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 /** 图签会话状态（§6 状态格着色语义）。 */
@@ -20,7 +29,7 @@ export interface TitleBlockFields {
 export interface TitleBlockProps {
   fields: TitleBlockFields
   phase: TitlePhase
-  /** 状态格覆写文本（如"已建立 + HH:mm:ss"、"失败 · 原因"）；缺省按 phase 取 i18n 文案。 */
+  /** 状态格覆写文本（如"已建立 + HH:mm:ss"）；缺省按 phase 取 i18n 文案。 */
   statusText?: string
   /** 动作位点击（接通/新开/重试/重连；协商中禁用）。 */
   onAction: () => void
@@ -44,9 +53,25 @@ const STATUS_KEY_BY_PHASE: Record<TitlePhase, string> = {
   disconnected: 'titleblock.statusDisconnected',
 }
 
+/** 状态格翻转闪落时长（ms，spec §8 状态变更提示）。 */
+const STATUS_FLASH_MS = 200
+
 export default function TitleBlock({ fields, phase, statusText, onAction, actionDisabled }: TitleBlockProps) {
   const { t } = useTranslation()
   const statusValue = statusText ?? t(STATUS_KEY_BY_PHASE[phase])
+
+  // 状态格翻转（A5）：仅 phase 变化时挂 flash 类，STATUS_FLASH_MS 后移除
+  // （清理函数保证快速连续变化不叠加计时器）。首次挂载不闪。
+  const [flash, setFlash] = useState(false)
+  const prevPhaseRef = useRef(phase)
+  useEffect(() => {
+    if (prevPhaseRef.current === phase) return
+    prevPhaseRef.current = phase
+    setFlash(true)
+    const timer = window.setTimeout(() => setFlash(false), STATUS_FLASH_MS)
+    return () => window.clearTimeout(timer)
+  }, [phase])
+
   const cell = (label: string, value: string, grow = false): React.ReactNode => (
     <div className={`tb-cell${grow ? ' grow' : ''}`}>
       <span className="tb-label">{label}</span>
@@ -63,7 +88,7 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
       {cell(t('titleblock.auth'), fields.authLabel)}
       {cell(t('titleblock.fingerprint'), fields.fingerprint)}
       {cell(t('titleblock.lastSession'), fields.lastSession)}
-      <div className="tb-cell status grow">
+      <div className={`tb-cell status grow${flash ? ' flash' : ''}`}>
         <span className="tb-label">{t('titleblock.status')}</span>
         <span className={`tb-value ${phase}`}>{statusValue}</span>
       </div>
@@ -71,7 +96,7 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
       <div className="tb-action">
         <button
           type="button"
-          className="btn btn-primary"
+          className={phase === 'established' ? 'btn' : 'btn btn-primary'}
           onClick={onAction}
           disabled={phase === 'negotiating' || actionDisabled === true}
         >

@@ -1,0 +1,134 @@
+//! 台账测试（fix wave 补充）：
+//! - A4 键盘动线（spec §7.1/§11）：筛选框聚焦时 ↑/↓ 在筛选结果中移动选中行
+//!   （选中即 onSelect → 图签填充）、Enter 接通选中行（onConnect）、Esc 清除
+//!   筛选；行可聚焦（roving tabindex），行内 ↑/↓/Enter 同效且焦点随行；
+//! - A5 失败行：状态 failed 的行挂 row-failed 类（行首 danger 细线由 CSS
+//!   承载，此处断言类挂载）。
+//!
+//! 台账为纯展示组件：数据操作经回调上抛（IPC 由 App 层处理），测试无需桩
+//! Tauri invoke；i18n 渲染 zh-CN 值。
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { useState } from 'react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import LedgerTable, { type LedgerStatus } from '../LedgerTable'
+import type { Bookmark, Group } from '../store'
+import '../../../i18n'
+
+const GROUPS: Group[] = [{ id: 'g1', name: '生产机', parent_id: null }]
+
+const BOOKMARKS: Bookmark[] = [
+  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null },
+  { id: 'b2', name: 'web-02', group_id: 'g1', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null },
+  { id: 'b3', name: 'db-01', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null },
+]
+
+const NUMBERS = new Map([
+  ['b1', '1'],
+  ['b2', '2'],
+  ['b3', '3'],
+])
+
+/** 受控 selectedId 的测试挂载（与 App 同构：onSelect 写回选中态）。 */
+function Harness(props: { onConnect: (bookmark: Bookmark) => void; statusByBookmark?: Map<string, LedgerStatus> }) {
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  return (
+    <LedgerTable
+      bookmarks={BOOKMARKS}
+      groups={GROUPS}
+      numbers={NUMBERS}
+      authLabels={new Map()}
+      selectedId={selectedId}
+      statusByBookmark={props.statusByBookmark ?? new Map()}
+      onSelect={(b) => setSelectedId(b.id)}
+      onConnect={props.onConnect}
+      onEdit={vi.fn()}
+      onDelete={vi.fn()}
+    />
+  )
+}
+
+afterEach(() => {
+  cleanup()
+})
+
+describe('LedgerTable 台账', () => {
+  it('A4 筛选框键盘动线：↑/↓ 在筛选结果中移动选中行，Enter 接通选中行，Esc 清除筛选', () => {
+    const onConnect = vi.fn()
+    render(<Harness onConnect={onConnect} />)
+    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除') as HTMLInputElement
+
+    // 筛选 "web" → 结果只剩 web-01/web-02。
+    fireEvent.change(input, { target: { value: 'web' } })
+    expect(screen.getByTestId('ledger-b1')).toBeTruthy()
+    expect(screen.queryByTestId('ledger-b3')).toBeNull()
+
+    // ↓ 选中首个筛选结果，再 ↓ 到下一行；选中即上抛 onSelect（图签填充）。
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(document.querySelector('.ledger-table tbody tr.selected')!.hasAttribute('data-testid')).toBe(true)
+    expect((document.querySelector('.ledger-table tbody tr.selected') as HTMLElement).dataset.testid).toBe('ledger-b1')
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect((document.querySelector('.ledger-table tbody tr.selected') as HTMLElement).dataset.testid).toBe('ledger-b2')
+
+    // Enter 接通选中行（筛选结果内的选中行）。
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0].id).toBe('b2')
+
+    // Esc 清除筛选（§7.1），全部行恢复。
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(input.value).toBe('')
+    expect(screen.getByTestId('ledger-b3')).toBeTruthy()
+  })
+
+  it('A4 行键盘路径：行可聚焦（roving tabindex），行内 ↓/Enter 同效且焦点随行', () => {
+    const onConnect = vi.fn()
+    render(<Harness onConnect={onConnect} />)
+
+    // 未选中：无行可获得 Tab 焦点（roving 全 -1）。
+    for (const row of document.querySelectorAll('.ledger-table tbody tr')) {
+      expect((row as HTMLElement).tabIndex).toBe(-1)
+    }
+
+    // ↓↓ 选中第二行后：选中行 tabIndex=0，可 Tab 进入；行内 Enter 接通。
+    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除')
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    const selectedRow = document.querySelector('.ledger-table tbody tr.selected') as HTMLElement
+    expect(selectedRow.dataset.testid).toBe('ledger-b2')
+    expect(selectedRow.tabIndex).toBe(0)
+
+    selectedRow.focus()
+    fireEvent.keyDown(selectedRow, { key: 'ArrowDown' })
+    // 焦点随行（roving）：选中移到下一行，DOM 焦点同步。
+    const nextRow = document.querySelector('.ledger-table tbody tr.selected') as HTMLElement
+    expect(nextRow.dataset.testid).toBe('ledger-b3')
+    expect(document.activeElement).toBe(nextRow)
+    expect(nextRow.tabIndex).toBe(0)
+    expect(selectedRow.tabIndex).toBe(-1)
+
+    fireEvent.keyDown(nextRow, { key: 'Enter' })
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0].id).toBe('b3')
+  })
+
+  it('A5 失败行挂 row-failed 类（行首 danger 细线由 CSS 承载）；正常行不挂', () => {
+    render(<Harness onConnect={vi.fn()} statusByBookmark={new Map([['b2', 'failed'], ['b1', 'established']])} />)
+
+    const failed = screen.getByTestId('ledger-b2')
+    expect(failed.className).toContain('row-failed')
+    const normal = screen.getByTestId('ledger-b1')
+    expect(normal.className).not.toContain('row-failed')
+  })
+
+  it('筛选无结果时显示空态文案；Enter 无选中不触发接通', () => {
+    const onConnect = vi.fn()
+    render(<Harness onConnect={onConnect} />)
+    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除') as HTMLInputElement
+
+    fireEvent.change(input, { target: { value: 'no-such-host' } })
+    expect(screen.getByText('键入以筛选，或新建书签（Ctrl+N）')).toBeTruthy()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onConnect).not.toHaveBeenCalled()
+  })
+})
