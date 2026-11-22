@@ -47,76 +47,16 @@ import {
 import { terminalTheme, useTheme } from '../../theme/theme-utils'
 import { registerTerminalRepaint } from '../../platform/terminalRestore'
 
-// 终端主题（T13 接管）：xterm theme 不支持 var()，运行时经 getComputedStyle
-// 读取 tokens.css 变量（--bg/--text），主题切换时热更新（见下方跟随 effect）；
-// 变量取不到时回退暗色字面量（ThemeProvider.terminalThemeFromStyle）。
+// 终端主题（T13 接管，Round 3 扩展）：xterm theme 不支持 var()，运行时经
+// getComputedStyle 读取 tokens.css 变量并合入两主题 ANSI 16×2 调色板与选区
+// 底色（theme-utils.terminalTheme）；主题切换时热更新（见下方跟随 effect）；
+// 变量取不到时回退暗色字面量（DARK_FALLBACK）。
 
 // 终端字体：设计规范"机器的词"Sarasa Mono SC（13px）+ 平台备选字体栈。
 // T13 裁定：字体内嵌/子集化属 M2 发布工程范围（T11 已按系统回退链落地），
 // 字体栈不随主题切换，保持字面量与 tokens.css --font-mono 一致。
 const TERMINAL_FONT_STACK =
   '"Sarasa Mono SC", "Cascadia Mono", Consolas, "Courier New", monospace'
-
-// 断线横幅：图签状态格语法（design-spec §4/§6）——直角 0 圆角、1px danger
-// 描边、状态值 --danger 色、原因详情 --dim-strong。色值经 T11 tokens.css
-// 骨架变量引用（T13 收尾浅色主题）。
-const DISCONNECT_BANNER_STYLES = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 8,
-  padding: '6px 12px',
-  background: 'var(--cell)',
-  border: '1px solid var(--danger)',
-  borderRadius: 0,
-} as const
-
-const DISCONNECT_DOT_STYLES = {
-  width: 10,
-  height: 10,
-  flexShrink: 0,
-  background: 'var(--danger)', // 状态点颜色即状态
-} as const
-
-const DISCONNECT_LABEL_STYLES = {
-  color: 'var(--danger)', // 失败/断开状态值
-  fontSize: 13,
-  whiteSpace: 'nowrap',
-} as const
-
-const DISCONNECT_REASON_STYLES = {
-  color: 'var(--dim-strong)', // 图签备注/错误详情
-  fontSize: 12,
-  // 原文可能很长：单行截断，详情完整文本留在 title 提示。
-  overflow: 'hidden',
-  textOverflow: 'ellipsis',
-  whiteSpace: 'nowrap',
-} as const
-
-// 重连按钮（主按钮语义，spec §4/§6 b0b759f 勘误后）：
-// - 文字：--on-accent 面字（对 accent-strong 暗 5.26:1 / 浅 5.40:1，均 ≥4.5；
-//   #A8481F 上深字数学上不可达 4.5，--text 不作面字）；
-// - 静置描边（T10 minor① 终裁）：按主按钮语义统一——描边与底色同值
-//   （accent-strong 实心面），与 components.css .btn-primary 一致；§6 通用
-//   "1px 描边（--line）"约束的是描边型控件（次级 .btn），主按钮为实心面，
-//   若叠 --line 描边会在朱红面外再套一圈墨绿灰，色相冲突。聚焦态仍为 accent。
-const RECONNECT_BUTTON_STYLES = {
-  marginLeft: 'auto',
-  padding: '4px 14px',
-  background: 'var(--accent-strong)', // 主按钮：重连
-  color: 'var(--on-accent)', // 面字（非 --text，勘误裁定）
-  border: '1px solid var(--accent-strong)',
-  borderRadius: 0,
-  fontFamily: 'inherit',
-  fontSize: 13,
-  cursor: 'pointer',
-} as const
-
-const RECONNECT_BUTTON_DISABLED_STYLES = {
-  background: 'var(--disabled)',
-  border: '1px solid var(--disabled)',
-  color: 'var(--text)', // 与 .btn-primary:disabled 一致（禁用面用一级文字）
-  cursor: 'default',
-} as const
 
 export interface TerminalViewProps {
   /** 会话 id（session_open 返回 u64 的十进制字符串）。 */
@@ -451,23 +391,21 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
         </div>
       )}
       {disconnect !== null && (
-        <div role="alert" style={DISCONNECT_BANNER_STYLES}>
-          <span style={DISCONNECT_DOT_STYLES} aria-hidden="true" />
-          <span style={DISCONNECT_LABEL_STYLES}>
-            {t(`terminal.disconnect.${disconnect.category}`)}
-          </span>
-          <span style={DISCONNECT_REASON_STYLES} title={disconnect.reason}>
-            {disconnect.reason}
+        <div role="alert" className="disconnect-banner">
+          <span className="disconnect-dot" aria-hidden="true" />
+          {/* Round 10 G：横幅行只显示"连接已断开 · 原因摘要"（去重——完整
+           * 原始原因在 title 与图签备注格）；重连按钮迁 .btn 体系。 */}
+          <span className="disconnect-label" title={disconnect.reason}>
+            {disconnect.category === 'generic'
+              ? t('terminal.disconnect.generic')
+              : `${t('terminal.disconnect.generic')} · ${t(`terminal.disconnect.${disconnect.category}`)}`}
           </span>
           {kind !== undefined && (
             <button
               type="button"
+              className="btn btn-primary disconnect-reconnect"
               onClick={handleReconnect}
               disabled={reconnecting}
-              style={{
-                ...RECONNECT_BUTTON_STYLES,
-                ...(reconnecting ? RECONNECT_BUTTON_DISABLED_STYLES : {}),
-              }}
             >
               {t('terminal.reconnect')}
             </button>

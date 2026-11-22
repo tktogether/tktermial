@@ -40,6 +40,7 @@ import type { CredentialFormInput } from './features/connections/ConnectionForm'
 import LedgerTable, { type LedgerStatus } from './features/connections/LedgerTable'
 import { formatLastConnected } from './features/connections/time-format'
 import ConfirmDialog from './components/ConfirmDialog'
+import HostKeyDialog from './components/HostKeyDialog'
 import OverlayBackdrop from './components/OverlayBackdrop'
 import {
   addCredential,
@@ -59,7 +60,14 @@ import {
 import TitleBlock, { type TitlePhase } from './features/titleblock/TitleBlock'
 import TabBar from './features/tabs/TabBar'
 import SplitPane from './features/tabs/SplitPane'
-import { closeSession, openSession, writeSessionText, type SessionKind } from './features/terminal/session'
+import {
+  closeSession,
+  openSession,
+  writeSessionText,
+  type HostKeyResponder,
+  type SessionHostKeyInfo,
+  type SessionKind,
+} from './features/terminal/session'
 import { useWorkspace, type PaneInit } from './stores/workspace'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
@@ -83,7 +91,6 @@ import { useRestoreRepaint } from './platform/terminalRestore'
 import {
   closeWindow,
   minimizeWindow,
-  resyncWebviewBounds,
   toggleMaximizeWindow,
   useWindowMaximized,
 } from './platform/windowControls'
@@ -119,12 +126,7 @@ function AppShell() {
   const { theme, setTheme } = useTheme()
   // 自定义标题栏（Round 7）：最大化状态供图标切换。
   const maximized = useWindowMaximized()
-  // 启动 bounds 重同步（Round 7 P1）：undecorated 启动竞态导致的 WebView
-  // 内容偏移防御（1px 尺寸校正强制 wry 重算子窗口 bounds）。
-  useEffect(() => {
-    const timer = setTimeout(() => resyncWebviewBounds(), 150)
-    return () => clearTimeout(timer)
-  }, [])
+
   const [vaultStatus, setVaultStatus] = useState<'loading' | VaultStatus>('loading')
   const [groups, setGroups] = useState<Group[]>([])
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([])
@@ -133,6 +135,12 @@ function AppShell() {
   const [overlay, setOverlay] = useState<Overlay | null>(null)
   // 待确认删除的凭证（polish #3，UI 层状态）：确认后执行 removeCredential。
   const [pendingCredential, setPendingCredential] = useState<CredentialSummary | null>(null)
+  // 首连指纹确认（Round 10，UI 层状态）：后端握手挂起等待答复。
+  const [hostkeyPrompt, setHostkeyPrompt] = useState<
+    (SessionHostKeyInfo & { respond: HostKeyResponder }) | null
+  >(null)
+  // 本机 shell 探测结果（Round 10 D）：图签"主机:端口"格显示完整路径/版本。
+  const [localShellLabel, setLocalShellLabel] = useState<string | null>(null)
   // workspace 页签状态（store 记账，App 簿记会话生命周期）。
   const tabs = useWorkspace((s) => s.tabs)
   const activeTabId = useWorkspace((s) => s.activeTabId)
@@ -219,6 +227,18 @@ function AppShell() {
     [],
   )
 
+  /** 指纹短形态（Round 10）：`SHA256:…<尾段>`，完整值走 title。 */
+  const shortFingerprint = (fingerprint: string): string => `SHA256:…${fingerprint.slice(-10)}`
+
+  // 本机 shell 探测（解锁后一次）：openLocal 用它填图签 hostPort。
+  useEffect(() => {
+    if (vaultStatus !== 'unlocked') return
+    import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke<string>('shell_probe'))
+      .then((label) => setLocalShellLabel(label))
+      .catch(() => {})
+  }, [vaultStatus])
+
   /** 为 pane 发起 session_open：代际守卫丢弃晚到 resolve（T10 minor③/T11
    * 模式）——pane 已被关闭时晚到的 sessionId 立即 close 回收。
    * Round 4-3：SSH 连接各阶段标记实时写入 pane.progress（过程条渲染；
@@ -227,9 +247,17 @@ function AppShell() {
     (tabId: string, paneId: string, kind: SessionKind): void => {
       const gen = (openGenRef.current.get(paneId) ?? 0) + 1
       openGenRef.current.set(paneId, gen)
-      void openSession(kind, (mark) => {
-        useWorkspace.getState().appendPaneProgress(tabId, paneId, mark)
-      })
+      void openSession(
+        kind,
+        (mark) => {
+          useWorkspace.getState().appendPaneProgress(tabId, paneId, mark)
+        },
+        (info, respond) => {
+          // 指纹一律记录（图签"指纹"格）；首连弹确认对话框（后端挂起等待）。
+          useWorkspace.getState().setPaneFingerprint(tabId, paneId, info.fingerprint)
+          if (info.needs_confirm) setHostkeyPrompt({ ...info, respond })
+        },
+      )
         .then((id) => {
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) {
             void closeSession(id).catch(() => {})
@@ -265,14 +293,22 @@ function AppShell() {
   const openLocal = useCallback((): void => {
     const isWindows = navigator.userAgent.includes('Windows')
     const shell = isWindows ? 'powershell' : null
+    // 同名页签自动序号（Round 10 D）：本机、本机 2、本机 3…
+    const base = t('tree.local')
+    const existing = useWorkspace.getState().tabs.filter((tab) =>
+      tab.panes.some((pane) => pane.title === base || pane.title.startsWith(`${base} `)),
+    ).length
+    const title = existing === 0 ? base : `${base} ${existing + 1}`
     openConnection({
       kind: { Local: { shell } },
       bookmarkId: null,
-      title: t('tree.local'),
-      hostPort: shell ?? t('session.localHost'),
+      title,
+      // 图签语义（§3）：主机:端口格显示 shell 完整路径/版本（探测结果，
+      // 缺省回退通用文案）。
+      hostPort: localShellLabel ?? t('session.localHost'),
       authLabel: t('ledger.authNone'),
     })
-  }, [openConnection, t])
+  }, [localShellLabel, openConnection, t])
 
   const connectBookmark = useCallback(
     (bookmark: Bookmark): void => {
@@ -505,7 +541,9 @@ function AppShell() {
           name: activePane.title,
           hostPort: activePane.hostPort,
           authLabel: activePane.authLabel,
-          fingerprint: '—',
+          fingerprint:
+            activePane.fingerprint !== null ? shortFingerprint(activePane.fingerprint) : '—',
+          fingerprintFull: activePane.fingerprint ?? undefined,
           lastSession:
             activePane.startedAt !== null
               ? new Date(activePane.startedAt).toLocaleTimeString('zh-CN', { hour12: false })
@@ -754,7 +792,7 @@ function AppShell() {
         <span className="meta" data-tauri-drag-region>
           {t('app.workspace')}
         </span>
-        <span className="meta" data-tauri-drag-region>
+        <span className="meta app-meta-date" data-tauri-drag-region>
           {headerDate}
         </span>
         {/* 可拖拽填充区（空白处双击=最大化/还原，由 Tauri drag region 行为承载）。 */}
@@ -982,6 +1020,24 @@ function AppShell() {
       {overlay?.type === 'newCredential' && (
         <CredentialForm onSave={(input) => void saveCredential(input)} onCancel={() => setOverlay({ type: 'credentials' })} />
       )}
+      {/* 首连指纹确认（Round 10）：信任 → known_hosts 记录并继续连接；
+       * 取消 → 中止连接且不写入。 */}
+      <HostKeyDialog
+        open={hostkeyPrompt !== null}
+        host={hostkeyPrompt?.host ?? ''}
+        port={hostkeyPrompt?.port ?? 22}
+        fingerprint={hostkeyPrompt?.fingerprint ?? ''}
+        onAccept={() => {
+          const prompt = hostkeyPrompt
+          setHostkeyPrompt(null)
+          prompt?.respond(true)
+        }}
+        onReject={() => {
+          const prompt = hostkeyPrompt
+          setHostkeyPrompt(null)
+          prompt?.respond(false)
+        }}
+      />
       {/* 凭证删除确认（polish #3）：ConfirmDialog 替代 window.confirm，
        * 确认后执行原 removeCredential（回调语义不变）。 */}
       <ConfirmDialog

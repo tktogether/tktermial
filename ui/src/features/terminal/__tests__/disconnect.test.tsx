@@ -117,8 +117,9 @@ describe('TerminalView 断线横幅', () => {
     })
 
     const banner = screen.getByRole('alert')
-    // 文案含原因原文（后端 String payload 原样可见）。
-    expect(banner.textContent).toContain('remote channel closed')
+    // Round 10 G：横幅行只显示"连接已断开 · 原因摘要"；原始原因在 title。
+    expect(banner.textContent).toContain('连接已断开')
+    expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe('remote channel closed')
     // 分类文案走 i18n：渲染 zh-CN 值，不出现原始 key。
     expect(screen.getByText('连接已断开')).toBeTruthy()
     expect(document.body.textContent).not.toContain('terminal.disconnect')
@@ -165,20 +166,24 @@ describe('TerminalView 断线横幅', () => {
       expect(invokeMock).toHaveBeenCalledWith('session_open', { kind: SSH_KIND })
     })
     const banner = screen.getByRole('alert')
-    expect(banner.textContent).toContain('ssh error: ssh connect failed: network unreachable')
-    expect(screen.getByText('连接失败')).toBeTruthy()
+    expect(banner.textContent).toContain('网络不可达')
+    expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe(
+      'ssh error: ssh connect failed: network unreachable',
+    )
     // 未拿到新会话：不重绑。
     expect(invokeMock).not.toHaveBeenCalledWith('session_attach', { id: 9 })
   })
 
-  it('横幅状态文案按原因分类：认证失败 / 主机指纹变更 / 凭证无效 / 进程退出 / 未识别归通用断开', async () => {
+  it('横幅状态文案按原因分类：认证失败 / 主机指纹变更 / 凭证无效 / 进程退出 / 连接超时 / 用户取消 / 未识别归通用断开', async () => {
     await renderAttachedSession()
 
     const cases: Array<[string, string]> = [
-      ['ssh error: ssh authentication failed', '认证失败'],
-      ['ssh error: ssh host key fingerprint changed', '主机指纹变更'],
-      ['ssh error: invalid ssh credential: bad PEM', '凭证无效'],
-      ['remote process exited with code 1', '进程已退出'],
+      ['ssh error: ssh authentication failed', '连接已断开 · 认证失败'],
+      ['ssh error: ssh host key fingerprint changed', '连接已断开 · 主机指纹变更'],
+      ['ssh error: invalid ssh credential: bad PEM', '连接已断开 · 凭证无效'],
+      ['remote process exited with code 1', '连接已断开 · 进程已退出'],
+      ['connection timeout (30s)', '连接已断开 · 连接超时'],
+      ['ssh error: ssh connect failed: user rejected host key', '连接已断开 · 已取消指纹确认'],
       ['bookmark not found: 3f9d1c7e', '连接已断开'],
     ]
     for (const [reason, label] of cases) {
@@ -202,7 +207,9 @@ describe('TerminalView 断线横幅', () => {
       emit('session://closed/7', 'remote channel closed')
     })
 
-    expect(screen.getByRole('alert').textContent).toContain('remote channel closed')
+    const banner = screen.getByRole('alert')
+    expect(banner.textContent).toContain('连接已断开')
+    expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe('remote channel closed')
     expect(screen.queryByRole('button', { name: '重连' })).toBeNull()
     expect(onClose).toHaveBeenCalledWith('remote channel closed')
   })

@@ -240,6 +240,18 @@ describe('tokens.css（design-spec §4）', () => {
     expectContrastAtLeast(darkVars['--green-text'], darkVars['--cell'], 4.5, 'green-text/cell(dark)')
     expectContrastAtLeast(darkVars['--dim-strong'], darkVars['--cell'], 4.5, 'dim-strong/cell(dark)')
   })
+
+  it('Round 10 I：浅色状态点图形（--green）对 cell ≥3:1（非文字阈值）', () => {
+    expectContrastAtLeast(lightVars['--green'], lightVars['--cell'], 3, 'green/cell(light 状态点)')
+    expectContrastAtLeast(lightVars['--warn'], lightVars['--cell'], 3, 'warn/cell(light 状态点)')
+  })
+
+  it('Round 10 I：主按钮 hover/active 档 on-accent 对底色 ≥4.5:1（两主题）', () => {
+    expectContrastAtLeast(darkVars['--on-accent'], darkVars['--accent-strong-hover'], 4.5, 'on-accent/accent-hover(dark)')
+    expectContrastAtLeast(darkVars['--on-accent'], darkVars['--accent-strong-active'], 4.5, 'on-accent/accent-active(dark)')
+    expectContrastAtLeast(lightVars['--on-accent'], lightVars['--accent-strong-hover'], 4.5, 'on-accent/accent-hover(light)')
+    expectContrastAtLeast(lightVars['--on-accent'], lightVars['--accent-strong-active'], 4.5, 'on-accent/accent-active(light)')
+  })
 })
 
 // ===== 终端 ANSI 调色板（Round 3，机验锁定） =====

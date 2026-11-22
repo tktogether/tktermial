@@ -53,6 +53,9 @@ export interface Pane {
   status: PaneStatus
   reason: string | null
   startedAt: number | null
+  /** 主机指纹（Round 10：已建立后由 hostkey 事件回传；未连接/本地会话
+   * 为 null——图签"指纹"格显示"—"）。 */
+  fingerprint: string | null
   /** 连接过程标记（SSH 会话逐阶段；本机会话为空数组——过程条不展示）。 */
   progress: PaneProgressMark[]
 }
@@ -85,6 +88,8 @@ export interface WorkspaceState {
   setPaneSession(tabId: string, paneId: string, sessionId: string): void
   /** 追加连接过程标记（session://progress 到达；目标 pane 不存在时无操作）。 */
   appendPaneProgress(tabId: string, paneId: string, mark: PaneProgressMark): void
+  /** 记录主机指纹（Round 10 hostkey 回报；目标 pane 不存在时无操作）。 */
+  setPaneFingerprint(tabId: string, paneId: string, fingerprint: string): void
   /** 回到协商中（重连/重试起跑），清空旧会话 id。 */
   setPaneNegotiating(tabId: string, paneId: string): void
   setPaneFailed(tabId: string, paneId: string, reason: string): void
@@ -125,6 +130,7 @@ function makePane(init: PaneInit): Pane {
     status: 'negotiating',
     reason: null,
     startedAt: null,
+    fingerprint: null,
     progress: [],
   }
 }
@@ -188,6 +194,7 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
       status: 'negotiating',
       reason: null,
       startedAt: null,
+      fingerprint: null,
       progress: [],
     }
     set((state) => ({
@@ -261,6 +268,12 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
     }))
   },
 
+  setPaneFingerprint(tabId, paneId, fingerprint) {
+    set((state) => ({
+      tabs: mapPane(state.tabs, tabId, paneId, (p) => ({ ...p, fingerprint })),
+    }))
+  },
+
   setPaneNegotiating(tabId, paneId) {
     set((state) => ({
       tabs: mapPane(state.tabs, tabId, paneId, (p) => ({
@@ -269,6 +282,7 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
         status: 'negotiating',
         reason: null,
         startedAt: null,
+        fingerprint: null,
         progress: [], // 重连起跑：过程条清空重记（新一轮连接）
       })),
     }))

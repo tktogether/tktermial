@@ -58,6 +58,18 @@
 .btn-primary:active { background: var(--accent-strong-active); border-color: var(--accent-strong-active); }
 .btn-primary:disabled { background: var(--disabled); border-color: var(--disabled); }
 
+/* 首连指纹确认对话框（Round 10）：主机:端口行 + 等宽指纹块 + 提示。 */
+.hostkey-target { font: 13px/1.4 var(--font-mono); color: var(--text); }
+.hostkey-fingerprint {
+  font: 12px/1.5 var(--font-mono);
+  color: var(--dim-strong);
+  word-break: break-all;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.hostkey-dialog { min-width: 400px; max-width: 520px; }
+
 /* 危险主按钮（确认对话框删除键，polish #3）：静置态严格 var(--danger)——
  * 浅色主题下该 token 即 #9C3342（tokens.css 浅色 --danger，§4 浅色映射按
  * ≥4.5:1 配对规则的计算值，非 hover 态、非规范外变体；复审 R2-4 实测值
@@ -203,6 +215,8 @@
 }
 .app-header .product { font: 500 15px/1 var(--font-ui); color: var(--text); letter-spacing: 1px; }
 .app-header .meta { font: 13px/1 var(--font-ui); color: var(--dim); }
+/* 文件头日期走"机器的词"（Round 10 I 洁净项：等宽字体）。 */
+.app-header .app-meta-date { font-family: var(--font-mono); }
 .app-main { flex: 1; display: flex; min-height: 0; }
 .content-area { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
 
@@ -533,6 +547,33 @@ tr:hover .host-cell .copy-btn,
 }
 .pane-terminal { flex: 1; min-height: 0; }
 
+/* 断线横幅（Round 10 G：内联样式迁 CSS 类；行只显示断开+摘要，原始原因
+ * 走 title/备注格——去重）。 */
+.disconnect-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--cell);
+  border: 1px solid var(--danger);
+  border-radius: 0;
+  flex-shrink: 0;
+}
+.disconnect-dot { width: 10px; height: 10px; flex-shrink: 0; background: var(--danger); }
+.disconnect-label {
+  color: var(--danger);
+  font: 13px/1.4 var(--font-ui);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.disconnect-reconnect {
+  margin-left: auto;
+  min-height: 32px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
 /* ===== 连接过程条（Round 4：页签行与终端之间的可折叠阶段条） ===== */
 
 .connect-progress {
@@ -655,6 +696,14 @@ tr:hover .host-cell .copy-btn,
   text-overflow: ellipsis;
 }
 .tb-cell.grow { flex: 1; }
+/* 窄窗图签压缩优先级（Round 10 F）：备注最先（1 行 ellipsis）→ 上次会话
+ * 可收缩单行 ellipsis → 状态格永不截断（flex-shrink 0 + nowrap）。 */
+.tb-cell.status { flex-shrink: 0; }
+.tb-cell.status .tb-value { white-space: nowrap; }
+.tb-cell.last { flex: 0 1 88px; min-width: 72px; }
+.tb-cell.note { flex: 1 4 140px; min-width: 0; }
+.tb-cell.fingerprint { flex-shrink: 1; min-width: 0; }
+.tb-value.clamp1 { -webkit-line-clamp: 1; }
 /* 名称/备注格（Round 5 续 显示完整第一原则）：两行换行优先，超长省略 +
  * title 承载完整值（ellipsis 最后手段且必配 tooltip）。 */
 .tb-value.wrap2 {

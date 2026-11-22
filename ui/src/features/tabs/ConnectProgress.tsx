@@ -35,7 +35,10 @@ function StageRow(props: { stage: string; ms?: number; failed: boolean }) {
     <div className="connect-stage">
       <span className={`ledger-status-dot ${dotClass}`} aria-hidden="true" />
       <span className="connect-stage-name">{t(`connect.stage${props.stage.charAt(0).toUpperCase()}${props.stage.slice(1)}`)}</span>
-      {props.ms !== undefined && <span className="connect-stage-ms">{props.ms}ms</span>}
+      {/* Round 10 E：0ms（本地即完成/桩环境）不显示耗时，以 "—" 占位。 */}
+      {props.ms !== undefined && (
+        <span className="connect-stage-ms">{props.ms > 0 ? `${props.ms}ms` : '—'}</span>
+      )}
     </div>
   )
 }

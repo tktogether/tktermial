@@ -70,6 +70,16 @@ export type DisconnectCategory =
   | 'exited'
   /** 未识别原因，按通用断开展示。 */
   | 'generic'
+  /** 连接超时（Round 10 C：30s 全程超时）。 */
+  | 'timeout'
+  /** TCP 连接被拒绝（对端无监听）。 */
+  | 'refused'
+  /** 网络不可达（路由/防火墙）。 */
+  | 'unreachable'
+  /** 凭证解密失败（凭证库/材料损坏）。 */
+  | 'credentialDecrypt'
+  /** 用户取消指纹确认（Round 10 A）。 */
+  | 'hostkeyRejected'
 
 /** 断线信息：分类 + 后端原因原文（断线横幅渲染）。 */
 export interface DisconnectInfo {
@@ -88,6 +98,19 @@ export interface DisconnectInfo {
 export function classifyDisconnect(reason: string): DisconnectCategory {
   if (reason.includes('authentication failed')) return 'auth'
   if (reason.includes('fingerprint changed')) return 'hostKeyChanged'
+  if (reason.includes('user rejected host key')) return 'hostkeyRejected'
+  if (reason.includes('timeout')) return 'timeout'
+  if (reason.includes('refused') || reason.includes('os error 10061')) return 'refused'
+  if (
+    reason.includes('unreachable') ||
+    reason.includes('os error 10051') ||
+    reason.includes('os error 10065')
+  ) {
+    return 'unreachable'
+  }
+  if (reason.includes('decrypt') || reason.includes('credential vault is corrupt')) {
+    return 'credentialDecrypt'
+  }
   if (reason.includes('invalid ssh credential')) return 'credential'
   if (reason.includes('connect failed')) return 'connect'
   if (reason.includes('process exited')) return 'exited'
@@ -114,6 +137,27 @@ export interface SessionProgressMark {
 /** 进度回调：SSH 连接各阶段完成时逐个触发。 */
 export type ProgressListener = (mark: SessionProgressMark) => void
 
+/** 主机指纹回报（Round 10；与后端 HostKeyInfo 对应）。 */
+export interface SessionHostKeyInfo {
+  host: string
+  port: number
+  /** OpenSSH 形态 SHA256 指纹串。 */
+  fingerprint: string
+  /** 首连需用户确认（false=已记录指纹的常规回报，仅用于展示）。 */
+  needs_confirm: boolean
+}
+
+/** 指纹确认答复回调（accepted=true 继续连接，false 中止）。 */
+export type HostKeyResponder = (accepted: boolean) => void
+
+/** 指纹回报回调（needs_confirm=true 时须调用 responder 答复）。 */
+export type HostKeyListener = (info: SessionHostKeyInfo, respond: HostKeyResponder) => void
+
+/** 首连指纹确认答复（session_hostkey_respond）。 */
+export async function respondHostKey(token: string, accepted: boolean): Promise<void> {
+  await invoke('session_hostkey_respond', { token, accepted }).catch(() => {})
+}
+
 /** 进度事件监听保持时长（毫秒）：session_open 返回后进度事件可能仍在
  * 送达通道上，延迟注销保证最后阶段不丢。 */
 const PROGRESS_SETTLE_MS = 150
@@ -124,22 +168,40 @@ const PROGRESS_SETTLE_MS = 150
  * 打开生成的关联 id），再发起 session_open——SSH 连接各阶段标记在连接期间
  * 逐个回调（成败皆然）；返回后短暂保持监听，让在途标记送达。
  */
-export async function openSession(kind: SessionKind, onProgress?: ProgressListener): Promise<string> {
-  if (onProgress === undefined) {
+export async function openSession(
+  kind: SessionKind,
+  onProgress?: ProgressListener,
+  onHostkey?: HostKeyListener,
+): Promise<string> {
+  if (onProgress === undefined && onHostkey === undefined) {
     const id = await invoke<number>('session_open', { kind })
     return String(id)
   }
   const token = crypto.randomUUID()
-  const unlisten = await listen<SessionProgressMark>(`session://progress/${token}`, (event) => {
-    onProgress(event.payload)
-  })
+  const unlisteners: UnlistenFn[] = []
   try {
+    if (onProgress !== undefined) {
+      unlisteners.push(
+        await listen<SessionProgressMark>(`session://progress/${token}`, (event) => {
+          onProgress(event.payload)
+        }),
+      )
+    }
+    if (onHostkey !== undefined) {
+      unlisteners.push(
+        await listen<SessionHostKeyInfo>(`session://hostkey/${token}`, (event) => {
+          onHostkey(event.payload, (accepted) => {
+            void respondHostKey(token, accepted)
+          })
+        }),
+      )
+    }
     const id = await invoke<number>('session_open', { kind, progressToken: token })
-    // 进度标记在连接期间已实时送达；再留出通道排空窗口防最后阶段丢失。
+    // 进度/指纹事件在连接期间已实时送达；再留出通道排空窗口防末条丢失。
     await new Promise((resolve) => setTimeout(resolve, PROGRESS_SETTLE_MS))
     return String(id)
   } finally {
-    unlisten()
+    for (const unlisten of unlisteners) unlisten()
   }
 }
 

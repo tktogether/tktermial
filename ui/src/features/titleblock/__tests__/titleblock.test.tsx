@@ -107,3 +107,25 @@ describe('TitleBlock 图签栏', () => {
     expect(document.body.textContent).not.toContain('titleblock.')
   })
 })
+
+describe('Round 10：指纹格回传真实指纹', () => {
+  it('fingerprint 显示 SHA256 尾段，title 为完整指纹；空值 "—"', () => {
+    const fields = {
+      ...FIELDS,
+      fingerprint: 'SHA256:…AbCdEf0123',
+      fingerprintFull: 'SHA256:AbCdEf0123456789+/xyz=',
+    }
+    render(<TitleBlock fields={fields} phase="established" onAction={vi.fn()} />)
+    const cells = document.querySelectorAll('.titleblock .tb-cell')
+    const fpCell = cells[3]
+    expect(fpCell.querySelector('.tb-label')!.textContent).toBe('指纹')
+    const value = fpCell.querySelector('.tb-value') as HTMLElement
+    expect(value.textContent).toBe('SHA256:…AbCdEf0123')
+    expect(value.getAttribute('title')).toBe('SHA256:AbCdEf0123456789+/xyz=')
+    cleanup()
+    // 未连接/无名：显示 "—"。
+    render(<TitleBlock fields={FIELDS} phase="unverified" onAction={vi.fn()} />)
+    const fp2 = document.querySelectorAll('.titleblock .tb-cell')[3].querySelector('.tb-value')!
+    expect(fp2.textContent).toBe('—')
+  })
+})

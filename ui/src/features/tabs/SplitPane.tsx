@@ -15,6 +15,7 @@ import { useTranslation } from 'react-i18next'
 import { X } from 'lucide-react'
 import TerminalView from '../terminal/TerminalView'
 import ConnectProgress from './ConnectProgress'
+import { classifyDisconnect } from '../terminal/session'
 import { paneDotClass, type SplitDir, type Tab } from '../../stores/workspace'
 
 export interface SplitPaneProps {
@@ -128,8 +129,15 @@ export default function SplitPane({
                       />
                     </div>
                   ) : (
-                    <div className="session-placeholder">
-                      {pane.status === 'failed' ? (pane.reason ?? '') : t('session.negotiating')}
+                    <div
+                      className="session-placeholder"
+                      // Round 10 B：失败占位显示本地化摘要；原始英文原因在
+                      // title 与图签备注格（去重）。
+                      title={pane.status === 'failed' ? (pane.reason ?? undefined) : undefined}
+                    >
+                      {pane.status === 'failed'
+                        ? t(`terminal.disconnect.${classifyDisconnect(pane.reason ?? '')}`)
+                        : t('session.negotiating')}
                     </div>
                   )}
                 </div>

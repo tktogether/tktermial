@@ -19,6 +19,12 @@
     "cancel": "取消",
     "confirmDelete": "删除"
   },
+  "hostkey": {
+    "title": "首次连接 · 主机指纹确认",
+    "hint": "尚未记录该主机指纹。指纹由服务器公钥计算（SHA256）；核对无误后信任并连接，信任后写入本机记录。",
+    "trust": "信任并连接",
+    "cancel": "取消"
+  },
   "terminal": {
     "disconnect": {
       "generic": "连接已断开",
@@ -26,7 +32,12 @@
       "hostKeyChanged": "主机指纹变更",
       "credential": "凭证无效",
       "connect": "连接失败",
-      "exited": "进程已退出"
+      "exited": "进程已退出",
+      "timeout": "连接超时",
+      "refused": "连接被拒绝",
+      "unreachable": "网络不可达",
+      "credentialDecrypt": "凭证解密失败",
+      "hostkeyRejected": "已取消指纹确认"
     },
     "reconnect": "重连",
     "ctxCopy": "复制",

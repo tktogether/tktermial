@@ -47,28 +47,6 @@ export async function closeWindow(): Promise<void> {
   await win.close().catch(() => {})
 }
 
-/**
- * 启动 WebView bounds 重同步（Round 7 P1 防御）：undecorated 窗口在启动瞬间
- * 客户区边界调整（WM_NCCALCSIZE）与 WebView2 子窗口定位存在竞态——用户实测
- * 个别启动下页面内容整块偏移（窗口右下象限）。启动后一次 1px 尺寸校正
- * （缩 1px → 恢复原尺寸）强制触发 WM_SIZE，令 wry 按当前客户区重新同步
- * WebView 子窗口 bounds。非 Tauri 环境无操作。
- */
-export function resyncWebviewBounds(): void {
-  void (async () => {
-    const win = await currentTauriWindow()
-    if (win === null) return
-    try {
-      const size = await win.innerSize()
-      await win.setSize(new (await import('@tauri-apps/api/dpi')).PhysicalSize(size.width - 1, size.height - 1))
-      await new Promise((resolve) => setTimeout(resolve, 16))
-      await win.setSize(size)
-    } catch {
-      // 校正失败不影响正常渲染（仅少一道保险）。
-    }
-  })()
-}
-
 /** 最大化状态（供标题栏最大化/还原图标切换）：启动查询 + onResized 重查。 */
 export function useWindowMaximized(): boolean {
   const [maximized, setMaximized] = useState(false)

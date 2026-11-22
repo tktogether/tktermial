@@ -22,6 +22,8 @@ export interface TitleBlockFields {
   hostPort: string
   authLabel: string
   fingerprint: string
+  /** 指纹完整值（title 提示；空则 title 用 fingerprint 值）。 */
+  fingerprintFull?: string
   lastSession: string
   note: string
 }
@@ -75,10 +77,20 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
   /** 常驻详情格（Round 5 续 显示完整第一原则）：名称/备注两行换行优先，
    * 超长再省略（-webkit-line-clamp 2）+ title 承载完整值；其余格单行
    * ellipsis（值域短：认证/指纹/时间）。 */
-  const cell = (label: string, value: string, grow = false, wrap2 = false): React.ReactNode => (
-    <div className={`tb-cell${grow ? ' grow' : ''}`}>
+  /** 窄窗压缩优先级（Round 10 F，design-spec 由决策人同步）：备注格最先
+   * 压缩（最多 1 行 ellipsis，见 .tb-cell.note）；其次上次会话（.tb-cell.last
+   * 单行 ellipsis 可收缩）；状态格永不截断（flex-shrink 0 + nowrap）。 */
+  const cell = (
+    label: string,
+    value: string,
+    opts: { grow?: boolean; wrap2?: boolean; kind?: 'note' | 'last' | 'fingerprint'; title?: string } = {},
+  ): React.ReactNode => (
+    <div className={`tb-cell${opts.grow ? ' grow' : ''}${opts.kind !== undefined ? ` ${opts.kind}` : ''}`}>
       <span className="tb-label">{label}</span>
-      <span className={`tb-value${wrap2 ? ' wrap2' : ''}`} title={value}>
+      <span
+        className={`tb-value${opts.wrap2 ? ' wrap2' : ''}${opts.kind === 'note' ? ' clamp1' : ''}`}
+        title={opts.title ?? value}
+      >
         {value}
       </span>
     </div>
@@ -86,16 +98,19 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
 
   return (
     <footer className="titleblock" aria-label={t('titleblock.title')}>
-      {cell(t('titleblock.name'), fields.name, true, true)}
+      {cell(t('titleblock.name'), fields.name, { grow: true, wrap2: true })}
       {cell(t('titleblock.host'), fields.hostPort)}
       {cell(t('titleblock.auth'), fields.authLabel)}
-      {cell(t('titleblock.fingerprint'), fields.fingerprint)}
-      {cell(t('titleblock.lastSession'), fields.lastSession)}
-      <div className={`tb-cell status grow${flash ? ' flash' : ''}`}>
+      {cell(t('titleblock.fingerprint'), fields.fingerprint, {
+        kind: 'fingerprint',
+        title: fields.fingerprintFull ?? fields.fingerprint,
+      })}
+      {cell(t('titleblock.lastSession'), fields.lastSession, { kind: 'last' })}
+      <div className={`tb-cell status${flash ? ' flash' : ''}`}>
         <span className="tb-label">{t('titleblock.status')}</span>
         <span className={`tb-value ${phase}`}>{statusValue}</span>
       </div>
-      {cell(t('titleblock.note'), fields.note, true, true)}
+      {cell(t('titleblock.note'), fields.note, { kind: 'note', wrap2: true })}
       <div className="tb-action">
         <button
           type="button"
