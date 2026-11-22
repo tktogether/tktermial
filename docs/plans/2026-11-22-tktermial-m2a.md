@@ -33,7 +33,7 @@
 
 ---
 
-### Task A1: core SFTP 目录与管理 API
+### Task 1: core SFTP 目录与管理 API
 
 **Files:**
 - Modify: `core/src/ssh/sftp.rs`
@@ -59,7 +59,7 @@ impl SftpSession {
 - [ ] **Step 4:** 单测 PASS；有测试主机时 `-- --ignored` PASS。
 - [ ] **Step 5: Commit** `feat(core): sftp directory management api (list/mkdir/rename/recursive-delete/stat)`
 
-### Task A2: core 偏移传输原语与续传凭据
+### Task 2: core 偏移传输原语与续传凭据
 
 **Files:**
 - Modify: `core/src/ssh/sftp.rs`
@@ -87,7 +87,7 @@ pub fn source_fingerprint(path: &Path) -> std::io::Result<TransferFingerprint>; 
 - [ ] **Step 4:** 单测 PASS；集成（有主机）PASS。
 - [ ] **Step 5: Commit** `feat(core): offset transfer primitives with resume fingerprint`
 
-### Task A3: TransferService（队列/并发/暂停/进度节流）
+### Task 3: TransferService（队列/并发/暂停/进度节流）
 
 **Files:**
 - Create: `src-tauri/src/transfers.rs`（可测服务，不依赖 Tauri 运行时）
@@ -120,7 +120,7 @@ impl TransferService {
 - [ ] **Step 4:** PASS。
 - [ ] **Step 5: Commit** `feat(app): transfer service with global concurrency, pause/resume, throttled progress`
 
-### Task A4: IPC 命令与事件接线
+### Task 4: IPC 命令与事件接线
 
 **Files:**
 - Modify: `src-tauri/src/commands.rs`、`src-tauri/src/lib.rs`
@@ -144,7 +144,7 @@ remote_stat_exists(session_id: u64, remote_path: String) -> Result<bool>;
 - [ ] **Step 4:** PASS；`cargo test --workspace` 不回归。
 - [ ] **Step 5: Commit** `feat(app): transfer ipc commands/events and local fs listing`
 
-### Task A5: 前端传输 store 与 IPC 封装
+### Task 5: 前端传输 store 与 IPC 封装
 
 **Files:**
 - Create: `ui/src/features/sftp/transferStore.ts`（zustand + localStorage `tk-transfers` 持久化）
@@ -168,7 +168,7 @@ type TransferItemView = { id: number; sessionId: number; direction: 'upload'|'do
 - [ ] **Step 4:** PASS。
 - [ ] **Step 5: Commit** `feat(ui): transfer store with persistence and restore-pending semantics`
 
-### Task A6: SftpPanel 外壳（页签级/焦点跟随/收起/拖宽）
+### Task 6: SftpPanel 外壳（页签级/焦点跟随/收起/拖宽）
 
 **Files:**
 - Create: `ui/src/features/sftp/SftpPanel.tsx`
@@ -181,7 +181,7 @@ type TransferItemView = { id: number; sessionId: number; direction: 'upload'|'do
 - [ ] **Step 2:** FAIL → **Step 3: 实现** → **Step 4:** PASS。
 - [ ] **Step 5: Commit** `feat(ui): sftp panel shell (tab-level, focus-following, resizable, persisted)`
 
-### Task A7: 远端浏览器
+### Task 7: 远端浏览器
 
 **Files:**
 - Create: `ui/src/features/sftp/RemoteBrowser.tsx`
@@ -194,7 +194,7 @@ type TransferItemView = { id: number; sessionId: number; direction: 'upload'|'do
 - [ ] **Step 2:** FAIL → **Step 3: 实现** → **Step 4:** PASS。
 - [ ] **Step 5: Commit** `feat(ui): remote file browser with management actions`
 
-### Task A8: 本地浏览器与双栏布局
+### Task 8: 本地浏览器与双栏布局
 
 **Files:**
 - Create: `ui/src/features/sftp/LocalBrowser.tsx`、`ui/src/features/sftp/DualPane.tsx`
@@ -205,7 +205,7 @@ type TransferItemView = { id: number; sessionId: number; direction: 'upload'|'do
 - [ ] **Step 2:** FAIL → **Step 3: 实现** → **Step 4:** PASS。
 - [ ] **Step 5: Commit** `feat(ui): local browser and dual-pane layout`
 
-### Task A9: 拖拽互传与入队
+### Task 9: 拖拽互传与入队
 
 **Files:**
 - Modify: 两浏览器 drag/drop 处理器；`ui/src/features/sftp/transferApi.ts`（enqueue 封装）
@@ -216,7 +216,7 @@ type TransferItemView = { id: number; sessionId: number; direction: 'upload'|'do
 - [ ] **Step 2:** FAIL → **Step 3: 实现** → **Step 4:** PASS。
 - [ ] **Step 5: Commit** `feat(ui): cross-pane drag-and-drop transfers with conflict callback`
 
-### Task A10: 传输队列抽屉与冲突对话框
+### Task 10: 传输队列抽屉与冲突对话框
 
 **Files:**
 - Create: `ui/src/features/sftp/TransferQueue.tsx`、`ui/src/features/sftp/ConflictDialog.tsx`
@@ -227,7 +227,7 @@ type TransferItemView = { id: number; sessionId: number; direction: 'upload'|'do
 - [ ] **Step 2:** FAIL → **Step 3: 实现** → **Step 4:** PASS。
 - [ ] **Step 5: Commit** `feat(ui): transfer queue drawer and conflict dialog`
 
-### Task A11: 会话断开暂停与重启待恢复
+### Task 11: 会话断开暂停与重启待恢复
 
 **Files:**
 - Modify: `ui/src/features/sftp/transferStore.ts`（closed 事件消费者）、`ui/src/App.tsx`（事件订阅挂接）
@@ -238,7 +238,7 @@ type TransferItemView = { id: number; sessionId: number; direction: 'upload'|'do
 - [ ] **Step 2:** FAIL → **Step 3: 实现** → **Step 4:** PASS。
 - [ ] **Step 5: Commit** `feat(ui): pause on disconnect and restore-pending resume flow`
 
-### Task A12: M2a 验收（真实主机 + 弱链路）
+### Task 12: M2a 验收（真实主机 + 弱链路）
 
 **Files:** 报告 `docs/plans/m2a-report.md`（入库）
 
