@@ -31,6 +31,11 @@ vi.mock('@xterm/xterm', () => ({
     write = vi.fn()
     onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
     onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    // Round 4 复制粘贴键路由桩（TerminalView 挂载时注册）。
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
     dispose = vi.fn()
   },
 }))
@@ -505,5 +510,99 @@ describe('TabBar 页签行', () => {
     // 原生 click 激活（浏览器对聚焦按钮 Enter 的默认行为）→ 关闭。
     fireEvent.click(closeBtn)
     expect(onClose).toHaveBeenCalledWith(b.tabId)
+  })
+})
+
+describe('Round 4 连接过程：pane.progress 记账与过程条渲染', () => {
+  it('appendPaneProgress 逐阶段追加；目标 pane 不存在时无操作', () => {
+    const b = useWorkspace.getState().openTab({
+      title: 'web-01',
+      hostPort: '10.0.0.1:22',
+      authLabel: '口令',
+      bookmarkId: 'bm-1',
+      kind: { Ssh: { bookmark_id: 'bm-1' } },
+    })
+    const store = useWorkspace.getState()
+    store.appendPaneProgress(b.tabId, b.paneId, { stage: 'dial', ms: 12 })
+    store.appendPaneProgress(b.tabId, b.paneId, { stage: 'handshake', ms: 45 })
+    let pane = useWorkspace.getState().tabs[0].panes[0]
+    expect(pane.progress).toEqual([
+      { stage: 'dial', ms: 12 },
+      { stage: 'handshake', ms: 45 },
+    ])
+    // 目标不存在：无操作不抛错。
+    store.appendPaneProgress('no-tab', 'no-pane', { stage: 'auth', ms: 1 })
+    expect(useWorkspace.getState().tabs[0].panes[0].progress.length).toBe(2)
+    // 关闭 pane 后无操作。
+    useWorkspace.getState().closeTab(b.tabId)
+    store.appendPaneProgress(b.tabId, b.paneId, { stage: 'auth', ms: 1 })
+    expect(useWorkspace.getState().tabs.length).toBe(0)
+  })
+
+  it('重连（setPaneNegotiating）清空过程条——新一轮连接重新记账', () => {
+    const b = useWorkspace.getState().openTab({
+      title: 'web-01',
+      hostPort: '10.0.0.1:22',
+      authLabel: '口令',
+      bookmarkId: 'bm-1',
+      kind: { Ssh: { bookmark_id: 'bm-1' } },
+    })
+    useWorkspace.getState().appendPaneProgress(b.tabId, b.paneId, { stage: 'dial', ms: 12 })
+    useWorkspace.getState().setPaneFailed(b.tabId, b.paneId, 'ssh error')
+    expect(useWorkspace.getState().tabs[0].panes[0].progress.length).toBe(1) // 失败保留错误落点
+    useWorkspace.getState().setPaneNegotiating(b.tabId, b.paneId)
+    expect(useWorkspace.getState().tabs[0].panes[0].progress).toEqual([])
+  })
+
+  it('过程条渲染（SSH pane）：阶段列表 + 完成单行；本机 pane 不渲染', () => {
+    const b = useWorkspace.getState().openTab({
+      title: 'web-01',
+      hostPort: '10.0.0.1:22',
+      authLabel: '口令',
+      bookmarkId: 'bm-1',
+      kind: { Ssh: { bookmark_id: 'bm-1' } },
+    })
+    useWorkspace.getState().appendPaneProgress(b.tabId, b.paneId, { stage: 'dial', ms: 12 })
+    useWorkspace.getState().appendPaneProgress(b.tabId, b.paneId, { stage: 'handshake', ms: 45 })
+    useWorkspace.getState().setPaneSession(b.tabId, b.paneId, '101')
+    useWorkspace.getState().appendPaneProgress(b.tabId, b.paneId, { stage: 'auth', ms: 33 })
+    useWorkspace.getState().appendPaneProgress(b.tabId, b.paneId, { stage: 'pty', ms: 4 })
+    useWorkspace.getState().appendPaneProgress(b.tabId, b.paneId, { stage: 'shell', ms: 6 })
+
+    render(
+      <SplitPane
+        tabs={useWorkspace.getState().tabs}
+        activeTabId={b.tabId}
+        onActivatePane={vi.fn()}
+        onClosePane={vi.fn()}
+        onSessionClosed={vi.fn()}
+        onRatioChange={vi.fn()}
+      />,
+    )
+    // 具体（默认展开）：五个阶段行 + 完成单行"已接通 · 0.1s"。
+    expect(document.querySelectorAll('.connect-stage').length).toBe(5)
+    expect(screen.getByText('拨号')).toBeTruthy()
+    expect(screen.getByText('已接通 · 0.1s')).toBeTruthy()
+    // 本机 pane：过程条不渲染（先清空 store——SplitPane 常驻挂载全部页签）。
+    cleanup()
+    useWorkspace.setState({ tabs: [], activeTabId: null })
+    const local = useWorkspace.getState().openTab({
+      title: '本机',
+      hostPort: 'powershell',
+      authLabel: '—',
+      bookmarkId: null,
+      kind: { Local: { shell: 'powershell' } },
+    })
+    render(
+      <SplitPane
+        tabs={useWorkspace.getState().tabs}
+        activeTabId={local.tabId}
+        onActivatePane={vi.fn()}
+        onClosePane={vi.fn()}
+        onSessionClosed={vi.fn()}
+        onRatioChange={vi.fn()}
+      />,
+    )
+    expect(document.querySelector('.connect-progress')).toBeNull()
   })
 })

@@ -1,0 +1,64 @@
+//! 工作区停留状态（Round 4 续：首屏恢复"上次停留"）——纯视图状态持久化，
+//! 不动数据模型与 IPC。
+//!
+//! - `tk-workspace-state`：{ groupFilterId, collapsedIds }——分组过滤与目录
+//!   展开/折叠集合；启动时无存档 → 完整内容（全部主机）；
+//! - 存档里的分组 id 可能已删除（跨会话失效）：调用方以 groups 校验后再用
+//!   （load 只做形态规整，不做数据校验）。
+
+import type { Group } from './store'
+
+/** 停留状态形态（localStorage JSON）。 */
+export interface WorkspacePrefs {
+  /** 分组过滤根（null=未过滤，显示全部主机）。 */
+  groupFilterId: string | null
+  /** 折叠中的分组 id 集合（树展开/折叠的持久化）。 */
+  collapsedIds: string[]
+}
+
+export const WORKSPACE_PREFS_KEY = 'tk-workspace-state'
+
+/** 读取停留状态；无存档/形态非法/读取异常 → 默认完整内容。 */
+export function loadWorkspacePrefs(storage: Storage | null): WorkspacePrefs {
+  try {
+    const raw = storage?.getItem(WORKSPACE_PREFS_KEY)
+    if (raw === null || raw === undefined) return { groupFilterId: null, collapsedIds: [] }
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null) {
+      return { groupFilterId: null, collapsedIds: [] }
+    }
+    const record = parsed as { groupFilterId?: unknown; collapsedIds?: unknown }
+    return {
+      groupFilterId: typeof record.groupFilterId === 'string' ? record.groupFilterId : null,
+      collapsedIds: Array.isArray(record.collapsedIds)
+        ? record.collapsedIds.filter((id): id is string => typeof id === 'string')
+        : [],
+    }
+  } catch {
+    return { groupFilterId: null, collapsedIds: [] }
+  }
+}
+
+/** 持久化停留状态（写失败静默——持久化不可用不阻断会话内生效）。 */
+export function saveWorkspacePrefs(storage: Storage | null, prefs: WorkspacePrefs): void {
+  try {
+    storage?.setItem(WORKSPACE_PREFS_KEY, JSON.stringify(prefs))
+  } catch {
+    // 隐私模式等写入失败：本会话内仍然生效。
+  }
+}
+
+/** 分组子树 id 集合（含自身与全部后代分组）——台账分组过滤的匹配域：
+ * 主机归属任一子树内分组即命中（Round 4 续：点击分组 → 该组子树内容）。 */
+export function groupSubtreeIds(groups: Group[], rootId: string): Set<string> {
+  const childrenOf = (parentId: string): Group[] => groups.filter((g) => g.parent_id === parentId)
+  const ids = new Set<string>([rootId])
+  const walk = (parentId: string): void => {
+    for (const child of childrenOf(parentId)) {
+      ids.add(child.id)
+      walk(child.id)
+    }
+  }
+  walk(rootId)
+  return ids
+}

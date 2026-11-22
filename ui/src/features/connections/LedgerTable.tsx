@@ -16,7 +16,7 @@
 
 import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Pencil, Trash2 } from 'lucide-react'
+import { Pencil, Trash2, X } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import type { Bookmark, Group } from './store'
 
@@ -40,6 +40,13 @@ export interface LedgerTableProps {
   authLabels: Map<string, string>
   selectedId: string | null
   statusByBookmark: Map<string, LedgerStatus>
+  /** 分组过滤（Round 4 续）：子树内分组 id 集合（含后代）；null=未过滤。
+   * 与文本筛选叠加生效。 */
+  groupFilterIds?: Set<string> | null
+  /** 分组过滤根名称（chip 展示）。 */
+  groupFilterName?: string
+  /** 解除分组过滤（chip ✕ / 筛选框 Esc）。 */
+  onClearGroupFilter?: () => void
   onSelect: (bookmark: Bookmark) => void
   /** 接通选中行（筛选框 Enter / 行 Enter；§7.1 键盘动线）。 */
   onConnect: (bookmark: Bookmark) => void
@@ -60,8 +67,13 @@ export default function LedgerTable(props: LedgerTableProps) {
     const needle = filter.trim().toLowerCase()
     const groupNameOf = (id: string | null): string =>
       id === null ? '' : (props.groups.find((g) => g.id === id)?.name ?? '')
-    if (needle === '') return bookmarks
-    return bookmarks.filter((b) => {
+    // 分组过滤（Round 4 续）与文本筛选叠加：先按子树分组 id 过滤，再按文本。
+    const scoped =
+      props.groupFilterIds !== undefined && props.groupFilterIds !== null
+        ? bookmarks.filter((b) => b.group_id !== null && props.groupFilterIds!.has(b.group_id))
+        : bookmarks
+    if (needle === '') return scoped
+    return scoped.filter((b) => {
       const no = numbers.get(b.id) ?? ''
       return (
         no.toLowerCase().includes(needle) ||
@@ -70,7 +82,7 @@ export default function LedgerTable(props: LedgerTableProps) {
         groupNameOf(b.group_id).toLowerCase().includes(needle)
       )
     })
-  }, [bookmarks, filter, numbers, props.groups])
+  }, [bookmarks, filter, numbers, props.groups, props.groupFilterIds])
 
   /** 筛选结果内移动选中行（§7.1）：↑/↓ 相对当前选中行步进（无选中则
    * 分别取末行/首行，到边停住）；选中即上抛 onSelect（图签填充）。
@@ -123,6 +135,8 @@ export default function LedgerTable(props: LedgerTableProps) {
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
               setFilter('')
+              // Esc 同时解除分组过滤（Round 4 续：Esc=恢复全表）。
+              props.onClearGroupFilter?.()
             } else if (e.key === 'ArrowDown') {
               e.preventDefault()
               moveSelection(1, false)
@@ -134,6 +148,21 @@ export default function LedgerTable(props: LedgerTableProps) {
             }
           }}
         />
+        {/* 分组过滤 chip（可移除的解除入口；文本筛选叠加共存）。 */}
+        {props.groupFilterIds !== undefined && props.groupFilterIds !== null && (
+          <span className="filter-chip" data-testid="ledger-group-chip">
+            {t('ledger.filterGroup', { name: props.groupFilterName ?? '' })}
+            <button
+              type="button"
+              className="row-btn"
+              aria-label={t('ledger.clearGroupFilter')}
+              title={t('ledger.clearGroupFilter')}
+              onClick={() => props.onClearGroupFilter?.()}
+            >
+              <X size={12} strokeWidth={1.5} />
+            </button>
+          </span>
+        )}
       </div>
       <div className="ledger-scroll">
         {rows.length === 0 ? (

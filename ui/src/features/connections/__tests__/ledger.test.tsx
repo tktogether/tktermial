@@ -30,7 +30,13 @@ const NUMBERS = new Map([
 ])
 
 /** 受控 selectedId 的测试挂载（与 App 同构：onSelect 写回选中态）。 */
-function Harness(props: { onConnect: (bookmark: Bookmark) => void; statusByBookmark?: Map<string, LedgerStatus> }) {
+function Harness(props: {
+  onConnect: (bookmark: Bookmark) => void
+  statusByBookmark?: Map<string, LedgerStatus>
+  groupFilterIds?: Set<string> | null
+  groupFilterName?: string
+  onClearGroupFilter?: () => void
+}) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   return (
     <LedgerTable
@@ -40,6 +46,9 @@ function Harness(props: { onConnect: (bookmark: Bookmark) => void; statusByBookm
       authLabels={new Map()}
       selectedId={selectedId}
       statusByBookmark={props.statusByBookmark ?? new Map()}
+      groupFilterIds={props.groupFilterIds}
+      groupFilterName={props.groupFilterName}
+      onClearGroupFilter={props.onClearGroupFilter}
       onSelect={(b) => setSelectedId(b.id)}
       onConnect={props.onConnect}
       onEdit={vi.fn()}
@@ -152,8 +161,50 @@ describe('LedgerTable 台账', () => {
     const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除') as HTMLInputElement
 
     fireEvent.change(input, { target: { value: 'no-such-host' } })
-    expect(screen.getByText('键入以筛选，或新建书签（Ctrl+N）')).toBeTruthy()
+    expect(screen.getByText('键入以筛选，或新建主机（Ctrl+N）')).toBeTruthy()
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(onConnect).not.toHaveBeenCalled()
+  })
+})
+
+describe('Round 4 续：分组过滤（与文本筛选叠加，可移除 chip）', () => {
+  it('groupFilterIds 限定子树：仅匹配集内分组的主机可见', () => {
+    render(<Harness onConnect={vi.fn()} groupFilterIds={new Set(['g1'])} />)
+    expect(screen.getByTestId('ledger-b1')).toBeTruthy() // g1 内
+    expect(screen.getByTestId('ledger-b2')).toBeTruthy() // g1 内
+    expect(screen.queryByTestId('ledger-b3')).toBeNull() // 未分组（不在子树）
+    cleanup()
+    // 空匹配集：无可见行（空态文案）。
+    render(<Harness onConnect={vi.fn()} groupFilterIds={new Set<string>()} />)
+    expect(screen.queryByTestId('ledger-b1')).toBeNull()
+    expect(screen.getByText('键入以筛选，或新建主机（Ctrl+N）')).toBeTruthy()
+  })
+
+  it('chip 展示分组名；Esc 与 chip ✕ 均回调 onClearGroupFilter', () => {
+    const onClearGroupFilter = vi.fn()
+    render(
+      <Harness
+        onConnect={vi.fn()}
+        groupFilterIds={new Set(['g1'])}
+        groupFilterName="生产机"
+        onClearGroupFilter={onClearGroupFilter}
+      />,
+    )
+    expect(screen.getByTestId('ledger-group-chip').textContent).toContain('生产机')
+
+    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除')
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(onClearGroupFilter).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: '解除分组过滤（显示全部主机）' }))
+    expect(onClearGroupFilter).toHaveBeenCalledTimes(2)
+  })
+
+  it('分组过滤与文本筛选叠加：子树内再按文本命中', () => {
+    render(<Harness onConnect={vi.fn()} groupFilterIds={new Set(['g1'])} />)
+    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'web-02' } })
+    expect(screen.queryByTestId('ledger-b1')).toBeNull()
+    expect(screen.getByTestId('ledger-b2')).toBeTruthy()
   })
 })

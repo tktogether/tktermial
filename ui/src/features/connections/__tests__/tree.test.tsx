@@ -1,9 +1,14 @@
-//! Task 11 书签树测试：分组嵌套渲染、右键菜单（新建/删除）、底部动作行、
-//! 附录区（本机/凭证库）、选中态；全部文案走 i18n key。
-//!
-//! 删除操作经 ConfirmDialog 确认（polish #3，替代 window.confirm）：
-//! 测试断言对话框交互（取消不回传 / 确认回传原回调）。
+//! 书签树测试（Round 2/4 重设计后）：
+//! - 分组嵌套渲染、右键菜单（新建/编辑/删除）、底部动作行、附录区；
+//! - Round 2：depth 缩进作用到行内容起点（行内联 padding-left）、1px 层级
+//!   辅助线元素、分组折叠、单行行布局（图标 Server/Folder + 编号 + 名称
+//!   ellipsis + title + 主机右次要区）、删除经 ConfirmDialog；
+//! - Round 4：分组行铅笔编辑入口 + 右键菜单编辑分组 + 上下文分组高亮；
+//! - Round 4 续：点击分组行上抛 onGroupActivate（App 侧 toggle 过滤）。
+//! 全部文案走 i18n key。
 
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useState } from 'react'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
@@ -29,11 +34,16 @@ function renderTree(props: Partial<Parameters<typeof BookmarkTree>[0]> = {}) {
       groups={GROUPS}
       bookmarks={BOOKMARKS}
       selectedId={null}
+      contextGroupId={null}
+      onGroupActivate={vi.fn()}
+      collapsedIds={new Set<string>()}
+      onToggleCollapse={vi.fn()}
       onSelectBookmark={vi.fn()}
       onOpenLocal={vi.fn()}
       onOpenCredentials={vi.fn()}
       onNewBookmark={vi.fn()}
       onNewGroup={vi.fn()}
+      onEditGroup={vi.fn()}
       onEditBookmark={vi.fn()}
       onDeleteBookmark={vi.fn()}
       onDeleteGroup={vi.fn()}
@@ -66,19 +76,76 @@ describe('BookmarkTree 编号目录', () => {
     expect(g1.contains(b3)).toBe(false)
   })
 
-  it('右键分组：菜单含新建书签/新建分组/删除分组；点击新建书签回传该分组 id', () => {
+  it('Round 2：depth 每级 16px 作用到行内容起点（行内联 padding-left，分组与书签同规则）', () => {
+    renderTree()
+    // 根层分组（depth 0）→ 子分组（depth 1）→ 子分组书签（depth 2）。
+    const g1Row = screen.getByTestId('group-g1').querySelector('.tree-row') as HTMLElement
+    const g2Row = screen.getByTestId('group-g2').querySelector('.tree-row') as HTMLElement
+    const b1 = screen.getByTestId('bookmark-b1')
+    const b2 = screen.getByTestId('bookmark-b2')
+    const b3 = screen.getByTestId('bookmark-b3')
+    expect(g1Row.style.paddingLeft).toBe('10px')
+    expect(g2Row.style.paddingLeft).toBe('26px') // 10 + 1×16
+    expect(b1.style.paddingLeft).toBe('26px') // g1 子级：10 + 1×16
+    expect(b2.style.paddingLeft).toBe('42px') // g2 子级：10 + 2×16
+    expect(b3.style.paddingLeft).toBe('10px') // 根层书签
+  })
+
+  it('Round 2：展开的父组下方渲染 1px 层级辅助线元素（tree-guide，绝对定位）', () => {
+    renderTree()
+    // g1（含 g2 与 b1）与 g2（含 b2）各有一条辅助线；位置 = 子级内容起点 -3px。
+    const g1Guide = screen.getByTestId('group-g1').querySelector(':scope > .tree-children > .tree-guide') as HTMLElement
+    expect(g1Guide).toBeTruthy()
+    expect(g1Guide.style.left).toBe('23px') // 10 + 1×16 - 3
+    const g2Guide = screen.getByTestId('group-g2').querySelector(':scope > .tree-children > .tree-guide') as HTMLElement
+    expect(g2Guide).toBeTruthy()
+    expect(g2Guide.style.left).toBe('39px') // 10 + 2×16 - 3
+  })
+
+  it('Round 4：分组行铅笔编辑入口与右键"编辑分组"；点击回传该分组', () => {
+    const onEditGroup = vi.fn()
+    renderTree({ onEditGroup })
+
+    // 行内铅笔（悬停操作区，jsdom 无 CSS 但按钮存在；g2 嵌套在 g1 子树内，
+    // 以 :scope > .tree-row 收窄到本组行）。
+    const g1Row = screen.getByTestId('group-g1').querySelector(':scope > .tree-row') as HTMLElement
+    const g1RowBtn = within(g1Row).getByRole('button', { name: '编辑分组' })
+    fireEvent.click(g1RowBtn)
+    expect(onEditGroup).toHaveBeenCalledTimes(1)
+    expect(onEditGroup.mock.calls[0][0].id).toBe('g1')
+
+    // 右键菜单含编辑分组项。
+    fireEvent.contextMenu(screen.getByTestId('group-g2').querySelector('.tree-row')!)
+    const menu = document.querySelector('.ctx-menu') as HTMLElement
+    fireEvent.click(within(menu).getByText('编辑分组'))
+    expect(onEditGroup).toHaveBeenCalledTimes(2)
+    expect(onEditGroup.mock.calls[1][0].id).toBe('g2')
+  })
+
+  it('Round 4 续：点击分组行上抛 onGroupActivate（App 侧 toggle 过滤）；上下文分组高亮', () => {
+    const onGroupActivate = vi.fn()
+    renderTree({ onGroupActivate, contextGroupId: 'g1' })
+
+    fireEvent.click(screen.getByTestId('group-g1').querySelector('.tree-row')!)
+    expect(onGroupActivate).toHaveBeenCalledTimes(1)
+    expect(onGroupActivate.mock.calls[0][0].id).toBe('g1')
+    // 上下文分组高亮（类承载）。
+    expect(screen.getByTestId('group-g1').querySelector('.tree-row')!.className).toContain('context')
+    expect(screen.getByTestId('group-g2').querySelector('.tree-row')!.className).not.toContain('context')
+  })
+
+  it('右键分组：菜单含新建主机/新建分组/编辑分组/删除分组；点击新建主机回传该分组 id', () => {
     const onNewBookmark = vi.fn()
     renderTree({ onNewBookmark })
 
     fireEvent.contextMenu(screen.getByTestId('group-g1').querySelector('.tree-row')!)
-    // jsdom 不加载组件 CSS（display:none 不生效），footer/行内按钮的文案
-    // 会出现在全文里——菜单内断言一律 within(.ctx-menu) 收窄作用域。
     const menu = document.querySelector('.ctx-menu') as HTMLElement
-    expect(within(menu).getByText('新建书签')).toBeTruthy()
+    expect(within(menu).getByText('新建主机')).toBeTruthy()
     expect(within(menu).getByText('新建分组')).toBeTruthy()
+    expect(within(menu).getByText('编辑分组')).toBeTruthy()
     expect(within(menu).getByText('删除分组')).toBeTruthy()
 
-    fireEvent.click(within(menu).getByText('新建书签'))
+    fireEvent.click(within(menu).getByText('新建主机'))
     expect(onNewBookmark).toHaveBeenCalledWith('g1')
     // 菜单随动作关闭。
     expect(document.querySelector('.ctx-menu')).toBeNull()
@@ -94,16 +161,15 @@ describe('BookmarkTree 编号目录', () => {
     expect(within(menu).getByText('删除')).toBeTruthy()
 
     fireEvent.click(within(menu).getByText('删除'))
-    // ConfirmDialog 出现（标题 + 含书签名的正文），确认前不回传。
+    // ConfirmDialog 出现（标题 + 含主机名的正文），确认前不回传。
     const dialog = screen.getByRole('alertdialog')
-    expect(within(dialog).getByText('删除书签「web-01」？')).toBeTruthy()
+    expect(within(dialog).getByText('删除主机「web-01」？')).toBeTruthy()
     expect(onDeleteBookmark).not.toHaveBeenCalled()
 
     // 确认 → 回传原书签（回调语义与原 window.confirm true 分支一致）。
     fireEvent.click(within(dialog).getByRole('button', { name: '删除' }))
     expect(onDeleteBookmark).toHaveBeenCalledTimes(1)
     expect(onDeleteBookmark.mock.calls[0][0].id).toBe('b1')
-    // 确认后对话框关闭。
     expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 
@@ -118,44 +184,50 @@ describe('BookmarkTree 编号目录', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 
-  it('polish #4 单行树形布局：书签行 = 编号+Terminal 图标+名称(title)+主机行内+状态点；分组行 = 编号+折叠钮+Folder 图标', () => {
+  it('Round 2/4 单行布局：书签行 = Server 图标+编号+名称(title)+主机右次要区；分组行 = Chevron+Folder+编号+名称；36px 行高与 1.4 行盒由 CSS 承载', () => {
     renderTree()
     const row = screen.getByTestId('bookmark-b1')
-    // 单行布局（two-line 大块行废除）：名称/主机/图标/状态点同在行内。
-    expect(row.className).not.toContain('two-line')
+    // 单行布局：名称/主机/图标同在行内（无两行结构）。
     const name = row.querySelector('.tree-name')!
     expect(name.textContent).toBe('web-01')
     expect(name.getAttribute('title')).toBe('web-01')
     expect(row.querySelector('.tree-host')!.textContent).toBe('10.0.0.1:22')
     expect(row.querySelector('.tree-host')!.getAttribute('title')).toBe('10.0.0.1:22')
-    // Terminal 图标与状态点（SVG class 经 getAttribute 读取：jsdom 下
-    // SVGElement.className 是 SVGAnimatedString 对象）。
-    expect(row.querySelector('.tree-icon')!.getAttribute('class')).toContain('lucide-terminal')
-    expect(row.querySelector('.ledger-status-dot')).toBeTruthy()
-    // 分组行：折叠钮（aria-expanded）+ Folder 图标；无两行布局。
+    // Server 图标（复审：与 Chevron/Folder 区分）且图标在编号之前（Round 4-6）。
+    expect(row.querySelector('.tree-icon')!.getAttribute('class')).toContain('lucide-server')
+    const icon = row.querySelector('.tree-icon')!
+    expect(icon.compareDocumentPosition(row.querySelector('.tree-number')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // 分组行：折叠钮（aria-expanded）+ Folder 图标。
     const groupRow = screen.getByTestId('group-g1').querySelector('.tree-row') as HTMLElement
-    expect(groupRow.className).not.toContain('two-line')
     const chevron = groupRow.querySelector('.tree-chevron') as HTMLElement
     expect(chevron.getAttribute('aria-expanded')).toBe('true')
     expect(groupRow.querySelector('.tree-icon')!.getAttribute('class')).toContain('lucide-folder')
-    // 层级辅助线容器：子级包裹于 .tree-children。
-    expect(screen.getByTestId('group-g1').querySelector('.tree-children')).toBeTruthy()
+    // 36px 行高 + 1.4 行盒（components.css 内容断言，jsdom 不解析 CSS；
+    // 1.4 覆盖 CJK descender——用户实测"文字下端被截"修复）。
+    const css = readFileSync(join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'), 'utf-8')
+    expect(css).toMatch(/\.tree-row\s*\{[^}]*height:\s*36px/)
+    expect(css).toMatch(/\.tree-row\s*\{[^}]*font:\s*13px\/1\.4/)
   })
 
-  it('polish #4 分组折叠：ChevronRight 切换，折叠后子级不渲染，展开恢复', () => {
-    renderTree()
+  it('Round 2/4 分组折叠：ChevronRight 切换（上抛 onToggleCollapse），折叠后子级不渲染，展开恢复', () => {
+    const onToggleCollapse = vi.fn()
+    renderTree({ onToggleCollapse })
     const branch = screen.getByTestId('group-g1')
     const chevron = branch.querySelector('.tree-chevron')!
 
     fireEvent.click(chevron)
-    expect(chevron.getAttribute('aria-expanded')).toBe('false')
+    expect(onToggleCollapse).toHaveBeenCalledWith('g1')
+
+    // 折叠语义由 App 侧 collapsedIds 承载：传入折叠集合后子级不渲染。
+    cleanup()
+    renderTree({ onToggleCollapse, collapsedIds: new Set(['g1']) })
     expect(screen.queryByTestId('group-g2')).toBeNull()
     expect(screen.queryByTestId('bookmark-b1')).toBeNull()
-    // 分组行本身仍在。
     expect(screen.getByTestId('group-g1')).toBeTruthy()
 
-    fireEvent.click(chevron)
-    expect(chevron.getAttribute('aria-expanded')).toBe('true')
+    // 展开恢复（未折叠集合）。
+    cleanup()
+    renderTree({ onToggleCollapse, collapsedIds: new Set() })
     expect(screen.getByTestId('group-g2')).toBeTruthy()
     expect(screen.getByTestId('bookmark-b1')).toBeTruthy()
   })
@@ -172,19 +244,22 @@ describe('BookmarkTree 编号目录', () => {
     expect(onSelectBookmark.mock.calls[0][0].id).toBe('b2')
   })
 
-  it('底部动作行：新建书签/新建分组常驻（单行紧凑，图标+短文案）；附录区含本机与凭证库入口', () => {
+  it('底部动作行：新建主机（默认归入上下文分组）/新建分组常驻；附录区含本机与凭证库入口', () => {
     const onNewBookmark = vi.fn()
     const onNewGroup = vi.fn()
     const onOpenLocal = vi.fn()
     const onOpenCredentials = vi.fn()
-    renderTree({ onNewBookmark, onNewGroup, onOpenLocal, onOpenCredentials })
+    renderTree({ onNewBookmark, onNewGroup, onOpenLocal, onOpenCredentials, contextGroupId: 'g2' })
 
-    // 底部动作钮 within(.tree-footer) 收窄（行内按钮 aria-label 同名，见上）。
     const footer = document.querySelector('.tree-footer') as HTMLElement
-    fireEvent.click(within(footer).getByRole('button', { name: '新建书签' }))
-    expect(onNewBookmark).toHaveBeenCalledWith(null)
-    fireEvent.click(within(footer).getByRole('button', { name: '新建分组' }))
-    expect(onNewGroup).toHaveBeenCalledWith(null)
+    fireEvent.click(within(footer).getByRole('button', { name: '新建主机' }))
+    expect(onNewBookmark).toHaveBeenCalledWith('g2') // 上下文分组（Round 4-5）
+
+    cleanup()
+    renderTree({ onNewBookmark, onNewGroup, onOpenLocal, onOpenCredentials, contextGroupId: null })
+    const footer2 = document.querySelector('.tree-footer') as HTMLElement
+    fireEvent.click(within(footer2).getByRole('button', { name: '新建主机' }))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
 
     fireEvent.click(screen.getByText('本机'))
     expect(onOpenLocal).toHaveBeenCalledTimes(1)
@@ -197,7 +272,7 @@ describe('BookmarkTree 编号目录', () => {
     expect(document.body.textContent).not.toContain('tree.')
   })
 
-  it('polish #4 长主机地址完整渲染：host:port 原样输出（ellipsis + title 承载超宽）', () => {
+  it('Round 2 长主机地址完整渲染：host:port 原样输出（ellipsis + title 承载超宽）', () => {
     const long: Bookmark[] = [
       { id: 'bl', name: 'web-01', group_id: null, host: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff', port: 22022, username: 'ops', credential_id: null, color: null },
     ]
@@ -206,11 +281,16 @@ describe('BookmarkTree 编号目录', () => {
         groups={[]}
         bookmarks={long}
         selectedId={null}
+        contextGroupId={null}
+        onGroupActivate={vi.fn()}
+        collapsedIds={new Set<string>()}
+        onToggleCollapse={vi.fn()}
         onSelectBookmark={vi.fn()}
         onOpenLocal={vi.fn()}
         onOpenCredentials={vi.fn()}
         onNewBookmark={vi.fn()}
         onNewGroup={vi.fn()}
+        onEditGroup={vi.fn()}
         onEditBookmark={vi.fn()}
         onDeleteBookmark={vi.fn()}
         onDeleteGroup={vi.fn()}
@@ -253,11 +333,16 @@ describe('BookmarkTree 编号目录', () => {
           groups={groups}
           bookmarks={bookmarks}
           selectedId={null}
+          contextGroupId={null}
+          onGroupActivate={vi.fn()}
+          collapsedIds={new Set<string>()}
+          onToggleCollapse={vi.fn()}
           onSelectBookmark={vi.fn()}
           onOpenLocal={vi.fn()}
           onOpenCredentials={vi.fn()}
           onNewBookmark={vi.fn()}
           onNewGroup={vi.fn()}
+          onEditGroup={vi.fn()}
           onEditBookmark={vi.fn()}
           onDeleteBookmark={vi.fn()}
           onDeleteGroup={onDeleteGroup}

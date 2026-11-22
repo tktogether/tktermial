@@ -5,9 +5,17 @@
 
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { invoke } from '@tauri-apps/api/core'
 import { z } from 'zod'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import type { Bookmark, CredentialInputKind, CredentialSummary, Group } from './store'
+
+/** connection_test 返回载荷（与后端 ConnectionTestResult 对应）。 */
+interface ConnectionTestResult {
+  ok: boolean
+  elapsed_ms: number
+  error: string | null
+}
 
 /** 表单上行载荷：认证段由 App 层展开为凭证创建 + 书签 upsert。 */
 export type BookmarkAuthInput =
@@ -86,6 +94,42 @@ export default function ConnectionForm({
   const [pem, setPem] = useState('')
   const [passphrase, setPassphrase] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
+  // 测试连接（Round 4）：表单当前输入一次性上行，不落库；内联结果行。
+  const [testState, setTestState] = useState<
+    { status: 'idle' | 'running' | 'ok' | 'fail'; message?: string; elapsedMs?: number }
+  >({ status: 'idle' })
+
+  /** 表单当前认证材料 → connection_test 载荷（serde tag=type，camelCase 变体名）。 */
+  const authPayload = (): Record<string, unknown> => {
+    if (authMode === 'password') return { type: 'password', secret }
+    if (authMode === 'key')
+      return passphrase.length > 0 ? { type: 'key', pem, passphrase } : { type: 'key', pem }
+    if (authMode === 'existing') return { type: 'credential', id: credentialId }
+    return { type: 'none' }
+  }
+
+  const runConnectionTest = (): void => {
+    setTestState({ status: 'running' })
+    void invoke<ConnectionTestResult>('connection_test', {
+      host,
+      port: Number(port),
+      username,
+      auth: authPayload(),
+    })
+      .then((result) => {
+        if (result.ok) {
+          setTestState({ status: 'ok', elapsedMs: result.elapsed_ms })
+        } else {
+          setTestState({ status: 'fail', message: result.error ?? 'unknown error' })
+        }
+      })
+      .catch((error: unknown) => {
+        setTestState({
+          status: 'fail',
+          message: typeof error === 'string' ? error : error instanceof Error ? error.message : String(error),
+        })
+      })
+  }
 
   const fieldError = (field: string): string | null => {
     const key = errors[field]
@@ -285,7 +329,33 @@ export default function ConnectionForm({
           </>
         )}
 
+        {/* 测试连接（Round 4）：内联结果行——成功绿"已接通 · N.Ns"、失败红
+         * 原因原文；测试中按钮禁用显示"测试中…"。材料来自当前输入。 */}
+        {testState.status !== 'idle' && (
+          <div
+            className={`test-result${testState.status === 'ok' ? ' ok' : testState.status === 'fail' ? ' fail' : ''}`}
+            role="status"
+          >
+            {testState.status === 'running' && t('form.testing')}
+            {testState.status === 'ok' &&
+              t('form.testOk', { seconds: ((testState.elapsedMs ?? 0) / 1000).toFixed(1) })}
+            {testState.status === 'fail' && (
+              <span className="reason" title={testState.message}>
+                {t('form.testFailPrefix')} {testState.message}
+              </span>
+            )}
+          </div>
+        )}
+
         <div className="overlay-actions">
+          <button
+            type="button"
+            className="btn test-spacer"
+            disabled={testState.status === 'running'}
+            onClick={runConnectionTest}
+          >
+            {testState.status === 'running' ? t('form.testing') : t('form.testConnection')}
+          </button>
           <button type="button" className="btn" onClick={onCancel}>
             {t('form.cancel')}
           </button>

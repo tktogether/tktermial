@@ -7,6 +7,8 @@
 //! - danger 态主按钮挂 btn-danger 类（--danger 底 + --on-danger 文字）。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import ConfirmDialog from '../ConfirmDialog'
 import '../../i18n'
@@ -62,5 +64,13 @@ describe('ConfirmDialog 确认对话框', () => {
     expect(onCancel).toHaveBeenCalledTimes(1)
     expect(onConfirm).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: '删除' }).className).toContain('btn-danger')
+  })
+
+  it('CSS：对话框按钮 :focus 显 1px accent 描边（复审 R2-2——程序化初始焦点不触发 :focus-visible，改用 :focus 保证聚焦可见）', () => {
+    const css = readFileSync(
+      join(import.meta.dirname, '..', '..', 'styles', 'components.css'),
+      'utf-8',
+    )
+    expect(css).toMatch(/\.confirm-dialog \.btn:focus\s*\{[^}]*outline:\s*1px solid var\(--accent\)/)
   })
 })

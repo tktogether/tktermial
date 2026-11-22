@@ -31,12 +31,19 @@ import '@xterm/xterm/css/xterm.css'
 import {
   bindSession,
   classifyDisconnect,
+  closeSession,
   openSession,
   type DisconnectInfo,
   type SessionKind,
   type TerminalSessionBinding,
 } from './session'
 import { pickRenderer } from './renderer'
+import {
+  pasteToSession,
+  readClipboardText,
+  routeCopyPasteKey,
+  writeClipboardText,
+} from './clipboard'
 import { terminalTheme, useTheme } from '../../theme/theme-utils'
 
 // 终端主题（T13 接管）：xterm theme 不支持 var()，运行时经 getComputedStyle
@@ -128,6 +135,8 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
   // 终端实例经 ref 暴露给主题跟随 effect：实例随会话绑定 effect 生命周期
   // 创建/销毁，主题切换不重建终端（只换 options.theme，回放区与滚动保持）。
   const termRef = useRef<Terminal | null>(null)
+  // 会话写入通路（Round 4 复制粘贴）：随绑定建立，键盘路由/右键粘贴共用。
+  const writeToSessionRef = useRef<(data: string) => void>(() => {})
   // onClose 经 ref 转发：回调身份变化不触发会话重绑。
   const onCloseRef = useRef(onClose)
   useEffect(() => {
@@ -139,6 +148,30 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
   const [disconnect, setDisconnect] = useState<DisconnectInfo | null>(null)
   // 重连进行中：禁用按钮，防止双击开出两个会话（旧会话已结束，无法回收）。
   const [reconnecting, setReconnecting] = useState(false)
+  // 应用内右键菜单（Round 4 续，Xterminal 语义）：屏幕坐标 + 剪贴板可用性。
+  // 选区文本在菜单打开时捕获（xterm 右键按下会清掉实时选区）。
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null)
+  const [pasteAvailable, setPasteAvailable] = useState(false)
+  const [ctxSelection, setCtxSelection] = useState<string | null>(null)
+
+  // 菜单打开期间：Esc / 点击外部关闭。Esc 用捕获阶段——xterm textarea 的
+  // keydown 处理器会消费 Escape（发给 pty），冒泡监听收不到。
+  useEffect(() => {
+    if (ctxMenu === null) return
+    const close = (): void => setCtxMenu(null)
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        close()
+      }
+    }
+    window.addEventListener('click', close)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [ctxMenu])
 
   // 上层传入的 sessionId 变化（页签重开等）时在渲染期同步内部会话状态
   // （React 官方"渲染期间调整状态"模式： prop 变化重置 state，不用 Effect）。
@@ -163,6 +196,54 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
     const fitAddon = new FitAddon()
     term.loadAddon(fitAddon)
     term.open(host)
+
+    // 复制粘贴键路由（Round 4 续，权威粘贴路径）：Ctrl+V 由我们处理——
+    // e.preventDefault() 阻断浏览器原生 paste，readClipboard + pasteToSession
+    // 单源写入（三个触发汇入同一函数，clipboard.ts 注释含两个已证伪方案）；
+    // Ctrl+C 有选区=复制（成功清除选区，不发 \x03）、无选区=pass（\x03 SIGINT）；
+    // Ctrl+Shift+C 无选区=拦截不误发。
+    term.attachCustomKeyEventHandler((e) => {
+      if (e.type !== 'keydown') return true
+      const route = routeCopyPasteKey(e, term.hasSelection())
+      if (route === 'pass') return true
+      if (route === 'copy-selection') {
+        void writeClipboardText(term.getSelection()).then((ok) => {
+          if (ok) term.clearSelection()
+        })
+        e.preventDefault()
+        return false
+      }
+      if (route === 'paste') {
+        // preventDefault 阻断浏览器原生 paste（textarea 不再收到 paste 事件
+        // → onData 不会重复写入；双写根因即缺这一行）。
+        e.preventDefault()
+        void readClipboardText().then((text) => {
+          pasteToSession(text, (data) => writeToSessionRef.current(data))
+        })
+        return false
+      }
+      e.preventDefault()
+      return false // block：拦截不给 xterm（Ctrl+Shift+C 无选区不误发 \x03）
+    })
+
+    // 右键（Round 4 续，Xterminal 语义）：阻止原生菜单并打开应用内菜单
+    // （复制/粘贴/清屏/断开；不再直接粘贴）。中键粘贴保留（与 Ctrl+V 同为
+    // pasteToSession 单一路径）。
+    const onContextMenu = (e: MouseEvent): void => {
+      e.preventDefault()
+      setCtxMenu({ x: e.clientX, y: e.clientY })
+      setCtxSelection(termRef.current?.hasSelection() ? (termRef.current.getSelection() ?? null) : null)
+      void readClipboardText().then((text) => setPasteAvailable(text !== null && text.length > 0))
+    }
+    const onAuxClick = (e: MouseEvent): void => {
+      if (e.button !== 1) return
+      e.preventDefault()
+      void readClipboardText().then((text) => {
+        pasteToSession(text, (data) => writeToSessionRef.current(data))
+      })
+    }
+    host.addEventListener('contextmenu', onContextMenu)
+    host.addEventListener('auxclick', onAuxClick)
 
     // 渲染回退：WebGL2 可用挂 webgl 渲染器；加载失败或上下文丢失回落
     // xterm 默认 DOM 渲染器（Review Focus 4）。
@@ -208,6 +289,8 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
       binding = bound
       // 输入通路：键击与 DSR 应答 → session_write 回传。
       bound.attachInput(term)
+      // 写入通路暴露给键盘路由/右键粘贴（Round 4）。
+      writeToSessionRef.current = (data) => bound.write(data)
       // 尺寸通路：容器变化 → fit → onResize → session_resize。
       term.onResize(({ cols, rows }) => {
         bound.resize(cols, rows)
@@ -227,6 +310,9 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
       resizeObserver = null
       binding?.dispose()
       binding = null
+      host.removeEventListener('contextmenu', onContextMenu)
+      host.removeEventListener('auxclick', onAuxClick)
+      writeToSessionRef.current = () => {}
       termRef.current = null
       term.dispose()
     }
@@ -265,6 +351,35 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
       })
   }
 
+  /** 右键菜单动作（Round 4 续）：
+   * - 复制：写剪贴板，按用户习惯保留选区；
+   * - 粘贴：pasteToSession 单一路径（与 Ctrl+V/中键一致）；
+   * - 清屏：xterm 层 terminal.clear() 只清终端缓冲，**不写 pty**——shell
+   *   状态/历史保持（远端不清屏语义由用户命令自行承担）；
+   * - 断开连接：binding closeSession（session://closed → 断线横幅 + pane
+   *   断开态，与图签动作位语义一致）；重连：既有 handleReconnect。 */
+  const ctxCopy = (): void => {
+    const term = termRef.current
+    if (term === null || !term.hasSelection()) return
+    void writeClipboardText(term.getSelection())
+    setCtxMenu(null)
+  }
+  const ctxPaste = (): void => {
+    void readClipboardText().then((text) => {
+      pasteToSession(text, (data) => writeToSessionRef.current(data))
+    })
+    setCtxMenu(null)
+  }
+  const ctxClear = (): void => {
+    termRef.current?.clear()
+    setCtxMenu(null)
+  }
+  const ctxDisconnect = (): void => {
+    // 幂等（close 对不存在/已关闭会话为无操作）；断开语义 = 关会话保 pane。
+    void closeSession(activeId).catch(() => {})
+    setCtxMenu(null)
+  }
+
   return (
     <div
       style={{
@@ -275,6 +390,45 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
         overflow: 'hidden',
       }}
     >
+      {ctxMenu !== null && (
+        <div
+          className="ctx-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y, zIndex: 60 }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            className="ctx-item"
+            disabled={!ctxSelection}
+            onClick={ctxCopy}
+          >
+            {t('terminal.ctxCopy')}
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            disabled={!pasteAvailable}
+            onClick={ctxPaste}
+          >
+            {t('terminal.ctxPaste')}
+          </button>
+          <button type="button" className="ctx-item" onClick={ctxClear}>
+            {t('terminal.ctxClear')}
+          </button>
+          {disconnect === null ? (
+            <button type="button" className="ctx-item danger" onClick={ctxDisconnect}>
+              {t('terminal.ctxDisconnect')}
+            </button>
+          ) : (
+            kind !== undefined && (
+              <button type="button" className="ctx-item" onClick={handleReconnect}>
+                {t('terminal.reconnect')}
+              </button>
+            )
+          )}
+        </div>
+      )}
       {disconnect !== null && (
         <div role="alert" style={DISCONNECT_BANNER_STYLES}>
           <span style={DISCONNECT_DOT_STYLES} aria-hidden="true" />

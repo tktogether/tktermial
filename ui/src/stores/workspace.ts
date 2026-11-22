@@ -34,6 +34,12 @@ export interface PaneInit {
   kind: SessionKind
 }
 
+/** 连接过程标记（Round 4：SSH 连接各阶段 {stage, ms}，session://progress）。 */
+export interface PaneProgressMark {
+  stage: string
+  ms: number
+}
+
 /** 分屏 pane：独立 sessionId + 会话元数据。sessionId 为 null 表示协商中/
  * 失败，尚未拿到会话。 */
 export interface Pane {
@@ -47,6 +53,8 @@ export interface Pane {
   status: PaneStatus
   reason: string | null
   startedAt: number | null
+  /** 连接过程标记（SSH 会话逐阶段；本机会话为空数组——过程条不展示）。 */
+  progress: PaneProgressMark[]
 }
 
 /** 页签：1 个 pane（单区）或 2 个 pane（分屏，M1 只支持二分）。 */
@@ -75,6 +83,8 @@ export interface WorkspaceState {
   closePane(tabId: string, paneId: string): string | null
   /** 会话落位（session_open resolve）。 */
   setPaneSession(tabId: string, paneId: string, sessionId: string): void
+  /** 追加连接过程标记（session://progress 到达；目标 pane 不存在时无操作）。 */
+  appendPaneProgress(tabId: string, paneId: string, mark: PaneProgressMark): void
   /** 回到协商中（重连/重试起跑），清空旧会话 id。 */
   setPaneNegotiating(tabId: string, paneId: string): void
   setPaneFailed(tabId: string, paneId: string, reason: string): void
@@ -115,6 +125,7 @@ function makePane(init: PaneInit): Pane {
     status: 'negotiating',
     reason: null,
     startedAt: null,
+    progress: [],
   }
 }
 
@@ -177,6 +188,7 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
       status: 'negotiating',
       reason: null,
       startedAt: null,
+      progress: [],
     }
     set((state) => ({
       tabs: replaceTab(state.tabs, tabId, {
@@ -240,6 +252,15 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
     }))
   },
 
+  appendPaneProgress(tabId, paneId, mark) {
+    set((state) => ({
+      tabs: mapPane(state.tabs, tabId, paneId, (p) => ({
+        ...p,
+        progress: [...p.progress, mark],
+      })),
+    }))
+  },
+
   setPaneNegotiating(tabId, paneId) {
     set((state) => ({
       tabs: mapPane(state.tabs, tabId, paneId, (p) => ({
@@ -248,6 +269,7 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
         status: 'negotiating',
         reason: null,
         startedAt: null,
+        progress: [], // 重连起跑：过程条清空重记（新一轮连接）
       })),
     }))
   },

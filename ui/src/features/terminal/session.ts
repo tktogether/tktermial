@@ -103,15 +103,59 @@ function toSessionIdNumber(sessionId: string): number {
   return id
 }
 
-/** 打开会话，返回字符串 id（供上层 UI 使用；TerminalView 只消费已开的 sessionId）。 */
-export async function openSession(kind: SessionKind): Promise<string> {
-  const id = await invoke<number>('session_open', { kind })
-  return String(id)
+/** 连接进度标记（session://progress 载荷，与后端 ConnectProgressMark 对应）。 */
+export interface SessionProgressMark {
+  /** 阶段名：dial / handshake / auth / pty / shell。 */
+  stage: string
+  /** 该阶段耗时（毫秒）。 */
+  ms: number
+}
+
+/** 进度回调：SSH 连接各阶段完成时逐个触发。 */
+export type ProgressListener = (mark: SessionProgressMark) => void
+
+/** 进度事件监听保持时长（毫秒）：session_open 返回后进度事件可能仍在
+ * 送达通道上，延迟注销保证最后阶段不丢。 */
+const PROGRESS_SETTLE_MS = 150
+
+/**
+ * 打开会话，返回字符串 id（供上层 UI 使用；TerminalView 只消费已开的 sessionId）。
+ * `onProgress` 提供时：先注册 `session://progress/{token}` 监听（token 为本次
+ * 打开生成的关联 id），再发起 session_open——SSH 连接各阶段标记在连接期间
+ * 逐个回调（成败皆然）；返回后短暂保持监听，让在途标记送达。
+ */
+export async function openSession(kind: SessionKind, onProgress?: ProgressListener): Promise<string> {
+  if (onProgress === undefined) {
+    const id = await invoke<number>('session_open', { kind })
+    return String(id)
+  }
+  const token = crypto.randomUUID()
+  const unlisten = await listen<SessionProgressMark>(`session://progress/${token}`, (event) => {
+    onProgress(event.payload)
+  })
+  try {
+    const id = await invoke<number>('session_open', { kind, progressToken: token })
+    // 进度标记在连接期间已实时送达；再留出通道排空窗口防最后阶段丢失。
+    await new Promise((resolve) => setTimeout(resolve, PROGRESS_SETTLE_MS))
+    return String(id)
+  } finally {
+    unlisten()
+  }
 }
 
 /** 关闭会话（幂等）。 */
 export async function closeSession(sessionId: string): Promise<void> {
   await invoke('session_close', { id: toSessionIdNumber(sessionId) })
+}
+
+/** 直写会话输入（Round 4：PSReadLine 历史预测注入用——不经 xterm 输入通路，
+ * 直接 session_write 上行一行命令文本）。会话不存在（已关闭）时按无操作处理。 */
+export async function writeSessionText(sessionId: string, text: string): Promise<void> {
+  const bytes = TEXT_ENCODER.encode(text)
+  await invoke('session_write', {
+    id: toSessionIdNumber(sessionId),
+    data: Array.from(bytes),
+  }).catch(() => {})
 }
 
 /** 事件 payload 规整为 Uint8Array：Tauri JSON 事件送达数字数组，兼容 Uint8Array。 */

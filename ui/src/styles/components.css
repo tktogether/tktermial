@@ -42,8 +42,11 @@
 .btn-primary:active { background: var(--accent-strong-active); border-color: var(--accent-strong-active); }
 .btn-primary:disabled { background: var(--disabled); border-color: var(--disabled); }
 
-/* 危险主按钮（确认对话框删除键，polish #3）：--danger 底 + --on-danger 文字
- * （tokens.css 配对：暗 5.3:1 / 浅 6.3:1，均 ≥4.5），悬停/按下同语法加深。 */
+/* 危险主按钮（确认对话框删除键，polish #3）：静置态严格 var(--danger)——
+ * 浅色主题下该 token 即 #9C3342（tokens.css 浅色 --danger，§4 浅色映射按
+ * ≥4.5:1 配对规则的计算值，非 hover 态、非规范外变体；复审 R2-4 实测值
+ * 即此 token）；hover/active 深化一档（--danger-hover/--danger-active，
+ * tokens.css 注释含三档对比度）。 */
 .btn-danger {
   background: var(--danger);
   border-color: var(--danger);
@@ -122,11 +125,22 @@
 .overlay-title { font: 500 15px/1.3 var(--font-ui); color: var(--text); margin: 0; }
 .overlay-hint { font: 12px/1.6 var(--font-note); color: var(--dim-strong); margin: 0; }
 .overlay-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.overlay-actions .test-spacer { margin-right: auto; }
 .overlay-error { font: 12px/1.5 var(--font-note); color: var(--danger); margin: 0; }
+
+/* 测试连接内联结果行（Round 4）：成功绿 / 失败红，随表单动作区左侧展开。 */
+.test-result { display: flex; align-items: center; gap: 6px; min-height: 20px; font: 12px/1.5 var(--font-ui); }
+.test-result.ok { color: var(--green-text); }
+.test-result.fail { color: var(--danger); }
+.test-result .reason { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 确认对话框（polish #3）：窄面板 + §6 语法（继承 .overlay-panel 直角/描边/
  * cell 底），挂载动效沿用 overlay-in 160ms（§8 ③）。 */
 .confirm-dialog { min-width: 360px; max-width: 440px; }
+/* 焦点可见（复审 R2-2）：初始焦点经 .focus() 落在取消按钮，程序化焦点
+ * 不触发 :focus-visible 启发式——对话框内按钮一律 :focus 即显 1px accent
+ * 描边（spec §6 聚焦描边；复审像素扫描 accent=0 的问题修正）。 */
+.confirm-dialog .btn:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
 
 /* ===== 应用骨架（§3 布局） ===== */
 
@@ -172,23 +186,40 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  height: 36px;
   padding: 0 10px;
   cursor: pointer;
   color: var(--text);
-  font: 13px/1 var(--font-ui);
+  /* line-height 1.4 覆盖 CJK 字形下降部（descender）：行盒内 overflow:hidden
+   * 的子元素（ellipsis 名称/主机）以 1 倍行高会裁掉 CJK 下缘（Round 4
+   * 用户实测"文字下端被截"）。 */
+  font: 13px/1.4 var(--font-ui);
   white-space: nowrap;
 }
 .tree-row:hover { background: var(--sel); }
 .tree-row.selected { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
-/* 目录激活项编号 accent 色（fix wave C4）：编号激活态 token 既有语义 */
+/* 上下文分组（Round 4-5）：点击分组行设为归属上下文——底色提示、不抢
+ * 主机行选中态（accent 竖条与编号 accent 色仍归选中主机行）。 */
+.tree-row.context { background: var(--sel); }
 .tree-row.selected .tree-number { color: var(--accent); }
 .tree-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.tree-number { font: 12px/1 var(--font-mono); color: var(--dim); flex-shrink: 0; min-width: 20px; }
-.tree-name { overflow: hidden; text-overflow: ellipsis; }
+.tree-number { font: 12px/1.4 var(--font-mono); color: var(--dim); flex-shrink: 0; min-width: 20px; }
+/* 名称（Round 4-6）：ellipsis + title；最小可用宽 72px——常见 8 字符名
+ * 完整显示，右侧次要区先让位（复审 R2-3）。 */
+.tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+}
+.tree-bookmark .tree-name { min-width: 72px; }
+/* 右侧次要区（主机地址）：等宽 dim、basis 96px 右对齐；空间不足时先于
+ * 名称收缩至隐藏（flex-shrink 4 压过名称的 1），完整值由 title 承担。 */
 .tree-host {
+  flex: 0 1 96px;
+  min-width: 0;
   margin-left: auto;
-  font: 12px/1 var(--font-mono);
+  text-align: right;
+  font: 12px/1.4 var(--font-mono);
   color: var(--dim);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -199,13 +230,11 @@
 .tree-row:hover .tree-host,
 .tree-row:focus-within .tree-host { display: none; }
 
-/* 树形单行布局（polish #4，替代书签两行大块行）：每级缩进 16px
- * （.tree-children margin 累进）+ 1px 层级辅助线（children 左缘 --line）；
- * 行内 = 编号 + 图标（分组 Folder + ChevronRight 旋转折叠，书签 Terminal）
- * + 名称（ellipsis + title）+ 主机地址（行内次要信息，mono dim，悬停让位
- * 操作钮）+ 状态点（与台账/图签状态点同源）。分组行 Medium、书签行
- * Regular（§5 层级）。 */
-.tree-children { margin-left: 16px; border-left: 1px solid var(--line); }
+/* 树形层级（Round 2 修正）：depth 每级 16px 作用在行内容起点（行内联
+ * padding-left，BookmarkTree 承载）；辅助线为子级容器内的 1px --line
+ * 纵向元素，从父级缩进位延伸到子级列表底部（含嵌套层级）。 */
+.tree-children { position: relative; }
+.tree-guide { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
 .tree-row .tree-icon { flex-shrink: 0; color: var(--dim-strong); }
 .tree-group > .tree-row .tree-name { font-weight: 500; }
 .tree-chevron {
@@ -290,12 +319,30 @@
 .ctx-item:hover { background: var(--sel); }
 .ctx-item:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .ctx-item.danger { color: var(--danger); }
+/* 置灰项（终端右键菜单：无选区的复制 / 空剪贴板的粘贴）。 */
+.ctx-item:disabled { color: var(--disabled); cursor: default; }
+.ctx-item:disabled:hover { background: transparent; }
 
 /* ===== 台账表（未连接态主角） ===== */
 
 .ledger-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-.ledger-filter { flex-shrink: 0; padding: 8px 12px; border-bottom: 1px solid var(--line); }
-.ledger-filter .input { width: 100%; min-height: 32px; }
+.ledger-filter { flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.ledger-filter .input { width: 100%; min-height: 32px; flex: 1; }
+/* 分组过滤 chip（Round 4 续）：可移除的解除入口，与文本筛选叠加共存。 */
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 0 4px 0 8px;
+  min-height: 28px;
+  background: var(--sel);
+  border: 1px solid var(--line);
+  font: 12px/1 var(--font-ui);
+  color: var(--text);
+  white-space: nowrap;
+}
+.filter-chip .row-btn { width: 20px; height: 20px; }
 .ledger-scroll { flex: 1; overflow: auto; }
 /* 台账列宽（polish：列宽失衡修正）：table-layout fixed + 各数据列定宽，
  * 名称列取剩余宽度——长名称/长主机不再把"主机:端口"列值推到远端，
@@ -414,6 +461,46 @@
   overflow: hidden;
 }
 .pane-terminal { flex: 1; min-height: 0; }
+
+/* ===== 连接过程条（Round 4：页签行与终端之间的可折叠阶段条） ===== */
+
+.connect-progress {
+  flex-shrink: 0;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  font: 12px/1.6 var(--font-mono);
+  color: var(--dim-strong);
+  user-select: none;
+}
+.connect-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 10px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  cursor: pointer;
+  font: 12px/1 var(--font-mono);
+  text-align: left;
+}
+.connect-toggle:hover { background: var(--sel); color: var(--text); }
+.connect-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.connect-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.connect-stages { display: flex; flex-direction: column; padding: 2px 10px 6px 10px; }
+.connect-stage { display: flex; align-items: center; gap: 8px; min-height: 22px; }
+.connect-stage-name { font: 12px/1 var(--font-ui); color: var(--text); }
+.connect-stage-ms { font: 12px/1 var(--font-mono); color: var(--dim); }
+.connect-error {
+  font: 12px/1.5 var(--font-note);
+  color: var(--danger);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* 终端容器（fix wave B2）：容器顶部 8px 留白，首行字形不再被上缘裁切
  * （验收截图 04 问题）。fit addon 的行数 = 容器 computed height − .xterm
  * 自身 padding——底部对称 8px 留白抵消 Chromium 对 border-box 容器高度

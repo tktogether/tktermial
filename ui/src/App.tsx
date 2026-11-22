@@ -47,10 +47,11 @@ import {
 import TitleBlock, { type TitlePhase } from './features/titleblock/TitleBlock'
 import TabBar from './features/tabs/TabBar'
 import SplitPane from './features/tabs/SplitPane'
-import { closeSession, openSession, type SessionKind } from './features/terminal/session'
+import { closeSession, openSession, writeSessionText, type SessionKind } from './features/terminal/session'
 import { useWorkspace, type PaneInit } from './stores/workspace'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
+import { groupSubtreeIds, loadWorkspacePrefs, saveWorkspacePrefs, type WorkspacePrefs } from './features/connections/workspace-prefs'
 import { ThemeProvider } from './theme/ThemeProvider'
 import { useTheme } from './theme/theme-utils'
 
@@ -59,6 +60,7 @@ type Overlay =
   | { type: 'newBookmark'; groupId: string | null }
   | { type: 'editBookmark'; bookmark: Bookmark }
   | { type: 'newGroup'; parentId: string | null }
+  | { type: 'editGroup'; group: Group }
   | { type: 'credentials' }
   | { type: 'newCredential' }
 
@@ -93,6 +95,11 @@ function AppShell() {
   const activeTabId = useWorkspace((s) => s.activeTabId)
   // 在途 open 的代际守卫（按 pane 计）：pane 已关闭/被取代时晚到 resolve 回收。
   const openGenRef = useRef(new Map<string, number>())
+  // PSReadLine 历史预测注入定时器（Round 4-8）：卸载时全部清除。
+  const injectionTimersRef = useRef(new Set<ReturnType<typeof setTimeout>>())
+  // 停留状态（Round 4 续）：分组过滤 + 目录折叠集合，localStorage 持久化，
+  // 首屏恢复"上次停留"（无存档 → 完整内容）。
+  const [prefs, setPrefs] = useState<WorkspacePrefs>(() => loadWorkspacePrefs(window.localStorage))
   const [headerDate] = useState(() => new Date().toLocaleDateString('zh-CN'))
 
   // —— 数据装载（解锁后） ——
@@ -126,26 +133,53 @@ function AppShell() {
       .tabs.some((tab) => tab.panes.some((p) => p.id === paneId))
   }, [])
 
+  /** PSReadLine 历史预测注入（Round 4-8，仅本机 PowerShell 会话）：shell
+   * 就绪后延时 500ms 写入一行 PSReadLine 配置——逐会话生效、不改用户
+   * profile；PS5.1/无 PSReadLine 时静默无操作。pane 已关闭则跳过。 */
+  const schedulePredictionInjection = useCallback(
+    (sessionId: string, kind: SessionKind): void => {
+      if (!('Local' in kind) || kind.Local.shell !== 'powershell') return
+      const timer = setTimeout(() => {
+        injectionTimersRef.current.delete(timer)
+        // PS7 + PSReadLine 2.1 → 内联 ghost 历史预测；PS5.1（无 PredictionSource
+        // 参数）→ try/catch 静默无操作（参数绑定错误不受 -ErrorAction 管辖）。
+        void writeSessionText(
+          sessionId,
+          'if (Get-Module PSReadLine) { try { Set-PSReadLineOption -PredictionSource History -ErrorAction Stop } catch { } }\r',
+        ).catch(() => {})
+      }, 500)
+      injectionTimersRef.current.add(timer)
+    },
+    [],
+  )
+
   /** 为 pane 发起 session_open：代际守卫丢弃晚到 resolve（T10 minor③/T11
-   * 模式）——pane 已被关闭时晚到的 sessionId 立即 close 回收。 */
+   * 模式）——pane 已被关闭时晚到的 sessionId 立即 close 回收。
+   * Round 4-3：SSH 连接各阶段标记实时写入 pane.progress（过程条渲染；
+   * appendPaneProgress 对已关闭 pane 无操作）。 */
   const beginOpen = useCallback(
     (tabId: string, paneId: string, kind: SessionKind): void => {
       const gen = (openGenRef.current.get(paneId) ?? 0) + 1
       openGenRef.current.set(paneId, gen)
-      void openSession(kind)
+      void openSession(kind, (mark) => {
+        useWorkspace.getState().appendPaneProgress(tabId, paneId, mark)
+      })
         .then((id) => {
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) {
             void closeSession(id).catch(() => {})
             return
           }
           useWorkspace.getState().setPaneSession(tabId, paneId, id)
+          // PSReadLine 预测注入（本机 PowerShell）；pane 随后关闭时
+          // session_write 失败被捕获为无操作。
+          schedulePredictionInjection(id, kind)
         })
         .catch((error: unknown) => {
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) return
           useWorkspace.getState().setPaneFailed(tabId, paneId, describeError(error))
         })
     },
-    [paneExists],
+    [paneExists, schedulePredictionInjection],
   )
 
   /** 接通/新开统一入口：新建页签（协商中）→ session_open → 落位。 */
@@ -222,6 +256,9 @@ function AppShell() {
     () => () => {
       // 清空代际表：在途 open 的晚到 resolve 一律走回收分支。
       openGenRef.current.clear()
+      // PSReadLine 注入定时器全部清除（Round 4-8）。
+      for (const timer of injectionTimersRef.current) clearTimeout(timer)
+      injectionTimersRef.current.clear()
       for (const tab of useWorkspace.getState().tabs) {
         for (const pane of tab.panes) {
           if (pane.sessionId !== null) void closeSession(pane.sessionId).catch(() => {})
@@ -230,6 +267,20 @@ function AppShell() {
     },
     [],
   )
+
+  // 右键菜单治理（Round 4-1）：全应用 chrome 区域阻止浏览器原生菜单——
+  // 编号目录行自带应用内菜单（在行上 stopPropagation，不受本监听影响）；
+  // 台账/图签/页签/文件头/过程条=仅阻止；输入控件（input/textarea/select）
+  // 保留原生菜单（复制粘贴可用）。终端区右键在 TerminalView 内阻止并粘贴。
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent): void => {
+      const target = e.target as HTMLElement | null
+      if (target !== null && target.closest('input, textarea, select, [contenteditable]')) return
+      e.preventDefault()
+    }
+    window.addEventListener('contextmenu', onContextMenu)
+    return () => window.removeEventListener('contextmenu', onContextMenu)
+  }, [])
 
   /** 关闭页签（页签 X / Ctrl+W）：store 出账 sessionId，App 统一 closeSession。 */
   const handleCloseTab = useCallback((tabId: string): void => {
@@ -269,6 +320,41 @@ function AppShell() {
 
   // 目录/台账共用编号推导；台账认证列 = 凭证类别名（不含秘密）。
   const numbers = useMemo(() => computeNumbers(groups, bookmarks), [groups, bookmarks])
+
+  // 分组过滤（Round 4 续）：存档 id 失效（分组已删除）时视为未过滤。
+  const effectiveGroupFilterId =
+    prefs.groupFilterId !== null && groups.some((g) => g.id === prefs.groupFilterId)
+      ? prefs.groupFilterId
+      : null
+  const groupFilterIds = useMemo(
+    () => (effectiveGroupFilterId !== null ? groupSubtreeIds(groups, effectiveGroupFilterId) : null),
+    [effectiveGroupFilterId, groups],
+  )
+  const groupFilterName =
+    effectiveGroupFilterId !== null ? (groups.find((g) => g.id === effectiveGroupFilterId)?.name ?? '') : ''
+  // 停留状态持久化（状态变化即写；隐私模式写失败静默，会话内仍生效）。
+  useEffect(() => {
+    saveWorkspacePrefs(window.localStorage, prefs)
+  }, [prefs])
+  const toggleGroupFilter = useCallback((groupId: string): void => {
+    // 同组再点 = 解除过滤（toggle）。
+    setPrefs((prev) => ({
+      ...prev,
+      groupFilterId: prev.groupFilterId === groupId ? null : groupId,
+    }))
+  }, [])
+  const toggleGroupCollapse = useCallback((groupId: string): void => {
+    setPrefs((prev) => ({
+      ...prev,
+      collapsedIds: prev.collapsedIds.includes(groupId)
+        ? prev.collapsedIds.filter((id) => id !== groupId)
+        : [...prev.collapsedIds, groupId],
+    }))
+  }, [])
+  const clearGroupFilter = useCallback((): void => {
+    setPrefs((prev) => ({ ...prev, groupFilterId: null }))
+  }, [])
+
   const authLabels = useMemo(() => {
     const map = new Map<string, string>()
     for (const c of credentials) {
@@ -405,9 +491,11 @@ function AppShell() {
     [refresh, t],
   )
 
+  /** 新建/编辑分组（Round 4 分组编辑）：existing 提供时按同 id upsert 更新
+   * （T11 groups_upsert 既有语义），否则新建。 */
   const saveGroup = useCallback(
-    async (name: string, parentId: string | null): Promise<void> => {
-      await upsertGroup({ id: crypto.randomUUID(), name, parent_id: parentId })
+    async (name: string, parentId: string | null, existing?: Group): Promise<void> => {
+      await upsertGroup({ id: existing?.id ?? crypto.randomUUID(), name, parent_id: parentId })
       setOverlay(null)
       await refresh()
     },
@@ -568,11 +656,16 @@ function AppShell() {
           groups={groups}
           bookmarks={bookmarks}
           selectedId={selectedId}
+          contextGroupId={effectiveGroupFilterId}
+          onGroupActivate={(group) => toggleGroupFilter(group.id)}
+          collapsedIds={new Set(prefs.collapsedIds)}
+          onToggleCollapse={toggleGroupCollapse}
           onSelectBookmark={(bookmark) => setSelectedId(bookmark.id)}
           onOpenLocal={openLocal}
           onOpenCredentials={() => setOverlay({ type: 'credentials' })}
           onNewBookmark={(groupId) => setOverlay({ type: 'newBookmark', groupId })}
           onNewGroup={(parentId) => setOverlay({ type: 'newGroup', parentId })}
+          onEditGroup={(group) => setOverlay({ type: 'editGroup', group })}
           onEditBookmark={(bookmark) => setOverlay({ type: 'editBookmark', bookmark })}
           onDeleteBookmark={(bookmark) => void removeBookmark(bookmark)}
           onDeleteGroup={(group) => void removeGroup(group)}
@@ -603,6 +696,9 @@ function AppShell() {
               authLabels={authLabels}
               selectedId={selectedId}
               statusByBookmark={statusByBookmark}
+              groupFilterIds={groupFilterIds}
+              groupFilterName={groupFilterName}
+              onClearGroupFilter={clearGroupFilter}
               onSelect={(bookmark) => setSelectedId(bookmark.id)}
               onConnect={connectBookmark}
               onEdit={(bookmark) => setOverlay({ type: 'editBookmark', bookmark })}
@@ -644,7 +740,20 @@ function AppShell() {
         />
       )}
       {overlay?.type === 'newGroup' && (
-        <GroupForm groups={groups} onSave={(name) => void saveGroup(name, overlay.parentId)} onCancel={() => setOverlay(null)} />
+        <GroupForm
+          groups={groups}
+          initialParentId={overlay.parentId}
+          onSave={(name, parentId) => void saveGroup(name, parentId)}
+          onCancel={() => setOverlay(null)}
+        />
+      )}
+      {overlay?.type === 'editGroup' && (
+        <GroupForm
+          groups={groups}
+          group={overlay.group}
+          onSave={(name, parentId) => void saveGroup(name, parentId, overlay.group)}
+          onCancel={() => setOverlay(null)}
+        />
       )}
       {overlay?.type === 'credentials' && (
         <OverlayBackdrop onCancel={() => setOverlay(null)}>
@@ -702,23 +811,36 @@ function AppShell() {
   )
 }
 
-/** 新建分组表单（名称 + 上级分组；轻量内联覆盖层）。 */
+/** 新建/编辑分组表单（名称 + 上级分组；轻量内联覆盖层）。
+ * Round 4-5：上级分组下拉真实生效——初始值来自入口上下文（组内右键传入
+ * 的 parentId），提交时随 onSave 上行（此前下拉为死控件，归属只由入口
+ * 隐式决定）。
+ * Round 4 分组编辑：`group` 提供时进入编辑模式——预填组名与上级分组，
+ * 提交走同 id upsert（App 层 groups_upsert 既有语义，无后端改动）。 */
 function GroupForm(props: {
   groups: Group[]
-  onSave: (name: string) => void
+  /** 初始上级分组（新建入口上下文：根层入口为 null）。 */
+  initialParentId?: string | null
+  /** 编辑模式：提供时预填（name/parent_id），提交按同 id 更新。 */
+  group?: Group | null
+  onSave: (name: string, parentId: string | null) => void
   onCancel: () => void
 }) {
   const { t } = useTranslation()
-  const [name, setName] = useState('')
-  const [parentId, setParentId] = useState('')
+  const editing = props.group !== undefined && props.group !== null
+  const [name, setName] = useState(props.group?.name ?? '')
+  const [parentId, setParentId] = useState(
+    props.group !== undefined && props.group !== null ? (props.group.parent_id ?? '') : (props.initialParentId ?? ''),
+  )
   const [error, setError] = useState<string | null>(null)
+  const title = editing ? t('group.editTitle') : t('group.newTitle')
 
   return (
     <OverlayBackdrop onCancel={props.onCancel}>
       <form
         className="overlay-panel"
         role="form"
-        aria-label={t('group.newTitle')}
+        aria-label={title}
         style={{ minWidth: 360 }}
         onSubmit={(e) => {
           e.preventDefault()
@@ -726,10 +848,10 @@ function GroupForm(props: {
             setError(t('group.nameRequired'))
             return
           }
-          props.onSave(name.trim())
+          props.onSave(name.trim(), parentId === '' ? null : parentId)
         }}
       >
-        <h2 className="overlay-title">{t('group.newTitle')}</h2>
+        <h2 className="overlay-title">{title}</h2>
         <div className="field">
           <label className="field-label" htmlFor="group-name">
             {t('group.name')}

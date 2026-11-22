@@ -8,10 +8,15 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { invoke } from '@tauri-apps/api/core'
 import ConnectionForm from '../ConnectionForm'
 import CredentialForm from '../CredentialForm'
 import type { BookmarkFormInput, CredentialFormInput } from '../ConnectionForm'
 import '../../../i18n'
+
+// Round 4 测试连接：invoke 桩（connection_test 成败两路在组件层断言）。
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+const invokeMock = vi.mocked(invoke)
 
 const GROUPS = [
   { id: 'g1', name: '生产机', parent_id: null },
@@ -30,6 +35,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  invokeMock.mockReset()
 })
 
 describe('ConnectionForm 书签表单', () => {
@@ -174,5 +180,56 @@ describe('CredentialForm 凭证表单', () => {
   it('全部文案走 i18n：不渲染原始 key', () => {
     render(<CredentialForm onSave={vi.fn()} onCancel={() => {}} />)
     expect(document.body.textContent).not.toContain('credentials.')
+  })
+})
+
+describe('Round 4 测试连接（表单内联结果）', () => {
+  it('点击测试连接：connection_test 收到表单当前输入（口令材料）；成功显示"已接通 · N.Ns"', async () => {
+    invokeMock.mockResolvedValueOnce({ ok: true, elapsed_ms: 1234, error: null })
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'web-01' } })
+    fireEvent.change(screen.getByLabelText('主机'), { target: { value: '10.0.0.8' } })
+    fireEvent.change(screen.getByLabelText('端口'), { target: { value: '2222' } })
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'ops' } })
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证' }))
+    fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
+
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+    expect(await screen.findByText('已接通 · 1.2s')).toBeTruthy()
+    expect(invokeMock).toHaveBeenCalledWith('connection_test', {
+      host: '10.0.0.8',
+      port: 2222,
+      username: 'ops',
+      auth: { type: 'password', secret: 's3cret' },
+    })
+  })
+
+  it('失败路径：显示"测试失败：+ 后端原因"；测试中按钮禁用', async () => {
+    let resolveLater: (v: unknown) => void = () => {}
+    invokeMock.mockReturnValueOnce(new Promise((resolve) => { resolveLater = resolve }))
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
+
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+    // 测试中：按钮禁用 + "测试中…"。
+    expect((screen.getByRole('button', { name: '测试中…' }) as HTMLButtonElement).disabled).toBe(true)
+
+    resolveLater({ ok: false, elapsed_ms: 999, error: 'ssh connect failed: dial failed' })
+    expect(await screen.findByText((_, el) => el?.className === 'test-result fail')).toBeTruthy()
+    expect(screen.getByText((_, el) => el?.className === 'test-result fail')!.textContent).toContain('dial failed')
+  })
+
+  it('已有凭证模式：auth 载荷为 { type: "credential", id }（秘密不出后端）', async () => {
+    invokeMock.mockResolvedValueOnce({ ok: true, elapsed_ms: 500, error: null })
+    const CREDENTIALS = [{ id: 'c1', name: '跳板机口令', kind: 'password' as const }]
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={() => {}} />)
+
+    // 新建表单默认"不使用凭证"：切到已有凭证后再测试（载荷带凭证 id）。
+    fireEvent.click(screen.getByRole('radio', { name: '已有凭证' }))
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+    await screen.findByText('已接通 · 0.5s')
+    expect(invokeMock).toHaveBeenCalledWith('connection_test', expect.objectContaining({
+      auth: { type: 'credential', id: 'c1' },
+    }))
   })
 })

@@ -16,7 +16,7 @@ import { join } from 'node:path'
 import { beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import React from 'react'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { THEME_STORAGE_KEY, terminalThemeFromStyle, useTheme } from '../theme-utils'
+import { THEME_STORAGE_KEY, TERMINAL_ANSI_DARK, TERMINAL_ANSI_LIGHT, terminalThemeFromStyle, useTheme } from '../theme-utils'
 import ThemeProvider from '../ThemeProvider'
 import TerminalView from '../../features/terminal/TerminalView'
 import '../../i18n'
@@ -125,6 +125,11 @@ vi.mock('@xterm/xterm', () => ({
     write = vi.fn()
     onData = vi.fn(() => ({ dispose: vi.fn() }))
     onResize = vi.fn(() => ({ dispose: vi.fn() }))
+    // Round 4 复制粘贴键路由桩（防未定义调用）。
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
     dispose = vi.fn()
   },
 }))
@@ -237,6 +242,64 @@ describe('tokens.css（design-spec §4）', () => {
   })
 })
 
+// ===== 终端 ANSI 调色板（Round 3，机验锁定） =====
+
+describe('终端 ANSI 调色板（16 色 × 常规/亮色，对终端底色）', () => {
+  const ANSI_KEYS = [
+    'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+    'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue',
+    'brightMagenta', 'brightCyan', 'brightWhite',
+  ] as const
+
+  it('浅色调色板全部 32 色位对 --bg #F2F4F1 ≥4.5:1（PSReadLine 黄字可读根因修复）', () => {
+    const bg = lightVars['--bg']
+    expect(bg.toUpperCase()).toBe('#F2F4F1')
+    for (const key of ANSI_KEYS) {
+      const value = TERMINAL_ANSI_LIGHT[key]
+      expect(value, `light ${key}`).toMatch(/^#[0-9A-Fa-f]{6}$/)
+      expectContrastAtLeast(value, bg, 4.5, `light ansi ${key}/bg`)
+    }
+    // PSReadLine 重点色显式复核（Command=Yellow 最常用）。
+    expectContrastAtLeast(TERMINAL_ANSI_LIGHT.yellow, bg, 4.5, 'light ansi yellow(PSReadLine Command)/bg')
+    expectContrastAtLeast(TERMINAL_ANSI_LIGHT.brightYellow, bg, 4.5, 'light ansi brightYellow(PSReadLine bold Command)/bg')
+    expectContrastAtLeast(TERMINAL_ANSI_LIGHT.cyan, bg, 4.5, 'light ansi cyan(PSReadLine String)/bg')
+    expectContrastAtLeast(TERMINAL_ANSI_LIGHT.red, bg, 4.5, 'light ansi red/error/bg')
+  })
+
+  it('暗色调色板对 --bg #161C19 ≥3:1（black 豁免：深底黑前景不用于正文文本）', () => {
+    const bg = darkVars['--bg']
+    expect(bg.toUpperCase()).toBe('#161C19')
+    for (const key of ANSI_KEYS) {
+      if (key === 'black') continue // 豁免：theme-utils.ts 注释说明
+      const value = TERMINAL_ANSI_DARK[key]
+      expect(value, `dark ${key}`).toMatch(/^#[0-9A-Fa-f]{6}$/)
+      expectContrastAtLeast(value, bg, 3, `dark ansi ${key}/bg`)
+    }
+  })
+
+  it('两主题调色板键集合一致（16 色 × 2 档全量）', () => {
+    expect(Object.keys(TERMINAL_ANSI_LIGHT).sort()).toEqual([...ANSI_KEYS].sort())
+    expect(Object.keys(TERMINAL_ANSI_DARK).sort()).toEqual([...ANSI_KEYS].sort())
+  })
+
+  it('terminalThemeFromStyle 输出含 ANSI 调色板与选区底色（随主题切换）', () => {
+    // 模拟浅色主题的 data-theme（getComputedStyle 桩按 data-theme 返回变量）。
+    document.documentElement.setAttribute('data-theme', 'light')
+    const light = terminalThemeFromStyle(window.getComputedStyle(document.documentElement))
+    expect(light.background.toUpperCase()).toBe(lightVars['--bg'].toUpperCase())
+    expect(light.selectionBackground.toUpperCase()).toBe(lightVars['--sel'].toUpperCase())
+    expect(light.selectionInactiveBackground.toUpperCase()).toBe(lightVars['--cell'].toUpperCase())
+    expect(light.yellow).toBe(TERMINAL_ANSI_LIGHT.yellow)
+    expect(light.brightYellow).toBe(TERMINAL_ANSI_LIGHT.brightYellow)
+
+    document.documentElement.setAttribute('data-theme', 'dark')
+    const dark = terminalThemeFromStyle(window.getComputedStyle(document.documentElement))
+    expect(dark.yellow).toBe(TERMINAL_ANSI_DARK.yellow)
+    expect(dark.selectionBackground.toUpperCase()).toBe(darkVars['--sel'].toUpperCase())
+    document.documentElement.removeAttribute('data-theme')
+  })
+})
+
 // ===== ThemeProvider =====
 
 describe('ThemeProvider', () => {
@@ -280,14 +343,14 @@ describe('终端 theme 项跟随（xterm 不支持 var()，JS 读取）', () => 
     const style = {
       getPropertyValue: (name: string) => (name === '--bg' ? ' #F2F4F1 ' : name === '--text' ? '#1F2924' : ''),
     } as unknown as CSSStyleDeclaration
-    expect(terminalThemeFromStyle(style)).toEqual({
+    expect(terminalThemeFromStyle(style)).toMatchObject({
       background: '#F2F4F1',
       foreground: '#1F2924',
       cursor: '#1F2924',
       cursorAccent: '#F2F4F1',
     })
     const empty = { getPropertyValue: () => '' } as unknown as CSSStyleDeclaration
-    expect(terminalThemeFromStyle(empty)).toEqual({
+    expect(terminalThemeFromStyle(empty)).toMatchObject({
       background: '#161C19',
       foreground: '#CBD3CB',
       cursor: '#CBD3CB',

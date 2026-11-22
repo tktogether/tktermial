@@ -14,6 +14,7 @@ import { Fragment } from 'react'
 import { useTranslation } from 'react-i18next'
 import { X } from 'lucide-react'
 import TerminalView from '../terminal/TerminalView'
+import ConnectProgress from './ConnectProgress'
 import { paneDotClass, type SplitDir, type Tab } from '../../stores/workspace'
 
 export interface SplitPaneProps {
@@ -116,6 +117,9 @@ export default function SplitPane({
                       </button>
                     </div>
                   )}
+                  {/* 连接过程条（Round 4）：页签行与终端之间；本机会话
+                   * （ConPTY）无阶段可报，不展示。 */}
+                  {'Ssh' in pane.kind && <ConnectProgress pane={pane} />}
                   {pane.sessionId !== null ? (
                     <div className="pane-terminal" data-testid={`pane-terminal-${pane.id}`}>
                       <TerminalView

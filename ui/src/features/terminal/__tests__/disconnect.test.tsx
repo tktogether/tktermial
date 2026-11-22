@@ -28,6 +28,12 @@ vi.mock('@xterm/xterm', () => ({
     write = vi.fn()
     onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
     onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    // Round 4 复制粘贴键路由（TerminalView 挂载时注册；路由测试见
+    // terminal-clipboard.test.ts，此处仅补桩防未定义调用）。
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
     dispose = vi.fn()
   },
 }))
