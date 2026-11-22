@@ -16,7 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use tk_core::credentials::CredentialKind;
-use tk_core::ssh::{HostKeyConfirm, SshAuth, SshConfig, SshError, SshSession};
+use tk_core::ssh::{
+    HostKeyConfirm, KnownHosts, ReplaceOutcome, SshAuth, SshConfig, SshError, SshSession,
+};
 
 /// 无口令的 ed25519 测试私钥（OpenSSH PEM，仅用于本测试）。
 const PLAIN_PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
@@ -197,6 +199,159 @@ fn known_hosts_unknown_host_is_none() {
         .expect("lookup succeeds");
     assert!(stored.is_none(), "unknown host must have no fingerprint");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// S3：list 返回全部记录（host/port/fingerprint），损坏行报错而非静默丢弃。
+#[test]
+fn known_hosts_list_returns_entries_and_errors_on_corruption() {
+    let dir = temp_dir("kh-list");
+    let path = dir.join("known_hosts");
+    let kh = KnownHosts::new(&path);
+    kh.record("alpha.example", 22, "SHA256:Alpha")
+        .expect("record alpha");
+    kh.record("beta.example", 2222, "SHA256:Beta")
+        .expect("record beta");
+
+    let entries = kh.list().expect("list known hosts");
+    assert_eq!(entries.len(), 2, "all entries listed");
+    assert_eq!(entries[0].host, "alpha.example");
+    assert_eq!(entries[0].port, 22);
+    assert_eq!(entries[0].fingerprint, "SHA256:Alpha");
+    assert_eq!(entries[1].host, "beta.example");
+    assert_eq!(entries[1].port, 2222);
+    assert_eq!(entries[1].fingerprint, "SHA256:Beta");
+
+    // 损坏行：list 必须失败关闭（InvalidData），不得把坏文件当空集合。
+    fs::write(&path, "broken-line-without-separator\n").expect("corrupt file");
+    let err = kh.list().expect_err("corrupt file must error");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// S3：replace 以旧值匹配为前提（CAS）——匹配才替换；旧值不符返回 Conflict
+/// 且不改文件；其他主机记录保留。
+#[test]
+fn known_hosts_replace_cas_requires_matching_old_value() {
+    let dir = temp_dir("kh-cas");
+    let path = dir.join("known_hosts");
+    let kh = KnownHosts::new(&path);
+    kh.record("target.example", 22, "SHA256:Old")
+        .expect("record old target");
+    kh.record("other.example", 22, "SHA256:Other")
+        .expect("record other");
+
+    let outcome = kh
+        .replace("target.example", 22, "SHA256:Old", "SHA256:New")
+        .expect("CAS replace with matching old value");
+    assert_eq!(outcome, ReplaceOutcome::Replaced);
+    assert_eq!(
+        kh.lookup("target.example", 22)
+            .expect("lookup")
+            .as_deref(),
+        Some("SHA256:New")
+    );
+    assert_eq!(
+        kh.lookup("other.example", 22)
+            .expect("lookup")
+            .as_deref(),
+        Some("SHA256:Other"),
+        "other entries preserved"
+    );
+
+    // 旧值已不再匹配（例如另一连接已更新）：冲突，不写文件。
+    let before = fs::read(&path).expect("read before conflict");
+    let conflict = kh
+        .replace("target.example", 22, "SHA256:Old", "SHA256:Newer")
+        .expect("conflict reported");
+    assert_eq!(conflict, ReplaceOutcome::Conflict);
+    assert_eq!(
+        fs::read(&path).expect("read after conflict"),
+        before,
+        "conflict must not rewrite the file"
+    );
+    assert_eq!(
+        kh.lookup("target.example", 22)
+            .expect("lookup")
+            .as_deref(),
+        Some("SHA256:New")
+    );
+
+    // 无记录同样视为冲突（CAS 前提不成立），不创建文件。
+    let missing_path = dir.join("missing-target-known_hosts");
+    let missing = KnownHosts::new(&missing_path)
+        .replace("ghost.example", 22, "SHA256:Old", "SHA256:New")
+        .expect("missing record is a conflict");
+    assert_eq!(missing, ReplaceOutcome::Conflict);
+    assert!(
+        !missing_path.exists(),
+        "conflict must not create known_hosts"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// S3：forget 只移除目标记录并保留其他条目；无记录返回 false 且不重写文件。
+#[test]
+fn known_hosts_forget_removes_only_target_entry() {
+    let dir = temp_dir("kh-forget");
+    let path = dir.join("known_hosts");
+    let kh = KnownHosts::new(&path);
+    kh.record("a.example", 22, "SHA256:A")
+        .expect("record a");
+    kh.record("b.example", 22, "SHA256:B")
+        .expect("record b");
+    kh.record("c.example", 2200, "SHA256:C")
+        .expect("record c");
+
+    assert!(kh.forget("b.example", 22).expect("forget present"), "present entry removed");
+    assert_eq!(kh.lookup("b.example", 22).expect("lookup"), None);
+    assert_eq!(
+        kh.lookup("a.example", 22).expect("lookup").as_deref(),
+        Some("SHA256:A")
+    );
+    assert_eq!(
+        kh.lookup("c.example", 2200).expect("lookup").as_deref(),
+        Some("SHA256:C")
+    );
+
+    // 无记录：返回 false，文件字节不变（不产生无意义重写）。
+    let before = fs::read(&path).expect("read before noop forget");
+    assert!(!kh.forget("b.example", 22).expect("absent forget"), "absent entry reports false");
+    assert_eq!(
+        fs::read(&path).expect("read after noop forget"),
+        before,
+        "no-op forget must not rewrite the file"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// S3：known_hosts 读改写以进程内锁串行化——并发记录不同主机不得互相覆盖丢失。
+#[test]
+fn known_hosts_concurrent_records_do_not_lose_entries() {
+    let dir = temp_dir("kh-concurrent");
+    let path = dir.join("known_hosts");
+
+    let mut handles = Vec::new();
+    for worker in 0..8 {
+        let path = path.clone();
+        handles.push(std::thread::spawn(move || {
+            for item in 0..10 {
+                let host = format!("worker-{worker}-{item}.example");
+                KnownHosts::new(&path)
+                    .record(&host, 22, &format!("SHA256:fp-{worker}-{item}"))
+                    .expect("concurrent record");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker join");
+    }
+
+    let entries = KnownHosts::new(&path).list().expect("list after concurrent writes");
+    assert_eq!(entries.len(), 80, "every concurrent record is preserved");
     let _ = fs::remove_dir_all(&dir);
 }
 

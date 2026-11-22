@@ -15,7 +15,9 @@ mod hostkeys;
 mod sftp;
 
 pub use auth::{load_key, SshAuth};
-pub use hostkeys::{HostKeyConfirm, HostKeyPrompt, KnownHosts};
+pub use hostkeys::{
+    HostKeyConfirm, HostKeyPrompt, HostKeyPromptInfo, KnownHostEntry, KnownHosts, ReplaceOutcome,
+};
 pub use sftp::{source_fingerprint, RemoteEntry, SftpSession, TransferFingerprint};
 
 /// 通道消息类型（`russh::Channel` 的 `wait` 流产出）；从 ssh 模块重导出，
@@ -72,6 +74,18 @@ pub enum SshError {
     /// 携带旧（已记录）与新（本次出示）指纹，供交互流程展示与确认。
     #[error("ssh host key fingerprint changed")]
     HostKeyChanged { stored: String, presented: String },
+    /// 用户拒绝主机指纹确认（首连或指纹变更）：连接中止，known_hosts 不写入。
+    #[error("ssh host key rejected")]
+    HostKeyRejected,
+    /// 主机指纹确认超时（等待用户答复超过期限）：连接中止。
+    #[error("ssh host key prompt timed out")]
+    HostKeyPromptTimeout,
+    /// 指纹记录写入失败（known_hosts 不可写等）：连接中止（fail closed）。
+    #[error("ssh host key write failed: {0}")]
+    HostKeyWriteFailed(String),
+    /// 指纹变更加锁 CAS 冲突：记录已被其他连接更新；本次不写文件，需重试。
+    #[error("ssh host key record conflict")]
+    HostKeyRecordConflict,
     /// 认证材料无效：PEM 解析失败、密钥口令错误、口令非 UTF-8 等。
     #[error("invalid ssh credential: {0}")]
     Credential(String),

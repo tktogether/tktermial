@@ -171,10 +171,19 @@ function AppShell() {
     bookmark: Bookmark
     reason: ConnectBlockReason
   } | null>(null)
-  // 首连指纹确认（Round 10，UI 层状态）：后端握手挂起等待答复。
+  // 主机指纹确认（Round 10/S3，UI 层状态）：后端握手挂起等待答复。
+  // 单槽承载当前提示（队列/超时/关闭清理归 S4）；tabId/paneId 用于失败
+  // 备注归属与关闭 pane/tab 时撤销提示。
   const [hostkeyPrompt, setHostkeyPrompt] = useState<
-    (SessionHostKeyInfo & { respond: HostKeyResponder }) | null
+    (SessionHostKeyInfo & {
+      respond: HostKeyResponder
+      tabId: string
+      paneId: string
+    }) | null
   >(null)
+  // 指纹确认被拒绝/写入失败的本地化备注（按 pane 暂存，待 session_open
+  // 拒绝到达时落盘为 pane.reason；S6 收口为 {code,summary,detail}）。
+  const hostkeyNoteRef = useRef(new Map<string, string>())
   // 本机 shell 探测结果（Round 10 D）：图签"主机:端口"格显示完整路径/版本。
   const [localShellLabel, setLocalShellLabel] = useState<string | null>(null)
   // workspace 页签状态（store 记账，App 簿记会话生命周期）。
@@ -283,15 +292,22 @@ function AppShell() {
     (tabId: string, paneId: string, kind: SessionKind): void => {
       const gen = (openGenRef.current.get(paneId) ?? 0) + 1
       openGenRef.current.set(paneId, gen)
+      // 新一轮连接：清掉上一轮遗留的指纹备注。
+      hostkeyNoteRef.current.delete(paneId)
       void openSession(
         kind,
         (mark) => {
           useWorkspace.getState().appendPaneProgress(tabId, paneId, mark)
         },
         (info, respond) => {
-          // 指纹一律记录（图签"指纹"格）；首连弹确认对话框（后端挂起等待）。
-          useWorkspace.getState().setPaneFingerprint(tabId, paneId, info.fingerprint)
-          if (info.needs_confirm) setHostkeyPrompt({ ...info, respond })
+          // 已确认的指纹才写入图签（确认前不得提前显示服务器出示值，
+          // design-spec §2.2：首连/变更确认期间指纹格保持"—"）。
+          if (!info.needs_confirm) {
+            useWorkspace.getState().setPaneFingerprint(tabId, paneId, info.fingerprint)
+            return
+          }
+          // 首连/指纹变更：弹确认对话框（后端挂起等待答复）。
+          setHostkeyPrompt({ ...info, respond, tabId, paneId })
         },
       )
         .then((id) => {
@@ -310,8 +326,26 @@ function AppShell() {
         })
         .catch(async (error: unknown) => {
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) return
-          const reason = describeError(error)
-          useWorkspace.getState().setPaneFailed(tabId, paneId, reason)
+          // 连接已结束：若该 pane 的确认框仍在显示（如提示期间连接超时/断开），
+          // 撤销提示（后端待答复项已随连接结束清理，答复不再有效）。完整
+          // 提示生命周期/队列归 S4。
+          setHostkeyPrompt((current) =>
+            current !== null && current.paneId === paneId ? null : current,
+          )
+          const errorText = describeError(error)
+          // S3 信任边界失败态：拒绝/写失败/CAS 冲突落本地化备注（原文留在
+          // 后端错误链与审计日志；S6 收口失败码与 detail）。
+          const note =
+            hostkeyNoteRef.current.get(paneId) ??
+            (errorText.includes('host key write failed')
+              ? t('hostkey.writeFailedNote')
+              : errorText.includes('host key record conflict')
+                ? t('hostkey.recordConflictNote')
+                : errorText.includes('host key prompt timed out')
+                  ? t('hostkey.promptTimeoutNote')
+                  : null)
+          hostkeyNoteRef.current.delete(paneId)
+          useWorkspace.getState().setPaneFailed(tabId, paneId, note ?? errorText)
           // R1 I5：预检通过后凭证被并发删除（TOCTOU）→ 会话以 NoCredential/
           // credential not found 拒绝。刷新书签与凭证快照后转入"编辑主机"
           // 预检；失败 pane 的重试动作同样经 guardCredential 进入该入口。
@@ -326,7 +360,7 @@ function AppShell() {
           }
         })
     },
-    [bookmarks, paneExists, refresh, schedulePredictionInjection],
+    [bookmarks, paneExists, refresh, schedulePredictionInjection, t],
   )
 
   /** 接通/新开统一入口：新建页签（协商中）→ session_open → 落位。 */
@@ -460,22 +494,35 @@ function AppShell() {
     return () => window.removeEventListener('contextmenu', onContextMenu)
   }, [])
 
-  /** 关闭页签（页签 X / Ctrl+W）：store 出账 sessionId，App 统一 closeSession。 */
+  /** 关闭页签（页签 X / Ctrl+W）：store 出账 sessionId，App 统一 closeSession。
+   * S3：该页签若有挂起的指纹确认，先答复拒绝并撤销提示（避免握手无限
+   * 悬挂；队列化/多提示清理归 S4）。 */
   const handleCloseTab = useCallback((tabId: string): void => {
     const tab = useWorkspace.getState().tabs.find((t) => t.id === tabId)
     const sessionIds = useWorkspace.getState().closeTab(tabId)
     if (tab !== undefined) {
       for (const pane of tab.panes) openGenRef.current.delete(pane.id)
     }
+    if (hostkeyPrompt !== null && hostkeyPrompt.tabId === tabId) {
+      hostkeyNoteRef.current.delete(hostkeyPrompt.paneId)
+      hostkeyPrompt.respond(false)
+      setHostkeyPrompt(null)
+    }
     for (const id of sessionIds) void closeSession(id).catch(() => {})
-  }, [])
+  }, [hostkeyPrompt])
 
-  /** 关闭分屏 pane：另一 pane 的会话不受影响。 */
+  /** 关闭分屏 pane：另一 pane 的会话不受影响。S3：该 pane 的挂起指纹确认
+   * 先答复拒绝并撤销提示。 */
   const handleClosePane = useCallback((tabId: string, paneId: string): void => {
     const sessionId = useWorkspace.getState().closePane(tabId, paneId)
     openGenRef.current.delete(paneId)
+    if (hostkeyPrompt !== null && hostkeyPrompt.paneId === paneId) {
+      hostkeyNoteRef.current.delete(paneId)
+      hostkeyPrompt.respond(false)
+      setHostkeyPrompt(null)
+    }
     if (sessionId !== null) void closeSession(sessionId).catch(() => {})
-  }, [])
+  }, [hostkeyPrompt])
 
   /** pane 会话退出（session://closed）：established → 断开（页签状态点熄灭）；
    * 其余状态忽略（重连窗口期旧会话的 closed 不回退新流程）。 */
@@ -1204,22 +1251,35 @@ function AppShell() {
           onCancel={() => setOverlay({ type: 'credentials' })}
         />
       )}
-      {/* 首连指纹确认（Round 10）：信任 → known_hosts 记录并继续连接；
-       * 取消 → 中止连接且不写入。 */}
+      {/* 主机指纹确认（Round 10/S3）：
+       * 首连：信任 → known_hosts 记录并继续连接；取消 → 中止且不写入。
+       * 变更：勾选核实并确认 → CAS 更新记录后继续；取消并断开 → 中止且
+       * 记录保持原值（失败备注由 beginOpen 的 catch 落位）。 */}
       <HostKeyDialog
         open={hostkeyPrompt !== null}
+        mode={hostkeyPrompt?.kind === 'changed' ? 'changed' : 'first'}
         host={hostkeyPrompt?.host ?? ''}
         port={hostkeyPrompt?.port ?? 22}
         fingerprint={hostkeyPrompt?.fingerprint ?? ''}
+        storedFingerprint={hostkeyPrompt?.stored_fingerprint ?? null}
         onAccept={() => {
           const prompt = hostkeyPrompt
           setHostkeyPrompt(null)
-          prompt?.respond(true)
+          if (prompt === null) return
+          hostkeyNoteRef.current.delete(prompt.paneId)
+          prompt.respond(true)
         }}
         onReject={() => {
           const prompt = hostkeyPrompt
           setHostkeyPrompt(null)
-          prompt?.respond(false)
+          if (prompt === null) return
+          hostkeyNoteRef.current.set(
+            prompt.paneId,
+            prompt.kind === 'changed'
+              ? t('hostkey.changedRejectedNote')
+              : t('hostkey.firstRejectedNote'),
+          )
+          prompt.respond(false)
         }}
       />
       {/* 凭证删除确认（S2）：未引用=普通确认；被 N 台引用=danger 确认

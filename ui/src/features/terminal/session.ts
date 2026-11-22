@@ -98,7 +98,9 @@ export interface DisconnectInfo {
 export function classifyDisconnect(reason: string): DisconnectCategory {
   if (reason.includes('authentication failed')) return 'auth'
   if (reason.includes('fingerprint changed')) return 'hostKeyChanged'
-  if (reason.includes('user rejected host key')) return 'hostkeyRejected'
+  if (reason.includes('host key rejected') || reason.includes('user rejected host key')) {
+    return 'hostkeyRejected'
+  }
   if (reason.includes('timeout')) return 'timeout'
   if (reason.includes('refused') || reason.includes('os error 10061')) return 'refused'
   if (
@@ -137,25 +139,29 @@ export interface SessionProgressMark {
 /** 进度回调：SSH 连接各阶段完成时逐个触发。 */
 export type ProgressListener = (mark: SessionProgressMark) => void
 
-/** 主机指纹回报（Round 10；与后端 HostKeyInfo 对应）。 */
+/** 主机指纹回报（Round 10/S3；与后端 HostKeyInfo 对应）。 */
 export interface SessionHostKeyInfo {
   host: string
   port: number
-  /** OpenSSH 形态 SHA256 指纹串。 */
+  /** OpenSSH 形态 SHA256 指纹串（服务器本次出示值）。 */
   fingerprint: string
-  /** 首连需用户确认（false=已记录指纹的常规回报，仅用于展示）。 */
+  /** 首连或指纹变更需用户确认（false=已记录指纹的常规回报，仅用于展示）。 */
   needs_confirm: boolean
+  /** 确认类别：首连 / 已记录指纹变更（展示回报缺省为 first）。 */
+  kind?: 'first' | 'changed'
+  /** 已记录指纹（首连缺省；变更时供弹窗显示旧值）。 */
+  stored_fingerprint?: string | null
 }
 
-/** 指纹确认答复回调（accepted=true 继续连接，false 中止）。 */
-export type HostKeyResponder = (accepted: boolean) => void
+/** 指纹确认答复回调（accept=true 继续连接，false 中止）。 */
+export type HostKeyResponder = (accept: boolean) => void
 
 /** 指纹回报回调（needs_confirm=true 时须调用 responder 答复）。 */
 export type HostKeyListener = (info: SessionHostKeyInfo, respond: HostKeyResponder) => void
 
-/** 首连指纹确认答复（session_hostkey_respond）。 */
-export async function respondHostKey(token: string, accepted: boolean): Promise<void> {
-  await invoke('session_hostkey_respond', { token, accepted }).catch(() => {})
+/** 首连/变更指纹确认答复（session_hostkey_respond）。 */
+export async function respondHostKey(token: string, accept: boolean): Promise<void> {
+  await invoke('session_hostkey_respond', { token, accept }).catch(() => {})
 }
 
 /** 进度事件监听保持时长（毫秒）：session_open 返回后进度事件可能仍在

@@ -3,7 +3,9 @@
 //! - 文件格式：每行一条 `<host>:<port> <指纹>`，`#` 开头为注释；指纹为
 //!   OpenSSH 形态的 `SHA256:<base64>`。
 //! - 首连（无记录）经 [`HostKeyConfirm`] 策略确认后写入指纹；
-//! - 已存记录与服务器指纹不一致 → [`SshError::HostKeyChanged`]，拒绝继续。
+//! - 已存记录与服务器指纹不一致 → 交互策略经确认后以 CAS
+//!   （[`KnownHosts::replace`]）更新记录；拒绝或非交互策略 →
+//!   [`SshError::HostKeyChanged`] 拒绝继续。
 
 use std::future::Future;
 use std::io;
@@ -17,9 +19,40 @@ use russh::keys::ssh_key::PublicKey;
 
 use super::SshError;
 
-/// 首连主机指纹确认回调：输入指纹字符串（`SHA256:<base64>`），返回是否信任
-/// 该主机。上层通常弹出确认对话框等待用户选择，因此为异步回调。
-pub type HostKeyPrompt = Box<dyn Fn(String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+/// 主机指纹确认请求：首连时 `stored=None`；已记录指纹与本次出示不一致
+/// （变更）时 `stored` 为已记录值、`presented` 为服务器本次出示值。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HostKeyPromptInfo {
+    /// 主机名或 IP。
+    pub host: String,
+    /// 端口。
+    pub port: u16,
+    /// known_hosts 已记录指纹（首连为 `None`）。
+    pub stored: Option<String>,
+    /// 服务器本次出示指纹（OpenSSH 形态 `SHA256:<base64>`）。
+    pub presented: String,
+}
+
+/// 主机指纹确认回调：返回是否信任该主机。上层通常弹出确认对话框等待用户
+/// 选择，因此为异步回调。变更场景的接受结果由 core 以 CAS 方式落盘。
+pub type HostKeyPrompt =
+    Box<dyn Fn(HostKeyPromptInfo) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// CAS 更新结果：旧值匹配=已替换；旧值已被其他写入改变/记录不存在=冲突
+/// （文件不被修改）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceOutcome {
+    Replaced,
+    Conflict,
+}
+
+/// 一条 known_hosts 记录。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct KnownHostEntry {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+}
 
 /// 主机指纹确认策略：known_hosts 文件路径 + 可选的首连确认回调。
 ///
@@ -67,9 +100,16 @@ impl HostKeyConfirm {
 }
 
 /// known_hosts 文件存取（`<host>:<port> <指纹>` 行格式）。
+///
+/// 所有读改写经进程内专用锁串行化（[`KNOWN_HOSTS_LOCK`]）：并发会话不会
+/// 因交叉读改写而互相覆盖记录。CAS 的"读旧值 → 比较 → 写新值"是一次加锁
+/// 内完成的原子操作（跨进程并发由原子 rename 与旧值校验兜底）。
 pub struct KnownHosts {
     path: PathBuf,
 }
+
+/// known_hosts 专属进程内互斥锁（所有实例共享；只覆盖文件读改写，不跨 await）。
+static KNOWN_HOSTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl KnownHosts {
     /// 指向 known_hosts 文件的存取器（文件按需创建）。
@@ -79,6 +119,12 @@ impl KnownHosts {
 
     /// 读取主机的已存指纹；无记录或文件尚不存在 → `None`。
     pub fn lookup(&self, host: &str, port: u16) -> io::Result<Option<String>> {
+        let _guard = KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.lookup_locked(host, port)
+    }
+
+    /// 锁内版本的 lookup（供本模块的 CAS/验证路径复用，避免二次加锁）。
+    fn lookup_locked(&self, host: &str, port: u16) -> io::Result<Option<String>> {
         let key = entry_key(host, port);
         Ok(read_entries(&self.path)?
             .into_iter()
@@ -86,25 +132,105 @@ impl KnownHosts {
             .map(|(_, fp)| fp))
     }
 
+    /// 列出全部记录（按文件顺序）；文件不存在视为空集合，损坏行报错。
+    pub fn list(&self) -> io::Result<Vec<KnownHostEntry>> {
+        let _guard = KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = Vec::new();
+        for (key, fingerprint) in read_entries(&self.path)? {
+            let (host, port) = parse_entry_key(&key)?;
+            entries.push(KnownHostEntry {
+                host,
+                port,
+                fingerprint,
+            });
+        }
+        Ok(entries)
+    }
+
     /// 写入主机指纹；同主机旧记录被替换，其余记录保留。
     ///
     /// 落盘为原子写（同目录临时文件 + 刷盘 + rename 覆盖，与凭证库/store 层
     /// 同款）：进程中断不留半截文件，防护栏不会因半写而静默失效。
     pub fn record(&self, host: &str, port: u16, fingerprint: &str) -> io::Result<()> {
+        let _guard = KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let key = entry_key(host, port);
         let mut entries = read_entries(&self.path)?;
         entries.retain(|(k, _)| k != &key);
         entries.push((key, fingerprint.to_string()));
+        self.write_entries(&entries)
+    }
 
+    /// CAS 更新：仅当当前记录等于 `expected_old` 时替换为 `new`；否则返回
+    /// [`ReplaceOutcome::Conflict`] 且不修改文件。记录不存在同样视为冲突。
+    pub fn replace(
+        &self,
+        host: &str,
+        port: u16,
+        expected_old: &str,
+        new: &str,
+    ) -> io::Result<ReplaceOutcome> {
+        let _guard = KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let key = entry_key(host, port);
+        let mut entries = read_entries(&self.path)?;
+        let Some(current) = entries
+            .iter()
+            .find(|(k, _)| k == &key)
+            .map(|(_, fp)| fp.clone())
+        else {
+            return Ok(ReplaceOutcome::Conflict);
+        };
+        if current != expected_old {
+            return Ok(ReplaceOutcome::Conflict);
+        }
+        entries.retain(|(k, _)| k != &key);
+        entries.push((key, new.to_string()));
+        self.write_entries(&entries)?;
+        Ok(ReplaceOutcome::Replaced)
+    }
+
+    /// 移除主机的已存指纹；返回是否实际删除。无记录时不重写文件（幂等）。
+    pub fn forget(&self, host: &str, port: u16) -> io::Result<bool> {
+        let _guard = KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let key = entry_key(host, port);
+        let mut entries = read_entries(&self.path)?;
+        let before = entries.len();
+        entries.retain(|(k, _)| k != &key);
+        if entries.len() == before {
+            return Ok(false);
+        }
+        self.write_entries(&entries)?;
+        Ok(true)
+    }
+
+    /// 锁内版本：把 `(键, 指纹)` 集合按文件契约原子落盘。
+    fn write_entries(&self, entries: &[(String, String)]) -> io::Result<()> {
         let mut buf = String::from("# TKtermial known hosts: <host>:<port> <sha256 fingerprint>\n");
         for (k, fp) in entries {
-            buf.push_str(&k);
+            buf.push_str(k);
             buf.push(' ');
-            buf.push_str(&fp);
+            buf.push_str(fp);
             buf.push('\n');
         }
         write_atomic(&self.path, buf.as_bytes())
     }
+}
+
+/// known_hosts 行键解析：`<host>:<port>` → (host, port)。IPv6 等含冒号主机
+/// 名按最后一个 `:` 分隔；端口非法视为文件损坏（fail closed）。
+fn parse_entry_key(key: &str) -> io::Result<(String, u16)> {
+    let Some((host, port)) = key.rsplit_once(':') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed known_hosts key: {key:?}"),
+        ));
+    };
+    let port = port.parse::<u16>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed known_hosts port: {key:?}"),
+        )
+    })?;
+    Ok((host.to_string(), port))
 }
 
 /// known_hosts 行键：`<host>:<port>`（端口恒写出，避免解析歧义）。
@@ -188,7 +314,10 @@ fn fingerprint_of(presented: &PublicKeyOrCertificate) -> String {
 
 /// TOFU 校验：
 /// - 已存指纹匹配 → 信任；
-/// - 已存指纹不匹配 → [`SshError::HostKeyChanged`]（携带旧/新指纹）；
+/// - 已存指纹不匹配 → 非交互策略直接 [`SshError::HostKeyChanged`]（携带旧/
+///   新指纹）；交互策略（`prompted`）先经确认回调展示变更，接受后以 CAS
+///   （旧值必须仍等于已记录值）更新记录，冲突/写失败分别报
+///   [`SshError::HostKeyRecordConflict`] / [`SshError::HostKeyWriteFailed`]；
 /// - 无记录 → 信任策略（`trust_new`）下经确认回调（或自动）同意后写入指纹；
 ///   `observe` 策略（`trust_new = false`）直接放行且不写文件。
 pub(super) async fn verify_host_key(
@@ -201,23 +330,53 @@ pub(super) async fn verify_host_key(
     let known = KnownHosts::new(&confirm.known_hosts);
     match known.lookup(host, port)? {
         Some(stored) if stored == fingerprint => Ok(true),
-        Some(stored) => Err(SshError::HostKeyChanged {
-            stored,
-            presented: fingerprint,
-        }),
+        Some(stored) => {
+            // 变更：交互策略可确认新指纹并 CAS 更新；拒绝=HostKeyRejected。
+            let Some(prompt) = &mut confirm.prompt else {
+                return Err(SshError::HostKeyChanged {
+                    stored,
+                    presented: fingerprint,
+                });
+            };
+            let accepted = prompt(HostKeyPromptInfo {
+                host: host.to_string(),
+                port,
+                stored: Some(stored.clone()),
+                presented: fingerprint.clone(),
+            })
+            .await;
+            if !accepted {
+                return Err(SshError::HostKeyRejected);
+            }
+            match known.replace(host, port, &stored, &fingerprint) {
+                Ok(ReplaceOutcome::Replaced) => Ok(true),
+                Ok(ReplaceOutcome::Conflict) => Err(SshError::HostKeyRecordConflict),
+                Err(e) => Err(SshError::HostKeyWriteFailed(e.to_string())),
+            }
+        }
         None if !confirm.trust_new => Ok(true),
         None => {
             let accepted = match &mut confirm.prompt {
-                Some(prompt) => prompt(fingerprint.clone()).await,
+                Some(prompt) => {
+                    prompt(HostKeyPromptInfo {
+                        host: host.to_string(),
+                        port,
+                        stored: None,
+                        presented: fingerprint.clone(),
+                    })
+                    .await
+                }
                 None => true,
             };
             if accepted {
-                known.record(host, port, &fingerprint)?;
+                known.record(host, port, &fingerprint).map_err(|e| {
+                    SshError::HostKeyWriteFailed(e.to_string())
+                })?;
                 Ok(true)
             } else {
-                // 上层拒绝信任（Round 10）：握手中止并给出明确错误文案；
-                // known_hosts 不写入（下次连接仍按首连处理）。
-                Err(SshError::Connect("user rejected host key".into()))
+                // 上层拒绝信任（Round 10）：握手中止；known_hosts 不写入
+                // （下次连接仍按首连处理）。
+                Err(SshError::HostKeyRejected)
             }
         }
     }
@@ -226,7 +385,8 @@ pub(super) async fn verify_host_key(
 #[cfg(test)]
 mod tests {
     use super::{
-        fingerprint_of, HostKeyConfirm, HostKeyPrompt, KnownHosts, read_entries, verify_host_key,
+        fingerprint_of, read_entries, verify_host_key, HostKeyConfirm, HostKeyPrompt,
+        HostKeyPromptInfo, KnownHosts,
     };
     use crate::ssh::SshError;
     use russh::keys::PublicKeyOrCertificate;
@@ -241,7 +401,7 @@ mod tests {
     }
 
     fn prompted_confirm(path: &std::path::Path, accept: bool) -> HostKeyConfirm {
-        let prompt: HostKeyPrompt = Box::new(move |_fingerprint: String| {
+        let prompt: HostKeyPrompt = Box::new(move |_info: HostKeyPromptInfo| {
             Box::pin(async move { accept })
         });
         HostKeyConfirm::prompted(path, prompt)
@@ -329,16 +489,100 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// Round 10：拒绝信任 → 明确错误文案，known_hosts 不写入（下次仍按首连）。
+    /// Round 10/S3：拒绝信任 → 专用错误 HostKeyRejected，known_hosts 不写入
+    /// （下次仍按首连）。
     #[test]
     fn prompted_reject_errors_without_recording() {
         let path = temp_path("prompt-reject");
         let mut confirm = prompted_confirm(&path, false);
         let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
             .expect_err("reject must error");
-        assert!(matches!(err, SshError::Connect(ref m) if m.contains("user rejected host key")), "got {err}");
+        assert!(matches!(err, SshError::HostKeyRejected), "got {err}");
         assert!(KnownHosts::new(&path).lookup("host1", 22).unwrap().is_none(), "nothing recorded");
         assert!(!path.exists(), "known_hosts file not created on reject");
+    }
+
+    /// S3：指纹变更经确认接受 → CAS 替换记录（旧值保留给 CAS 核对），
+    /// 回调收到 host/port/已记录/本次出示。
+    #[test]
+    fn prompted_changed_accept_replaces_record() {
+        let path = temp_path("prompt-changed-accept");
+        std::fs::write(&path, "# keep\nhost1:22 SHA256:old-record\nhost2:22 SHA256:other\n")
+            .unwrap();
+        let presented_fp = fingerprint_of(&presented());
+        let expected = presented_fp.clone();
+        let prompt: HostKeyPrompt = Box::new(move |info: HostKeyPromptInfo| {
+            let expected = expected.clone();
+            Box::pin(async move {
+                assert_eq!(info.host, "host1");
+                assert_eq!(info.port, 22);
+                assert_eq!(info.stored.as_deref(), Some("SHA256:old-record"));
+                assert_eq!(info.presented, expected);
+                true
+            })
+        });
+        let mut confirm = HostKeyConfirm::prompted(&path, prompt);
+        let accepted = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect("changed accept connects");
+        assert!(accepted, "changed accept returns true");
+        assert_eq!(
+            KnownHosts::new(&path).lookup("host1", 22).unwrap().as_deref(),
+            Some(presented_fp.as_str()),
+            "record replaced with presented fingerprint"
+        );
+        assert_eq!(
+            KnownHosts::new(&path).lookup("host2", 22).unwrap().as_deref(),
+            Some("SHA256:other"),
+            "other entries preserved"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// S3：指纹变更拒绝 → HostKeyRejected，记录保持原样（不更新）。
+    #[test]
+    fn prompted_changed_reject_keeps_record_and_errors() {
+        let path = temp_path("prompt-changed-reject");
+        std::fs::write(&path, "host1:22 SHA256:old-record\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut confirm = prompted_confirm(&path, false);
+        let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect_err("changed reject must error");
+        assert!(matches!(err, SshError::HostKeyRejected), "got {err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "reject must not update known_hosts"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// S3 信任边界竞态：用户接受期间另一连接已更新记录 → CAS 冲突；
+    /// 本次不覆盖（文件保持另一连接写入值），返回 HostKeyRecordConflict。
+    #[test]
+    fn prompted_changed_accept_conflict_does_not_overwrite() {
+        let path = temp_path("prompt-changed-conflict");
+        std::fs::write(&path, "host1:22 SHA256:old-record\n").unwrap();
+        let path_for_prompt = path.clone();
+        let prompt: HostKeyPrompt = Box::new(move |_info: HostKeyPromptInfo| {
+            let path = path_for_prompt.clone();
+            Box::pin(async move {
+                // 模拟确认框打开期间另一会话更新了同一主机指纹。
+                KnownHosts::new(&path)
+                    .record("host1", 22, "SHA256:concurrent-writer")
+                    .expect("simulate concurrent writer");
+                true
+            })
+        });
+        let mut confirm = HostKeyConfirm::prompted(&path, prompt);
+        let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect_err("stale expected_old must conflict");
+        assert!(matches!(err, SshError::HostKeyRecordConflict), "got {err}");
+        assert_eq!(
+            KnownHosts::new(&path).lookup("host1", 22).unwrap().as_deref(),
+            Some("SHA256:concurrent-writer"),
+            "conflicting write must not be overwritten"
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// S0：observe 策略对无记录主机放行且**不写** known_hosts——文件不存在
@@ -421,8 +665,8 @@ mod tests {
     }
 
     /// 信任边界写失败：known_hosts 所在目录不存在时记录写入报
-    /// [`SshError::Io`]，连接失败关闭（不得在未记录的情况下放行）。
-    /// 该分支属于 prompted/auto 的建信任路径；observe 本身不写盘。
+    /// [`SshError::HostKeyWriteFailed`]，连接失败关闭（不得在未记录的情况下
+    /// 放行）。该分支属于 prompted/auto 的建信任路径；observe 本身不写盘。
     #[test]
     fn prompted_accept_write_failure_fails_closed() {
         let base = temp_path("write-fail");
@@ -431,8 +675,10 @@ mod tests {
         let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
             .expect_err("write failure must fail closed");
         match err {
-            SshError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
-            other => panic!("expected SshError::Io(NotFound), got {other}"),
+            SshError::HostKeyWriteFailed(detail) => {
+                assert!(!detail.is_empty(), "write failure carries detail");
+            }
+            other => panic!("expected SshError::HostKeyWriteFailed, got {other}"),
         }
         assert!(!path.exists(), "no fingerprint file after failed write");
     }

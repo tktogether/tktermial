@@ -70,6 +70,41 @@
 }
 .hostkey-dialog { min-width: 400px; max-width: 520px; }
 
+/* 指纹变更确认（S3）：两组完整指纹 + 风险说明 + 必选确认门。
+ * 指纹文本可选择（核实时复制比对），不继承任何禁用选择的容器规则。
+ * 宽度用双类选择器覆盖后置的 .overlay-panel/.confirm-dialog 约束。 */
+.overlay-panel.hostkey-dialog-changed { min-width: 520px; max-width: 640px; }
+.hostkey-fingerprint-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.hostkey-fingerprint-label { font: 12px var(--font-note); color: var(--dim-strong); }
+.hostkey-fingerprint-group .hostkey-fingerprint { color: var(--text); }
+.hostkey-fingerprint { user-select: text; }
+.overlay-hint.hostkey-risk { color: var(--danger); }
+/* 变更确认动作区：DOM 顺序=取消→复选框→更新（Tab 契约）；grid 区域把
+ * 复选框置于按钮行上方（尚未勾选时 danger 按钮禁用）。 */
+.hostkey-changed-footer {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  grid-template-areas:
+    'check check check'
+    'cancel . update';
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 10px;
+}
+/* 双类选择器覆盖后置 .checkbox-item 的 line-height/align-items。 */
+.hostkey-confirm-check.checkbox-item {
+  grid-area: check;
+  align-items: flex-start;
+  line-height: 1.5;
+}
+.hostkey-confirm-check span { padding-top: 1px; }
+.hostkey-cancel { grid-area: cancel; justify-self: start; }
+.hostkey-update { grid-area: update; justify-self: end; }
+
 /* 危险主按钮（确认对话框删除键，polish #3）：静置态严格 var(--danger)——
  * 浅色主题下该 token 即 #9C3342（tokens.css 浅色 --danger，§4 浅色映射按
  * ≥4.5:1 配对规则的计算值，非 hover 态、非规范外变体；复审 R2-4 实测值

@@ -24,7 +24,20 @@
     "title": "首次连接 · 主机指纹确认",
     "hint": "尚未记录该主机指纹。指纹由服务器公钥计算（SHA256）；核对无误后信任并连接，信任后写入本机记录。",
     "trust": "信任并连接",
-    "cancel": "取消"
+    "cancel": "取消",
+    "changedTitle": "主机指纹已变更",
+    "changedHint": "服务器当前出示的指纹与本机已记录的指纹不一致，连接已暂停等待确认。",
+    "changedRisk": "可能是服务器重装、主机密钥轮换，也可能是中间人攻击。请通过独立渠道（控制台、运维人员或其他可信来源）核实该主机身份后再更新记录；无法确认时应取消。",
+    "storedLabel": "已记录指纹",
+    "presentedLabel": "当前出示指纹",
+    "confirmCheckbox": "我已独立核实主机身份，确认更新本机指纹记录",
+    "cancelChanged": "取消并断开",
+    "update": "更新记录并连接",
+    "firstRejectedNote": "已取消主机指纹确认",
+    "changedRejectedNote": "主机指纹变更 · 未信任，记录未更新",
+    "writeFailedNote": "指纹记录写入失败，连接已中止",
+    "recordConflictNote": "主机指纹记录已被其他连接更新，请重试",
+    "promptTimeoutNote": "指纹确认超时，连接已中止"
   },
   "terminal": {
     "disconnect": {

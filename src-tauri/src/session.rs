@@ -58,18 +58,35 @@ pub enum SessionEvent {
     Closed(String),
 }
 
-/// 主机指纹回报（Round 10）：首连确认与已建立后的指纹展示共用。
+/// 主机指纹确认类别（事件载荷 `kind`）：首连确认 / 已记录指纹变更确认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostKeyPromptKind {
+    First,
+    Changed,
+}
+
+/// 主机指纹回报（Round 10/S3）：首连/变更确认与已建立后的指纹展示共用。
 /// `needs_confirm=true` 时上层须弹确认对话框并等待答复（return 值）；
 /// false 时仅回传指纹供图签展示（立即 return true）。
 #[derive(Debug, Clone, Serialize)]
 pub struct HostKeyInfo {
     pub host: String,
     pub port: u16,
-    /// OpenSSH 形态 `SHA256:<base64>` 指纹串。
+    /// OpenSSH 形态 `SHA256:<base64>` 指纹串（服务器本次出示值）。
     pub fingerprint: String,
-    /// 首连（known_hosts 无记录）需用户确认。
+    /// 首连或指纹变更需用户确认。
     pub needs_confirm: bool,
+    /// 确认类别：`first`=首连、`changed`=已记录指纹变更。
+    pub kind: HostKeyPromptKind,
+    /// 已记录指纹（首连为 `None`；变更时供弹窗显示旧值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_fingerprint: Option<String>,
 }
+
+/// 指纹变更确认已接受的审计元数据：(host, port, stored, presented)。
+/// 仅用于连接成功后记一条结构化日志（`hostkey_changed_replaced`）。
+type AcceptedHostKeyChange = (String, u16, String, String);
 
 /// 指纹回报回调：返回是否信任（`needs_confirm=false` 时应直接 true）。
 pub type HostKeyReporter =
@@ -448,27 +465,59 @@ impl SessionService {
             username: bookmark.username,
             auth,
         };
-        // Round 10：首连确认接线——有 reporter 时用 prompted 策略（弹图签
-        // 语法确认框等待用户答复；拒绝则连接失败且不写 known_hosts）；
-        // 无 reporter（测试/旧路径）沿用 TOFU 自动信任。
-        let confirm_host = cfg_host.clone();
-        let confirm_port = cfg_port;
+        // Round 10/S3：首连/变更确认接线——有 reporter 时用 prompted 策略
+        // （弹确认框等待用户答复；首连拒绝不写 known_hosts，变更接受由 core
+        // 以 CAS 更新记录）。无 reporter 仅限会话服务直接调用/自动化测试，
+        // 沿用 TOFU 自动信任；交互命令层（commands::session_open）已禁止
+        // 无 reporter 的 SSH 开放（S0 承接）。
+        // 变更类别由 core 的 HostKeyPromptInfo.stored 判定（Some=已记录指纹
+        // 与出示值不一致）。
+        let changed_prompt: Arc<Mutex<Option<AcceptedHostKeyChange>>> =
+            Arc::new(Mutex::new(None));
         let confirm = match &hostkey {
             Some(reporter) => {
                 let reporter = Arc::clone(reporter);
-                let prompt: tk_core::ssh::HostKeyPrompt = Box::new(move |fingerprint: String| {
-                    let reporter = Arc::clone(&reporter);
-                    let host = confirm_host.clone();
-                    Box::pin(async move {
-                        reporter(HostKeyInfo {
-                            host,
-                            port: confirm_port,
-                            fingerprint,
-                            needs_confirm: true,
+                let changed = Arc::clone(&changed_prompt);
+                let prompt: tk_core::ssh::HostKeyPrompt =
+                    Box::new(move |info: tk_core::ssh::HostKeyPromptInfo| {
+                        let reporter = Arc::clone(&reporter);
+                        let changed = Arc::clone(&changed);
+                        // 变更检测/首连确认的审计线索（指纹值非秘密，含时间）。
+                        log::info!(
+                            "hostkey_prompt host={} port={} kind={} stored={} presented={} at_unix_ms={}",
+                            info.host,
+                            info.port,
+                            if info.stored.is_some() { "changed" } else { "first" },
+                            info.stored.as_deref().unwrap_or("-"),
+                            info.presented,
+                            now_epoch_millis()
+                        );
+                        if let Some(stored) = &info.stored {
+                            *changed.lock().expect("changed prompt lock poisoned") = Some((
+                                info.host.clone(),
+                                info.port,
+                                stored.clone(),
+                                info.presented.clone(),
+                            ));
+                        }
+                        let kind = if info.stored.is_some() {
+                            HostKeyPromptKind::Changed
+                        } else {
+                            HostKeyPromptKind::First
+                        };
+                        let stored_fingerprint = info.stored.clone();
+                        Box::pin(async move {
+                            reporter(HostKeyInfo {
+                                host: info.host,
+                                port: info.port,
+                                fingerprint: info.presented,
+                                needs_confirm: true,
+                                kind,
+                                stored_fingerprint,
+                            })
+                            .await
                         })
-                        .await
-                    })
-                });
+                    });
                 HostKeyConfirm::prompted(&self.known_hosts, prompt)
             }
             None => HostKeyConfirm::auto(&self.known_hosts),
@@ -485,13 +534,28 @@ impl SessionService {
         });
         let mut session = SshSession::connect_with_progress(cfg, confirm, Some(&on_stage))
             .await
-            .map_err(|e| AppError::Ssh(e.to_string()))?;
+            .map_err(|e| {
+                log_hostkey_outcome(&cfg_host, cfg_port, &e);
+                AppError::Ssh(e.to_string())
+            })?;
+        // 变更确认已被接受且连接成功 → core 的 CAS 已落盘（审计闭环）。
+        if let Some((host, port, stored, presented)) = changed_prompt
+            .lock()
+            .expect("changed prompt lock poisoned")
+            .take()
+        {
+            log::info!(
+                "hostkey_changed_replaced host={host} port={port} stored={stored} presented={presented} at_unix_ms={}",
+                now_epoch_millis()
+            );
+        }
         let channel = session
             .shell_channel_with_progress(Some(&on_stage))
             .await
             .map_err(|e| AppError::Ssh(e.to_string()))?;
         // Round 10：已建立态回传指纹（needs_confirm=false，图签"指纹"格显示；
-        // known_hosts 已在握手校验时记录/匹配）。
+        // known_hosts 已在握手校验时记录/匹配）。kind 仅确认弹窗有语义，
+        // 展示回报固定为 first 且不触发确认。
         if let Some(reporter) = &hostkey
             && let Ok(Some(fingerprint)) =
                 tk_core::ssh::KnownHosts::new(&self.known_hosts).lookup(&cfg_host, cfg_port)
@@ -501,6 +565,8 @@ impl SessionService {
                 port: cfg_port,
                 fingerprint,
                 needs_confirm: false,
+                kind: HostKeyPromptKind::First,
+                stored_fingerprint: None,
             })
             .await;
         }
@@ -534,6 +600,34 @@ impl SessionService {
     }
 }
 
+/// 信任边界失败的结果审计（连接失败路径）：确认拒绝/变更未信任/CAS 冲突/
+/// 写失败/超时各自一条结构化日志；成功路径不在此记录。指纹值非秘密。
+fn log_hostkey_outcome(host: &str, port: u16, error: &tk_core::ssh::SshError) {
+    let at = now_epoch_millis();
+    match error {
+        tk_core::ssh::SshError::HostKeyRejected => {
+            log::info!("hostkey_rejected host={host} port={port} at_unix_ms={at}");
+        }
+        tk_core::ssh::SshError::HostKeyChanged { stored, presented } => {
+            log::warn!(
+                "hostkey_changed_untrusted host={host} port={port} stored={stored} presented={presented} at_unix_ms={at}"
+            );
+        }
+        tk_core::ssh::SshError::HostKeyRecordConflict => {
+            log::warn!("hostkey_record_conflict host={host} port={port} at_unix_ms={at}");
+        }
+        tk_core::ssh::SshError::HostKeyWriteFailed(detail) => {
+            log::warn!(
+                "hostkey_write_failed host={host} port={port} detail={detail} at_unix_ms={at}"
+            );
+        }
+        tk_core::ssh::SshError::HostKeyPromptTimeout => {
+            log::info!("hostkey_prompt_timeout host={host} port={port} at_unix_ms={at}");
+        }
+        _ => {}
+    }
+}
+
 /// 会话进入已建立态时戳记书签"上次连接"（Round 9：记录时刻 = 进入已建立态；
 /// 失败不写；同时为 M2"最近"虚拟组的依赖字段）。落盘失败上抛由调用方降级。
 ///
@@ -557,6 +651,14 @@ fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 当前 epoch 毫秒（审计日志用；时钟异常回退 0）。
+fn now_epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -685,6 +787,47 @@ async fn pump_ssh(mut read_half: SshChannelReadHalf, tx: mpsc::Sender<SessionEve
         None => "remote channel closed".to_string(),
     };
     let _ = tx.send(SessionEvent::Closed(reason)).await;
+}
+
+// —— 主机指纹事件载荷测试（S3） ——
+
+#[cfg(test)]
+mod hostkey_payload_tests {
+    use super::{HostKeyInfo, HostKeyPromptKind};
+
+    /// 事件契约：kind（first|changed）与 stored_fingerprint 进入载荷；
+    /// 首连 stored 缺省时不输出（serde default 语义）。
+    #[test]
+    fn hostkey_info_serializes_kind_and_stored_fingerprint() {
+        let changed = HostKeyInfo {
+            host: "db-01".into(),
+            port: 2222,
+            fingerprint: "SHA256:presented".into(),
+            needs_confirm: true,
+            kind: HostKeyPromptKind::Changed,
+            stored_fingerprint: Some("SHA256:stored".into()),
+        };
+        let json = serde_json::to_value(&changed).expect("serialize changed");
+        assert_eq!(json["kind"], "changed");
+        assert_eq!(json["stored_fingerprint"], "SHA256:stored");
+        assert_eq!(json["fingerprint"], "SHA256:presented");
+        assert_eq!(json["needs_confirm"], true);
+
+        let first = HostKeyInfo {
+            host: "db-01".into(),
+            port: 2222,
+            fingerprint: "SHA256:presented".into(),
+            needs_confirm: true,
+            kind: HostKeyPromptKind::First,
+            stored_fingerprint: None,
+        };
+        let json = serde_json::to_value(&first).expect("serialize first");
+        assert_eq!(json["kind"], "first");
+        assert!(
+            json.get("stored_fingerprint").is_none(),
+            "first-connect payload omits stored fingerprint"
+        );
+    }
 }
 
 // —— 上次连接戳记测试（Round 9） ——

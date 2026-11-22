@@ -50,8 +50,8 @@ use zeroize::Zeroizing;
 
 use crate::local_fs::LocalEntryDto;
 use crate::session::{
-    AppError, ConnectProgressMark, HostKeyInfo, HostKeyReporter, SessionEvent, SessionId, SessionKind,
-    SessionService,
+    AppError, ConnectProgressMark, HostKeyInfo, HostKeyPromptKind, HostKeyReporter, SessionEvent,
+    SessionId, SessionKind, SessionService,
 };
 use crate::transfers::{
     done_event_name, progress_event_name, Direction, EventEmitter, FinalizeFn, FingerprintProbe,
@@ -111,6 +111,18 @@ pub enum VaultSlot {
     },
 }
 
+/// 首连/指纹变更确认的待答复项（S3）：token → 答复通道 + 审计元数据。
+/// `session_hostkey_respond` 取出发送答复并写用户决定日志；超时/会话失败后
+/// 悬挂项清理归 S4（提示生命周期）。
+struct PendingHostKey {
+    sender: tokio::sync::oneshot::Sender<bool>,
+    host: String,
+    port: u16,
+    kind: HostKeyPromptKind,
+    stored_fingerprint: Option<String>,
+    presented_fingerprint: String,
+}
+
 /// Tauri 管理的应用状态。
 pub struct AppState {
     /// 应用数据目录（bookmarks.json / vault.json / known_hosts）。
@@ -134,9 +146,10 @@ pub struct AppState {
     transfers: RwLock<Option<Arc<TransferService>>>,
     /// 下载源指纹缓存（同步探针读取；命令层异步刷新）。
     download_fingerprints: DownloadFingerprints,
-    /// 首连指纹确认的待答复表（Round 10）：token → oneshot 发送端。
-    /// `session_hostkey_respond` 取出发送答复；超时/会话失败后悬挂项清理。
-    hostkey_pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    /// 首连/变更指纹确认的待答复表（Round 10/S3）：token → 答复通道与审计
+    /// 元数据。`session_hostkey_respond` 取出发送答复；超时/会话失败后悬挂项
+    /// 清理归 S4。
+    hostkey_pending: Arc<Mutex<HashMap<String, PendingHostKey>>>,
 }
 
 /// `CredError` → 命令层存储错误（Display 原文透传，前端按文案分类，
@@ -672,6 +685,18 @@ fn spawn_emitter(
     });
 }
 
+/// S0 承接（S3 收口）：SSH 交互会话必须携带 hostkey 提示通道
+/// （`progress_token` 关联事件）。缺失时拒绝，不得回退 `HostKeyConfirm::auto`
+/// 静默信任——否则首连确认/指纹变更确认可被绕过。Local 会话无此要求。
+fn require_hostkey_channel(kind: &SessionKind, progress_token: &Option<String>) -> Result<(), AppError> {
+    if matches!(kind, SessionKind::Ssh { .. }) && progress_token.is_none() {
+        return Err(AppError::Ssh(
+            "interactive ssh open requires a host-key confirmation channel".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// 打开会话（Local 或 Ssh），返回会话 id；输出经事件流转发。
 /// 凭证库未解锁（服务未装配）时以错误拒绝。
 ///
@@ -687,14 +712,17 @@ pub async fn session_open(
     progress_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SessionId, AppError> {
+    require_hostkey_channel(&kind, &progress_token)?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     // 传输服务（Task 4）：Closed 事件挂接 on_session_closed；未装配时仅跳过。
     let transfers = state.transfers();
     // 进度通道：capacity 8 > 阶段数 5，全程 try_send 不阻塞连接路径。
     let (progress_tx, mut progress_rx) = mpsc::channel::<ConnectProgressMark>(8);
-    // 首连指纹回报（Round 10）：token 与进度共用（前端同一 uuid 注册两类
-    // 事件监听）。needs_confirm=true → 发 session://hostkey/{token} 并挂起
+    // 首连/变更指纹回报（Round 10/S3）：token 与进度共用（前端同一 uuid 注册
+    // 两类事件监听）。needs_confirm=true → 发 session://hostkey/{token} 并挂起
     // 等待 session_hostkey_respond；false → 仅回传指纹（立即放行）。
+    // 先登记待答复项再发事件：前端收到事件后可立即答复，不留"答复早于登记"
+    // 的竞态窗口；发出失败则撤销登记并拒绝（fail closed）。
     let hostkey_reporter: Option<HostKeyReporter> = progress_token.as_ref().map(|token| {
         let app = app.clone();
         let token = token.clone();
@@ -706,19 +734,30 @@ pub async fn session_open(
             let token = token.clone();
             let pending = Arc::clone(&pending);
             Box::pin(async move {
-                if let Err(e) = app.emit(&format!("session://hostkey/{token}"), &info) {
-                    log::warn!("emit hostkey event failed: {e}");
-                    return false;
-                }
                 if !info.needs_confirm {
+                    if let Err(e) = app.emit(&format!("session://hostkey/{token}"), &info) {
+                        log::warn!("emit hostkey info event failed: {e}");
+                    }
                     return true;
                 }
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                pending
-                    .lock()
-                    .expect("hostkey pending poisoned")
-                    .insert(token.clone(), tx);
-                // 超时/取消路径：接收端随连接失败丢弃；发送失败视为拒绝。
+                pending.lock().expect("hostkey pending poisoned").insert(
+                    token.clone(),
+                    PendingHostKey {
+                        sender: tx,
+                        host: info.host.clone(),
+                        port: info.port,
+                        kind: info.kind,
+                        stored_fingerprint: info.stored_fingerprint.clone(),
+                        presented_fingerprint: info.fingerprint.clone(),
+                    },
+                );
+                if let Err(e) = app.emit(&format!("session://hostkey/{token}"), &info) {
+                    log::warn!("emit hostkey event failed: {e}");
+                    pending.lock().expect("hostkey pending poisoned").remove(&token);
+                    return false;
+                }
+                // 接收端丢弃（连接已失败/取消）视为拒绝。
                 rx.await.unwrap_or(false)
             })
         }) as HostKeyReporter
@@ -734,6 +773,15 @@ pub async fn session_open(
     } else {
         open.await
     };
+    // 连接成功或失败都撤销该 token 的待答复项：提示等待已随连接结束，
+    // 之后的答复不再有效（超时/失败的完整提示生命周期清理归 S4）。
+    if let Some(token) = progress_token.as_ref() {
+        state
+            .hostkey_pending
+            .lock()
+            .expect("hostkey pending poisoned")
+            .remove(token);
+    }
     // 成败都冲刷已产生的阶段标记（失败时前端过程条保留各阶段状态与错误落点）。
     if let Some(token) = progress_token {
         while let Ok(mark) = progress_rx.try_recv() {
@@ -779,22 +827,47 @@ fn find_in_path(name: &str) -> Option<String> {
     None
 }
 
-/// 首连指纹确认答复（Round 10）：token 为 session_open 传入的关联 id；
-/// accepted=true 信任并继续连接，false 中止（known_hosts 不写入）。
+/// 首连/指纹变更确认答复（Round 10/S3）：token 为 session_open 传入的关联 id；
+/// accept=true 同意继续（首连写入记录；变更由 core 以旧值 CAS 更新记录），
+/// false 中止（known_hosts 不写入）。用户决定写结构化审计日志。
 #[tauri::command]
 pub fn session_hostkey_respond(
     token: String,
-    accepted: bool,
+    accept: bool,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    let sender = state
+    let entry = state
         .hostkey_pending
         .lock()
         .expect("hostkey pending poisoned")
         .remove(&token)
         .ok_or_else(|| AppError::Store("hostkey prompt not pending".into()))?;
-    let _ = sender.send(accepted);
+    // 审计：host/port/类别/决定/时间/送达；指纹值非秘密，不含认证材料。
+    // delivered=false 表示等待方已被连接失败/超时丢弃（决定未生效）。
+    let delivered = entry.sender.send(accept).is_ok();
+    log::info!(
+        "hostkey_decision host={} port={} kind={} decision={} at_unix_ms={} delivered={} stored={} presented={}",
+        entry.host,
+        entry.port,
+        match entry.kind {
+            HostKeyPromptKind::First => "first",
+            HostKeyPromptKind::Changed => "changed",
+        },
+        if accept { "accept" } else { "reject" },
+        now_unix_millis(),
+        delivered,
+        entry.stored_fingerprint.as_deref().unwrap_or("-"),
+        entry.presented_fingerprint
+    );
     Ok(())
+}
+
+/// 当前时间（epoch 毫秒；时钟异常回退 0）。
+fn now_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// 放行会话输出闸门：前端注册完 `session://output/{id}` / `session://closed/{id}`
@@ -2066,6 +2139,28 @@ mod unlock_tests {
             "kind 外部标签契约（Password/Key）"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// S3/S0 承接：SSH 交互开放必须带 hostkey 提示通道；缺失时命令层拒绝，
+    /// 不得回退 auto 静默建立信任。Local 会话不受约束。
+    #[test]
+    fn ssh_session_open_without_hostkey_channel_is_rejected() {
+        let ssh = SessionKind::Ssh {
+            bookmark_id: uuid::Uuid::new_v4(),
+        };
+        let err = require_hostkey_channel(&ssh, &None).expect_err("missing channel rejected");
+        assert!(
+            err.to_string().contains("host-key confirmation channel"),
+            "error explains missing hostkey channel, got {err}"
+        );
+        assert!(
+            require_hostkey_channel(&ssh, &Some("token".into())).is_ok(),
+            "ssh with prompt channel is allowed"
+        );
+        assert!(
+            require_hostkey_channel(&SessionKind::Local { shell: None }, &None).is_ok(),
+            "local session needs no hostkey channel"
+        );
     }
 
     /// M0 空口令遗留库：open 失败后进入迁移（去预检解密化路径），迁移后
