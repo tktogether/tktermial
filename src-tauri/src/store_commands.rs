@@ -14,7 +14,7 @@ use tk_core::credentials::{Credential, CredentialKind};
 use tk_core::model::{Bookmark, Group};
 use zeroize::Zeroizing;
 
-use crate::commands::{AppState, CredentialSummary, store_error};
+use crate::commands::{AppState, CredentialDeleteResult, CredentialSummary, store_error};
 use crate::session::AppError;
 
 /// 凭证新增载荷：秘密仅本次保存上行（Password secret / Key pem + 可选
@@ -125,8 +125,20 @@ pub fn credentials_update(
     )
 }
 
-/// 按 id 删除凭证（幂等）。
+/// 按 id 删除凭证（幂等）。**仅供新建凭证失败回滚**（目标尚未绑定任何
+/// 书签）使用；用户可见的删除必须走 [`credentials_delete_with_cleanup`]
+///（先解除全部引用、后删凭证，S2）。
 #[tauri::command]
 pub fn credentials_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
-    state.vault_delete(id)
+    state.vault_delete(id).map(|_removed| ())
+}
+
+/// 删除凭证并解除其全部书签引用（S2）：先清引用后删凭证；两步失败以
+/// `status` 明确返回（`removed` / `cleared_bookmarks` 为两阶段结果）。
+#[tauri::command]
+pub fn credentials_delete_with_cleanup(
+    id: uuid::Uuid,
+    state: State<'_, AppState>,
+) -> Result<CredentialDeleteResult, AppError> {
+    state.vault_delete_with_cleanup(id)
 }

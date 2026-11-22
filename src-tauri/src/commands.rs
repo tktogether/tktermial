@@ -70,6 +70,33 @@ pub const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 冲突重命名的候选探测上限（`name (n)` 连续占用时避免无限探测）。
 const MAX_RENAME_ATTEMPTS: u32 = 1000;
 
+/// 删除凭证（含引用清理）的结果状态（S2 恢复路径）：
+/// - `Deleted`：引用已解除（如有）且凭证已删除；
+/// - `ReferencesClearedDeleteFailed`：书签引用已解除并落盘，但删凭证/落盘失败
+///   （凭证回滚保留，可重试删除）；
+/// - `ReferencesNotCleared`：书签引用解除失败（原子写回滚，引用未变），凭证
+///   未删除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialDeleteStatus {
+    Deleted,
+    ReferencesClearedDeleteFailed,
+    ReferencesNotCleared,
+}
+
+/// `credentials_delete_with_cleanup` 应答：两阶段结果 + 引用解除计数 +
+/// 失败原因原文（前端按 status 显示本地化恢复状态）。
+#[derive(Debug, Serialize)]
+pub struct CredentialDeleteResult {
+    /// 凭证是否实际从库中删除（不存在时为 false）。
+    pub removed: bool,
+    /// 本次解除的书签引用数（`ReferencesNotCleared` 时为 0）。
+    pub cleared_bookmarks: usize,
+    pub status: CredentialDeleteStatus,
+    /// 失败原因原文（成功为 None）。
+    pub error: Option<String>,
+}
+
 /// 凭证库槽位：启动时探测落盘状态，解锁/创建后持有内存 store 与凭证索引。
 pub enum VaultSlot {
     /// `vault.json` 不存在：等待 vault_create（首次启动引导）。
@@ -341,22 +368,96 @@ impl AppState {
         Ok(())
     }
 
-    /// 按 id 删除凭证并落盘；id 不存在为无操作。落盘失败时回滚内存。
-    pub fn vault_delete(&self, id: uuid::Uuid) -> Result<(), AppError> {
+    /// 按 id 删除凭证并落盘；id 不存在为无操作。返回是否实际删除。
+    /// 落盘失败时回滚内存。
+    pub fn vault_delete(&self, id: uuid::Uuid) -> Result<bool, AppError> {
         let mut slot = self.vault.lock().expect("vault slot poisoned");
         let VaultSlot::Unlocked { store, index } = &mut *slot else {
             return Err(vault_locked_error());
         };
-        let removed = index.iter().position(|c| c.id == id).map(|i| index.remove(i));
-        let _ = store.delete(id);
+        Self::delete_credential_locked(store, index, id)
+    }
+
+    /// 持凭证库锁的删除实现（[`Self::vault_delete`] 与
+    /// [`Self::vault_delete_with_cleanup`] 共用）：store 与索引同步删除，
+    /// 落盘失败回滚两者。调用方必须已持有 `VaultSlot::Unlocked`。
+    fn delete_credential_locked(
+        store: &CredentialStore,
+        index: &mut Vec<Credential>,
+        id: uuid::Uuid,
+    ) -> Result<bool, AppError> {
+        let removed_store = store.delete(id).map_err(cred_error)?;
+        let removed_index = index.iter().position(|c| c.id == id).map(|i| index.remove(i));
+        let removed = removed_store || removed_index.is_some();
         if let Err(e) = store.save() {
-            if let Some(credential) = removed {
+            if let Some(credential) = removed_index {
                 let _ = store.add(credential.clone());
                 index.push(credential);
             }
             return Err(cred_error(e));
         }
-        Ok(())
+        Ok(removed)
+    }
+
+    /// 删除凭证（含书签引用清理，S2）：**先**重写书签解除全部引用并落盘，
+    /// **后**删除凭证。全程持有凭证库锁（书签文档锁只在此处内层获取，
+    /// 其他路径无“书签锁 → 凭证锁”的嵌套，故无死锁），并发删除串行化：
+    /// 后者看到引用已空、凭证已不存在，返回 `removed=false` 而非重复副作用。
+    /// 两步失败通过 [`CredentialDeleteResult::status`] 返回明确恢复状态。
+    ///
+    /// - 清引用失败：书签原子写已回滚、凭证未动（`ReferencesNotCleared`）；
+    /// - 删凭证失败：引用已解除，凭证回滚保留为未使用（`ReferencesClearedDeleteFailed`），
+    ///   用户可直接重试删除；
+    /// - 凭证库未解锁时直接拒绝（不改写书签）。
+    pub fn vault_delete_with_cleanup(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<CredentialDeleteResult, AppError> {
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        let VaultSlot::Unlocked { store, index } = &mut *slot else {
+            return Err(vault_locked_error());
+        };
+        let cleared_bookmarks = match self.bookmarks.clear_credential(id) {
+            Ok(cleared) => cleared,
+            Err(e) => {
+                let error = e.to_string();
+                log::info!(
+                    "credential_delete_cleanup id={id} status=references_not_cleared cleared=0 error={error:?}"
+                );
+                return Ok(CredentialDeleteResult {
+                    removed: false,
+                    cleared_bookmarks: 0,
+                    status: CredentialDeleteStatus::ReferencesNotCleared,
+                    error: Some(error),
+                });
+            }
+        };
+        match Self::delete_credential_locked(store, index, id) {
+            Ok(removed) => {
+                log::info!(
+                    "credential_delete_cleanup id={id} status=deleted removed={removed} cleared={cleared_bookmarks}"
+                );
+                Ok(CredentialDeleteResult {
+                    removed,
+                    cleared_bookmarks,
+                    status: CredentialDeleteStatus::Deleted,
+                    error: None,
+                })
+            }
+            Err(e) => {
+                let error = e.to_string();
+                log::info!(
+                    "credential_delete_cleanup id={id} status=references_cleared_delete_failed \
+                     cleared={cleared_bookmarks} error={error:?}"
+                );
+                Ok(CredentialDeleteResult {
+                    removed: false,
+                    cleared_bookmarks,
+                    status: CredentialDeleteStatus::ReferencesClearedDeleteFailed,
+                    error: Some(error),
+                })
+            }
+        }
     }
 
     /// 凭证列表（summary 形态，**不含任何秘密字段**——秘密永不回传前端）。
@@ -2005,8 +2106,313 @@ mod unlock_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// S2 夹具：引用指定凭证（或未配置）的书签。
+    fn bookmark_with(credential_id: Option<uuid::Uuid>, name: &str) -> tk_core::model::Bookmark {
+        tk_core::model::Bookmark {
+            id: uuid::Uuid::new_v4(),
+            name: String::from(name),
+            group_id: None,
+            host: String::from("10.0.0.8"),
+            port: 22,
+            username: String::from("root"),
+            credential_id,
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+        }
+    }
+
+    /// IPC 线上契约：结果字段名与状态词（前端按 `cleared_bookmarks` /
+    /// `references_cleared_delete_failed` 判定恢复路径，变更需此测试同步）。
+    #[test]
+    fn credential_delete_result_wire_contract() {
+        let success = CredentialDeleteResult {
+            removed: true,
+            cleared_bookmarks: 2,
+            status: CredentialDeleteStatus::Deleted,
+            error: None,
+        };
+        let json = serde_json::to_value(&success).expect("serialize result");
+        assert_eq!(json["removed"], true);
+        assert_eq!(json["cleared_bookmarks"], 2);
+        assert_eq!(json["status"], "deleted");
+        assert!(json["error"].is_null(), "success carries no error");
+
+        let partial = CredentialDeleteResult {
+            removed: false,
+            cleared_bookmarks: 1,
+            status: CredentialDeleteStatus::ReferencesClearedDeleteFailed,
+            error: Some(String::from("io error: rename failed")),
+        };
+        let json = serde_json::to_value(&partial).expect("serialize result");
+        assert_eq!(json["status"], "references_cleared_delete_failed");
+        assert_eq!(json["error"], "io error: rename failed");
+
+        let not_cleared = CredentialDeleteResult {
+            removed: false,
+            cleared_bookmarks: 0,
+            status: CredentialDeleteStatus::ReferencesNotCleared,
+            error: Some(String::from("io error: write failed")),
+        };
+        let json = serde_json::to_value(&not_cleared).expect("serialize result");
+        assert_eq!(json["status"], "references_not_cleared");
+    }
+
+    /// 删除被引用凭证：先重写书签解除全部引用（返回计数），再删凭证；
+    /// 内存与落盘两处一致（重开后可验证）。
+    #[test]
+    fn vault_delete_with_cleanup_clears_references_then_removes() {
+        let dir = temp_dir("vault-cleanup-order");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let target = state.vault_add(sample()).expect("add target");
+        let other = state
+            .vault_add(Credential {
+                id: uuid::Uuid::new_v4(),
+                name: String::from("other-server"),
+                kind: CredentialKind::Password {
+                    secret: zeroize::Zeroizing::new(b"other".to_vec()),
+                },
+            })
+            .expect("add other");
+        let b1 = bookmark_with(Some(target), "web-01");
+        let b2 = bookmark_with(Some(target), "web-02");
+        let b3 = bookmark_with(Some(other), "db-01");
+        let b4 = bookmark_with(None, "local-probe");
+        for b in [&b1, &b2, &b3, &b4] {
+            state.bookmarks.upsert(b.clone()).expect("upsert bookmark");
+        }
+
+        let result = state
+            .vault_delete_with_cleanup(target)
+            .expect("cleanup succeeds");
+        assert_eq!(
+            result.status,
+            CredentialDeleteStatus::Deleted,
+            "success status"
+        );
+        assert!(result.removed, "existing credential is removed");
+        assert_eq!(result.cleared_bookmarks, 2, "two references cleared");
+        assert!(result.error.is_none(), "no error on success");
+
+        let listed = state.bookmarks.list();
+        let b1_after = listed.iter().find(|b| b.id == b1.id).expect("b1 present");
+        let b2_after = listed.iter().find(|b| b.id == b2.id).expect("b2 present");
+        assert_eq!(b1_after.credential_id, None, "target reference cleared");
+        assert_eq!(b2_after.credential_id, None, "target reference cleared");
+        assert_eq!(
+            listed.iter().find(|b| b.id == b3.id).expect("b3 present").credential_id,
+            Some(other),
+            "other credential reference untouched"
+        );
+        let vault = state.vault_list().expect("vault list");
+        assert!(
+            !vault.iter().any(|c| c.id == target),
+            "target credential removed"
+        );
+        assert!(vault.iter().any(|c| c.id == other), "other credential kept");
+
+        // 持久化验证：重开 AppState 后书签引用已清、凭证已删。
+        drop(state);
+        let reopened = AppState::init(&dir).expect("reinit");
+        let persisted = reopened.bookmarks.list();
+        assert!(
+            persisted.iter().all(|b| b.credential_id != Some(target)),
+            "cleared references must be persisted before credential removal"
+        );
+        reopened.vault_unlock(MASTER).expect("unlock");
+        let vault = reopened.vault_list().expect("vault list after reload");
+        assert!(
+            !vault.iter().any(|c| c.id == target),
+            "credential removal persisted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第二步（删凭证）失败：引用已解除状态必须明确返回；凭证回滚保留，
+    /// 移除阻塞后可重试完成删除（恢复入口可执行）。
+    #[test]
+    fn cleanup_delete_failure_reports_references_cleared_and_recovers() {
+        let dir = temp_dir("vault-cleanup-delete-fail");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let target = state.vault_add(sample()).expect("add target");
+        let b1 = bookmark_with(Some(target), "web-01");
+        let b2 = bookmark_with(Some(target), "web-02");
+        for b in [&b1, &b2] {
+            state.bookmarks.upsert(b.clone()).expect("upsert bookmark");
+        }
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault file");
+        std::fs::create_dir(&vault_path).expect("block vault path with directory");
+
+        let result = state
+            .vault_delete_with_cleanup(target)
+            .expect("partial failure is reported, not a hard error");
+        assert_eq!(
+            result.status,
+            CredentialDeleteStatus::ReferencesClearedDeleteFailed,
+            "references cleared, credential deletion failed"
+        );
+        assert!(!result.removed, "credential not removed");
+        assert_eq!(result.cleared_bookmarks, 2, "reference count reported");
+        assert!(
+            result.error.as_deref().is_some_and(|e| e.contains("io error")),
+            "failure reason reported, got {:?}",
+            result.error
+        );
+        // 顺序证据：书签引用已解除（写盘成功），凭证仍在库中（第二步失败回滚）。
+        let listed = state.bookmarks.list();
+        assert!(
+            listed.iter().all(|b| b.credential_id != Some(target)),
+            "bookmarks were rewritten before the credential delete"
+        );
+        let vault = state.vault_list().expect("vault list");
+        assert_eq!(vault.len(), 1, "credential delete failure rolls back memory");
+
+        // 恢复入口：移除阻塞目录后重试同一删除 → 引用已为空，凭证删除成功。
+        std::fs::remove_dir(&vault_path).expect("remove blocking directory");
+        let retry = state
+            .vault_delete_with_cleanup(target)
+            .expect("retry succeeds");
+        assert_eq!(retry.status, CredentialDeleteStatus::Deleted);
+        assert!(retry.removed);
+        assert_eq!(retry.cleared_bookmarks, 0, "no references left on retry");
+        assert!(state.vault_list().expect("vault list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第一步（清引用）失败：凭证不得删除、书签内存不变（原子写回滚），
+    /// 恢复后可重试并完成“清引用 → 删凭证”。
+    #[test]
+    fn cleanup_reference_clear_failure_keeps_credential_and_recovers() {
+        let dir = temp_dir("vault-cleanup-clear-fail");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let target = state.vault_add(sample()).expect("add target");
+        let b1 = bookmark_with(Some(target), "web-01");
+        let b2 = bookmark_with(Some(target), "web-02");
+        for b in [&b1, &b2] {
+            state.bookmarks.upsert(b.clone()).expect("upsert bookmark");
+        }
+        let bookmarks_path = dir.join("bookmarks.json");
+        std::fs::remove_file(&bookmarks_path).expect("remove bookmarks file");
+        std::fs::create_dir(&bookmarks_path).expect("block bookmarks path with directory");
+
+        let result = state
+            .vault_delete_with_cleanup(target)
+            .expect("failure is reported as cleanup status");
+        assert_eq!(
+            result.status,
+            CredentialDeleteStatus::ReferencesNotCleared,
+            "reference clearing failed; credential must not be deleted"
+        );
+        assert!(!result.removed);
+        assert_eq!(result.cleared_bookmarks, 0, "nothing counted as cleared");
+        assert!(result.error.as_deref().is_some_and(|e| e.contains("io error")));
+        let listed = state.bookmarks.list();
+        assert!(
+            listed.iter().all(|b| b.credential_id == Some(target)),
+            "bookmark references roll back on write failure"
+        );
+        let vault = state.vault_list().expect("vault list");
+        assert_eq!(vault.len(), 1, "credential kept when references not cleared");
+
+        // 恢复入口：移除阻塞目录后重试 → 引用清零并删除凭证。
+        std::fs::remove_dir(&bookmarks_path).expect("remove blocking directory");
+        let retry = state
+            .vault_delete_with_cleanup(target)
+            .expect("retry succeeds");
+        assert_eq!(retry.status, CredentialDeleteStatus::Deleted);
+        assert!(retry.removed);
+        assert_eq!(retry.cleared_bookmarks, 2);
+        assert!(state.vault_list().expect("vault list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发删除同一凭证：凭证锁串行化两阶段流程——一方解除全部引用并删除，
+    /// 另一方看到引用已空、凭证已不存在（removed=false），总计数不重复。
+    #[test]
+    fn concurrent_cleanup_deletes_are_serialized_without_double_counting() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = temp_dir("vault-cleanup-concurrent");
+        let state = Arc::new(AppState::init(&dir).expect("init"));
+        state.vault_create(MASTER).expect("create vault");
+        let target = state.vault_add(sample()).expect("add target");
+        let b1 = bookmark_with(Some(target), "web-01");
+        let b2 = bookmark_with(Some(target), "web-02");
+        state.bookmarks.upsert(b1).expect("upsert b1");
+        state.bookmarks.upsert(b2).expect("upsert b2");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let spawn = |state: Arc<AppState>, barrier: Arc<Barrier>| {
+            std::thread::spawn(move || {
+                barrier.wait();
+                state
+                    .vault_delete_with_cleanup(target)
+                    .expect("cleanup result")
+            })
+        };
+        let first = spawn(Arc::clone(&state), Arc::clone(&barrier));
+        let second = spawn(Arc::clone(&state), Arc::clone(&barrier));
+        let r1 = first.join().expect("first thread");
+        let r2 = second.join().expect("second thread");
+
+        let removed_count = usize::from(r1.removed) + usize::from(r2.removed);
+        assert_eq!(removed_count, 1, "credential removed exactly once");
+        assert_eq!(
+            r1.cleared_bookmarks + r2.cleared_bookmarks,
+            2,
+            "reference cleanup counted exactly once"
+        );
+        assert_eq!(
+            state
+                .bookmarks
+                .list()
+                .iter()
+                .filter(|b| b.credential_id == Some(target))
+                .count(),
+            0,
+            "no dangling references after concurrent deletes"
+        );
+        assert!(state.vault_list().expect("vault list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 幂等语义：凭证不存在时 removed=false；遗留的悬空引用仍会被清除。
+    #[test]
+    fn cleanup_absent_credential_is_idempotent_and_heals_dangling_refs() {
+        let dir = temp_dir("vault-cleanup-absent");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let absent = uuid::Uuid::new_v4();
+        let dangling = bookmark_with(Some(absent), "stale-host");
+        let clean = bookmark_with(None, "local-probe");
+        state.bookmarks.upsert(dangling.clone()).expect("upsert dangling");
+        state.bookmarks.upsert(clean.clone()).expect("upsert clean");
+
+        let result = state
+            .vault_delete_with_cleanup(absent)
+            .expect("absent id is not an error");
+        assert_eq!(result.status, CredentialDeleteStatus::Deleted);
+        assert!(!result.removed, "no credential existed to remove");
+        assert_eq!(result.cleared_bookmarks, 1, "dangling reference healed");
+        assert_eq!(
+            state
+                .bookmarks
+                .list()
+                .iter()
+                .find(|b| b.id == dangling.id)
+                .expect("dangling present")
+                .credential_id,
+            None,
+            "dangling reference cleared"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 故障注入演练（E5）：bookmarks.json 写盘失败 → 书签内存不变（无幽灵），
-    /// 随后执行 UI 回滚动作删除已创建凭证；恢复路径后书签写入可重试。
     #[test]
     fn bookmark_write_failure_leaves_no_ghost_and_credential_rollback_works() {
         let dir = temp_dir("bookmark-write-fail");

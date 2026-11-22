@@ -57,6 +57,31 @@ impl BookmarkStore {
         Ok(())
     }
 
+    /// 解除某凭证的全部书签引用（`credential_id` → `None`），返回被解除的
+    /// 书签数。S2 删除凭证的第一步：一次文档写入原子完成，避免逐条 upsert
+    /// 产生“部分解除”的中间态。
+    ///
+    /// 语义同 `upsert`：写盘失败时恢复调用前的内存集合并返回 `Err`——
+    /// 错误即“引用未被解除”，调用方不得继续删除凭证。无引用时不写盘。
+    pub fn clear_credential(&self, credential_id: Uuid) -> Result<usize, StoreError> {
+        let mut doc = self.doc.lock().expect("store lock poisoned");
+        let previous = doc.bookmarks.clone();
+        let mut cleared = 0;
+        for bookmark in doc.bookmarks.items_mut() {
+            if bookmark.credential_id == Some(credential_id) {
+                bookmark.credential_id = None;
+                cleared += 1;
+            }
+        }
+        if cleared > 0
+            && let Err(e) = write_doc_atomic(&self.path, &doc)
+        {
+            doc.bookmarks = previous;
+            return Err(e);
+        }
+        Ok(cleared)
+    }
+
     /// 将当前共享内存文档整体原子落盘。
     pub fn save(&self) -> Result<(), StoreError> {
         let doc = self.doc.lock().expect("store lock poisoned");

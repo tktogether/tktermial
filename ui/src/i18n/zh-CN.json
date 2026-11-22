@@ -106,6 +106,7 @@
     "authPassword": "口令",
     "authKey": "密钥",
     "authNone": "—",
+    "authDeleted": "凭证已删除",
     "noRecord": "—"
   },
   "form": {
@@ -168,7 +169,11 @@
     "stageHandshake": "握手",
     "stageAuth": "认证",
     "stagePty": "终端",
-    "stageShell": "会话"
+    "stageShell": "会话",
+    "precheckTitle": "无法接通",
+    "precheckMissing": "主机「{{name}}」未配置认证凭证。请编辑主机，选择已有凭证或新建凭证后再接通。",
+    "precheckDangling": "主机「{{name}}」引用的凭证已删除。请编辑主机并重新配置凭证后再接通。",
+    "precheckEditHost": "编辑主机"
   },
   "credentials": {
     "title": "凭证库",
@@ -203,7 +208,13 @@
     "saving": "保存中…",
     "saveFailed": "保存失败：{{reason}}",
     "delete": "删除",
-    "confirmDelete": "删除凭证「{{name}}」？关联主机将失去认证材料。",
+    "confirmDelete": "删除凭证「{{name}}」？",
+    "deleteReferencedTitle": "删除被引用凭证",
+    "confirmDeleteReferenced": "该凭证被 {{count}} 台主机引用。删除后这些主机将无法接通；是否同时解除引用并删除？",
+    "deleteAndUnreference": "解除引用并删除",
+    "deleteRefsClearedFailed": "引用已解除（{{count}} 台主机），凭证删除失败：{{reason}}",
+    "deleteFailed": "删除凭证失败：{{reason}}",
+    "refreshFailed": "操作已执行，但界面刷新失败：{{reason}}；请重新打开凭证库确认结果",
     "autoSuffix": "凭证",
     "save": "保存",
     "cancel": "取消"

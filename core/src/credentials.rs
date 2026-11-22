@@ -8,7 +8,7 @@
 //! - 错误语义：`open` 时口令错误 → [`CredError::BadPassword`]；文件损坏/截断/格式无效
 //!   → [`CredError::Corrupt`]；文件读写失败 → [`CredError::Io`]。
 //! - 集合语义：`add` 按调用方给定 id 追加并返回该 id；`delete` 对不存在的 id 为无操作
-//!   （与 store 层语义一致）；`secret` 对不存在的 id 返回 [`CredError::Io`]
+//!   并返回 `false`（实际删除返回 `true`；与 store 层语义一致）；`secret` 对不存在的 id 返回 [`CredError::Io`]
 //!   （`ErrorKind::NotFound`，如书签引用了已删除的凭证）；`update` 对不存在的 id
 //!   同样返回 NotFound。
 //! - 更新语义（S1 凭证更新面）：`kind=None` 保留原秘密；同类型密钥以空/
@@ -246,12 +246,12 @@ impl CredentialStore {
     }
 
     /// 按 id 删除凭证；id 不存在时为无操作（与 store 层语义一致）。
-    pub fn delete(&self, id: uuid::Uuid) -> Result<(), CredError> {
-        self.vault
-            .lock()
-            .expect("credential vault poisoned")
-            .retain(|c| c.id != id);
-        Ok(())
+    /// 返回是否实际删除了一条凭证（S2：删除结果需区分“已删除”与“本就不存在”）。
+    pub fn delete(&self, id: uuid::Uuid) -> Result<bool, CredError> {
+        let mut vault = self.vault.lock().expect("credential vault poisoned");
+        let removed = vault.iter().any(|c| c.id == id);
+        vault.retain(|c| c.id != id);
+        Ok(removed)
     }
 
     /// 按 id 更新凭证：名称总是替换；材料按 `kind`/`clear_key_passphrase` 合并。

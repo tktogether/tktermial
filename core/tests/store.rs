@@ -114,6 +114,80 @@ fn delete_group_nulls_member_bookmarks() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// S2 凭证引用完整性：一次文档写入解除全部引用，返回计数；非引用书签不动。
+#[test]
+fn clear_credential_nulls_references_atomically() {
+    let dir = temp_dir("clear-credential");
+    let path = dir.join("store.json");
+    let target = Uuid::new_v4();
+    let other = Uuid::new_v4();
+
+    let mut b1 = sample_bookmark(Uuid::new_v4(), None);
+    b1.credential_id = Some(target);
+    let mut b2 = sample_bookmark(Uuid::new_v4(), None);
+    b2.credential_id = Some(target);
+    let mut b3 = sample_bookmark(Uuid::new_v4(), None);
+    b3.credential_id = Some(other);
+
+    let store = BookmarkStore::load(&path).expect("load bookmarks");
+    for b in [&b1, &b2, &b3] {
+        store.upsert(b.clone()).expect("upsert");
+    }
+    let cleared = store
+        .clear_credential(target)
+        .expect("clear references");
+    assert_eq!(cleared, 2, "two references counted");
+    let listed = store.list();
+    assert_eq!(
+        listed.iter().filter(|b| b.credential_id.is_none()).count(),
+        2,
+        "both target references nulled"
+    );
+    assert_eq!(
+        listed.iter().find(|b| b.id == b3.id).expect("b3").credential_id,
+        Some(other),
+        "unrelated reference untouched"
+    );
+
+    // 落盘并重读：解除引用已持久化。
+    let reloaded = BookmarkStore::load(&path).expect("reload");
+    let persisted = reloaded.list();
+    assert!(persisted.iter().all(|b| b.credential_id != Some(target)));
+
+    // 再次调用为无操作（幂等，0 计数）。
+    assert_eq!(reloaded.clear_credential(target).expect("second clear"), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 写盘失败：内存回滚到清引用前（错误即“未应用”）；移除阻塞后可重试。
+#[test]
+fn clear_credential_write_failure_rolls_back_memory() {
+    let dir = temp_dir("clear-credential-write-fail");
+    let path = dir.join("store.json");
+    let target = Uuid::new_v4();
+    let mut b1 = sample_bookmark(Uuid::new_v4(), None);
+    b1.credential_id = Some(target);
+    let store = BookmarkStore::load(&path).expect("load bookmarks");
+    store.upsert(b1.clone()).expect("upsert");
+
+    fs::remove_file(&path).expect("remove store file");
+    fs::create_dir(&path).expect("block store path with directory");
+    let err = store.clear_credential(target).expect_err("write must fail");
+    assert!(matches!(err, StoreError::Io(_)), "io error, got {err:?}");
+    assert_eq!(
+        store.list()[0].credential_id,
+        Some(target),
+        "failed clear must not leak into memory"
+    );
+
+    fs::remove_dir(&path).expect("remove blocking directory");
+    assert_eq!(store.clear_credential(target).expect("retry clear"), 1);
+    assert_eq!(store.list()[0].credential_id, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn corrupt_json_reports_corrupt() {
     let dir = temp_dir("corrupt");

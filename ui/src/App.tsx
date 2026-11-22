@@ -48,6 +48,7 @@ import {
   addCredential,
   deleteBookmark as apiDeleteBookmark,
   deleteCredential,
+  deleteCredentialWithCleanup,
   deleteGroup as apiDeleteGroup,
   listBookmarks,
   listCredentials,
@@ -60,6 +61,10 @@ import {
   type CredentialSummary,
   type Group,
 } from './features/connections/store'
+import {
+  assertConnectable,
+  type ConnectBlockReason,
+} from './features/connections/connect-precheck'
 import TitleBlock, { type TitlePhase } from './features/titleblock/TitleBlock'
 import TabBar from './features/tabs/TabBar'
 import SplitPane from './features/tabs/SplitPane'
@@ -149,6 +154,15 @@ function AppShell() {
   const [overlay, setOverlay] = useState<Overlay | null>(null)
   // 待确认删除的凭证（polish #3，UI 层状态）：确认后执行 removeCredential。
   const [pendingCredential, setPendingCredential] = useState<CredentialSummary | null>(null)
+  // 凭证删除的两阶段失败状态（S2）：引用已解除但删凭证失败 / 清引用失败；
+  // 在凭证库覆盖层内显示（删除确认关闭后仍可见）。
+  const [credentialDeleteError, setCredentialDeleteError] = useState<string | null>(null)
+  // 接通前预检拦截（S2）：未配置/悬空凭证 → 确认对话框 → 打开主机编辑表单，
+  // 不创建页签。
+  const [pendingConnectBlock, setPendingConnectBlock] = useState<{
+    bookmark: Bookmark
+    reason: ConnectBlockReason
+  } | null>(null)
   // 首连指纹确认（Round 10，UI 层状态）：后端握手挂起等待答复。
   const [hostkeyPrompt, setHostkeyPrompt] = useState<
     (SessionHostKeyInfo & { respond: HostKeyResponder }) | null
@@ -324,8 +338,23 @@ function AppShell() {
     })
   }, [localShellLabel, openConnection, t])
 
+  /** 接通前预检（S2）：未配置/悬空凭证 → 拦截连接并弹"编辑主机"确认，
+   * 不创建页签。返回 true = 可接通。 */
+  const guardCredential = useCallback(
+    (bookmark: Bookmark): boolean => {
+      const check = assertConnectable(bookmark, credentials)
+      if (!check.ok) {
+        setPendingConnectBlock({ bookmark, reason: check.reason })
+        return false
+      }
+      return true
+    },
+    [credentials],
+  )
+
   const connectBookmark = useCallback(
     (bookmark: Bookmark): void => {
+      if (!guardCredential(bookmark)) return
       const kindLabel =
         bookmark.credential_id !== null
           ? credentials.find((c) => c.id === bookmark.credential_id)?.kind
@@ -343,10 +372,11 @@ function AppShell() {
               : t('ledger.authNone'),
       })
     },
-    [credentials, openConnection, t],
+    [credentials, guardCredential, openConnection, t],
   )
 
-  /** 重连/重试：原 pane 原位换绑（页签保留，TerminalView 以新 sessionId 重绑）。 */
+  /** 重连/重试：原 pane 原位换绑（页签保留，TerminalView 以新 sessionId 重绑）。
+   * 接通前同样做凭证预检：悬空/未配置时弹编辑入口，不发起新会话。 */
   const reconnectPane = useCallback(
     (tabId: string, paneId: string): void => {
       const pane = useWorkspace
@@ -354,22 +384,29 @@ function AppShell() {
         .tabs.find((tab) => tab.id === tabId)
         ?.panes.find((p) => p.id === paneId)
       if (pane === undefined) return
+      const bookmark =
+        pane.bookmarkId !== null ? bookmarks.find((b) => b.id === pane.bookmarkId) : undefined
+      if (bookmark !== undefined && !guardCredential(bookmark)) return
       useWorkspace.getState().setPaneNegotiating(tabId, paneId)
       beginOpen(tabId, paneId, pane.kind)
     },
-    [beginOpen],
+    [beginOpen, bookmarks, guardCredential],
   )
 
-  /** 分屏（§3 主区纵向二分）：新 pane 继承活动 pane 元数据并独立开会话。 */
+  /** 分屏（§3 主区纵向二分）：新 pane 继承活动 pane 元数据并独立开会话。
+   * 继承的 SSH 书签同样先过凭证预检（悬空时不开分屏会话）。 */
   const splitActive = useCallback((): void => {
     const state = useWorkspace.getState()
     const tab = state.tabs.find((t) => t.id === state.activeTabId)
     if (tab === undefined) return
     const source = tab.panes.find((p) => p.id === tab.activePaneId)
     if (source === undefined) return
+    const bookmark =
+      source.bookmarkId !== null ? bookmarks.find((b) => b.id === source.bookmarkId) : undefined
+    if (bookmark !== undefined && !guardCredential(bookmark)) return
     const paneId = state.split(tab.id, 'vertical')
     if (paneId !== null) beginOpen(tab.id, paneId, source.kind)
-  }, [beginOpen])
+  }, [beginOpen, bookmarks, guardCredential])
 
   // 卸载：终止在途连接并关闭全部存活会话（StrictMode 双挂载下首挂载无会话）。
   useEffect(
@@ -541,7 +578,8 @@ function AppShell() {
       const kind = credentials.find((c) => c.id === bookmark.credential_id)?.kind
       if (kind === 'password') return t('ledger.authPassword')
       if (kind === 'key') return t('ledger.authKey')
-      return t('ledger.authNone')
+      // 非空但凭证库无此 id：悬空引用（S2），与"未配置"区分。
+      return t('ledger.authDeleted')
     },
     [credentials, t],
   )
@@ -599,6 +637,9 @@ function AppShell() {
     activePane !== null && activePane.status === 'established' && activePane.startedAt !== null
       ? `${t('titleblock.statusEstablished')} + ${new Date(activePane.startedAt).toLocaleTimeString('zh-CN', { hour12: false })}`
       : undefined
+  // 待删凭证的权威引用计数（当前书签计算）：0=未引用普通确认；N>0=danger。
+  const pendingCredentialUsage =
+    pendingCredential === null ? 0 : (credentialUsage[pendingCredential.id] ?? 0)
 
   /** 图签动作位（§7.3）与 Enter 同效的唯一实现：
    * 未连接=[接通选中行] 协商中=禁用 已建立=[新开] 失败/断开=[重连/重试原 pane]。 */
@@ -681,12 +722,49 @@ function AppShell() {
     [groups, refresh],
   )
 
+  /** 打开凭证库覆盖层：清空上次删除的恢复状态提示。 */
+  const openCredentials = useCallback((): void => {
+    setCredentialDeleteError(null)
+    setOverlay({ type: 'credentials' })
+  }, [])
+
+  /** 删除凭证（S2）：后端先清引用后删凭证；按两阶段结果刷新书签与凭证
+   * 两处，并在凭证库覆盖层内显示失败恢复状态（引用已解除/删除失败）。 */
   const removeCredential = useCallback(
     async (credential: CredentialSummary): Promise<void> => {
-      await deleteCredential(credential.id)
-      await refresh()
+      setCredentialDeleteError(null)
+      try {
+        const result = await deleteCredentialWithCleanup(credential.id)
+        if (result.status === 'references_cleared_delete_failed') {
+          setCredentialDeleteError(
+            t('credentials.deleteRefsClearedFailed', {
+              count: result.cleared_bookmarks,
+              reason: result.error ?? '—',
+            }),
+          )
+        } else if (result.status === 'references_not_cleared') {
+          setCredentialDeleteError(
+            t('credentials.deleteFailed', { reason: result.error ?? '—' }),
+          )
+        }
+      } catch (error) {
+        setCredentialDeleteError(
+          t('credentials.deleteFailed', { reason: describeError(error) }),
+        )
+      } finally {
+        // 失败时引用可能已解除（先清引用后删），两处都必须刷新。
+        // 刷新失败不得静默：保留首个失败状态，或在成功路径标注视图待刷新。
+        try {
+          await refresh()
+        } catch (error) {
+          setCredentialDeleteError((prev) =>
+            prev ??
+            t('credentials.refreshFailed', { reason: describeError(error) }),
+          )
+        }
+      }
     },
-    [refresh],
+    [refresh, t],
   )
 
   const saveCredential = useCallback(
@@ -703,6 +781,7 @@ function AppShell() {
         if (input.kind === undefined) throw new Error('credential material is required')
         await addCredential({ name: input.name, kind: input.kind })
       }
+      setCredentialDeleteError(null)
       setOverlay({ type: 'credentials' })
       await refresh()
     },
@@ -819,7 +898,7 @@ function AppShell() {
             className="icon-btn"
             aria-label={t('app.credentials')}
             title={t('app.credentials')}
-            onClick={() => setOverlay({ type: 'credentials' })}
+            onClick={openCredentials}
           >
             <KeyRound size={16} strokeWidth={1.5} />
           </button>
@@ -886,7 +965,7 @@ function AppShell() {
           onToggleCollapse={toggleGroupCollapse}
           onSelectBookmark={(bookmark) => setSelectedId(bookmark.id)}
           onOpenLocal={openLocal}
-          onOpenCredentials={() => setOverlay({ type: 'credentials' })}
+          onOpenCredentials={openCredentials}
           onNewBookmark={(groupId) => setOverlay({ type: 'newBookmark', groupId })}
           onNewGroup={(parentId) => setOverlay({ type: 'newGroup', parentId })}
           onEditGroup={(group) => setOverlay({ type: 'editGroup', group })}
@@ -1001,6 +1080,12 @@ function AppShell() {
         <OverlayBackdrop onCancel={() => setOverlay(null)}>
           <div className="overlay-panel" style={{ minWidth: 480 }}>
             <h2 className="overlay-title">{t('credentials.title')}</h2>
+            {/* 删除失败恢复状态（S2）：清引用成功/删凭证失败 或 清引用失败。 */}
+            {credentialDeleteError !== null && (
+              <p className="overlay-error" role="alert">
+                {credentialDeleteError}
+              </p>
+            )}
             <div className="cred-list">
               {credentials.length === 0 && <div className="cred-empty">{t('credentials.empty')}</div>}
               {credentials.map((c) => (
@@ -1074,19 +1159,61 @@ function AppShell() {
           prompt?.respond(false)
         }}
       />
-      {/* 凭证删除确认（polish #3）：ConfirmDialog 替代 window.confirm，
-       * 确认后执行原 removeCredential（回调语义不变）。 */}
+      {/* 凭证删除确认（S2）：未引用=普通确认；被 N 台引用=danger 确认
+       *（正文含 N 与后果、按钮"解除引用并删除"、初始焦点取消由
+       * ConfirmDialog 提供）。执行后后端先清引用后删凭证，App 刷新两处。 */}
       <ConfirmDialog
         open={pendingCredential !== null}
-        title={t('confirm.deleteTitle')}
-        message={pendingCredential !== null ? t('credentials.confirmDelete', { name: pendingCredential.name }) : ''}
-        danger
+        title={
+          pendingCredentialUsage > 0
+            ? t('credentials.deleteReferencedTitle')
+            : t('confirm.deleteTitle')
+        }
+        message={
+          pendingCredential === null
+            ? ''
+            : pendingCredentialUsage > 0
+              ? t('credentials.confirmDeleteReferenced', {
+                  count: pendingCredentialUsage,
+                })
+              : t('credentials.confirmDelete', { name: pendingCredential.name })
+        }
+        danger={pendingCredentialUsage > 0}
+        confirmLabel={
+          pendingCredentialUsage > 0
+            ? t('credentials.deleteAndUnreference')
+            : t('confirm.confirmDelete')
+        }
         onConfirm={() => {
           const target = pendingCredential
           setPendingCredential(null)
           if (target !== null) void removeCredential(target)
         }}
         onCancel={() => setPendingCredential(null)}
+      />
+      {/* 接通前预检（S2）：未配置/悬空凭证 → danger=false 确认（初始焦点
+       * 取消）；[编辑主机] 打开该主机表单，不创建页签。 */}
+      <ConfirmDialog
+        open={pendingConnectBlock !== null}
+        title={t('connect.precheckTitle')}
+        message={
+          pendingConnectBlock === null
+            ? ''
+            : t(
+                pendingConnectBlock.reason === 'missingCredential'
+                  ? 'connect.precheckMissing'
+                  : 'connect.precheckDangling',
+                { name: pendingConnectBlock.bookmark.name },
+              )
+        }
+        danger={false}
+        confirmLabel={t('connect.precheckEditHost')}
+        onConfirm={() => {
+          const target = pendingConnectBlock
+          setPendingConnectBlock(null)
+          if (target !== null) setOverlay({ type: 'editBookmark', bookmark: target.bookmark })
+        }}
+        onCancel={() => setPendingConnectBlock(null)}
       />
     </div>
   )

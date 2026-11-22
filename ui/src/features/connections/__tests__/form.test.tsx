@@ -521,6 +521,35 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
     expect(input.targetCredentialId).toBeUndefined()
   })
 
+  it('悬空且凭证库非空：仍默认暂不配置（不得把旧 id 或首个凭证当绑定提交）', async () => {
+    const onSave = vi.fn()
+    const danglingBookmark: Bookmark = { ...BOUND_BOOKMARK, credential_id: 'deleted-cred' }
+    render(
+      <ConnectionForm
+        bookmark={danglingBookmark}
+        groups={GROUPS}
+        credentials={CREDENTIALS}
+        credentialUsage={{ c1: 1 }}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+
+    // 凭证库非空时"选择已有凭证"选项出现，但默认仍是暂不配置；
+    // 错误态开启即可见（不按旧 id 保存）。
+    expect(screen.getByRole('radio', { name: '选择已有凭证' })).toBeTruthy()
+    expect((screen.getByRole('radio', { name: '暂不配置凭证' }) as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByText('原凭证已删除，请重新配置')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    const input = onSave.mock.calls[0][0] as BookmarkFormInput
+    expect(input.auth).toEqual({ type: 'none' })
+    expect(input.credentialName).toBeUndefined()
+    expect(input.targetCredentialId).toBeUndefined()
+    expect(input.id).toBe('b1')
+  })
+
   it('保存失败：表单内错误行可见且覆盖层不关闭（onSave reject）', async () => {
     const onSave = vi.fn(() => Promise.reject(new Error('vault write failed')))
     render(

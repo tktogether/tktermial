@@ -107,8 +107,37 @@ export async function updateCredential(input: CredentialUpdateInput): Promise<vo
   })
 }
 
+/** 按 id 删除凭证（仅供新建凭证失败回滚：目标尚未绑定书签）。 */
 export async function deleteCredential(id: string): Promise<void> {
   await invoke('credentials_delete', { id })
+}
+
+/** 删除凭证（含引用清理）的两阶段结果状态（后端 CredentialDeleteStatus）。 */
+export type CredentialDeleteStatus =
+  | 'deleted'
+  | 'references_cleared_delete_failed'
+  | 'references_not_cleared'
+
+/** `credentials_delete_with_cleanup` 应答：先清引用、后删凭证的结果。 */
+export interface CredentialDeleteResult {
+  /** 凭证是否实际删除（不存在时为 false）。 */
+  removed: boolean
+  /** 本次解除的书签引用数。 */
+  cleared_bookmarks: number
+  status: CredentialDeleteStatus
+  /** 失败原因原文（成功为 null）。 */
+  error: string | null
+}
+
+/**
+ * 删除凭证并解除其全部书签引用（S2）：后端保证先重写书签、后删凭证；
+ * 两步失败以 `status` 返回明确恢复状态。调用方须在返回后刷新书签与
+ * 凭证两处（失败时引用可能已解除）。
+ */
+export async function deleteCredentialWithCleanup(
+  id: string,
+): Promise<CredentialDeleteResult> {
+  return invoke<CredentialDeleteResult>('credentials_delete_with_cleanup', { id })
 }
 
 // —— 分组删除的再挂接（评审修复 #1） ——

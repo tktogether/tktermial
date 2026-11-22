@@ -36,7 +36,7 @@ const STATUS_DOT_CLASS: Record<LedgerStatus, string> = {
 export interface LedgerTableProps {
   bookmarks: Bookmark[]
   groups: Group[]
-  /** credential id → 认证类别名（口令/密钥/—）。 */
+  /** credential id → 认证类别名（口令/密钥）；缺失 id 显示"凭证已删除"。 */
   authLabels: Map<string, string>
   selectedId: string | null
   statusByBookmark: Map<string, LedgerStatus>
@@ -275,7 +275,13 @@ export default function LedgerTable(props: LedgerTableProps) {
                         )}
                       </span>
                     </td>
-                    <td className="mono">{b.credential_id !== null ? (authLabels.get(b.credential_id) ?? t('ledger.authNone')) : t('ledger.authNone')}</td>
+                    {/* 认证列（S2）：null=未配置（—）；非空但凭证库无此 id=
+                     * 悬空引用，显示"凭证已删除"与未配置区分。 */}
+                    <td className="mono">
+                      {b.credential_id !== null
+                        ? (authLabels.get(b.credential_id) ?? t('ledger.authDeleted'))
+                        : t('ledger.authNone')}
+                    </td>
                     <td className="mono" title={formatLastConnected(b.last_connected_at)}>
                       {formatLastConnected(b.last_connected_at)}
                     </td>
