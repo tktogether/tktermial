@@ -88,6 +88,8 @@ export interface BookmarkTreeProps {
   /** 主机行状态点（与台账状态列同源；缺省未校验）。 */
   statusByBookmark?: Map<string, LedgerStatus>
   onSelectBookmark: (bookmark: Bookmark) => void
+  /** 双击直接连接（Round 9）：与台账行内"连接"/图签"接通"同一连接流。 */
+  onConnectBookmark: (bookmark: Bookmark) => void
   onOpenLocal: () => void
   onOpenCredentials: () => void
   onNewBookmark: (groupId: string | null) => void
@@ -217,6 +219,7 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         className={`tree-row tree-bookmark${selectedId === bookmark.id ? ' selected' : ''}`}
         style={{ paddingLeft: ROW_BASE_PADDING + depth * INDENT_STEP }}
         onClick={() => props.onSelectBookmark(bookmark)}
+        onDoubleClick={() => props.onConnectBookmark(bookmark)}
         onContextMenu={(e) => bookmarkMenu(bookmark, e)}
       >
         <Server size={14} strokeWidth={1.5} aria-hidden="true" className="tree-icon" />

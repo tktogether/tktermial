@@ -414,6 +414,11 @@ impl SessionService {
             .shell_channel_with_progress(Some(&on_stage))
             .await
             .map_err(|e| AppError::Ssh(e.to_string()))?;
+        // Round 9：SSH 会话进入已建立态 → 戳记书签"上次连接"落盘（本地会话
+        // 不调用；失败路径自然不写）。落盘失败仅记录，不影响会话建立。
+        if let Err(e) = mark_bookmark_connected(&self.bookmarks, bookmark_id) {
+            log::warn!("mark bookmark last_connected_at failed: {e}");
+        }
         let (read_half, write_half) = channel.split();
 
         let (tx, rx) = mpsc::channel::<SessionEvent>(CHANNEL_BLOCKS);
@@ -437,6 +442,31 @@ impl SessionService {
         );
         Ok((id, rx_out))
     }
+}
+
+/// 会话进入已建立态时戳记书签"上次连接"（Round 9：记录时刻 = 进入已建立态；
+/// 失败不写；同时为 M2"最近"虚拟组的依赖字段）。落盘失败上抛由调用方降级。
+pub(crate) fn mark_bookmark_connected(
+    bookmarks: &BookmarkStore,
+    bookmark_id: Uuid,
+) -> Result<(), AppError> {
+    let mut bookmark = bookmarks
+        .list()
+        .into_iter()
+        .find(|b| b.id == bookmark_id)
+        .ok_or(AppError::BookmarkNotFound(bookmark_id))?;
+    bookmark.last_connected_at = Some(now_epoch_secs());
+    bookmarks
+        .upsert(bookmark)
+        .map_err(|e| AppError::Store(e.to_string()))
+}
+
+/// 当前 epoch 秒（时钟回拨等异常回退 0）。
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// attach 前缓冲输出事件、attach 后按序冲刷并实时转发。
@@ -564,4 +594,75 @@ async fn pump_ssh(mut read_half: SshChannelReadHalf, tx: mpsc::Sender<SessionEve
         None => "remote channel closed".to_string(),
     };
     let _ = tx.send(SessionEvent::Closed(reason)).await;
+}
+
+// —— 上次连接戳记测试（Round 9） ——
+
+#[cfg(test)]
+mod last_connected_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_store(label: &str) -> (BookmarkStore, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-lastconn-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = BookmarkStore::load(&dir.join("bookmarks.json")).expect("load store");
+        (store, dir)
+    }
+
+    fn sample(id: Uuid) -> tk_core::model::Bookmark {
+        tk_core::model::Bookmark {
+            id,
+            name: String::from("h"),
+            group_id: None,
+            host: String::from("192.168.8.111"),
+            port: 22,
+            username: String::from("root"),
+            credential_id: None,
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+        }
+    }
+
+    /// 已建立态戳记：last_connected_at 填为当前 epoch 秒并落盘。
+    #[test]
+    fn mark_connected_persists_epoch_seconds() {
+        let (store, dir) = temp_store("mark");
+        let id = Uuid::new_v4();
+        store.upsert(sample(id)).expect("upsert");
+        let before = now_epoch_secs();
+        mark_bookmark_connected(&store, id).expect("mark");
+        let saved = store
+            .list()
+            .into_iter()
+            .find(|b| b.id == id)
+            .expect("bookmark present")
+            .last_connected_at
+            .expect("last_connected_at set");
+        assert!(saved >= before, "timestamp is now-or-later");
+        // 落盘复查（重新加载 store 文件）。
+        let reloaded = BookmarkStore::load(&dir.join("bookmarks.json")).expect("reload");
+        let from_disk = reloaded.list()[0].last_connected_at.expect("persisted");
+        assert_eq!(from_disk, saved, "timestamp persisted to disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 未知书签：上抛 BookmarkNotFound 且不产生写入。
+    #[test]
+    fn mark_unknown_bookmark_errors_without_write() {
+        let (store, dir) = temp_store("unknown");
+        let err = mark_bookmark_connected(&store, Uuid::new_v4()).expect_err("must fail");
+        assert!(matches!(err, AppError::BookmarkNotFound(_)), "got {err}");
+        assert!(store.list().is_empty(), "no rows written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

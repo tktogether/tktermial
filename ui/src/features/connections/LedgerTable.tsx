@@ -19,6 +19,7 @@ import { useTranslation } from 'react-i18next'
 import { Check, Copy, MoreHorizontal, Pencil, Star, X } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import { writeClipboardText } from '../../features/terminal/clipboard'
+import { formatLastConnected } from './time-format'
 import type { Bookmark, Group } from './store'
 
 /** 行状态（与图签状态格同源）。 */
@@ -240,6 +241,9 @@ export default function LedgerTable(props: LedgerTableProps) {
                     data-testid={`ledger-${b.id}`}
                     tabIndex={selectedId === b.id ? 0 : -1}
                     onClick={() => props.onSelect(b)}
+                    // 双击直接连接（Round 9）：与行内"连接"按钮/图签"接通"
+                    // 同一连接流（App connectBookmark 含代际守卫）。
+                    onDoubleClick={() => props.onConnect(b)}
                     onKeyDown={(e) => onRowKeyDown(e, b)}
                   >
                     <td title={b.name}>{b.name}</td>
@@ -272,7 +276,9 @@ export default function LedgerTable(props: LedgerTableProps) {
                       </span>
                     </td>
                     <td className="mono">{b.credential_id !== null ? (authLabels.get(b.credential_id) ?? t('ledger.authNone')) : t('ledger.authNone')}</td>
-                    <td className="mono">{t('ledger.noRecord')}</td>
+                    <td className="mono" title={formatLastConnected(b.last_connected_at)}>
+                      {formatLastConnected(b.last_connected_at)}
+                    </td>
                     <td>
                       {/* 未校验=无有意义状态，不渲染占位方块（Round 5 裁定：
                        * 状态点仅在协商中/已建立/失败/断开出现）。 */}

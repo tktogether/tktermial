@@ -17,10 +17,11 @@ import '../../../i18n'
 
 const GROUPS: Group[] = [{ id: 'g1', name: '生产机', parent_id: null }]
 
+const NOW = Date.now()
 const BOOKMARKS: Bookmark[] = [
-  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null, favorite: false },
-  { id: 'b2', name: 'web-02', group_id: 'g1', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null, favorite: false },
-  { id: 'b3', name: 'db-01', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null, favorite: false },
+  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null, favorite: false, last_connected_at: Math.floor(NOW / 1000) },
+  { id: 'b2', name: 'web-02', group_id: 'g1', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null, favorite: false, last_connected_at: null },
+  { id: 'b3', name: 'db-01', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null, favorite: false, last_connected_at: null },
 ]
 
 /** 受控 selectedId 的测试挂载（与 App 同构：onSelect 写回选中态）。 */
@@ -311,5 +312,25 @@ describe('Round 5 续：未分组过滤（ungroupedOnly）', () => {
     expect(screen.queryByTestId('ledger-b1')).toBeNull()
     expect(screen.queryByTestId('ledger-b2')).toBeNull()
     expect(screen.getByTestId('ledger-group-chip').textContent).toContain('当前组：未分组')
+  })
+})
+
+describe('Round 9：双击连接 + 上次连接时间', () => {
+  it('台账行双击直接连接（与 onConnect 同一回调），且 invoke 恰一次', () => {
+    const onConnect = vi.fn()
+    render(<Harness onConnect={onConnect} />)
+    const row = screen.getByTestId('ledger-b1')
+    fireEvent.doubleClick(row)
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0].id).toBe('b1')
+  })
+
+  it('上次连接列：今日显示 HH:mm、空值显示"—"', () => {
+    render(<Harness onConnect={vi.fn()} />)
+    const b1Row = screen.getByTestId('ledger-b1')
+    const lastCell = b1Row.querySelectorAll('td')[3] as HTMLElement // 名称/主机/认证/上次连接
+    expect(lastCell.textContent!.trim()).toMatch(/^\d{2}:\d{2}$/)
+    const b2Row = screen.getByTestId('ledger-b2')
+    expect((b2Row.querySelectorAll('td')[3] as HTMLElement).textContent!.trim()).toBe('—')
   })
 })

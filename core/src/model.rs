@@ -20,6 +20,11 @@ pub struct Bookmark {
     /// serde default 向后兼容既有 bookmarks.json（缺字段 = false）。
     #[serde(default)]
     pub favorite: bool,
+    /// 上次连接时间（epoch 秒；Round 9）：会话进入已建立态时由会话服务戳记
+    /// 落盘。serde default 向后兼容既有数据（缺字段 = None = "—"）；
+    /// 同时为 M2"最近"虚拟组的依赖字段（语义：记录时刻 = 进入已建立态）。
+    #[serde(default)]
+    pub last_connected_at: Option<u64>,
 }
 
 /// 分组：书签的编号目录层级，`parent_id` 允许嵌套。

@@ -23,9 +23,9 @@ const GROUPS: Group[] = [
 ]
 
 const BOOKMARKS: Bookmark[] = [
-  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null, favorite: false },
-  { id: 'b2', name: 'web-02', group_id: 'g2', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null, favorite: true },
-  { id: 'b3', name: 'standalone', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null, favorite: false },
+  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null, favorite: false, last_connected_at: null },
+  { id: 'b2', name: 'web-02', group_id: 'g2', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null, favorite: true, last_connected_at: null },
+  { id: 'b3', name: 'standalone', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null, favorite: false, last_connected_at: null },
 ]
 
 function renderTree(props: Partial<Parameters<typeof BookmarkTree>[0]> = {}) {
@@ -43,6 +43,7 @@ function renderTree(props: Partial<Parameters<typeof BookmarkTree>[0]> = {}) {
       collapsedIds={new Set<string>()}
       onToggleCollapse={vi.fn()}
       onSelectBookmark={vi.fn()}
+      onConnectBookmark={vi.fn()}
       onOpenLocal={vi.fn()}
       onOpenCredentials={vi.fn()}
       onNewBookmark={vi.fn()}
@@ -280,7 +281,7 @@ describe('BookmarkTree 编号目录', () => {
 
   it('Round 5 方案 A：长主机地址由 title 承载（行内纯名称，地址不占树行）', () => {
     const long: Bookmark[] = [
-      { id: 'bl', name: 'web-01', group_id: null, host: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff', port: 22022, username: 'ops', credential_id: null, color: null, favorite: false },
+      { id: 'bl', name: 'web-01', group_id: null, host: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff', port: 22022, username: 'ops', credential_id: null, color: null, favorite: false, last_connected_at: null },
     ]
     render(
       <BookmarkTree
@@ -296,6 +297,7 @@ describe('BookmarkTree 编号目录', () => {
         collapsedIds={new Set<string>()}
         onToggleCollapse={vi.fn()}
         onSelectBookmark={vi.fn()}
+        onConnectBookmark={vi.fn()}
         onOpenLocal={vi.fn()}
         onOpenCredentials={vi.fn()}
         onNewBookmark={vi.fn()}
@@ -322,7 +324,7 @@ describe('BookmarkTree 编号目录', () => {
       { id: 'gB', name: '华东', parent_id: 'gA' },
     ]
     const initialBookmarks: Bookmark[] = [
-      { id: 'bB', name: 'web-02', group_id: 'gB', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null, favorite: false },
+      { id: 'bB', name: 'web-02', group_id: 'gB', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null, favorite: false, last_connected_at: null },
     ]
 
     // 内存版 App.removeGroup：升级回写（upsert 等价）→ 删除组 → 组内书签置空（core 语义）。
@@ -354,6 +356,7 @@ describe('BookmarkTree 编号目录', () => {
           collapsedIds={new Set<string>()}
           onToggleCollapse={vi.fn()}
           onSelectBookmark={vi.fn()}
+          onConnectBookmark={vi.fn()}
           onOpenLocal={vi.fn()}
           onOpenCredentials={vi.fn()}
           onNewBookmark={vi.fn()}
@@ -443,7 +446,7 @@ describe('Round 5：置顶节点 / 计数徽章 / 纯名称行 / 编号保障', 
       { id: 'd4', name: 'L4', parent_id: 'd3' },
     ]
     const deepBookmarks: Bookmark[] = [
-      { id: 'bh', name: 'deep-host-with-a-very-long-name-that-must-ellipsis', group_id: 'd4', host: '10.9.9.9', port: 22, username: 'ops', credential_id: null, color: null, favorite: false },
+      { id: 'bh', name: 'deep-host-with-a-very-long-name-that-must-ellipsis', group_id: 'd4', host: '10.9.9.9', port: 22, username: 'ops', credential_id: null, color: null, favorite: false, last_connected_at: null },
     ]
     render(
       <BookmarkTree
@@ -459,6 +462,7 @@ describe('Round 5：置顶节点 / 计数徽章 / 纯名称行 / 编号保障', 
         collapsedIds={new Set<string>()}
         onToggleCollapse={vi.fn()}
         onSelectBookmark={vi.fn()}
+        onConnectBookmark={vi.fn()}
         onOpenLocal={vi.fn()}
         onOpenCredentials={vi.fn()}
         onNewBookmark={vi.fn()}
@@ -532,6 +536,7 @@ describe('Round 5 续：未分组虚拟分组（顶层不散落主机行）', ()
         collapsedIds={new Set<string>()}
         onToggleCollapse={vi.fn()}
         onSelectBookmark={vi.fn()}
+        onConnectBookmark={vi.fn()}
         onOpenLocal={vi.fn()}
         onOpenCredentials={vi.fn()}
         onNewBookmark={vi.fn()}
@@ -543,5 +548,20 @@ describe('Round 5 续：未分组虚拟分组（顶层不散落主机行）', ()
       />,
     )
     expect(screen.queryByTestId('tree-ungrouped')).toBeNull()
+  })
+})
+
+describe('Round 9：树行双击连接', () => {
+  it('主机行双击直接连接（与连接流同一回调，恰一次）；单击仍只选中', () => {
+    const onSelectBookmark = vi.fn()
+    const onConnectBookmark = vi.fn()
+    renderTree({ onSelectBookmark, onConnectBookmark })
+    const row = screen.getByTestId('bookmark-b1')
+    fireEvent.click(row)
+    expect(onSelectBookmark).toHaveBeenCalledTimes(1)
+    expect(onConnectBookmark).not.toHaveBeenCalled()
+    fireEvent.doubleClick(row)
+    expect(onConnectBookmark).toHaveBeenCalledTimes(1)
+    expect(onConnectBookmark.mock.calls[0][0].id).toBe('b1')
   })
 })

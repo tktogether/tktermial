@@ -20,6 +20,9 @@ export interface Bookmark {
   /** 收藏星标（M1.1 吸收段）：与 tk_core model::Bookmark::favorite 对应；
    * 旧数据缺字段经 serde default 读为 false。 */
   favorite: boolean
+  /** 上次连接时间（epoch 秒；Round 9）：会话进入已建立态时后端戳记；
+   * 空值显示"—"（旧数据缺字段经 serde default 为 null）。 */
+  last_connected_at: number | null
 }
 
 /** 分组（与 tk_core model::Group 一致）。 */

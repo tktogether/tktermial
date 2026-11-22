@@ -110,6 +110,7 @@ describe('ConnectionForm 书签表单', () => {
       credential_id: 'c1',
       color: null,
       favorite: false,
+      last_connected_at: null,
     }
     render(<ConnectionForm bookmark={bookmark} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={() => {}} />)
 

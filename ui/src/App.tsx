@@ -38,6 +38,7 @@ import ConnectionForm, { type BookmarkFormInput } from './features/connections/C
 import CredentialForm from './features/connections/CredentialForm'
 import type { CredentialFormInput } from './features/connections/ConnectionForm'
 import LedgerTable, { type LedgerStatus } from './features/connections/LedgerTable'
+import { formatLastConnected } from './features/connections/time-format'
 import ConfirmDialog from './components/ConfirmDialog'
 import OverlayBackdrop from './components/OverlayBackdrop'
 import {
@@ -235,6 +236,10 @@ function AppShell() {
             return
           }
           useWorkspace.getState().setPaneSession(tabId, paneId, id)
+          // Round 9：SSH 已建立态后端戳记书签 last_connected_at——刷新书签
+          // 列表令台账"上次连接"列与图签"上次会话"即时更新（本地会话无戳记，
+          // 刷新为幂等无害）。
+          void refresh().catch(() => {})
           // PSReadLine 预测注入（本机 PowerShell）；pane 随后关闭时
           // session_write 失败被捕获为无操作。
           schedulePredictionInjection(id, kind)
@@ -244,7 +249,7 @@ function AppShell() {
           useWorkspace.getState().setPaneFailed(tabId, paneId, describeError(error))
         })
     },
-    [paneExists, schedulePredictionInjection],
+    [paneExists, refresh, schedulePredictionInjection],
   )
 
   /** 接通/新开统一入口：新建页签（协商中）→ session_open → 落位。 */
@@ -516,7 +521,7 @@ function AppShell() {
             hostPort: `${selected.host}:${selected.port}`,
             authLabel: authLabelOf(selected),
             fingerprint: '—',
-            lastSession: '—',
+            lastSession: formatLastConnected(selected.last_connected_at),
             note: '—',
           }
         : {
@@ -595,6 +600,7 @@ function AppShell() {
         credential_id: credentialId,
         color: null,
         favorite: existing?.favorite ?? false,
+        last_connected_at: existing?.last_connected_at ?? null,
       })
       setOverlay(null)
       await refresh()
@@ -820,6 +826,7 @@ function AppShell() {
           groups={groups}
           bookmarks={bookmarks}
           selectedId={selectedId}
+          onConnectBookmark={connectBookmark}
           contextGroupId={prefs.groupFilterId}
           onGroupActivate={(group) => toggleGroupFilter(group.id)}
           onAllActivate={clearGroupFilter}

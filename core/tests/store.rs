@@ -35,6 +35,7 @@ fn sample_bookmark(id: Uuid, group_id: Option<Uuid>) -> Bookmark {
         credential_id: None,
         color: None,
         favorite: false,
+        last_connected_at: None,
     }
 }
 
@@ -192,8 +193,8 @@ fn bookmark_store_save_after_group_delete_keeps_nulled_group_id() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// M1.1 吸收段：收藏星标（favorite）字段——旧格式（无 favorite 字段）向后
-/// 兼容为 false；roundtrip 保留 true。
+/// M1.1 吸收段 + Round 9：favorite / last_connected_at 字段——旧格式
+/// （缺字段）向后兼容为默认值；roundtrip 保留。
 #[test]
 fn bookmark_favorite_field_backward_compatible() {
     let dir = temp_dir("favorite-compat");
@@ -221,11 +222,16 @@ fn bookmark_favorite_field_backward_compatible() {
     let bookmarks = store.list();
     assert_eq!(bookmarks.len(), 1, "legacy entry loads");
     assert!(!bookmarks[0].favorite, "missing favorite field defaults to false");
+    assert!(
+        bookmarks[0].last_connected_at.is_none(),
+        "missing last_connected_at defaults to None"
+    );
 
     // 2. 新格式 roundtrip：favorite=true 落盘再读回保持。
     let mut favorite = store.list()[0].clone();
     favorite.favorite = true;
     favorite.name = String::from("favorite-host");
+    favorite.last_connected_at = Some(1_700_000_000);
     store.upsert(favorite).expect("upsert favorite");
     drop(store);
 
@@ -233,6 +239,11 @@ fn bookmark_favorite_field_backward_compatible() {
     let bookmarks = reopened.list();
     assert_eq!(bookmarks.len(), 1);
     assert!(bookmarks[0].favorite, "favorite survives save/load roundtrip");
+    assert_eq!(
+        bookmarks[0].last_connected_at,
+        Some(1_700_000_000),
+        "last_connected_at survives save/load roundtrip"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
