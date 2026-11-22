@@ -9,12 +9,15 @@
 //!   单 pane 不渲染迷你行（88px 图签栏承担）；
 //! - pane 点击即激活（图签/页签状态点跟随活动 pane）；pane 会话退出经
 //!   onSessionClosed 上抛，会话生命周期仍归 App 层簿记。
+//! - 右栏（M2a Task 6）：活动页签右侧挂一个页签级 SftpPanel（单实例，
+//!   随该页签的 activePaneId 切换远端上下文）；收起时只占窄条按钮宽度。
 
 import { Fragment } from 'react'
 import { useTranslation } from 'react-i18next'
 import { X } from 'lucide-react'
 import TerminalView from '../terminal/TerminalView'
 import ConnectProgress from './ConnectProgress'
+import SftpPanel from '../sftp/SftpPanel'
 import { classifyDisconnect } from '../terminal/session'
 import { paneDotClass, type SplitDir, type Tab } from '../../stores/workspace'
 
@@ -38,6 +41,7 @@ export default function SplitPane({
   onRatioChange,
 }: SplitPaneProps) {
   const { t } = useTranslation()
+  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
 
   /** 分隔条拖动：pointermove 期间按指针相对主区位置回传比例，pointerup
    * 解除监听。 */
@@ -61,7 +65,7 @@ export default function SplitPane({
   }
 
   return (
-    <>
+    <div className="split-shell">
       {tabs.map((tab) => {
         const active = tab.id === activeTabId
         const split = tab.panes.length === 2
@@ -146,6 +150,9 @@ export default function SplitPane({
           </div>
         )
       })}
-    </>
+      {activeTab !== null && (
+        <SftpPanel tabId={activeTab.id} activePaneId={activeTab.activePaneId} />
+      )}
+    </div>
   )
 }

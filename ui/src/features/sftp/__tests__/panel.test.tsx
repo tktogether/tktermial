@@ -1,0 +1,269 @@
+//! SftpPanel 外壳测试（M2a Task 6，TDD Step 1）：
+//!
+//! - 页签级单实例：SplitPane 挂载，活动 pane 切换 → 面板远端上下文
+//!   （数字 sessionId / 书签 hostId）跟随；本机 pane → 禁用提示、不渲染
+//!   文件 UI；Number 解析失败的 sessionId 视为无效会话；
+//! - Ctrl+Shift+F 全局开关：默认收起仅右侧窄条按钮，输入框聚焦时仍生效；
+//! - 宽度 280-520px 夹取（拖拽超界）、localStorage `tk-sftppanel-width`
+//!   记忆（默认 320）与重挂载 roundtrip。
+
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import SplitPane from '../../tabs/SplitPane'
+import SftpPanel from '../SftpPanel'
+import { useWorkspace, type PaneInit } from '../../../stores/workspace'
+import '../../../i18n'
+
+// 测试不依赖真实主机与 xterm 本体：IPC 桩 + 可 new 的 Terminal 类桩
+// （jsdom 无 canvas 测量能力），与既有 SplitPane 测试同一项目缝。
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown> = {}
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+
+const invokeMock = vi.mocked(invoke)
+const listenMock = vi.mocked(listen)
+
+const WIDTH_KEY = 'tk-sftppanel-width'
+const SSH_KIND: PaneInit['kind'] = { Ssh: { bookmark_id: 'bm-1' } }
+const LOCAL_KIND: PaneInit['kind'] = { Local: { shell: 'powershell' } }
+
+/** 经统一入口建一个已落位（established）的页签。 */
+function openEstablishedTab(
+  title: string,
+  sessionId: string,
+  bookmarkId: string | null,
+  kind: PaneInit['kind'] = SSH_KIND,
+): { tabId: string; paneId: string } {
+  const ws = useWorkspace.getState()
+  const { tabId, paneId } = ws.openTab({
+    title,
+    hostPort: '10.0.0.1:22',
+    authLabel: '口令',
+    bookmarkId,
+    kind,
+  })
+  ws.setPaneSession(tabId, paneId, sessionId)
+  return { tabId, paneId }
+}
+
+function handlers() {
+  return {
+    onActivatePane: vi.fn(),
+    onClosePane: vi.fn(),
+    onSessionClosed: vi.fn(),
+    onRatioChange: vi.fn(),
+  }
+}
+
+/** 渲染 SplitPane（页签级面板挂载位）。 */
+function renderSplit(tabId: string) {
+  return render(
+    <SplitPane tabs={useWorkspace.getState().tabs} activeTabId={tabId} {...handlers()} />,
+  )
+}
+
+/** 直接渲染面板（页签封闭环境；不涉及终端挂载）。 */
+function renderPanel(tabId: string, paneId: string) {
+  return render(<SftpPanel tabId={tabId} activePaneId={paneId} />)
+}
+
+/** Ctrl+Shift+F 全局开关（按键经 window 冒泡，与 App 键盘层一致）。 */
+function pressPanelShortcut(): boolean {
+  return fireEvent.keyDown(window, { key: 'F', ctrlKey: true, shiftKey: true })
+}
+
+function panelEl(): HTMLElement {
+  return screen.getByTestId('sftp-panel')
+}
+
+beforeAll(() => {
+  // jsdom 未实现 ResizeObserver：测试不关心 fit，登记空实现即可。
+  if (typeof globalThis.ResizeObserver === 'undefined') {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe(): void {}
+        unobserve(): void {}
+        disconnect(): void {}
+      },
+    )
+  }
+  // jsdom 的 canvas getContext 未实现；固定返回 null 使渲染器回退 DOM。
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+})
+
+beforeEach(() => {
+  window.localStorage.clear()
+  // 复位模块级 zustand 状态（测试间互不污染）。
+  useWorkspace.setState({ tabs: [], activeTabId: null })
+  invokeMock.mockReset()
+  invokeMock.mockResolvedValue(undefined)
+  listenMock.mockReset()
+  listenMock.mockResolvedValue(() => {})
+})
+
+afterEach(() => {
+  cleanup()
+})
+
+describe('SftpPanel 外壳（页签级、焦点跟随）', () => {
+  it('焦点 pane 切换 → 面板远端会话上下文（sessionId/hostId）跟随活动 pane', () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
+    const ws = useWorkspace.getState()
+    const second = ws.split(tabId, 'vertical') as string
+    ws.setPaneSession(tabId, second, '202')
+    ws.activatePane(tabId, paneId)
+
+    const { rerender } = renderSplit(tabId)
+    pressPanelShortcut()
+
+    const panel = panelEl()
+    expect(panel.getAttribute('data-open')).toBe('1')
+    // pane.sessionId（string）→ 数字 sessionId；pane.bookmarkId → hostId。
+    expect(panel.getAttribute('data-session-id')).toBe('101')
+    expect(panel.getAttribute('data-host-id')).toBe('bm-1')
+    expect(panel.getAttribute('data-pane-id')).toBe(paneId)
+    // 标题行：标题"文件" + pane 主机名（dim）。
+    expect(within(panel).getByText('文件')).toBeTruthy()
+    expect(within(panel).getByText('web-01')).toBeTruthy()
+
+    // 焦点切到另一 pane：面板上下文随活动 pane 切换。
+    act(() => {
+      useWorkspace.getState().activatePane(tabId, second)
+    })
+    rerender(
+      <SplitPane tabs={useWorkspace.getState().tabs} activeTabId={tabId} {...handlers()} />,
+    )
+    expect(panelEl().getAttribute('data-session-id')).toBe('202')
+    expect(panelEl().getAttribute('data-pane-id')).toBe(second)
+    expect(panelEl().getAttribute('data-host-id')).toBe('bm-1')
+  })
+
+  it('本机 pane → 面板禁用提示，不渲染文件 UI', () => {
+    const local = openEstablishedTab('本机', '303', null, LOCAL_KIND)
+    renderPanel(local.tabId, local.paneId)
+    pressPanelShortcut()
+
+    expect(panelEl().getAttribute('data-session-id')).toBe('303')
+    expect(screen.getByText('本地会话不提供文件栏')).toBeTruthy()
+    expect(screen.getByTestId('sftp-panel-disabled')).toBeTruthy()
+    // 不渲染文件浏览占位（后续任务的两个浏览器与队列不挂载）。
+    expect(screen.queryByTestId('sftp-panel-content')).toBeNull()
+  })
+
+  it('非数字 sessionId 视为无效会话，不进入文件浏览上下文', () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', 'abc', 'bm-1')
+    renderPanel(tabId, paneId)
+    pressPanelShortcut()
+
+    expect(panelEl().getAttribute('data-session-id')).toBe('')
+    expect(panelEl().getAttribute('data-host-id')).toBe('bm-1')
+    expect(screen.getByText('会话尚未建立')).toBeTruthy()
+    expect(screen.queryByTestId('sftp-panel-content')).toBeNull()
+    expect(paneId).toBeTruthy()
+  })
+})
+
+describe('SftpPanel 收起/展开（Ctrl+Shift+F 全局开关）', () => {
+  it('默认收起仅右侧窄条按钮；展开显示标题行与分隔条；输入框聚焦时快捷键仍生效', () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
+    renderPanel(tabId, paneId)
+
+    // 折叠态：只留窄条按钮，无标题行、无分隔条。
+    expect(panelEl().className).toContain('collapsed')
+    expect(screen.queryByText('文件')).toBeNull()
+    expect(screen.queryByTestId('sftp-panel-resizer')).toBeNull()
+    const rail = screen.getByRole('button', { name: '展开文件栏' })
+
+    // 窄条按钮点击展开。
+    fireEvent.click(rail)
+    expect(panelEl().className).not.toContain('collapsed')
+    expect(screen.getByText('文件')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '收起文件栏' })).toBeTruthy()
+    expect(screen.getByTestId('sftp-panel-resizer')).toBeTruthy()
+
+    // 输入框聚焦时 Ctrl+Shift+F 仍生效（与既有页签快捷键一致）→ 收起。
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    input.focus()
+    const notBlocked = pressPanelShortcut()
+    expect(notBlocked).toBe(false) // 已 preventDefault
+    expect(panelEl().className).toContain('collapsed')
+    expect(screen.queryByText('文件')).toBeNull()
+
+    // 再按一次展开。
+    pressPanelShortcut()
+    expect(panelEl().className).not.toContain('collapsed')
+    input.remove()
+  })
+})
+
+describe('SftpPanel 宽度拖拽（280-520px 夹取 + tk-sftppanel-width）', () => {
+  it('默认 320px；越界拖拽夹取；宽度持久化并在重挂载后回读', () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
+
+    // 无存档 → 默认 320。
+    const first = renderPanel(tabId, paneId)
+    pressPanelShortcut()
+    expect(panelEl().style.width).toBe('320px')
+    first.unmount()
+    cleanup()
+
+    // 有存档 → 回读（480）。
+    window.localStorage.setItem(WIDTH_KEY, '480')
+    renderPanel(tabId, paneId)
+    pressPanelShortcut()
+    expect(panelEl().style.width).toBe('480px')
+
+    // 向右拖（面板变窄）：480 + 100 = 580 → 上限 520。
+    const resizer = screen.getByTestId('sftp-panel-resizer')
+    fireEvent.pointerDown(resizer, { clientX: 800 })
+    act(() => {
+      window.dispatchEvent(new MouseEvent('pointermove', { clientX: 700, bubbles: true }))
+    })
+    expect(panelEl().style.width).toBe('520px')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('520')
+
+    // 向左拖：480 + (800 - 1200) = 80 → 下限 280。
+    act(() => {
+      window.dispatchEvent(new MouseEvent('pointermove', { clientX: 1200, bubbles: true }))
+    })
+    expect(panelEl().style.width).toBe('280px')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('280')
+
+    // 松手后不再跟随指针。
+    act(() => {
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }))
+      window.dispatchEvent(new MouseEvent('pointermove', { clientX: 300, bubbles: true }))
+    })
+    expect(panelEl().style.width).toBe('280px')
+
+    // 重挂载（页签关闭后重开）→ 从 localStorage 回读同一宽度。
+    cleanup()
+    renderPanel(tabId, paneId)
+    pressPanelShortcut()
+    expect(panelEl().style.width).toBe('280px')
+  })
+})

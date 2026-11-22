@@ -198,6 +198,15 @@
     "closePane": "关闭分屏",
     "localHost": "本机 shell"
   },
+  "sftp": {
+    "panelTitle": "文件",
+    "panelExpand": "展开文件栏",
+    "panelCollapse": "收起文件栏",
+    "panelResize": "拖拽调节文件栏宽度",
+    "panelLocalDisabled": "本地会话不提供文件栏",
+    "panelPending": "会话尚未建立",
+    "panelPlaceholder": "文件浏览与传输队列"
+  },
   "tabs": {
     "label": "会话页签"
   },

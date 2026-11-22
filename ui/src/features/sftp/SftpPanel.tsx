@@ -1,0 +1,188 @@
+//! SFTP 文件栏外壳（M2a Task 6）：页签级单实例，随焦点 pane 切换上下文。
+//!
+//! - 挂载：SplitPane 在活动页签右侧挂一个实例（页签级，不是 pane 级）；
+//!   `activePaneId` 由 SplitPane 从活动页签的活动 pane 传入，面板内部从
+//!   workspace store 取该 pane 的远端上下文；
+//! - 身份映射（Task 5/9/10/11 交接契约）：pane.bookmarkId（书签 uuid）→
+//!   传输 store 的 hostId；pane.sessionId（后端 u64 的字符串形态）→ 数字
+//!   sessionId。Number 解析失败视为无效会话（不进入文件浏览上下文）；
+//! - 本机 pane（kind=Local）→ 面板禁用并显示提示，不渲染文件 UI（决策：
+//!   本地终端用系统文件管理器）；
+//! - Ctrl+Shift+F 全局开关（输入框聚焦时仍生效，与既有页签快捷键一致）；
+//!   默认收起，折叠态只留右侧窄条按钮；
+//! - 宽度拖拽 280-520px（pointer events + clamp），`tk-sftppanel-width`
+//!   持久化，默认 320；
+//! - 本轮只做外壳：内容区为占位，远端/本地浏览器与传输队列由后续任务挂载。
+
+import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { PanelRight } from 'lucide-react'
+import { useWorkspace } from '../../stores/workspace'
+
+/** 文件栏宽度边界与默认值（brief 固定：280-520px，默认 320）。 */
+const WIDTH_MIN = 280
+const WIDTH_MAX = 520
+const WIDTH_DEFAULT = 320
+
+/** 宽度持久化键（brief 固定）。 */
+const WIDTH_STORAGE_KEY = 'tk-sftppanel-width'
+
+/** 宽度夹取：非有限值回默认，越界夹到 280-520（取整像素）。 */
+function clampWidth(width: number): number {
+  if (!Number.isFinite(width)) return WIDTH_DEFAULT
+  return Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, Math.round(width)))
+}
+
+/** 读取持久化宽度（无存档/非法值 → 默认；读写异常静默）。 */
+function loadWidth(storage: Storage): number {
+  try {
+    const raw = storage.getItem(WIDTH_STORAGE_KEY)
+    if (raw === null || raw.trim() === '') return WIDTH_DEFAULT
+    return clampWidth(Number(raw))
+  } catch {
+    return WIDTH_DEFAULT
+  }
+}
+
+/** 持久化宽度（写失败静默，会话内仍生效）。 */
+function saveWidth(storage: Storage, width: number): void {
+  try {
+    storage.setItem(WIDTH_STORAGE_KEY, String(clampWidth(width)))
+  } catch {
+    // 隐私模式等写入失败：本会话内仍然生效。
+  }
+}
+
+export interface SftpPanelProps {
+  /** 页签 id（页签级单实例的身份）。 */
+  tabId: string
+  /** 活动 pane id（焦点跟随：该 pane 决定远端会话与主机上下文）。 */
+  activePaneId: string
+}
+
+export default function SftpPanel({ tabId, activePaneId }: SftpPanelProps) {
+  const { t } = useTranslation()
+  // 面板上下文 = 活动 pane；store 后续落位（会话建立/断开）会触发重渲染。
+  const pane = useWorkspace((state) => {
+    const tab = state.tabs.find((current) => current.id === tabId)
+    return tab?.panes.find((current) => current.id === activePaneId) ?? null
+  })
+
+  const [open, setOpen] = useState(false)
+  const [width, setWidth] = useState(() => loadWidth(window.localStorage))
+
+  // 宽度变化即写（单键小值；与侧栏宽度持久化同一模式）。
+  useEffect(() => {
+    saveWidth(window.localStorage, width)
+  }, [width])
+
+  // Ctrl+Shift+F 全局开关：输入框聚焦时仍生效（与页签快捷键同一纪律）；
+  // 覆盖层/对话框打开时不接管（表单优先，与 App 键盘层一致）。
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (!(e.ctrlKey || e.metaKey) || !e.shiftKey) return
+      if (e.key.toLowerCase() !== 'f') return
+      if (document.querySelector('[role="alertdialog"], .overlay-backdrop') !== null) return
+      e.preventDefault()
+      setOpen((previous) => !previous)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  /** 分隔条拖拽：向右变窄、向左变宽；以按下时的宽度为基准夹取。 */
+  const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startWidth = width
+    const move = (ev: PointerEvent): void => {
+      setWidth(clampWidth(startWidth + (startX - ev.clientX)))
+    }
+    const stop = (): void => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', stop)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', stop)
+  }
+
+  // pane 尚不存在（页签关闭的瞬时态）：不渲染（hook 顺序保持不变）。
+  if (pane === null) return null
+
+  const local = 'Local' in pane.kind
+  // pane.sessionId（string）→ 后端 u64；解析失败/非正安全整数 = 无效会话。
+  const parsedSession = pane.sessionId === null ? NaN : Number(pane.sessionId)
+  const sessionId = Number.isSafeInteger(parsedSession) && parsedSession > 0 ? parsedSession : null
+  const hostId = pane.bookmarkId
+  const title = t('sftp.panelTitle')
+
+  return (
+    <aside
+      className={`sftp-panel${open ? '' : ' collapsed'}`}
+      data-testid="sftp-panel"
+      data-open={open ? '1' : '0'}
+      data-pane-id={activePaneId}
+      data-session-id={sessionId === null ? '' : String(sessionId)}
+      data-host-id={hostId ?? ''}
+      aria-label={title}
+      style={open ? { width: `${width}px` } : undefined}
+    >
+      {open ? (
+        <>
+          {/* 1px --line 分隔条（9px 命中区，hover accent）。 */}
+          <div
+            className="sftp-panel-resizer"
+            data-testid="sftp-panel-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t('sftp.panelResize')}
+            onPointerDown={startResize}
+          />
+          <div className="sftp-panel-inner">
+            <div className="sftp-panel-header">
+              <span className="sftp-panel-title">{title}</span>
+              <span className="sftp-panel-host" title={pane.hostPort}>
+                {pane.title}
+              </span>
+              <button
+                type="button"
+                className="sftp-panel-collapse"
+                aria-label={t('sftp.panelCollapse')}
+                title={t('sftp.panelCollapse')}
+                onClick={() => setOpen(false)}
+              >
+                <PanelRight size={14} strokeWidth={1.5} />
+              </button>
+            </div>
+            <div className="sftp-panel-body">
+              {local ? (
+                <div className="sftp-panel-note" data-testid="sftp-panel-disabled">
+                  {t('sftp.panelLocalDisabled')}
+                </div>
+              ) : sessionId !== null ? (
+                // 占位：远端/本地浏览器与传输队列由后续任务挂进内容区。
+                <div className="sftp-panel-content" data-testid="sftp-panel-content">
+                  <span className="sftp-panel-placeholder">{t('sftp.panelPlaceholder')}</span>
+                </div>
+              ) : (
+                <div className="sftp-panel-note" data-testid="sftp-panel-pending">
+                  {t('sftp.panelPending')}
+                </div>
+              )}
+            </div>
+          </div>
+        </>
+      ) : (
+        <button
+          type="button"
+          className="sftp-panel-rail"
+          aria-label={t('sftp.panelExpand')}
+          title={`${t('sftp.panelExpand')}（Ctrl+Shift+F）`}
+          onClick={() => setOpen(true)}
+        >
+          <PanelRight size={16} strokeWidth={1.5} />
+        </button>
+      )}
+    </aside>
+  )
+}
