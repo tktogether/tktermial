@@ -4,6 +4,7 @@ use tauri::Manager;
 pub mod commands;
 pub mod session;
 pub mod store_commands;
+pub mod transfers;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

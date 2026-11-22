@@ -1,0 +1,895 @@
+//! 传输服务（Task 3，M2a）：队列/全局并发 3/暂停恢复/进度节流。
+//!
+//! 本模块不依赖 Tauri 运行时：字节搬运、`.part` 长度/源指纹探测、收尾
+//! rename 与 `.part` 删除全部经 [`TransferHooks`] 注入，测试以假传输驱动；
+//! 生产实现在 A4 接线消费 core 的偏移传输原语。
+//!
+//! 状态机：`Queued → Running → Done | Failed`，`Running → Paused → Queued`；
+//! 取消直接移除队列条目并删除 `.part`（状态枚举无 Cancelled）。
+//!
+//! 续传裁定：`.part` 实际长度是权威 offset 来源。每次尝试启动前读取实际
+//! 长度与源指纹：指纹与首次记录不一致 → 拒绝并置 Failed；长度与存储
+//! offset 不一致 → 以实际长度重新判定恢复点（长度越过目标大小 → Failed）。
+//!
+//! 事件：进度按每任务 100ms 窗口聚合（≤10Hz，窗口余量在任务收尾时必发）；
+//! 经注入的 [`EventEmitter`] 发出类型化事件，A4 映射为
+//! `transfer://progress/{id}` / `transfer://done/{id}`。
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tk_core::ssh::TransferFingerprint;
+use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
+
+use crate::session::AppError;
+
+/// 全局并发上限（brief 固定：同时 Running ≤3）。
+pub const MAX_CONCURRENT_TRANSFERS: usize = 3;
+/// 进度聚合窗口（brief 固定：每任务 ≤10Hz）。
+pub const PROGRESS_WINDOW: Duration = Duration::from_millis(100);
+
+/// 传输方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Upload,
+    Download,
+}
+
+/// 传输任务状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferState {
+    Queued,
+    Running,
+    Paused,
+    Done,
+    Failed,
+}
+
+/// 队列中的传输任务（公共视图）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferItem {
+    pub id: u64,
+    pub session_id: u64,
+    pub direction: Direction,
+    pub local_path: String,
+    pub remote_path: String,
+    pub part_path: String,
+    pub size: u64,
+    pub offset: u64,
+    pub state: TransferState,
+    pub error: Option<String>,
+}
+
+/// 一次传输尝试的任务快照（服务已对齐 offset 后交给注入的执行器）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferJob {
+    pub id: u64,
+    pub direction: Direction,
+    pub local_path: String,
+    pub remote_path: String,
+    pub part_path: String,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// 服务发出的事件（A4 转 Tauri 事件名/载荷）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferEvent {
+    /// `transfer://progress/{id}`：`{bytes_done, size, speed_bps}`。
+    Progress {
+        id: u64,
+        bytes_done: u64,
+        size: u64,
+        speed_bps: u64,
+    },
+    /// `transfer://done/{id}`：`{ok, error?}`。
+    Done {
+        id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
+}
+
+/// `transfer://progress/{id}` 事件名。
+pub fn progress_event_name(id: u64) -> String {
+    format!("transfer://progress/{id}")
+}
+
+/// `transfer://done/{id}` 事件名。
+pub fn done_event_name(id: u64) -> String {
+    format!("transfer://done/{id}")
+}
+
+/// 注入闭包返回的 boxed future。
+pub type TransferFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+/// 进度回调：增量字节数（与 core `upload_offset/download_offset` 回调一致）。
+pub type ProgressFn = Arc<dyn Fn(u64) + Send + Sync>;
+/// 事件发送器。
+pub type EventEmitter = Arc<dyn Fn(TransferEvent) + Send + Sync>;
+/// 源指纹探测（生产：上传取本地 `source_fingerprint`，下载取远端 stat 的
+/// 同步缓存；A4 在 add/resume/retry 命令内刷新缓存）。
+pub type FingerprintProbe =
+    Arc<dyn Fn(TransferItem) -> Result<TransferFingerprint, String> + Send + Sync>;
+/// `.part` 实际长度探测（权威续传点）。
+pub type PartLenProbe =
+    Arc<dyn Fn(TransferItem) -> TransferFuture<Result<u64, String>> + Send + Sync>;
+/// 字节搬运执行器（生产：消费 core 偏移原语）。
+pub type TransferRunner = Arc<
+    dyn Fn(TransferJob, ProgressFn, CancellationToken) -> TransferFuture<Result<(), String>>
+        + Send
+        + Sync,
+>;
+/// 收尾回调（生产：rename part→目标）；成功后任务才置 Done。
+pub type FinalizeFn =
+    Arc<dyn Fn(TransferItem) -> TransferFuture<Result<(), String>> + Send + Sync>;
+/// 删除 `.part`（取消路径）。
+pub type RemovePartFn =
+    Arc<dyn Fn(TransferItem) -> TransferFuture<Result<(), String>> + Send + Sync>;
+
+/// 注入依赖：传输执行器、收尾、取消清理、续传探测与事件发送器。
+pub struct TransferHooks {
+    pub transfer: TransferRunner,
+    pub finalize: FinalizeFn,
+    pub remove_part: RemovePartFn,
+    pub fingerprint: FingerprintProbe,
+    pub part_len: PartLenProbe,
+    pub emit: EventEmitter,
+}
+
+/// 协作式取消令牌（克隆共享；可跨任务等待）。
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken {
+    inner: Arc<CancelState>,
+}
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 触发取消；已触发时无操作。
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+        self.inner.notify.notify_waiters();
+    }
+
+    /// 是否已取消。
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 等待取消（已取消时立即返回）。
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// 传输服务（队列 + 全局并发信号量 + 事件发送器）。
+#[derive(Clone)]
+pub struct TransferService {
+    inner: Arc<ServiceInner>,
+}
+
+struct ServiceInner {
+    hooks: TransferHooks,
+    permits: Arc<Semaphore>,
+    records: Mutex<HashMap<u64, Arc<Record>>>,
+    /// 已关闭会话；其 bound 任务不得 resume，排队任务启动前即转 Paused。
+    closed_sessions: Mutex<HashSet<u64>>,
+    next_id: AtomicU64,
+}
+
+struct Record {
+    data: Mutex<RecordData>,
+    /// 一次尝试完全退出（含收尾/清理）时通知；cancel 清理据此等待。
+    stopped: Notify,
+}
+
+struct RecordData {
+    item: TransferItem,
+    token: CancellationToken,
+    /// 代次：pause/cancel/重排递增，旧尝试据此放弃一切状态写入。
+    attempt: u64,
+    /// 首次尝试捕获的源指纹（续传一致性凭据）。
+    fingerprint: Option<TransferFingerprint>,
+    pause_requested: bool,
+    cancel_requested: bool,
+    /// 正在执行（含探测/传输/收尾）的代次；None 表示无在途尝试。
+    active_attempt: Option<u64>,
+    /// 与 `attempt` 同步的代次快照（进度回调无锁校验，避免暂停/重排后
+    /// 旧尝试继续发进度事件导致单任务超过 10Hz）。
+    generation: Arc<AtomicU64>,
+    /// 本次尝试已报告的绝对字节数（含起始 offset）。
+    reported: Arc<AtomicU64>,
+}
+
+impl TransferService {
+    pub fn new(hooks: TransferHooks) -> Self {
+        Self {
+            inner: Arc::new(ServiceInner {
+                hooks,
+                permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS)),
+                records: Mutex::new(HashMap::new()),
+                closed_sessions: Mutex::new(HashSet::new()),
+                next_id: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    /// 入队并返回任务 id（`item.id` 被服务覆盖）。
+    pub fn add(&self, mut item: TransferItem) -> u64 {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        item.id = id;
+        item.state = TransferState::Queued;
+        item.error = None;
+        let initial_offset = item.offset;
+        let record = Arc::new(Record {
+            data: Mutex::new(RecordData {
+                item,
+                fingerprint: None,
+                pause_requested: false,
+                cancel_requested: false,
+                active_attempt: None,
+                generation: Arc::new(AtomicU64::new(0)),
+                reported: Arc::new(AtomicU64::new(initial_offset)),
+                token: CancellationToken::new(),
+                attempt: 0,
+            }),
+            stopped: Notify::new(),
+        });
+        self.inner
+            .records
+            .lock()
+            .expect("transfer records poisoned")
+            .insert(id, Arc::clone(&record));
+        let attempt = {
+            let mut data = record.data.lock().expect("transfer record poisoned");
+            self.inner.requeue_locked(&mut data)
+        };
+        self.inner.spawn_attempt(record, id, attempt);
+        id
+    }
+
+    /// 暂停（置取消信号，保留 .part 与 offset）。
+    pub fn pause(&self, id: u64) -> Result<(), AppError> {
+        let record = self.inner.record(id)?;
+        let mut data = record.data.lock().expect("transfer record poisoned");
+        if data.cancel_requested {
+            return Err(AppError::Transfer(format!("transfer {id} is being cancelled")));
+        }
+        match data.item.state {
+            TransferState::Queued | TransferState::Running => {}
+            other => {
+                return Err(AppError::Transfer(format!(
+                    "transfer {id} cannot be paused from state {other:?}"
+                )));
+            }
+        }
+        data.pause_requested = true;
+        data.token.cancel();
+        // 代次失效：在途/排队尝试只做退出清理，不再写状态。
+        data.attempt += 1;
+        data.generation.store(data.attempt, Ordering::SeqCst);
+        data.item.state = TransferState::Paused;
+        data.item.error = None;
+        data.item.offset = data.reported.load(Ordering::SeqCst).min(data.item.size);
+        Ok(())
+    }
+
+    /// 恢复（要求会话存活且源指纹未变，重新入队）。
+    ///
+    /// 源指纹在 resume 调用内复核（探测函数同步提供当前源指纹）：变化则
+    /// 置 Failed 并说明，直接拒绝；`.part` 实际长度在随后的尝试启动前
+    /// 读取并成为权威 offset。
+    pub fn resume(&self, id: u64) -> Result<(), AppError> {
+        let record = self.inner.record(id)?;
+        let mut data = record.data.lock().expect("transfer record poisoned");
+        if data.cancel_requested {
+            return Err(AppError::Transfer(format!("transfer {id} is being cancelled")));
+        }
+        if data.item.state != TransferState::Paused {
+            return Err(AppError::Transfer(format!(
+                "transfer {id} cannot be resumed from state {:?}",
+                data.item.state
+            )));
+        }
+        let session_id = data.item.session_id;
+        if self.inner.session_closed(session_id) {
+            data.item.error = Some(format!(
+                "session {session_id} is closed; reopen the session before resuming"
+            ));
+            return Err(AppError::Transfer(format!(
+                "session {session_id} is closed; cannot resume transfer {id}"
+            )));
+        }
+        let current = match (self.inner.hooks.fingerprint)(data.item.clone()) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                let reason = format!("source fingerprint probe failed: {error}");
+                data.item.error = Some(reason.clone());
+                return Err(AppError::Transfer(reason));
+            }
+        };
+        if let Some(stored) = &data.fingerprint {
+            if stored != &current {
+                let reason = format!(
+                    "source changed since first attempt (fingerprint mismatch: \
+                     recorded size={} mtime={:?}, current size={} mtime={:?}); \
+                     resume refused",
+                    stored.size,
+                    stored.mtime_secs,
+                    current.size,
+                    current.mtime_secs
+                );
+                data.item.state = TransferState::Failed;
+                data.item.error = Some(reason.clone());
+                drop(data);
+                self.inner.emit_done(id, false, Some(reason.clone()));
+                return Err(AppError::Transfer(reason));
+            }
+        } else {
+            data.item.size = current.size;
+            data.fingerprint = Some(current);
+        }
+        self.inner.requeue_locked(&mut data);
+        let attempt = data.attempt;
+        drop(data);
+        self.inner.spawn_attempt(record, id, attempt);
+        Ok(())
+    }
+
+    /// 取消（终止任务、删除本任务 .part、移除队列条目）。
+    pub fn cancel(&self, id: u64) -> Result<(), AppError> {
+        let record = self.inner.record(id)?;
+        let snapshot = {
+            let mut data = record.data.lock().expect("transfer record poisoned");
+            if data.cancel_requested {
+                return Err(AppError::Transfer(format!("transfer {id} is being cancelled")));
+            }
+            if data.item.state == TransferState::Done {
+                return Err(AppError::Transfer(format!("transfer {id} is already done")));
+            }
+            data.cancel_requested = true;
+            data.pause_requested = false;
+            data.token.cancel();
+            data.attempt += 1;
+            data.generation.store(data.attempt, Ordering::SeqCst);
+            data.item.error = Some("cancelled".to_owned());
+            data.item.clone()
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            wait_until_stopped(&record).await;
+            if let Err(error) = (inner.hooks.remove_part)(snapshot).await {
+                log::warn!("delete .part for cancelled transfer {id} failed: {error}");
+            }
+            inner
+                .records
+                .lock()
+                .expect("transfer records poisoned")
+                .remove(&id);
+        });
+        Ok(())
+    }
+
+    /// 重试失败任务（保留 .part 与已捕获指纹，启动前重新对齐实际长度）。
+    pub fn retry(&self, id: u64) -> Result<(), AppError> {
+        let record = self.inner.record(id)?;
+        let attempt = {
+            let mut data = record.data.lock().expect("transfer record poisoned");
+            if data.cancel_requested {
+                return Err(AppError::Transfer(format!("transfer {id} is being cancelled")));
+            }
+            if data.item.state != TransferState::Failed {
+                return Err(AppError::Transfer(format!(
+                    "transfer {id} cannot be retried from state {:?}",
+                    data.item.state
+                )));
+            }
+            let session_id = data.item.session_id;
+            if self.inner.session_closed(session_id) {
+                return Err(AppError::Transfer(format!(
+                    "session {session_id} is closed; cannot retry transfer {id}"
+                )));
+            }
+            self.inner.requeue_locked(&mut data)
+        };
+        self.inner.spawn_attempt(record, id, attempt);
+        Ok(())
+    }
+
+    /// 队列快照（按 id 升序）。Running 任务的 offset 呈现已报告进度。
+    pub fn list(&self) -> Vec<TransferItem> {
+        let records: Vec<Arc<Record>> = self
+            .inner
+            .records
+            .lock()
+            .expect("transfer records poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let mut items: Vec<TransferItem> = records
+            .iter()
+            .map(|record| {
+                let data = record.data.lock().expect("transfer record poisoned");
+                let mut item = data.item.clone();
+                if item.state == TransferState::Running {
+                    item.offset = data.reported.load(Ordering::SeqCst).min(item.size);
+                }
+                item
+            })
+            .collect();
+        items.sort_by_key(|item| item.id);
+        items
+    }
+
+    /// 会话关闭：该会话 Running 任务 → Paused（保留 .part 与 offset）。
+    pub fn on_session_closed(&self, session_id: u64) {
+        self.inner
+            .closed_sessions
+            .lock()
+            .expect("closed sessions poisoned")
+            .insert(session_id);
+        let records: Vec<Arc<Record>> = self
+            .inner
+            .records
+            .lock()
+            .expect("transfer records poisoned")
+            .values()
+            .cloned()
+            .collect();
+        for record in records {
+            let mut data = record.data.lock().expect("transfer record poisoned");
+            if data.item.session_id == session_id && data.item.state == TransferState::Running {
+                data.pause_requested = true;
+                data.token.cancel();
+                data.attempt += 1;
+                data.generation.store(data.attempt, Ordering::SeqCst);
+                data.item.state = TransferState::Paused;
+                data.item.offset = data.reported.load(Ordering::SeqCst).min(data.item.size);
+            }
+        }
+    }
+}
+
+impl ServiceInner {
+    fn record(&self, id: u64) -> Result<Arc<Record>, AppError> {
+        self.records
+            .lock()
+            .expect("transfer records poisoned")
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| AppError::Transfer(format!("transfer not found: {id}")))
+    }
+
+    fn session_closed(&self, session_id: u64) -> bool {
+        self.closed_sessions
+            .lock()
+            .expect("closed sessions poisoned")
+            .contains(&session_id)
+    }
+
+    /// 在持有记录锁的前提下把任务置回 Queued：新令牌、新代次、清错误。
+    fn requeue_locked(&self, data: &mut RecordData) -> u64 {
+        data.attempt += 1;
+        data.generation.store(data.attempt, Ordering::SeqCst);
+        data.token = CancellationToken::new();
+        data.pause_requested = false;
+        data.cancel_requested = false;
+        data.item.state = TransferState::Queued;
+        data.item.error = None;
+        data.reported = Arc::new(AtomicU64::new(data.item.offset));
+        data.attempt
+    }
+
+    fn spawn_attempt(self: &Arc<Self>, record: Arc<Record>, id: u64, attempt: u64) {
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            inner.run_attempt(record, id, attempt).await;
+        });
+    }
+
+    fn emit_done(&self, id: u64, ok: bool, error: Option<String>) {
+        (self.hooks.emit)(TransferEvent::Done { id, ok, error });
+    }
+
+    /// 尝试是否仍为当前代次且未被暂停/取消。
+    fn attempt_current(data: &RecordData, attempt: u64) -> bool {
+        data.attempt == attempt && !data.pause_requested && !data.cancel_requested
+    }
+
+    /// 启动前失败（探测/校验）：仅当前代次置 Failed 并发出 done。
+    fn fail_before_start(&self, id: u64, record: &Record, attempt: u64, reason: String) {
+        let current = {
+            let mut data = record.data.lock().expect("transfer record poisoned");
+            if Self::attempt_current(&data, attempt) {
+                data.item.state = TransferState::Failed;
+                data.item.error = Some(reason.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if current {
+            self.emit_done(id, false, Some(reason));
+        }
+    }
+
+    async fn run_attempt(self: Arc<Self>, record: Arc<Record>, id: u64, attempt: u64) {
+        // 全局并发信号量：同时 Running（含启动探测）≤ MAX_CONCURRENT_TRANSFERS。
+        let _permit = match Arc::clone(&self.permits).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return,
+        };
+
+        let snapshot = {
+            let mut data = record.data.lock().expect("transfer record poisoned");
+            if !Self::attempt_current(&data, attempt) || data.item.state != TransferState::Queued {
+                return;
+            }
+            let session_id = data.item.session_id;
+            if self.session_closed(session_id) {
+                data.pause_requested = true;
+                data.item.state = TransferState::Paused;
+                data.item.error =
+                    Some(format!("session {session_id} closed before transfer started"));
+                return;
+            }
+            data.item.clone()
+        };
+
+        // 源指纹：首次尝试记录，后续尝试必须一致（源变化即作废续传）。
+        let fingerprint = match (self.hooks.fingerprint)(snapshot.clone()) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                self.fail_before_start(
+                    id,
+                    &record,
+                    attempt,
+                    format!("source fingerprint probe failed: {error}"),
+                );
+                return;
+            }
+        };
+        {
+            let mut data = record.data.lock().expect("transfer record poisoned");
+            if !Self::attempt_current(&data, attempt) {
+                return;
+            }
+            if let Some(stored) = &data.fingerprint {
+                if stored != &fingerprint {
+                    let reason = format!(
+                        "source changed since first attempt (fingerprint mismatch: \
+                         recorded size={} mtime={:?}, current size={} mtime={:?}); \
+                         resume refused",
+                        stored.size,
+                        stored.mtime_secs,
+                        fingerprint.size,
+                        fingerprint.mtime_secs
+                    );
+                    data.item.state = TransferState::Failed;
+                    data.item.error = Some(reason.clone());
+                    drop(data);
+                    self.emit_done(id, false, Some(reason));
+                    return;
+                }
+            } else {
+                data.item.size = fingerprint.size;
+                data.fingerprint = Some(fingerprint);
+            }
+        }
+
+        // `.part` 实际长度是权威 offset 来源：每次尝试启动前重新读取并据此
+        // 对齐（与存储 offset 不一致时以实际长度重新判定恢复点）。
+        let part_len = match (self.hooks.part_len)(snapshot.clone()).await {
+            Ok(part_len) => part_len,
+            Err(error) => {
+                self.fail_before_start(
+                    id,
+                    &record,
+                    attempt,
+                    format!(".part length probe failed: {error}"),
+                );
+                return;
+            }
+        };
+
+        let (job, token, reported, generation) = {
+            let mut data = record.data.lock().expect("transfer record poisoned");
+            if !Self::attempt_current(&data, attempt) {
+                return;
+            }
+            if part_len > data.item.size {
+                let reason = format!(
+                    ".part size {part_len} exceeds source size {}; refusing to resume",
+                    data.item.size
+                );
+                data.item.state = TransferState::Failed;
+                data.item.offset = part_len;
+                data.item.error = Some(reason.clone());
+                drop(data);
+                self.emit_done(id, false, Some(reason));
+                return;
+            }
+            data.item.offset = part_len;
+            data.reported = Arc::new(AtomicU64::new(part_len));
+            data.item.state = TransferState::Running;
+            data.item.error = None;
+            data.active_attempt = Some(attempt);
+            let job = TransferJob {
+                id,
+                direction: data.item.direction,
+                local_path: data.item.local_path.clone(),
+                remote_path: data.item.remote_path.clone(),
+                part_path: data.item.part_path.clone(),
+                offset: part_len,
+                size: data.item.size,
+            };
+            (job, data.token.clone(), Arc::clone(&data.reported), Arc::clone(&data.generation))
+        };
+
+        let reporter = Arc::new(ProgressReporter::new(
+            id,
+            part_len,
+            job.size,
+            Arc::clone(&self.hooks.emit),
+            reported,
+            generation,
+            attempt,
+        ));
+        let progress: ProgressFn = {
+            let reporter = Arc::clone(&reporter);
+            Arc::new(move |delta| reporter.report(delta))
+        };
+        let result = (self.hooks.transfer)(job, progress, token).await;
+        reporter.finish();
+        let reported_bytes = reporter.bytes_done();
+
+        // 收尾：仅当尝试仍为当前代次且未被暂停/取消时 rename part→目标。
+        let finalize_result = if result.is_ok() {
+            let should_finalize = {
+                let data = record.data.lock().expect("transfer record poisoned");
+                Self::attempt_current(&data, attempt)
+            };
+            if should_finalize {
+                let mut snapshot = record
+                    .data
+                    .lock()
+                    .expect("transfer record poisoned")
+                    .item
+                    .clone();
+                snapshot.offset = reported_bytes.min(snapshot.size);
+                Some((self.hooks.finalize)(snapshot).await)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 失败时以实际 .part 长度记录恢复点（禁止仅信任旧进度元数据）。
+        let failure_offset = if result.is_err() {
+            (self.hooks.part_len)(snapshot.clone())
+                .await
+                .ok()
+                .filter(|length| *length <= snapshot.size)
+        } else {
+            None
+        };
+
+        let done = {
+            let mut data = record.data.lock().expect("transfer record poisoned");
+            if data.active_attempt == Some(attempt) {
+                data.active_attempt = None;
+            }
+            let current = Self::attempt_current(&data, attempt);
+            if !current {
+                None
+            } else {
+                match (result, finalize_result) {
+                    (Ok(()), Some(Ok(()))) => {
+                        data.item.state = TransferState::Done;
+                        data.item.offset = data.item.size;
+                        data.item.error = None;
+                        Some((true, None))
+                    }
+                    (Ok(()), Some(Err(error))) => {
+                        let reason = format!("finalize failed: {error}");
+                        data.item.state = TransferState::Failed;
+                        data.item.offset = reported_bytes.min(data.item.size);
+                        data.item.error = Some(reason.clone());
+                        Some((false, Some(reason)))
+                    }
+                    // 尝试在当前代次下不可能没有收尾结果（收尾前已校验代次）。
+                    (Ok(()), None) => None,
+                    (Err(error), _) => {
+                        if let Some(offset) = failure_offset {
+                            data.item.offset = offset;
+                        }
+                        data.item.state = TransferState::Failed;
+                        data.item.error = Some(error.clone());
+                        Some((false, Some(error)))
+                    }
+                }
+            }
+        };
+        record.stopped.notify_waiters();
+        if let Some((ok, error)) = done {
+            self.emit_done(id, ok, error);
+        }
+    }
+}
+
+/// 等待记录的当前尝试完全退出（含收尾）；与通知方的锁内状态变更配对，
+/// 先注册通知再复查状态，避免丢失唤醒。
+async fn wait_until_stopped(record: &Record) {
+    loop {
+        let notified = record.stopped.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if record
+            .data
+            .lock()
+            .expect("transfer record poisoned")
+            .active_attempt
+            .is_none()
+        {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// 每任务进度聚合器：100ms 窗口内合并，窗口末次在收尾时必发（≤10Hz）。
+struct ProgressReporter {
+    id: u64,
+    /// 本次尝试起始 offset。
+    base: u64,
+    size: u64,
+    emit: EventEmitter,
+    /// 与记录共享的已报告绝对字节数（list/pause 读取）。
+    observed: Arc<AtomicU64>,
+    /// 记录的代次快照；不一致表示该尝试已被暂停/取消/重排，停止发事件。
+    generation: Arc<AtomicU64>,
+    attempt: u64,
+    state: Mutex<ProgressState>,
+}
+
+struct ProgressState {
+    /// 本次尝试累计增量。
+    total: u64,
+    /// 距上次发送累计增量。
+    pending: u64,
+    window_start: Instant,
+    finished: bool,
+}
+
+impl ProgressReporter {
+    fn new(
+        id: u64,
+        base: u64,
+        size: u64,
+        emit: EventEmitter,
+        observed: Arc<AtomicU64>,
+        generation: Arc<AtomicU64>,
+        attempt: u64,
+    ) -> Self {
+        observed.store(base, Ordering::SeqCst);
+        Self {
+            id,
+            base,
+            size,
+            emit,
+            observed,
+            generation,
+            attempt,
+            state: Mutex::new(ProgressState {
+                total: 0,
+                pending: 0,
+                window_start: Instant::now(),
+                finished: false,
+            }),
+        }
+    }
+
+    /// 记录代表次已失效（尝试被暂停/取消/重排）。
+    fn stale(&self) -> bool {
+        self.generation.load(Ordering::SeqCst) != self.attempt
+    }
+
+    /// 记录增量；窗口满 100ms 时发送一次聚合进度（≤10Hz）。
+    fn report(&self, delta: u64) {
+        if delta == 0 || self.stale() {
+            return;
+        }
+        let event = {
+            let mut state = self.state.lock().expect("progress state poisoned");
+            if state.finished {
+                return;
+            }
+            state.total = state.total.saturating_add(delta);
+            state.pending = state.pending.saturating_add(delta);
+            let current = self.base.saturating_add(state.total);
+            self.observed.store(current, Ordering::SeqCst);
+            let elapsed = Instant::now().saturating_duration_since(state.window_start);
+            if elapsed >= PROGRESS_WINDOW {
+                let event = TransferEvent::Progress {
+                    id: self.id,
+                    bytes_done: current,
+                    size: self.size,
+                    speed_bps: speed_bps(state.pending, elapsed),
+                };
+                state.pending = 0;
+                state.window_start = Instant::now();
+                Some(event)
+            } else {
+                None
+            }
+        };
+        if let Some(event) = event {
+            (self.emit)(event);
+        }
+    }
+
+    /// 收尾：窗口余量必发（最后一次进度事件先于 done 事件）。
+    fn finish(&self) {
+        let event = {
+            let mut state = self.state.lock().expect("progress state poisoned");
+            state.finished = true;
+            if self.stale() {
+                state.pending = 0;
+                None
+            } else if state.pending > 0 {
+                let current = self.base.saturating_add(state.total);
+                let elapsed = Instant::now().saturating_duration_since(state.window_start);
+                let speed = speed_bps(state.pending, elapsed);
+                state.pending = 0;
+                Some(TransferEvent::Progress {
+                    id: self.id,
+                    bytes_done: current,
+                    size: self.size,
+                    speed_bps: speed,
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(event) = event {
+            (self.emit)(event);
+        }
+    }
+
+    fn bytes_done(&self) -> u64 {
+        self.observed.load(Ordering::SeqCst)
+    }
+}
+
+/// 平均速率（字节/秒）；窗口过短时按 0 处理，避免除零。
+fn speed_bps(bytes: u64, elapsed: Duration) -> u64 {
+    let seconds = elapsed.as_secs_f64();
+    if seconds <= f64::EPSILON {
+        0
+    } else {
+        (bytes as f64 / seconds).round() as u64
+    }
+}

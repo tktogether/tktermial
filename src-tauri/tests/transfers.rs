@@ -1,0 +1,585 @@
+//! Task 3 集成测试：TransferService（队列/并发/暂停/进度节流）。
+//!
+//! 全部用例注入假传输函数（可推送进度、可被取消信号打断），不依赖真实
+//! 主机/网络，也不依赖 Tauri 运行时。覆盖 brief Step 1：
+//! 1. 全局并发上限 3（同时 Running ≤ 3）；
+//! 2. pause → Paused 且 offset 保留（.part 不删）；
+//! 3. resume 从权威 offset（.part 实际长度）续传并完成；
+//! 4. .part 实际长度与存储 offset 不一致时，按实际长度重新判定恢复点；
+//! 5. cancel 终止任务并删除 .part、从队列移除；
+//! 6. on_session_closed → 该会话 Running 任务 → Paused；
+//! 7. 进度节流：1ms/次 × 200 次进度 → 单任务进度事件 ≤ 21；
+//! 8. 源指纹变化 → resume 拒绝（置 Failed 并说明，不发起第二次传输）；
+//! 9. finalize 失败 → Failed 且保留 .part（成功才置 Done）。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tk_core::ssh::TransferFingerprint;
+use tktermial_lib::transfers::{
+    CancellationToken, Direction, EventEmitter, FinalizeFn, FingerprintProbe, PartLenProbe,
+    ProgressFn, RemovePartFn, TransferEvent, TransferFuture, TransferHooks, TransferItem,
+    TransferJob, TransferRunner, TransferService, TransferState,
+};
+use tokio::sync::{mpsc, watch};
+
+/// 单条等待条件的超时。
+const WAIT: Duration = Duration::from_secs(10);
+
+/// 假传输行为。
+#[derive(Clone, Debug)]
+enum FakeMode {
+    /// 阻塞到 gate 放行或取消（并发用例：让任务停在传输中）。
+    Block,
+    /// 从 job.offset 起按 chunk 推进至 size，每次 sleep delay 后回调进度。
+    Stream { chunk: u64, delay: Duration },
+}
+
+/// 注入假传输的共享记录。
+struct Fake {
+    mode: FakeMode,
+    /// 当前同时传输数（假传输函数进入/退出时增减）。
+    active: AtomicUsize,
+    /// 观测到的同时传输峰值。
+    max_active: AtomicUsize,
+    /// 每次传输入口记录 `(id, offset)`。
+    starts: Mutex<Vec<(u64, u64)>>,
+    /// `.part` 实际长度（按 part_path）；权威续传点由服务读取。
+    written: Mutex<HashMap<String, u64>>,
+    /// 源指纹（测试可中途修改以模拟源变化）。
+    fingerprint: Mutex<TransferFingerprint>,
+    /// 非 None 时 finalize 返回该错误（模拟 rename 失败）。
+    finalize_error: Mutex<Option<String>>,
+    /// finalize 回调收到的 part_path。
+    finalized: Mutex<Vec<String>>,
+    /// remove_part 回调收到的 part_path。
+    removed: Mutex<Vec<String>>,
+    /// 服务发出的事件。
+    events: Mutex<Vec<TransferEvent>>,
+    /// Block 模式放行闸门。
+    gate: watch::Receiver<bool>,
+    /// 每次传输退出时发送 `(id, 退出时 .part 长度)`。
+    stop_tx: mpsc::UnboundedSender<(u64, u64)>,
+}
+
+impl Fake {
+    /// 假传输函数。
+    async fn run(
+        &self,
+        job: TransferJob,
+        progress: ProgressFn,
+        token: CancellationToken,
+    ) -> Result<(), String> {
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(active, Ordering::SeqCst);
+        self.starts
+            .lock()
+            .expect("starts lock")
+            .push((job.id, job.offset));
+        let mut written = job.offset;
+        self.written
+            .lock()
+            .expect("written lock")
+            .insert(job.part_path.clone(), written);
+
+        match self.mode.clone() {
+            FakeMode::Block => {
+                let mut gate = self.gate.clone();
+                loop {
+                    if *gate.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        changed = gate.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            FakeMode::Stream { chunk, delay } => {
+                while written < job.size {
+                    if token.is_cancelled() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    let n = chunk.min(job.size - written);
+                    written += n;
+                    self.written
+                        .lock()
+                        .expect("written lock")
+                        .insert(job.part_path.clone(), written);
+                    progress(n);
+                }
+            }
+        }
+
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        let _ = self.stop_tx.send((job.id, written));
+        Ok(())
+    }
+
+    /// `.part` 当前记录长度（未记录为 0）。
+    fn written_at(&self, part_path: &str) -> u64 {
+        self.written
+            .lock()
+            .expect("written lock")
+            .get(part_path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 覆盖 `.part` 长度（模拟元数据与盘上不一致）。
+    fn set_written(&self, part_path: &str, size: u64) {
+        self.written
+            .lock()
+            .expect("written lock")
+            .insert(part_path.to_owned(), size);
+    }
+
+    /// 修改源指纹（模拟源文件/远端文件在暂停后发生变化）。
+    fn change_fingerprint(&self) {
+        let mut fingerprint = self.fingerprint.lock().expect("fingerprint lock");
+        fingerprint.size = fingerprint.size.saturating_add(1);
+        fingerprint.mtime_secs = Some(
+            fingerprint
+                .mtime_secs
+                .unwrap_or(1)
+                .saturating_add(1),
+        );
+    }
+
+    fn events_for(&self, id: u64) -> Vec<TransferEvent> {
+        self.events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .filter(|event| match event {
+                TransferEvent::Progress { id: event_id, .. }
+                | TransferEvent::Done { id: event_id, .. } => *event_id == id,
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// 构造假传输记录与配套接收端：`(fake, stop_rx, gate_tx)`。
+fn make_fake(
+    mode: FakeMode,
+    size: u64,
+) -> (
+    Arc<Fake>,
+    mpsc::UnboundedReceiver<(u64, u64)>,
+    watch::Sender<bool>,
+) {
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let (stop_tx, stop_rx) = mpsc::unbounded_channel();
+    let fake = Arc::new(Fake {
+        mode,
+        active: AtomicUsize::new(0),
+        max_active: AtomicUsize::new(0),
+        starts: Mutex::new(Vec::new()),
+        written: Mutex::new(HashMap::new()),
+        fingerprint: Mutex::new(TransferFingerprint {
+            size,
+            mtime_secs: Some(1_700_000_000),
+        }),
+        finalize_error: Mutex::new(None),
+        finalized: Mutex::new(Vec::new()),
+        removed: Mutex::new(Vec::new()),
+        events: Mutex::new(Vec::new()),
+        gate: gate_rx,
+        stop_tx,
+    });
+    (fake, stop_rx, gate_tx)
+}
+
+/// 以假传输记录装配 TransferService。
+fn make_service(fake: &Arc<Fake>) -> TransferService {
+    let emit: EventEmitter = {
+        let fake = Arc::clone(fake);
+        Arc::new(move |event| fake.events.lock().expect("events lock").push(event))
+    };
+    let fingerprint: FingerprintProbe = {
+        let fake = Arc::clone(fake);
+        Arc::new(move |_item: TransferItem| {
+            Ok(fake.fingerprint.lock().expect("fingerprint lock").clone())
+        })
+    };
+    let part_len: PartLenProbe = {
+        let fake = Arc::clone(fake);
+        Arc::new(move |item: TransferItem| {
+            let length = fake.written_at(&item.part_path);
+            Box::pin(async move { Ok(length) }) as TransferFuture<Result<u64, String>>
+        })
+    };
+    let transfer: TransferRunner = {
+        let fake = Arc::clone(fake);
+        Arc::new(
+            move |job: TransferJob, progress: ProgressFn, token: CancellationToken| {
+                let fake = Arc::clone(&fake);
+                Box::pin(async move { fake.run(job, progress, token).await })
+                    as TransferFuture<Result<(), String>>
+            },
+        )
+    };
+    let finalize: FinalizeFn = {
+        let fake = Arc::clone(fake);
+        Arc::new(move |item: TransferItem| {
+            let fake = Arc::clone(&fake);
+            Box::pin(async move {
+                if let Some(error) = fake
+                    .finalize_error
+                    .lock()
+                    .expect("finalize error lock")
+                    .clone()
+                {
+                    return Err(error);
+                }
+                fake.finalized
+                    .lock()
+                    .expect("finalized lock")
+                    .push(item.part_path);
+                Ok(())
+            }) as TransferFuture<Result<(), String>>
+        })
+    };
+    let remove_part: RemovePartFn = {
+        let fake = Arc::clone(fake);
+        Arc::new(move |item: TransferItem| {
+            let fake = Arc::clone(&fake);
+            Box::pin(async move {
+                fake.written
+                    .lock()
+                    .expect("written lock")
+                    .remove(&item.part_path);
+                fake.removed
+                    .lock()
+                    .expect("removed lock")
+                    .push(item.part_path);
+                Ok(())
+            }) as TransferFuture<Result<(), String>>
+        })
+    };
+    TransferService::new(TransferHooks {
+        transfer,
+        finalize,
+        remove_part,
+        fingerprint,
+        part_len,
+        emit,
+    })
+}
+
+fn item(session_id: u64, part_path: &str, size: u64) -> TransferItem {
+    TransferItem {
+        id: 0,
+        session_id,
+        direction: Direction::Upload,
+        local_path: format!("/local/{part_path}"),
+        remote_path: format!("/remote/{part_path}"),
+        part_path: part_path.to_owned(),
+        size,
+        offset: 0,
+        state: TransferState::Queued,
+        error: None,
+    }
+}
+
+fn find(service: &TransferService, id: u64) -> TransferItem {
+    service
+        .list()
+        .into_iter()
+        .find(|item| item.id == id)
+        .expect("transfer item present")
+}
+
+fn count_state(service: &TransferService, state: TransferState) -> usize {
+    service
+        .list()
+        .iter()
+        .filter(|item| item.state == state)
+        .count()
+}
+
+async fn eventually(mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if check() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "condition not met within {WAIT:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn next_stop(
+    stops: &mut mpsc::UnboundedReceiver<(u64, u64)>,
+) -> (u64, u64) {
+    tokio::time::timeout(WAIT, stops.recv())
+        .await
+        .expect("stop notification within timeout")
+        .expect("stop notification channel open")
+}
+
+/// 1. 全局并发上限 3：同时 Running ≤3，其余保持 Queued。
+#[tokio::test]
+async fn concurrency_is_capped_at_three_globally() {
+    let (fake, _stops, gate) = make_fake(FakeMode::Block, 0);
+    let service = make_service(&fake);
+    for index in 0..6u64 {
+        service.add(item(1, &format!("concurrent-{index}.part"), 0));
+    }
+
+    eventually(|| count_state(&service, TransferState::Running) == 3).await;
+    assert_eq!(count_state(&service, TransferState::Queued), 3);
+    assert_eq!(fake.max_active.load(Ordering::SeqCst), 3, "three transfers started");
+    // 保持一段时间，确认没有第 4 个任务进入 Running。
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(count_state(&service, TransferState::Running) <= 3);
+    assert_eq!(service.list().len(), 6);
+
+    gate.send(true).expect("release blocked transfers");
+    eventually(|| count_state(&service, TransferState::Done) == 6).await;
+    assert!(fake.max_active.load(Ordering::SeqCst) <= 3, "global cap held");
+}
+
+/// 2. pause 后状态 Paused、offset 保留、.part 不删；resume 从实际 .part 长度续传。
+#[tokio::test]
+async fn pause_keeps_offset_and_resume_continues_from_part() {
+    let (fake, mut stops, _gate) = make_fake(
+        FakeMode::Stream { chunk: 20_000, delay: Duration::from_millis(2) },
+        200_000,
+    );
+    let service = make_service(&fake);
+    let part = "pause-resume.part";
+    let id = service.add(item(1, part, 200_000));
+
+    eventually(|| find(&service, id).offset >= 3_000).await;
+    let before_pause = find(&service, id);
+    assert_eq!(before_pause.state, TransferState::Running);
+
+    service.pause(id).expect("pause running transfer");
+    let paused = find(&service, id);
+    assert_eq!(paused.state, TransferState::Paused);
+    assert!(paused.offset >= 3_000, "offset retained: {}", paused.offset);
+    assert!(paused.error.is_none());
+    assert!(
+        fake.written_at(part) >= paused.offset,
+        "part never trails retained offset"
+    );
+
+    let (stop_id, written) = next_stop(&mut stops).await;
+    assert_eq!(stop_id, id);
+    assert!(written >= paused.offset);
+    assert_eq!(find(&service, id).offset, paused.offset, "offset unchanged while stopped");
+    assert!(fake.written.lock().expect("written lock").contains_key(part), ".part retained");
+
+    service.resume(id).expect("resume paused transfer");
+    eventually(|| find(&service, id).state == TransferState::Done).await;
+    let resumed = find(&service, id);
+    assert_eq!(resumed.offset, 200_000);
+    assert!(resumed.error.is_none());
+    let starts = fake.starts.lock().expect("starts lock").clone();
+    assert_eq!(starts.len(), 2, "two transfer attempts");
+    assert_eq!(starts[1], (id, written), "resume starts from authoritative part size");
+    assert_eq!(fake.finalized.lock().expect("finalized lock").len(), 1);
+}
+
+/// 3. 存储 offset 与 .part 实际长度不一致时，以实际长度重新判定恢复点。
+#[tokio::test]
+async fn resume_realigns_to_actual_part_size() {
+    let (fake, mut stops, _gate) = make_fake(
+        FakeMode::Stream { chunk: 20_000, delay: Duration::from_millis(2) },
+        200_000,
+    );
+    let service = make_service(&fake);
+    let part = "align-resume.part";
+    let id = service.add(item(1, part, 200_000));
+
+    eventually(|| find(&service, id).offset >= 5_000).await;
+    service.pause(id).expect("pause running transfer");
+    let paused = find(&service, id);
+    let (_, stopped_at) = next_stop(&mut stops).await;
+    assert!(stopped_at >= paused.offset);
+
+    // 元数据（存储 offset）领先于盘上实际 .part：恢复点必须按实际长度重算。
+    fake.set_written(part, 2_000);
+    assert!(paused.offset > 2_000, "stored offset deliberately ahead of part");
+
+    service.resume(id).expect("resume with stale offset");
+    eventually(|| find(&service, id).state == TransferState::Done).await;
+    let resumed = find(&service, id);
+    assert_eq!(resumed.offset, 200_000);
+    let starts = fake.starts.lock().expect("starts lock").clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[1].1, 2_000, "resume offset follows actual part size, not stored offset");
+}
+
+/// 4. cancel 终止任务、删除 .part 并移除队列条目；不触发 finalize。
+#[tokio::test]
+async fn cancel_removes_part_and_queue_entry() {
+    let (fake, _stops, _gate) = make_fake(FakeMode::Block, 10_000);
+    let service = make_service(&fake);
+    let part = "cancel.part";
+    let id = service.add(item(1, part, 10_000));
+    eventually(|| find(&service, id).state == TransferState::Running).await;
+    fake.set_written(part, 1_024);
+
+    service.cancel(id).expect("cancel running transfer");
+    eventually(|| fake.removed.lock().expect("removed lock").contains(&part.to_owned())).await;
+    eventually(|| service.list().iter().all(|item| item.id != id)).await;
+    assert_eq!(fake.finalized.lock().expect("finalized lock").len(), 0, "no finalize on cancel");
+    assert!(!fake.written.lock().expect("written lock").contains_key(part), ".part deleted");
+}
+
+/// 5. 会话关闭：该会话 Running 任务转 Paused（offset 保留），之后 resume 拒绝。
+#[tokio::test]
+async fn session_close_pauses_running_transfer() {
+    let (fake, mut stops, _gate) = make_fake(
+        FakeMode::Stream { chunk: 20_000, delay: Duration::from_millis(2) },
+        200_000,
+    );
+    let service = make_service(&fake);
+    let part = "session-closed.part";
+    let id = service.add(item(7, part, 200_000));
+    eventually(|| find(&service, id).offset >= 3_000).await;
+
+    service.on_session_closed(7);
+    let paused = find(&service, id);
+    assert_eq!(paused.state, TransferState::Paused);
+    assert!(paused.offset >= 3_000, "offset retained on session close");
+    let (stop_id, _written) = next_stop(&mut stops).await;
+    assert_eq!(stop_id, id);
+    assert_eq!(find(&service, id).state, TransferState::Paused);
+    assert!(fake.finalized.lock().expect("finalized lock").is_empty());
+    assert!(fake.written.lock().expect("written lock").contains_key(part), ".part retained");
+    assert!(
+        fake.events_for(id)
+            .iter()
+            .all(|event| !matches!(event, TransferEvent::Done { .. })),
+        "pause is not a done event"
+    );
+
+    // 会话已关闭：resume 必须拒绝。
+    assert!(service.resume(id).is_err());
+}
+
+/// 6. 进度节流：1ms/次 × 200 次进度 → 每任务进度事件 ≤21（10Hz×2s 窗口）。
+///
+/// 使用暂停的 Tokio 时钟：sleep(1ms) 按虚拟时间精确推进，窗口按虚拟时钟
+/// 聚合（Windows 真实定时器粒度约 15.6ms，不能用于节流边界断言）。
+#[tokio::test(start_paused = true)]
+async fn progress_events_are_throttled_to_ten_hz() {
+    let (fake, _stops, _gate) = make_fake(
+        FakeMode::Stream { chunk: 1_000, delay: Duration::from_millis(1) },
+        200_000,
+    );
+    let service = make_service(&fake);
+    let part = "throttle.part";
+    let id = service.add(item(1, part, 200_000));
+    eventually(|| find(&service, id).state == TransferState::Done).await;
+
+    let events = fake.events_for(id);
+    let progress: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            TransferEvent::Progress { bytes_done, size, speed_bps, .. } => {
+                Some((*bytes_done, *size, *speed_bps))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!progress.is_empty(), "progress events emitted");
+    assert!(progress.len() <= 21, "200 progress callbacks throttled to ≤21 events: {}", progress.len());
+    let last = *progress.last().expect("progress event");
+    assert_eq!(last.0, 200_000, "final progress reaches total size");
+    assert_eq!(last.1, 200_000, "payload size matches transfer size");
+    assert!(
+        progress.iter().all(|(bytes_done, _, _)| *bytes_done <= 200_000),
+        "bytes_done never exceeds size"
+    );
+    assert!(
+        events.iter().any(|event| matches!(event, TransferEvent::Done { id: done_id, ok: true, .. } if *done_id == id)),
+        "done event after final progress"
+    );
+    // 事件顺序：done 必须是最后一个事件。
+    assert!(matches!(events.last(), Some(TransferEvent::Done { .. })));
+}
+
+/// 8. 源指纹变化 → resume 拒绝：置 Failed 并说明原因，不发起第二次传输。
+#[tokio::test]
+async fn resume_rejected_when_source_fingerprint_changed() {
+    let (fake, mut stops, _gate) = make_fake(
+        FakeMode::Stream { chunk: 20_000, delay: Duration::from_millis(2) },
+        200_000,
+    );
+    let service = make_service(&fake);
+    let part = "fingerprint.part";
+    let id = service.add(item(1, part, 200_000));
+    eventually(|| find(&service, id).offset >= 3_000).await;
+    service.pause(id).expect("pause running transfer");
+    let (_, _written) = next_stop(&mut stops).await;
+    let attempts_before = fake.starts.lock().expect("starts lock").len();
+
+    fake.change_fingerprint();
+    let rejection = service
+        .resume(id)
+        .expect_err("fingerprint change must reject resume synchronously");
+    let rejection_text = rejection.to_string();
+    assert!(
+        rejection_text.contains("fingerprint") || rejection_text.contains("source changed"),
+        "reason: {rejection_text}"
+    );
+    let failed = find(&service, id);
+    assert_eq!(failed.state, TransferState::Failed);
+    let error = failed.error.expect("failed transfer explains fingerprint change");
+    assert!(error.contains("fingerprint") || error.contains("source changed"), "reason: {error}");
+    assert_eq!(
+        fake.starts.lock().expect("starts lock").len(),
+        attempts_before,
+        "fingerprint change blocks a second transfer attempt"
+    );
+    assert!(fake.written.lock().expect("written lock").contains_key(part), ".part retained for inspection");
+    assert!(
+        fake.events_for(id)
+            .iter()
+            .any(|event| matches!(event, TransferEvent::Done { ok: false, .. })),
+        "failure reported via done event"
+    );
+}
+
+/// 9. finalize（rename part→目标）失败 → Failed、保留 .part，且不发 ok=true。
+#[tokio::test]
+async fn finalize_failure_marks_failed_and_keeps_part() {
+    let (fake, _stops, _gate) = make_fake(
+        FakeMode::Stream { chunk: 20_000, delay: Duration::from_millis(2) },
+        200_000,
+    );
+    *fake.finalize_error.lock().expect("finalize error lock") =
+        Some("remote rename failed".to_owned());
+    let service = make_service(&fake);
+    let part = "finalize-failed.part";
+    let id = service.add(item(1, part, 200_000));
+
+    eventually(|| find(&service, id).state == TransferState::Failed).await;
+    let failed = find(&service, id);
+    let error = failed.error.expect("finalize failure explained");
+    assert!(error.contains("finalize failed"), "reason: {error}");
+    assert_eq!(failed.offset, 200_000);
+    assert!(fake.finalized.lock().expect("finalized lock").is_empty());
+    assert!(fake.written.lock().expect("written lock").contains_key(part), ".part retained");
+    assert!(
+        fake.events_for(id)
+            .iter()
+            .any(|event| matches!(event, TransferEvent::Done { ok: false, .. })),
+        "failure reported via done event"
+    );
+}

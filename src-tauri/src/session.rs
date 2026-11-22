@@ -106,6 +106,9 @@ pub enum AppError {
     /// 本地 PTY 错误。
     #[error("pty error: {0}")]
     Pty(String),
+    /// 传输服务错误（任务不存在/状态不允许操作/续传校验失败等）。
+    #[error("transfer error: {0}")]
+    Transfer(String),
     /// 本地 IO 错误。
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

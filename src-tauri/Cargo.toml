@@ -37,3 +37,7 @@ thiserror = "2"
 # 本层不改 core，落盘格式契约见 commands.rs 注释）。
 age = "0.11"
 zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+# Task 3：进度节流边界测试需要虚拟时钟（tokio::test start_paused）。
+tokio = { version = "1", features = ["test-util"] }
