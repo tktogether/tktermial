@@ -26,6 +26,7 @@
 //!   则以原明文按新主口令重新加密原子落盘（凭证集合原样保留），随后按新
 //!   口令正常打开。迁移后文件即新口令密文，该分支不再触发。
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +42,10 @@ use tk_core::store::{BookmarkStore, GroupStore};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::session::{AppError, ConnectProgressMark, SessionEvent, SessionId, SessionKind, SessionService};
+use crate::session::{
+    AppError, ConnectProgressMark, HostKeyInfo, HostKeyReporter, SessionEvent, SessionId, SessionKind,
+    SessionService,
+};
 
 /// 凭证库槽位：启动时探测落盘状态，解锁/创建后持有内存 store 与凭证索引。
 pub enum VaultSlot {
@@ -68,6 +72,9 @@ pub struct AppState {
     pub vault: Mutex<VaultSlot>,
     /// 会话服务：凭证库就绪后装配；`session_open` 前置条件。
     service: RwLock<Option<Arc<SessionService>>>,
+    /// 首连指纹确认的待答复表（Round 10）：token → oneshot 发送端。
+    /// `session_hostkey_respond` 取出发送答复；超时/会话失败后悬挂项清理。
+    hostkey_pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
 }
 
 /// `CredError` → 命令层存储错误（Display 原文透传，前端按文案分类，
@@ -107,6 +114,7 @@ impl AppState {
             groups,
             vault: Mutex::new(vault),
             service: RwLock::new(None),
+            hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -282,14 +290,14 @@ pub fn vault_status(state: State<'_, AppState>) -> VaultStatus {
 
 /// 解锁既有凭证库（口令错误 → `credential vault: bad passphrase`，前端提示重试）。
 #[tauri::command]
-pub fn vault_unlock(password: String, state: State<'_, AppState>) -> Result<(), AppError> {
-    state.vault_unlock(&password)
+pub fn vault_unlock(password: Zeroizing<String>, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.vault_unlock(password.as_str())
 }
 
 /// 首次启动创建凭证库（vault.json 不存在时；已存在则以错误拒绝）。
 #[tauri::command]
-pub fn vault_create(password: String, state: State<'_, AppState>) -> Result<(), AppError> {
-    state.vault_create(&password)
+pub fn vault_create(password: Zeroizing<String>, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.vault_create(password.as_str())
 }
 
 // —— vault 文件级助手（age 落盘格式契约与 tk_core credentials 一致） ——
@@ -390,7 +398,48 @@ pub async fn session_open(
     let service = state.service().ok_or_else(vault_locked_error)?;
     // 进度通道：capacity 8 > 阶段数 5，全程 try_send 不阻塞连接路径。
     let (progress_tx, mut progress_rx) = mpsc::channel::<ConnectProgressMark>(8);
-    let result = service.open_with_progress(kind, Some(progress_tx)).await;
+    // 首连指纹回报（Round 10）：token 与进度共用（前端同一 uuid 注册两类
+    // 事件监听）。needs_confirm=true → 发 session://hostkey/{token} 并挂起
+    // 等待 session_hostkey_respond；false → 仅回传指纹（立即放行）。
+    let hostkey_reporter: Option<HostKeyReporter> = progress_token.as_ref().map(|token| {
+        let app = app.clone();
+        let token = token.clone();
+        let pending = Arc::clone(&state.hostkey_pending);
+        Arc::new(move |info: HostKeyInfo| -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = bool> + Send>,
+        > {
+            let app = app.clone();
+            let token = token.clone();
+            let pending = Arc::clone(&pending);
+            Box::pin(async move {
+                if let Err(e) = app.emit(&format!("session://hostkey/{token}"), &info) {
+                    log::warn!("emit hostkey event failed: {e}");
+                    return false;
+                }
+                if !info.needs_confirm {
+                    return true;
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                pending
+                    .lock()
+                    .expect("hostkey pending poisoned")
+                    .insert(token.clone(), tx);
+                // 超时/取消路径：接收端随连接失败丢弃；发送失败视为拒绝。
+                rx.await.unwrap_or(false)
+            })
+        }) as HostKeyReporter
+    });
+    // SSH 连接全程 30s 超时（Round 10 C）；本地会话不加。
+    let is_ssh = matches!(kind, SessionKind::Ssh { .. });
+    let open = service.open_with(kind, Some(progress_tx), hostkey_reporter);
+    let result = if is_ssh {
+        match tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), open).await {
+            Ok(result) => result,
+            Err(_) => Err(AppError::Ssh("connection timeout (30s)".into())),
+        }
+    } else {
+        open.await
+    };
     // 成败都冲刷已产生的阶段标记（失败时前端过程条保留各阶段状态与错误落点）。
     if let Some(token) = progress_token {
         while let Ok(mark) = progress_rx.try_recv() {
@@ -400,6 +449,58 @@ pub async fn session_open(
     let (id, rx) = result?;
     spawn_emitter(app, id, rx);
     Ok(id)
+}
+
+/// 本机 shell 探测（Round 10 D）：图签"主机:端口"格显示 shell 完整路径/
+/// 版本标识。Windows：PATH 中 pwsh（PowerShell 7）优先，回退系统
+/// WindowsPowerShell 5.1；Unix：$SHELL。探测失败回退通用文案。
+#[tauri::command]
+pub fn shell_probe() -> String {
+    if cfg!(windows) {
+        let pwsh = find_in_path("pwsh.exe");
+        if let Some(path) = pwsh {
+            return format!("PowerShell 7 · {path}");
+        }
+        let legacy = std::env::var("SystemRoot")
+            .map(|root| format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+            .ok()
+            .filter(|path| std::path::Path::new(path).exists());
+        if let Some(path) = legacy {
+            return format!("PowerShell 5.1 · {path}");
+        }
+        return "PowerShell".into();
+    }
+    std::env::var("SHELL").unwrap_or_else(|_| "shell".into())
+}
+
+/// 在 PATH 中查找可执行文件（Windows 语义：逐目录探测 <name>）。
+fn find_in_path(name: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// 首连指纹确认答复（Round 10）：token 为 session_open 传入的关联 id；
+/// accepted=true 信任并继续连接，false 中止（known_hosts 不写入）。
+#[tauri::command]
+pub fn session_hostkey_respond(
+    token: String,
+    accepted: bool,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let sender = state
+        .hostkey_pending
+        .lock()
+        .expect("hostkey pending poisoned")
+        .remove(&token)
+        .ok_or_else(|| AppError::Store("hostkey prompt not pending".into()))?;
+    let _ = sender.send(accepted);
+    Ok(())
 }
 
 /// 放行会话输出闸门：前端注册完 `session://output/{id}` / `session://closed/{id}`
@@ -446,6 +547,8 @@ pub async fn session_close(id: SessionId, state: State<'_, AppState>) -> Result<
 
 /// "测试连接"超时（秒）：覆盖慢链路 dial+handshake+auth+shell 全流程。
 const CONNECTION_TEST_TIMEOUT_SECS: u64 = 30;
+/// SSH 会话建立全程超时（秒；Round 10 C）：含首连指纹确认等待。本地会话不加。
+const CONNECT_TIMEOUT_SECS: u64 = 30;
 
 /// "测试连接"认证材料：来自表单当前输入，一次性上行，不落库。
 /// `Credential` 为已有凭证 id——服务端从已解锁凭证库解出秘密（秘密永不回传前端）。
@@ -454,8 +557,8 @@ const CONNECTION_TEST_TIMEOUT_SECS: u64 = 30;
 pub enum ConnectionTestAuth {
     /// 不使用凭证：仅探测主机可达 + SSH 握手应答（不认证）。
     None,
-    /// 表单明文口令。
-    Password { secret: String },
+    /// 表单明文口令（Zeroizing：入参即受控内存，不落日志）。
+    Password { secret: Zeroizing<String> },
     /// 表单粘贴的 OpenSSH PEM 私钥（可带密钥口令）。
     Key { pem: String, passphrase: Option<String> },
     /// 已有凭证：按 id 从凭证库解出认证材料。
@@ -486,7 +589,7 @@ pub async fn connection_test(
     let ssh_auth: Option<SshAuth> = match &auth {
         ConnectionTestAuth::None => None,
         ConnectionTestAuth::Password { secret } => {
-            Some(SshAuth::Password(Zeroizing::new(secret.clone())))
+            Some(SshAuth::Password(Zeroizing::new(secret.to_string())))
         }
         ConnectionTestAuth::Key { pem, passphrase } => Some(SshAuth::Key {
             pem: Zeroizing::new(pem.clone().into_bytes()),
@@ -620,6 +723,36 @@ mod unlock_tests {
         assert!(
             err.to_string().contains("bad passphrase"),
             "wrong password must surface as bad passphrase, got {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 10 H：vault 磁盘格式契约——core CredentialStore 落盘后，
+    /// src-tauri 的 VaultFileDoc 镜像（age 解密 + serde 字段名契约）读回一致
+    /// （防 core 落盘格式变化时命令层静默失配）。
+    #[test]
+    fn vault_disk_contract_matches_command_layer_doc() {
+        let dir = temp_dir("vault-contract");
+        let path = dir.join("vault.json");
+        let store = tk_core::credentials::CredentialStore::create(&path, MASTER).expect("create");
+        let credential = sample();
+        let id = credential.id;
+        store.add(credential).expect("add");
+        store.save().expect("save");
+
+        // 命令层镜像读取：与 read_vault_index 同款 age 解密 + VaultFileDoc 解析。
+        let ciphertext = std::fs::read(&path).expect("read vault");
+        let plaintext = age::decrypt(&scrypt_identity(MASTER), &ciphertext).expect("decrypt");
+        let doc: VaultFileDoc = serde_json::from_slice(&plaintext).expect("parse contract doc");
+        assert_eq!(doc.credentials.len(), 1, "command-layer doc reads core payload");
+        assert_eq!(doc.credentials[0].id, id, "credential id contract");
+        assert_eq!(doc.credentials[0].name, "dev-server", "name field contract");
+        assert!(
+            matches!(
+                &doc.credentials[0].kind,
+                tk_core::credentials::CredentialKind::Password { .. }
+            ),
+            "kind 外部标签契约（Password/Key）"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

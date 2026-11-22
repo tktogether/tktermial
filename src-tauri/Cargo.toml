@@ -36,4 +36,4 @@ thiserror = "2"
 # 均按 age 文件级重包/解密实现（core 的 CredentialStore 无 list/换主口令 API，
 # 本层不改 core，落盘格式契约见 commands.rs 注释）。
 age = "0.11"
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }

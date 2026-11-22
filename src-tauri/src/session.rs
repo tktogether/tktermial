@@ -58,6 +58,23 @@ pub enum SessionEvent {
     Closed(String),
 }
 
+/// 主机指纹回报（Round 10）：首连确认与已建立后的指纹展示共用。
+/// `needs_confirm=true` 时上层须弹确认对话框并等待答复（return 值）；
+/// false 时仅回传指纹供图签展示（立即 return true）。
+#[derive(Debug, Clone, Serialize)]
+pub struct HostKeyInfo {
+    pub host: String,
+    pub port: u16,
+    /// OpenSSH 形态 `SHA256:<base64>` 指纹串。
+    pub fingerprint: String,
+    /// 首连（known_hosts 无记录）需用户确认。
+    pub needs_confirm: bool,
+}
+
+/// 指纹回报回调：返回是否信任（`needs_confirm=false` 时应直接 true）。
+pub type HostKeyReporter =
+    Arc<dyn Fn(HostKeyInfo) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+
 /// 连接进度标记（Round 4 连接过程展示）：阶段名 + 该阶段耗时毫秒。
 /// 随连接推进逐个产生（`session://progress` 事件载荷）。
 #[derive(Debug, Clone, Serialize)]
@@ -181,9 +198,21 @@ impl SessionService {
         kind: SessionKind,
         progress: Option<mpsc::Sender<ConnectProgressMark>>,
     ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
+        self.open_with(kind, progress, None).await
+    }
+
+    /// 三参入口（Round 10）：SSH 首连指纹确认经 `hostkey` 回报上层（确认答复
+    /// 为异步回调返回）；已建立后同通道回传指纹（needs_confirm=false）供图签
+    /// 展示。`hostkey=None` 时沿用 TOFU 自动信任（测试/旧路径）。
+    pub async fn open_with(
+        &self,
+        kind: SessionKind,
+        progress: Option<mpsc::Sender<ConnectProgressMark>>,
+        hostkey: Option<HostKeyReporter>,
+    ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
         match kind {
             SessionKind::Local { shell } => self.open_local(shell).await,
-            SessionKind::Ssh { bookmark_id } => self.open_ssh(bookmark_id, progress).await,
+            SessionKind::Ssh { bookmark_id } => self.open_ssh(bookmark_id, progress, hostkey).await,
         }
     }
 
@@ -376,6 +405,7 @@ impl SessionService {
         &self,
         bookmark_id: Uuid,
         progress: Option<mpsc::Sender<ConnectProgressMark>>,
+        hostkey: Option<HostKeyReporter>,
     ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
         let bookmark = self
             .bookmarks
@@ -389,14 +419,39 @@ impl SessionService {
             .secret(credential_id)
             .map_err(|e| AppError::Store(e.to_string()))?;
         let auth = SshAuth::try_from(&kind).map_err(|e| AppError::Ssh(e.to_string()))?;
+        let cfg_host = bookmark.host.clone();
+        let cfg_port = bookmark.port;
         let cfg = SshConfig {
             host: bookmark.host,
             port: bookmark.port,
             username: bookmark.username,
             auth,
         };
-        // M0 阶段首连自动信任（TOFU 记录指纹）；首连确认交互随连接管理 UI 引入。
-        let confirm = HostKeyConfirm::auto(&self.known_hosts);
+        // Round 10：首连确认接线——有 reporter 时用 prompted 策略（弹图签
+        // 语法确认框等待用户答复；拒绝则连接失败且不写 known_hosts）；
+        // 无 reporter（测试/旧路径）沿用 TOFU 自动信任。
+        let confirm_host = cfg_host.clone();
+        let confirm_port = cfg_port;
+        let confirm = match &hostkey {
+            Some(reporter) => {
+                let reporter = Arc::clone(reporter);
+                let prompt: tk_core::ssh::HostKeyPrompt = Box::new(move |fingerprint: String| {
+                    let reporter = Arc::clone(&reporter);
+                    let host = confirm_host.clone();
+                    Box::pin(async move {
+                        reporter(HostKeyInfo {
+                            host,
+                            port: confirm_port,
+                            fingerprint,
+                            needs_confirm: true,
+                        })
+                        .await
+                    })
+                });
+                HostKeyConfirm::prompted(&self.known_hosts, prompt)
+            }
+            None => HostKeyConfirm::auto(&self.known_hosts),
+        };
         // 阶段回调：core 连接推进时逐阶段发出 (阶段名, 毫秒)。接收端被丢弃
         // （调用方未取进度）时发送失败，就地忽略——连接行为不受影响。
         let on_stage: ConnectProgress = Arc::new(move |stage: ConnectStage, ms: u64| {
@@ -414,6 +469,20 @@ impl SessionService {
             .shell_channel_with_progress(Some(&on_stage))
             .await
             .map_err(|e| AppError::Ssh(e.to_string()))?;
+        // Round 10：已建立态回传指纹（needs_confirm=false，图签"指纹"格显示；
+        // known_hosts 已在握手校验时记录/匹配）。
+        if let Some(reporter) = &hostkey
+            && let Ok(Some(fingerprint)) =
+                tk_core::ssh::KnownHosts::new(&self.known_hosts).lookup(&cfg_host, cfg_port)
+        {
+            reporter(HostKeyInfo {
+                host: cfg_host.clone(),
+                port: cfg_port,
+                fingerprint,
+                needs_confirm: false,
+            })
+            .await;
+        }
         // Round 9：SSH 会话进入已建立态 → 戳记书签"上次连接"落盘（本地会话
         // 不调用；失败路径自然不写）。落盘失败仅记录，不影响会话建立。
         if let Err(e) = mark_bookmark_connected(&self.bookmarks, bookmark_id) {

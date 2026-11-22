@@ -193,8 +193,9 @@ pub(super) async fn verify_host_key(
                 known.record(host, port, &fingerprint)?;
                 Ok(true)
             } else {
-                // 上层拒绝信任：握手中止（russh 以 UnknownKey 报错结束连接）。
-                Ok(false)
+                // 上层拒绝信任（Round 10）：握手中止并给出明确错误文案；
+                // known_hosts 不写入（下次连接仍按首连处理）。
+                Err(SshError::Connect("user rejected host key".into()))
             }
         }
     }
@@ -202,7 +203,25 @@ pub(super) async fn verify_host_key(
 
 #[cfg(test)]
 mod tests {
-    use super::{KnownHosts, read_entries};
+    use super::{HostKeyConfirm, HostKeyPrompt, KnownHosts, read_entries, verify_host_key};
+    use crate::ssh::SshError;
+    use russh::keys::PublicKeyOrCertificate;
+
+    /// 固定测试公钥（OpenSSH ed25519，与本机 known_hosts 无关；只为计算指纹）。
+    const TEST_PUBKEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFmK4i12YcSFZ9itKKe4jlOWXS22XgUDppSdXArkMHWU";
+
+    fn presented() -> PublicKeyOrCertificate {
+        let key = russh::keys::PublicKey::from_openssh(TEST_PUBKEY).expect("parse test key");
+        PublicKeyOrCertificate::from(key)
+    }
+
+    fn prompted_confirm(path: &std::path::Path, accept: bool) -> HostKeyConfirm {
+        let prompt: HostKeyPrompt = Box::new(move |_fingerprint: String| {
+            Box::pin(async move { accept })
+        });
+        HostKeyConfirm::prompted(path, prompt)
+    }
     use std::io::ErrorKind;
     use std::path::PathBuf;
 
@@ -269,5 +288,51 @@ mod tests {
         std::fs::write(&path, "# only comments\n\n# another\n").unwrap();
         assert_eq!(read_entries(&path).unwrap(), Vec::new());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Round 10：首连经 prompted 回调确认——回调收到 SHA256 指纹；接受 →
+    /// 记录 known_hosts 并信任。
+    #[test]
+    fn prompted_accept_records_fingerprint() {
+        let path = temp_path("prompt-accept");
+        let mut confirm = prompted_confirm(&path, true);
+        let accepted = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect("accept path returns Ok(true)");
+        assert!(accepted, "accept path returns true");
+        let stored = KnownHosts::new(&path).lookup("host1", 22).unwrap();
+        assert!(stored.is_some(), "fingerprint recorded after accept");
+        assert!(stored.unwrap().starts_with("SHA256:"), "OpenSSH fingerprint form");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Round 10：拒绝信任 → 明确错误文案，known_hosts 不写入（下次仍按首连）。
+    #[test]
+    fn prompted_reject_errors_without_recording() {
+        let path = temp_path("prompt-reject");
+        let mut confirm = prompted_confirm(&path, false);
+        let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect_err("reject must error");
+        assert!(matches!(err, SshError::Connect(ref m) if m.contains("user rejected host key")), "got {err}");
+        assert!(KnownHosts::new(&path).lookup("host1", 22).unwrap().is_none(), "nothing recorded");
+        assert!(!path.exists(), "known_hosts file not created on reject");
+    }
+
+    /// 最小 async 驱动（测试环境无 tokio feature 依赖时用）：轮询阻塞等待。
+    fn futures_block<F: std::future::Future>(mut fut: F) -> F::Output {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        fn noop(_: *const ()) {}
+        fn clone(p: *const ()) -> RawWaker {
+            RawWaker::new(p, &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = unsafe { std::pin::Pin::new_unchecked(&mut fut) };
+        loop {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::yield_now();
+        }
     }
 }

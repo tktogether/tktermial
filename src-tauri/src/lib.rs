@@ -30,6 +30,10 @@ pub fn run() {
       commands::session_write,
       commands::session_resize,
       commands::session_close,
+      // 首连指纹确认答复（Round 10）
+      commands::session_hostkey_respond,
+      // 本机 shell 探测（Round 10 D）
+      commands::shell_probe,
       // 凭证库口令交互（Task 11）
       commands::vault_status,
       commands::vault_unlock,
