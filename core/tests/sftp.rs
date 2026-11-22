@@ -12,15 +12,24 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use tk_core::ssh::{HostKeyConfirm, SshAuth, SshConfig, SshError, SshSession};
+use tk_core::ssh::{HostKeyConfirm, SshAuth, SshConfig, SshError, SshSession, source_fingerprint};
 
 /// 1 MiB roundtrip 测试文件大小（M0 计划既定值）。
 const ROUNDTRIP_SIZE: u64 = 1024 * 1024;
+
+/// 续传集成测试的源文件大小与暂停点（M2a 计划既定值：1MiB、600KB）。
+const RESUME_SIZE: u64 = 1024 * 1024;
+const RESUME_OFFSET: u64 = 600 * 1024;
+
+/// core 内 `CHUNK_SIZE` 的单块上限（256 KiB）：进度增量不得超过一个块。
+const PROGRESS_CHUNK_LIMIT: u64 = 256 * 1024;
 
 // ---------------------------------------------------------------------------
 // 单测（离线）：russh-sftp 错误分类映射
@@ -83,6 +92,43 @@ fn sftp_unexpected_packet_classifies_as_connect() {
         matches!(err, SshError::Connect(_)),
         "protocol anomaly must classify into the connect family, got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 单测（离线）：本地源文件指纹
+// ---------------------------------------------------------------------------
+
+/// `source_fingerprint` 返回文件大小与修改时间秒数（续传凭据）。
+#[test]
+fn source_fingerprint_reports_size_and_mtime_secs() {
+    let dir = temp_dir("fingerprint");
+    let path = dir.join("source.bin");
+    let content = b"tktermial resume fingerprint";
+    std::fs::write(&path, content).expect("write source file");
+    let expected_mtime = std::fs::metadata(&path)
+        .expect("stat source file")
+        .modified()
+        .expect("source mtime")
+        .duration_since(UNIX_EPOCH)
+        .expect("mtime after the epoch")
+        .as_secs();
+
+    let fingerprint = source_fingerprint(&path).expect("source fingerprint");
+    assert_eq!(fingerprint.size, content.len() as u64);
+    assert_eq!(fingerprint.mtime_secs, Some(expected_mtime));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 源文件不存在时透传 IO 错误类别（NotFound）。
+#[test]
+fn source_fingerprint_missing_file_is_io_not_found() {
+    let dir = temp_dir("fingerprint-missing");
+    let path = dir.join("absent.bin");
+    let err = source_fingerprint(&path).expect_err("missing source must fail");
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +257,27 @@ async fn connect_session() -> Option<SshSession> {
     Some(session)
 }
 
+/// 断言进度回调按块增量汇报：每块为正且不超过单块上限，总和等于实际复制字节数。
+fn assert_chunk_progress(events: &[u64], expected_total: u64) {
+    assert_eq!(
+        events.iter().sum::<u64>(),
+        expected_total,
+        "progress increments must add up to the bytes copied"
+    );
+    assert_eq!(
+        events.is_empty(),
+        expected_total == 0,
+        "non-empty transfers must report at least one progress increment"
+    );
+    for &increment in events {
+        assert!(increment > 0, "progress increments must be positive");
+        assert!(
+            increment <= PROGRESS_CHUNK_LIMIT,
+            "progress increment {increment} exceeds one chunk ({PROGRESS_CHUNK_LIMIT} bytes)"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 集成测试（#[ignore]）：需要真实 SSH 主机
 // ---------------------------------------------------------------------------
@@ -308,6 +375,237 @@ async fn sftp_download_missing_remote_reports_io_not_found() {
         other => panic!("missing remote file must yield Io(NotFound), got {other:?}"),
     }
 
+    sftp.close().await.expect("close sftp session");
+    session.disconnect().await.expect("disconnect");
+    let _ = std::fs::remove_dir_all(&local_dir);
+}
+
+/// 断点续传闭环：上传与下载各在 600KB 处“中断”后续传，最终大小与 SHA256
+/// 与源文件一致；同时覆盖 offset 0（含截断）、文件尾空续传与越界报错。
+///
+/// 单连接内完成两个方向，避免共享主机对短时间连续 SSH 连接的节流。
+#[tokio::test]
+#[ignore = "需要真实 SSH 主机：设置 TKTERMIAL_SSH_TEST_HOST/USER/PATH 或 /KEY 后以 --ignored 运行"]
+async fn sftp_offset_resume_upload_and_download_sha256_match() {
+    let Some(mut session) = connect_session().await else {
+        return;
+    };
+    let sftp = session.sftp().await.expect("open sftp session");
+    let local_dir = temp_dir("offset-resume");
+
+    let mut content = vec![0u8; RESUME_SIZE as usize];
+    fill_random(&mut content);
+    let src = local_dir.join("source-1mib.bin");
+    std::fs::write(&src, &content).expect("write local source");
+
+    let pid = std::process::id();
+    let upload_part_path =
+        remote_path(&format!("tktermial-sftp-test-{pid}-resume-upload.bin.part"));
+    let upload_part = upload_part_path.to_str().expect("utf-8 remote part path");
+
+    // 模拟上传在 600KB 处中断：以 offset 0 写入 600KB 前缀（等价于暂停时的 .part）。
+    let prefix = local_dir.join("prefix-600k.bin");
+    std::fs::write(&prefix, &content[..RESUME_OFFSET as usize]).expect("write local prefix");
+    let seed_events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seed_events);
+    let seeded_bytes = sftp
+        .upload_offset(&prefix, upload_part, 0, move |increment| {
+            sink.lock().expect("progress mutex").push(increment);
+        })
+        .await
+        .expect("seed partial upload part");
+    assert_eq!(
+        seeded_bytes, RESUME_OFFSET,
+        "offset 0 upload must copy the whole prefix file"
+    );
+    {
+        let events = seed_events.lock().expect("progress mutex").clone();
+        assert!(!events.is_empty(), "offset 0 upload must report progress");
+        assert_chunk_progress(&events, RESUME_OFFSET);
+    }
+    let seeded = sftp
+        .stat(upload_part)
+        .await
+        .expect("stat seeded part")
+        .expect("seeded part must exist");
+    assert_eq!(
+        seeded.size, RESUME_OFFSET,
+        "seeded part must hold the paused prefix"
+    );
+
+    // 从 600KB 续传上传，进度按块增量回调。
+    let upload_events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&upload_events);
+    let resumed = sftp
+        .upload_offset(&src, upload_part, RESUME_OFFSET, move |increment| {
+            sink.lock().expect("progress mutex").push(increment);
+        })
+        .await
+        .expect("resume upload from offset");
+    assert_eq!(
+        resumed,
+        RESUME_SIZE - RESUME_OFFSET,
+        "resume must copy only the remaining bytes"
+    );
+    {
+        let events = upload_events.lock().expect("progress mutex").clone();
+        assert!(
+            !events.is_empty(),
+            "resumed upload must report chunk progress"
+        );
+        assert_chunk_progress(&events, RESUME_SIZE - RESUME_OFFSET);
+    }
+
+    let completed = sftp
+        .stat(upload_part)
+        .await
+        .expect("stat completed part")
+        .expect("completed part must exist");
+    assert_eq!(
+        completed.size, RESUME_SIZE,
+        "resumed upload must reach the full source size"
+    );
+    let uploaded_copy = local_dir.join("uploaded-full.bin");
+    sftp.download(&upload_part_path, &uploaded_copy)
+        .await
+        .expect("download completed part");
+    assert_eq!(
+        sha256_of(&src),
+        sha256_of(&uploaded_copy),
+        "resumed upload content must match the source byte for byte"
+    );
+
+    // 文件尾（offset == 源大小）是合法空续传，且不触发进度回调。
+    let noop_events = Arc::new(AtomicU64::new(0));
+    let sink = Arc::clone(&noop_events);
+    let noop = sftp
+        .upload_offset(&src, upload_part, RESUME_SIZE, move |increment| {
+            sink.fetch_add(increment, Ordering::SeqCst);
+        })
+        .await
+        .expect("upload resume at EOF");
+    assert_eq!(noop, 0, "EOF resume must copy no bytes");
+    assert_eq!(
+        noop_events.load(Ordering::SeqCst),
+        0,
+        "EOF resume must not report progress"
+    );
+
+    // 越界（offset > 源大小）必须报错。
+    match sftp
+        .upload_offset(&src, upload_part, RESUME_SIZE + 1, |_| {})
+        .await
+    {
+        Err(SshError::Io(io)) => assert_eq!(io.kind(), ErrorKind::InvalidInput),
+        other => panic!("upload offset past source size must be Io(InvalidInput), got {other:?}"),
+    }
+
+    // offset 0 边界（小文件）：本地既有 .part 更长，必须被截断为远端源大小。
+    let small_remote_path = remote_path(&format!("tktermial-sftp-test-{pid}-offset0.bin"));
+    let small_src = local_dir.join("small-64k.bin");
+    std::fs::write(&small_src, &content[..64 * 1024]).expect("write small source");
+    sftp.upload(&small_src, &small_remote_path)
+        .await
+        .expect("upload small source");
+    let small_remote = small_remote_path.to_str().expect("utf-8 small remote path");
+    let small_part = local_dir.join("small-offset0.part");
+    std::fs::write(&small_part, vec![0xAAu8; 64 * 1024 + 4096]).expect("seed stale small part");
+    let small_events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&small_events);
+    let small = sftp
+        .download_offset(small_remote, &small_part, 0, move |increment| {
+            sink.lock().expect("progress mutex").push(increment);
+        })
+        .await
+        .expect("download from offset 0");
+    assert_eq!(small, 64 * 1024, "offset 0 download must copy the source");
+    {
+        let events = small_events.lock().expect("progress mutex").clone();
+        assert!(!events.is_empty(), "offset 0 download must report progress");
+        assert_chunk_progress(&events, 64 * 1024);
+    }
+    assert_eq!(
+        std::fs::metadata(&small_part)
+            .expect("stat small part")
+            .len(),
+        64 * 1024,
+        "offset 0 download must truncate the stale local part"
+    );
+    assert_eq!(
+        sha256_of(&small_src),
+        sha256_of(&small_part),
+        "offset 0 download content must match the source byte for byte"
+    );
+    sftp.remove_file(&small_remote_path)
+        .await
+        .expect("cleanup small remote source");
+
+    // ---- 下载方向：本地 .part 预置 600KB 前缀后从 offset 续写。 ----
+    let download_src_path = remote_path(&format!("tktermial-sftp-test-{pid}-resume-download.bin"));
+    let download_src = download_src_path
+        .to_str()
+        .expect("utf-8 remote source path");
+    sftp.upload(&src, &download_src_path)
+        .await
+        .expect("upload download source");
+
+    let local_part = local_dir.join("download-resume.part");
+    std::fs::write(&local_part, &content[..RESUME_OFFSET as usize]).expect("seed local part");
+
+    let download_events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&download_events);
+    let resumed = sftp
+        .download_offset(download_src, &local_part, RESUME_OFFSET, move |increment| {
+            sink.lock().expect("progress mutex").push(increment);
+        })
+        .await
+        .expect("resume download from offset");
+    assert_eq!(
+        resumed,
+        RESUME_SIZE - RESUME_OFFSET,
+        "download resume must copy only the remaining bytes"
+    );
+    {
+        let events = download_events.lock().expect("progress mutex").clone();
+        assert!(
+            !events.is_empty(),
+            "resumed download must report chunk progress"
+        );
+        assert_chunk_progress(&events, RESUME_SIZE - RESUME_OFFSET);
+    }
+    assert_eq!(
+        std::fs::metadata(&local_part)
+            .expect("stat local part")
+            .len(),
+        RESUME_SIZE,
+        "resumed download must reach the full source size"
+    );
+    assert_eq!(
+        sha256_of(&src),
+        sha256_of(&local_part),
+        "resumed download content must match the source byte for byte"
+    );
+
+    // 文件尾空续传与越界报错（下载同构）。
+    let eof = sftp
+        .download_offset(download_src, &local_part, RESUME_SIZE, |_| {})
+        .await
+        .expect("download resume at EOF");
+    assert_eq!(eof, 0, "EOF resume must copy no bytes");
+    match sftp
+        .download_offset(download_src, &local_part, RESUME_SIZE + 1, |_| {})
+        .await
+    {
+        Err(SshError::Io(io)) => assert_eq!(io.kind(), ErrorKind::InvalidInput),
+        other => panic!("download offset past source size must be Io(InvalidInput), got {other:?}"),
+    }
+
+    sftp.remove_file(&upload_part_path)
+        .await
+        .expect("cleanup remote upload part");
+    sftp.remove_file(&download_src_path)
+        .await
+        .expect("cleanup remote download source");
     sftp.close().await.expect("close sftp session");
     session.disconnect().await.expect("disconnect");
     let _ = std::fs::remove_dir_all(&local_dir);

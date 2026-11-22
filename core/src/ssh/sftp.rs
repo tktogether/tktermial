@@ -5,6 +5,10 @@
 //! - [`SftpSession::upload`] / [`SftpSession::download`]：顺序分块读写——
 //!   本地按固定块读入、逐块 `write_all` 到远端（或反向），返回传输字节数；
 //!   块内报文拆分与流水线确认由 russh-sftp 按 SFTP 包上限处理；
+//! - [`SftpSession::upload_offset`] / [`SftpSession::download_offset`]：断点
+//!   续传原语——源与目标 `.part` 均从指定偏移定位读写（无 append 语义），
+//!   每块回调增量；[`source_fingerprint`] 提供本地源文件的大小与 mtime 续传
+//!   凭据。收尾（`.part` → 目标名）由上层调用 [`SftpSession::rename`]；
 //! - [`SftpSession::list_dir`] / [`SftpSession::mkdir`] /
 //!   [`SftpSession::rename`] / [`SftpSession::remove_dir_recursive`] /
 //!   [`SftpSession::stat`]：远端目录浏览与管理（列表按目录优先、名称
@@ -17,12 +21,12 @@
 //!   [`SshSession::disconnect`] 负责。
 
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, SeekFrom};
 use std::path::Path;
 
 use russh_sftp::client::{Config as SftpConfig, SftpSession as RusshSftpSession};
-use russh_sftp::protocol::{StatusCode, Status};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use russh_sftp::protocol::{OpenFlags, Status, StatusCode};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::SshError;
 
@@ -97,6 +101,57 @@ fn sort_entries(entries: &mut [RemoteEntry]) {
             .cmp(&a.is_dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+}
+
+/// 本地源文件指纹（续传凭据）：大小与修改时间（秒）。
+///
+/// 续传前重新计算并与队列元数据中的记录比对；任一字段变化即视为源文件
+/// 已变更，不得继续使用旧 offset。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferFingerprint {
+    /// 文件大小（字节）。
+    pub size: u64,
+    /// 修改时间（自 Unix 纪元起的秒数）；时间早于纪元或平台无法提供时为 `None`。
+    pub mtime_secs: Option<u64>,
+}
+
+/// 读取本地源文件指纹（跟随符号链接，与 `std::fs::metadata` 语义一致）。
+pub fn source_fingerprint(path: &Path) -> std::io::Result<TransferFingerprint> {
+    let metadata = std::fs::metadata(path)?;
+    let mtime_secs = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
+    Ok(TransferFingerprint {
+        size: metadata.len(),
+        mtime_secs,
+    })
+}
+
+/// 校验续传偏移未越过源文件大小（允许 0 与文件尾）。
+fn validate_offset_within_source(source_size: u64, offset: u64) -> Result<(), SshError> {
+    if offset > source_size {
+        return Err(SshError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("resume offset {offset} exceeds source size {source_size}"),
+        )));
+    }
+    Ok(())
+}
+
+/// 校验续传点与既有 `.part` 长度一致。
+///
+/// 长度不符意味着记录的 offset 与落盘内容不一致（空洞或残留尾部），继续
+/// 写入会产生静默损坏，因此在此拒绝。
+fn validate_part_length(part_size: u64, offset: u64) -> Result<(), SshError> {
+    if part_size != offset {
+        return Err(SshError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("resume offset {offset} does not match existing part size {part_size}"),
+        )));
+    }
+    Ok(())
 }
 
 impl super::SshSession {
@@ -219,6 +274,107 @@ impl SftpSession {
         Ok(total)
     }
 
+    /// 续传上传：从本地 `offset` 起读，远端 `.part` 从 `offset` 定位写。
+    ///
+    /// `remote` 由调用方传入 `.part` 路径（core 不拼接后缀）。`offset == 0`
+    /// 时重建远端文件（截断）；`offset > 0` 时要求远端文件已存在且长度恰为
+    /// `offset`——写入按定位进行，不依赖 append 语义。每写入一块回调
+    /// `on_progress(块字节数)`，返回本次从 `offset` 起复制的字节数。
+    ///
+    /// `offset > 本地文件大小` 返回 `Io(InvalidInput)`；既有 `.part` 长度与
+    /// `offset` 不符返回 `Io(InvalidData)`。
+    pub async fn upload_offset(
+        &self,
+        local: &Path,
+        remote: &str,
+        offset: u64,
+        on_progress: impl Fn(u64) + Send + Sync,
+    ) -> Result<u64, SshError> {
+        let mut file = tokio::fs::File::open(local).await?;
+        let source_size = file.metadata().await?.len();
+        validate_offset_within_source(source_size, offset)?;
+
+        let mut remote_file = if offset == 0 {
+            // 从零开始：截断既有 .part，避免旧内容尾部残留。
+            self.inner.create(remote).await?
+        } else {
+            // 续写：不创建、不截断；定位写入前要求 .part 长度与 offset 一致。
+            let remote_file = self.inner.open_with_flags(remote, OpenFlags::WRITE).await?;
+            let part_size = remote_file.metadata().await?.size.unwrap_or(0);
+            validate_part_length(part_size, offset)?;
+            remote_file
+        };
+
+        file.seek(SeekFrom::Start(offset)).await?;
+        remote_file.seek(SeekFrom::Start(offset)).await?;
+
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut total = 0u64;
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            remote_file.write_all(&buf[..n]).await?;
+            total += n as u64;
+            on_progress(n as u64);
+        }
+        // 显式 close：等待全部在途写入与关闭确认，丢包在此处显式报错。
+        remote_file.shutdown().await?;
+        Ok(total)
+    }
+
+    /// 续传下载：远端从 `offset` 起读，本地 `.part` 从 `offset` 定位写。
+    ///
+    /// `local` 由调用方传入 `.part` 路径（core 不拼接后缀）。`offset == 0`
+    /// 时重建本地文件（截断）；`offset > 0` 时要求本地文件已存在且长度恰为
+    /// `offset`。每写入一块回调 `on_progress(块字节数)`，返回本次从 `offset`
+    /// 起复制的字节数。
+    ///
+    /// `offset > 远端文件大小` 返回 `Io(InvalidInput)`；既有本地 `.part`
+    /// 长度与 `offset` 不符返回 `Io(InvalidData)`。
+    pub async fn download_offset(
+        &self,
+        remote: &str,
+        local: &Path,
+        offset: u64,
+        on_progress: impl Fn(u64) + Send + Sync,
+    ) -> Result<u64, SshError> {
+        let mut remote_file = self.inner.open(remote).await?;
+        let source_size = remote_file.metadata().await?.size.unwrap_or(0);
+        validate_offset_within_source(source_size, offset)?;
+
+        let mut file = if offset == 0 {
+            // 从零开始：截断既有本地 .part。
+            tokio::fs::File::create(local).await?
+        } else {
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(local)
+                .await?;
+            let part_size = file.metadata().await?.len();
+            validate_part_length(part_size, offset)?;
+            file
+        };
+
+        remote_file.seek(SeekFrom::Start(offset)).await?;
+        file.seek(SeekFrom::Start(offset)).await?;
+
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut total = 0u64;
+        loop {
+            let n = remote_file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).await?;
+            total += n as u64;
+            on_progress(n as u64);
+        }
+        file.flush().await?;
+        Ok(total)
+    }
+
     /// 列出远端目录内容。
     ///
     /// 返回的条目已按契约排序：目录优先，其后按名称大小写不敏感字典序
@@ -317,6 +473,8 @@ mod tests {
     use super::entry_name;
     use super::remote_path;
     use super::sort_entries;
+    use super::validate_offset_within_source;
+    use super::validate_part_length;
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
 
@@ -413,5 +571,45 @@ mod tests {
         assert_eq!(entry_name("/home/user/"), "user");
         assert_eq!(entry_name("/"), "/");
         assert_eq!(entry_name("file.txt"), "file.txt");
+    }
+
+    /// 续传偏移边界：0 与文件尾（= 源大小）合法。
+    #[test]
+    fn offset_boundary_accepts_zero_and_file_end() {
+        assert!(validate_offset_within_source(1024, 0).is_ok());
+        assert!(validate_offset_within_source(1024, 1024).is_ok());
+        assert!(validate_offset_within_source(0, 0).is_ok());
+    }
+
+    /// 续传偏移越过源大小即报错（InvalidInput）。
+    #[test]
+    fn offset_past_source_size_is_invalid_input() {
+        let err = validate_offset_within_source(1024, 1024 + 1).unwrap_err();
+        match err {
+            SshError::Io(io) => assert_eq!(io.kind(), ErrorKind::InvalidInput),
+            other => panic!("offset past source size must be Io(InvalidInput), got {other:?}"),
+        }
+    }
+
+    /// 续传点必须等于既有 .part 长度；短于或长于都视为数据不一致。
+    #[test]
+    fn part_length_mismatch_is_invalid_data() {
+        for (part_size, offset) in [(512, 700), (700, 512)] {
+            let err = validate_part_length(part_size, offset).unwrap_err();
+            match err {
+                SshError::Io(io) => assert_eq!(io.kind(), ErrorKind::InvalidData),
+                other => panic!(
+                    "part size {part_size} / offset {offset} mismatch must be Io(InvalidData), \
+                     got {other:?}"
+                ),
+            }
+        }
+    }
+
+    /// 续传点与既有 .part 长度一致时通过校验。
+    #[test]
+    fn part_length_match_is_accepted() {
+        assert!(validate_part_length(0, 0).is_ok());
+        assert!(validate_part_length(600 * 1024, 600 * 1024).is_ok());
     }
 }
