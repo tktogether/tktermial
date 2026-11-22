@@ -628,6 +628,67 @@ describe('restore-pending 会话门控与恢复', () => {
     expect(addCalls).toBe(1)
   })
 
+  it('restore 等待 transfer_add 期间 reconcile 先建 newId 行：合并为一行且 partPath 保留', async () => {
+    writePersisted([RESTORE_RECORD])
+    useTransferStore.getState().restoreFromStorage()
+    useTransferStore.getState().registerHostSession('host-a', 22)
+    const restoredId = useTransferStore.getState().items[0].id
+    let addStarted = false
+    let resolveAdd: ((value: unknown) => void) | undefined
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_add') {
+        addStarted = true
+        return new Promise((resolve) => {
+          resolveAdd = resolve
+        })
+      }
+      if (command === 'transfer_list') {
+        // 模拟抽屉打开触发的并发 reconcile：后端已分配 newId 41。
+        return Promise.resolve([
+          {
+            id: 41,
+            session_id: 22,
+            direction: 'download',
+            local_path: 'C:/tmp/x.bin',
+            remote_path: '/home/user/x.bin',
+            size: 2048,
+            bytes_done: 600,
+            state: 'running',
+            part_path: 'C:/tmp/x.bin.3.part',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    const restoring = useTransferStore.getState().restore(restoredId)
+    expect(addStarted).toBe(true)
+
+    // add 等待期间并发对账：newId 行先被创建，旧负 id 行仍在。
+    await useTransferStore.getState().reconcile()
+    expect(
+      useTransferStore.getState().items.filter((item) => item.id === 41),
+    ).toHaveLength(1)
+    expect(useTransferStore.getState().items.some((item) => item.id === restoredId)).toBe(true)
+
+    resolveAdd?.([{ id: 41 }])
+    expect(await restoring).toBe(41)
+
+    const rows = useTransferStore.getState().items
+    expect(rows.filter((item) => item.id === 41)).toHaveLength(1)
+    expect(rows.some((item) => item.id === restoredId)).toBe(false)
+    expect(rows[0]).toMatchObject({
+      id: 41,
+      hostId: 'host-a',
+      state: 'running',
+      bytesDone: 600,
+      partPath: 'C:/tmp/x.bin.3.part',
+    })
+    const persisted = readStorage() as Array<Record<string, unknown>>
+    expect(persisted.filter((record) => record.id === 41)).toHaveLength(1)
+    expect(persisted.some((record) => typeof record.id === 'number' && record.id < 0)).toBe(false)
+  })
+
   it('restore 无活跃会话时不发 IPC 并保持 restore-pending', async () => {
     writePersisted([RESTORE_RECORD])
     useTransferStore.getState().restoreFromStorage()

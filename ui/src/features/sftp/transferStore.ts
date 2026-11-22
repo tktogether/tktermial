@@ -315,6 +315,63 @@ function consumePendingEvents(
   return { items: nextItems, pendingProgress: progress, pendingDone: done }
 }
 
+/**
+ * restore 换 id 落位：处理并发 reconcile 已在 newId 建行的竞态。
+ *
+ * - newId 行已存在（reconcile 从 transfer_list 先建）：保留该行的后端快照
+ *   状态/进度/partPath，补旧恢复行的 hostId，并移除旧负 id 行（只留一行）。
+ * - newId 行不存在：把旧负 id 行原地改为 newId（原行为）。
+ * - 旧行在 await 期间被移除：按旧元数据补一行，避免后端任务无对应视图。
+ */
+function placeRestoredRow(
+  items: TransferItemView[],
+  localId: number,
+  newId: number,
+  restored: TransferItemView,
+  sessionId: number,
+): TransferItemView[] {
+  const existing = items.find((item) => item.id === newId)
+  if (existing !== undefined) {
+    return items
+      .filter((item) => item.id !== localId)
+      .map((item) =>
+        item.id === newId
+          ? {
+              ...item,
+              // reconcile 行可能没有 hostId（入队登记尚未发生），从恢复行补齐。
+              hostId: item.hostId ?? restored.hostId,
+              sessionId,
+              ...(item.partPath === undefined && restored.partPath !== undefined
+                ? { partPath: restored.partPath }
+                : {}),
+            }
+          : item,
+      )
+  }
+  const local = items.find((item) => item.id === localId)
+  if (local !== undefined) {
+    return patchItem(items, localId, (current) => ({
+      ...current,
+      id: newId,
+      sessionId,
+      state: 'queued',
+      speedBps: 0,
+      error: undefined,
+    }))
+  }
+  return [
+    ...items,
+    {
+      ...restored,
+      id: newId,
+      sessionId,
+      state: 'queued',
+      speedBps: 0,
+      error: undefined,
+    },
+  ]
+}
+
 /** 恢复动作 in-flight guard（以本地行 id 为键）：并发第二次直接返回。 */
 const restoreInFlight = new Set<number>()
 
@@ -571,14 +628,9 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
         // 目标冲突且无策略：保持 restore-pending，等用户选择冲突策略。
         return null
       }
-      const next = patchItem(get().items, id, (current) => ({
-        ...current,
-        id: newId,
-        sessionId,
-        state: 'queued',
-        speedBps: 0,
-        error: undefined,
-      }))
+      // 并发 reconcile 可能已为 newId 建行：合并元数据并移除旧负 id 行，
+      // 保证内存/持久化只有一行、不共用同一 partPath 双任务。
+      const next = placeRestoredRow(get().items, id, newId, item, sessionId)
       // 新 id 的 done/progress 事件可能已先于本次登记到达：先消费缓冲。
       const consumed = consumePendingEvents(
         next,
