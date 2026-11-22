@@ -3,6 +3,8 @@
 //! - `auth=password/key` 且 `targetCredentialId` 为空：显式新建一条具名凭证，
 //!   成功后 upsert 书签；upsert 失败删除刚建凭证回滚（回滚失败保留并标注
 //!   “未使用”，不得静默）。
+//! - 书签错误语义依赖 core `BookmarkStore::upsert` 的写盘失败内存回滚：
+//!   `upsertBookmark` 抛错即“书签未被应用”，因此无需再补偿/回写旧快照。
 //! - `auth=password/key` 且带目标 id：走 `credentials_update`（留空秘密由
 //!   表单表达为空串/缺省，`kind` 缺省即保留原秘密）；不新增凭证。
 //! - `auth=existing` 只更新书签绑定；`auth=none` 解绑（不删除旧凭证）。
@@ -40,7 +42,8 @@ function updateKind(input: BookmarkFormInput): CredentialInputKind | undefined {
   }
   if (input.auth.type === 'key') {
     const passphrase = input.auth.passphrase
-    if (input.auth.pem.length > 0) {
+    // 空白 PEM 与空 PEM 同义：保留原私钥（表单校验与物化判定必须同一口径）。
+    if (input.auth.pem.trim().length > 0) {
       return {
         Key: {
           pem: input.auth.pem,
@@ -48,7 +51,7 @@ function updateKind(input: BookmarkFormInput): CredentialInputKind | undefined {
         },
       }
     }
-    // 空 PEM = 保留原私钥；仅口令有输入时才上行（清除口令走 clearKeyPassphrase）。
+    // 空/空白 PEM = 保留原私钥；仅口令有输入时才上行（清除口令走 clearKeyPassphrase）。
     if (passphrase !== undefined && passphrase.length > 0) {
       return { Key: { pem: '', passphrase } }
     }

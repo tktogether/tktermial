@@ -30,24 +30,38 @@ impl GroupStore {
     }
 
     /// 新增或按 id 覆盖分组，并立即原子落盘。
+    /// 写盘失败时恢复调用前的内存集合（错误语义：返回 `Err` 即未应用）。
     pub fn upsert(&self, g: Group) -> Result<(), StoreError> {
         let mut doc = self.doc.lock().expect("store lock poisoned");
+        let previous = doc.groups.clone();
         doc.groups.upsert(g);
-        write_doc_atomic(&self.path, &doc)
+        if let Err(e) = write_doc_atomic(&self.path, &doc) {
+            doc.groups = previous;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// 按 id 删除分组并立即原子落盘；id 不存在时为无操作，返回 `Ok`。
     /// 删除时把该组书签的 `group_id` 置 `None`：与删除在同一文档锁、
     /// 同一原子写内完成，书签 store 的既有实例不会读到旧的内存副本。
+    /// 写盘失败时分组与书签均恢复到删除前状态。
     pub fn delete(&self, id: Uuid) -> Result<(), StoreError> {
         let mut doc = self.doc.lock().expect("store lock poisoned");
+        let previous_groups = doc.groups.clone();
+        let previous_bookmarks = doc.bookmarks.clone();
         doc.groups.delete(id);
         for b in doc.bookmarks.items_mut() {
             if b.group_id == Some(id) {
                 b.group_id = None;
             }
         }
-        write_doc_atomic(&self.path, &doc)
+        if let Err(e) = write_doc_atomic(&self.path, &doc) {
+            doc.groups = previous_groups;
+            doc.bookmarks = previous_bookmarks;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// 将当前共享内存文档整体原子落盘。

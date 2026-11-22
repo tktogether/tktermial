@@ -11,8 +11,8 @@
 //!   （与 store 层语义一致）；`secret` 对不存在的 id 返回 [`CredError::Io`]
 //!   （`ErrorKind::NotFound`，如书签引用了已删除的凭证）；`update` 对不存在的 id
 //!   同样返回 NotFound。
-//! - 更新语义（S1 凭证更新面）：`kind=None` 保留原秘密；同类型密钥以空 PEM
-//!   表示保留原私钥，`passphrase=None` 表示保留原密钥口令；
+//! - 更新语义（S1 凭证更新面）：`kind=None` 保留原秘密；同类型密钥以空/
+//!   空白 PEM 表示保留原私钥，`passphrase=None` 表示保留原密钥口令；
 //!   `clear_key_passphrase` 优先于新口令并将密钥口令置空；跨类型切换必须携带
 //!   非空新秘密（空材料返回 `InvalidInput`，内存集合不变）。
 
@@ -91,6 +91,11 @@ fn new_material_required(from: &str, to: &str) -> CredError {
         std::io::ErrorKind::InvalidInput,
         format!("credential type switch {from} -> {to} requires new material"),
     ))
+}
+
+/// PEM 是否为空或仅空白（视为“未提供材料”，保留原私钥）。
+fn pem_is_blank(pem: &[u8]) -> bool {
+    pem.iter().all(u8::is_ascii_whitespace)
 }
 
 /// age 解密错误 → 凭证库错误。
@@ -295,7 +300,7 @@ impl CredentialStore {
                         passphrase: existing_passphrase,
                     },
                 ) => {
-                    let pem = if pem.is_empty() { existing_pem.clone() } else { pem };
+                    let pem = if pem_is_blank(&pem) { existing_pem.clone() } else { pem };
                     let passphrase = if clear_key_passphrase {
                         None
                     } else {
@@ -310,7 +315,7 @@ impl CredentialStore {
                     CredentialKind::Password { secret }
                 }
                 (Some(CredentialKind::Key { pem, passphrase }), CredentialKind::Password { .. }) => {
-                    if pem.is_empty() {
+                    if pem_is_blank(&pem) {
                         return Err(new_material_required("password", "key"));
                     }
                     CredentialKind::Key {

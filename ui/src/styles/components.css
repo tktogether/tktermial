@@ -1061,7 +1061,8 @@ tr:hover .host-cell .copy-btn,
   color: var(--text);
 }
 .cred-row .cred-kind { color: var(--dim-strong); font-size: 12px; }
-.cred-row .row-actions { visibility: hidden; display: inline-flex; margin-left: auto; }
+.cred-row .cred-usage { margin-left: auto; color: var(--dim-strong); font-size: 12px; }
+.cred-row .row-actions { visibility: hidden; display: inline-flex; margin-left: 8px; }
 .cred-row:hover .row-actions { visibility: visible; }
 .cred-empty { font: 13px/1.5 var(--font-ui); color: var(--dim); padding: 12px 0; }
 

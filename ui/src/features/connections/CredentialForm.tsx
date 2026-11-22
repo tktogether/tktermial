@@ -9,6 +9,7 @@
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { z } from 'zod'
+import ConfirmDialog from '../../components/ConfirmDialog'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import type { CredentialSummary } from './store'
 import type { CredentialFormInput } from './ConnectionForm'
@@ -52,6 +53,8 @@ export default function CredentialForm({
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const savingRef = useRef(false)
+  // 共享凭证（N>1）整体更新前必须经 danger 确认；确认前暂存已校验载荷。
+  const [pendingSharedSave, setPendingSharedSave] = useState<CredentialFormInput | null>(null)
 
   /** 同类型编辑时秘密留空=保留；类型切换或新建必须新材料。 */
   const sameKind = editing && credential.kind === mode
@@ -65,9 +68,24 @@ export default function CredentialForm({
     return key === undefined ? null : t(`credentials.${key}`)
   }
 
+  /** 执行实际保存（共享确认通过后复用）；防重入与错误行集中在此。 */
+  const performSave = async (payload: CredentialFormInput): Promise<void> => {
+    if (savingRef.current) return
+    savingRef.current = true
+    setSaving(true)
+    try {
+      await onSave(payload)
+    } catch (error) {
+      setSaveError(describeError(error))
+    } finally {
+      savingRef.current = false
+      setSaving(false)
+    }
+  }
+
   const handleSubmit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
-    if (savingRef.current) return
+    if (savingRef.current || pendingSharedSave !== null) return
     const parsed = schema.safeParse({ name })
     const nextErrors: Record<string, string> = parsed.success ? {} : collectErrors(parsed.error)
     if (requiresSecret && secret.length === 0) nextErrors.secret = 'secretRequired'
@@ -87,7 +105,7 @@ export default function CredentialForm({
         },
       }
     } else if (passphrase.length > 0) {
-      // 空 PEM = 保留原私钥；仅更新密钥口令。
+      // 空/空白 PEM = 保留原私钥；仅更新密钥口令。
       kind = { Key: { pem: '', passphrase } }
     }
     if (!editing && kind === undefined) {
@@ -106,16 +124,18 @@ export default function CredentialForm({
         : {}),
     }
 
-    savingRef.current = true
-    setSaving(true)
-    try {
-      await onSave(payload)
-    } catch (error) {
-      setSaveError(describeError(error))
-    } finally {
-      savingRef.current = false
-      setSaving(false)
+    // 共享凭证（N>1）：整体更新影响全部主机且旧材料不可回退，先走 danger 确认。
+    if (editing && usageCount > 1) {
+      setPendingSharedSave(payload)
+      return
     }
+    await performSave(payload)
+  }
+
+  const confirmSharedSave = (): void => {
+    const payload = pendingSharedSave
+    setPendingSharedSave(null)
+    if (payload !== null) void performSave(payload)
   }
 
   const labeled = (id: string, label: string, node: React.ReactNode): React.ReactNode => (
@@ -135,9 +155,10 @@ export default function CredentialForm({
   )
 
   return (
-    // 背板经 OverlayBackdrop（polish #6）：mousedown 与 mouseup 均落在层外
-    // 才关闭——框内文本选择/拖拽划出面板外不再误关。
-    <OverlayBackdrop onCancel={onCancel}>
+    <>
+      {/* 背板经 OverlayBackdrop（polish #6）：mousedown 与 mouseup 均落在层外
+       * 才关闭——框内文本选择/拖拽划出面板外不再误关。 */}
+      <OverlayBackdrop onCancel={onCancel}>
       {/* noValidate：校验统一由 zod 承载，避免原生校验拦截 submit */}
       <form
         noValidate
@@ -261,7 +282,25 @@ export default function CredentialForm({
           </button>
         </div>
       </form>
-    </OverlayBackdrop>
+      </OverlayBackdrop>
+      {/* 共享凭证整体更新：danger 确认（受影响主机数在正文，初始焦点=取消）。 */}
+      <ConfirmDialog
+        open={pendingSharedSave !== null}
+        title={t('credentials.sharedConfirmTitle')}
+        message={
+          editing
+            ? t('credentials.sharedConfirmMessage', {
+                name: credential.name,
+                count: usageCount,
+              })
+            : ''
+        }
+        danger
+        confirmLabel={t('credentials.sharedConfirmAction', { count: usageCount })}
+        onConfirm={confirmSharedSave}
+        onCancel={() => setPendingSharedSave(null)}
+      />
+    </>
   )
 }
 

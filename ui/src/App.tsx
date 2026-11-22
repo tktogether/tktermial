@@ -1007,6 +1007,11 @@ function AppShell() {
                 <div key={c.id} className="cred-row">
                   <span>{c.name}</span>
                   <span className="cred-kind">{c.kind === 'password' ? t('credentials.kindPassword') : t('credentials.kindKey')}</span>
+                  <span className="cred-usage">
+                    {credentialUsage[c.id] !== undefined && credentialUsage[c.id] > 0
+                      ? t('credentials.usage', { count: credentialUsage[c.id] })
+                      : t('credentials.unused')}
+                  </span>
                   <span className="row-actions">
                     <button
                       type="button"

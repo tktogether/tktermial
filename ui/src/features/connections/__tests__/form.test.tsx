@@ -7,13 +7,14 @@
 //! 桩 Tauri invoke。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { invoke } from '@tauri-apps/api/core'
 import ConnectionForm from '../ConnectionForm'
 import CredentialForm from '../CredentialForm'
 import { persistBookmark } from '../save'
 import type { BookmarkFormInput, CredentialFormInput } from '../ConnectionForm'
 import type { Bookmark, CredentialUpdateInput } from '../store'
+import { updateCredential } from '../store'
 import '../../../i18n'
 
 // Round 4 测试连接：invoke 桩（connection_test 成败两路在组件层断言）。
@@ -495,6 +496,31 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
     expect(input.targetCredentialId).toBeNull()
   })
 
+  it('悬空 credential_id：默认暂不配置、提示原凭证已删除，保存解绑', async () => {
+    const onSave = vi.fn()
+    const danglingBookmark: Bookmark = { ...BOUND_BOOKMARK, credential_id: 'deleted-cred' }
+    render(
+      <ConnectionForm
+        bookmark={danglingBookmark}
+        groups={GROUPS}
+        credentials={[]}
+        credentialUsage={{}}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+
+    expect((screen.getByRole('radio', { name: '暂不配置凭证' }) as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByText('原凭证已删除，请重新配置')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    const input = onSave.mock.calls[0][0] as BookmarkFormInput
+    expect(input.auth).toEqual({ type: 'none' })
+    expect(input.credentialName).toBeUndefined()
+    expect(input.targetCredentialId).toBeUndefined()
+  })
+
   it('保存失败：表单内错误行可见且覆盖层不关闭（onSave reject）', async () => {
     const onSave = vi.fn(() => Promise.reject(new Error('vault write failed')))
     render(
@@ -513,6 +539,8 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
 
     expect(await screen.findByText('保存失败：vault write failed')).toBeTruthy()
     expect(screen.getByRole('form')).toBeTruthy()
+    // 失败后保存按钮恢复可用（允许修正后重试）。
+    expect((screen.getByRole('button', { name: '保存' }) as HTMLButtonElement).disabled).toBe(false)
   })
 })
 
@@ -628,6 +656,71 @@ describe('书签保存流程（persistBookmark：凭证创建/更新/回滚）',
     expect(upsert).toHaveBeenCalledWith(expect.objectContaining({ credential_id: 'c1' }))
   })
 
+  it('编辑密钥：仅空白 PEM 视为留空保留，不覆盖原私钥', async () => {
+    const add = vi.fn(async () => 'must-not-happen')
+    const update = vi.fn(async (_input: CredentialUpdateInput) => {})
+    await persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'key', pem: '   \n\t ' },
+        credentialName: '部署密钥',
+        targetCredentialId: 'c1',
+      },
+      {
+        bookmarks: [BOUND_BOOKMARK],
+        addCredential: add,
+        updateCredential: update,
+        upsertBookmark: vi.fn(async () => {}),
+        deleteCredential: vi.fn(async () => {}),
+        rollbackKeptMessage: (name) => `${name} 未使用`,
+      },
+    )
+
+    expect(add).not.toHaveBeenCalled()
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(update.mock.calls[0]![0]!.kind).toBeUndefined()
+  })
+
+  it('更新材料成功但书签 upsert 失败：不回滚已更新凭证，错误上抛可重试', async () => {
+    const add = vi.fn(async () => 'must-not-happen')
+    const update = vi.fn(async (_input: CredentialUpdateInput) => {})
+    const remove = vi.fn(async () => {})
+    const upsert = vi.fn(async () => {
+      throw new Error('bookmarks write failed')
+    })
+    await expect(persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'password', secret: 'rotated' },
+        credentialName: '日常口令',
+        targetCredentialId: 'c1',
+      },
+      {
+        bookmarks: [BOUND_BOOKMARK],
+        addCredential: add,
+        updateCredential: update,
+        upsertBookmark: upsert,
+        deleteCredential: remove,
+        rollbackKeptMessage: (name) => `${name} 未使用`,
+      },
+    )).rejects.toThrow('bookmarks write failed')
+
+    // 材料轮换已持久化（重试保存安全）；不得删除既有凭证或误报回滚。
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(add).not.toHaveBeenCalled()
+    expect(remove).not.toHaveBeenCalled()
+  })
+
   it('upsert 失败：删除刚建凭证回滚，错误继续上抛', async () => {
     const add = vi.fn(async () => 'new-cred')
     const remove = vi.fn(async () => {})
@@ -702,11 +795,38 @@ describe('S1 凭证表单编辑模式（预填/留空保留/清除口令/共享�
     fireEvent.click(screen.getByLabelText('清除密钥口令'))
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
 
+    // 共享整体更新：danger 确认（列受影响主机数，初始焦点在取消）。
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('该凭证同时被 2 台主机使用')
+    expect(dialog.textContent).toContain('更新将立即影响全部主机')
+    expect(document.activeElement).toBe(within(dialog).getByRole('button', { name: '取消' }))
+    expect(onSave).not.toHaveBeenCalled()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '更新共享凭证（影响 2 台主机）' }))
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
     const input = onSave.mock.calls[0][0] as CredentialFormInput
     expect(input.credentialId).toBe('c2')
     expect(input.kind).toBeUndefined()
     expect(input.clearKeyPassphrase).toBe(true)
+  })
+
+  it('共享凭证确认取消：不调用 onSave，表单保持打开', async () => {
+    const onSave = vi.fn()
+    render(
+      <CredentialForm
+        credential={{ id: 'c1', name: '共享口令', kind: 'password' }}
+        usageCount={3}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+    fireEvent.change(screen.getByLabelText('口令'), { target: { value: 'rotated' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('该凭证同时被 3 台主机使用')
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(onSave).not.toHaveBeenCalled()
+    expect(screen.getByRole('form')).toBeTruthy()
   })
 
   it('编辑时把秘密改为新材料：onSave 回传完整 kind（不新增凭证）', async () => {
@@ -725,5 +845,31 @@ describe('S1 凭证表单编辑模式（预填/留空保留/清除口令/共享�
     const input = onSave.mock.calls[0][0] as CredentialFormInput
     expect(input.credentialId).toBe('c1')
     expect(input.kind).toEqual({ Password: { secret: 'rotated' } })
+  })
+})
+
+describe('credentials_update IPC 参数映射', () => {
+  it('kind 缺省映射 null，clearKeyPassphrase 原样上行', async () => {
+    invokeMock.mockResolvedValue(undefined)
+    await updateCredential({
+      id: 'c1',
+      name: '新名称',
+      kind: { Password: { secret: 's3cret' } },
+      clearKeyPassphrase: true,
+    })
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'credentials_update', {
+      id: 'c1',
+      name: '新名称',
+      kind: { Password: { secret: 's3cret' } },
+      clearKeyPassphrase: true,
+    })
+
+    await updateCredential({ id: 'c2', name: '仅改名' })
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'credentials_update', {
+      id: 'c2',
+      name: '仅改名',
+      kind: null,
+      clearKeyPassphrase: false,
+    })
   })
 })

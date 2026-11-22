@@ -46,6 +46,8 @@ pub enum StoreError {
 }
 
 /// 以 Uuid 为主键的内存集合：保持插入顺序，附带 id 下标索引。
+/// `Clone` 供写盘失败时回滚内存快照（元素均为不含秘密的可克隆值）。
+#[derive(Clone)]
 struct Collection<T: HasId> {
     vec: Vec<T>,
     index: HashMap<Uuid, usize>,

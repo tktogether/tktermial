@@ -215,7 +215,8 @@ export default function ConnectionForm({
       return { type: 'password', secret }
     }
     if (authMode === 'key') {
-      if (pem.length === 0 && passphrase.length === 0 && targetIsBound) {
+      // 与保存路径同一口径：空白 PEM 视为“留空保留”，测试用已绑定凭证 id。
+      if (pem.trim().length === 0 && targetIsBound) {
         return { type: 'credential', id: targetCredentialId }
       }
       return passphrase.length > 0 ? { type: 'key', pem, passphrase } : { type: 'key', pem }

@@ -334,6 +334,57 @@ fn update_key_blank_pem_keeps_pem_and_replaces_passphrase() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 回归（评审 Critical 1）：仅空白 PEM 与空 PEM 同义，绝不覆盖原私钥。
+#[test]
+fn update_key_whitespace_pem_never_overwrites_existing_pem() {
+    let dir = temp_dir("update-key-whitespace-pem");
+    let path = dir.join("vault.age");
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    let id = store.add(sample_key(Uuid::new_v4())).expect("add");
+    let original = match store.secret(id).expect("secret") {
+        CredentialKind::Key { pem, .. } => pem,
+        other => panic!("expected Key kind, got {other:?}"),
+    };
+
+    store
+        .update(
+            id,
+            String::from("prod-key"),
+            Some(CredentialKind::Key {
+                pem: Zeroizing::new(b"   \n\t ".to_vec()),
+                passphrase: None,
+            }),
+            false,
+        )
+        .expect("whitespace pem treated as keep");
+
+    match store.secret(id).expect("secret") {
+        CredentialKind::Key { pem, passphrase } => {
+            assert_eq!(
+                pem.as_slice(),
+                original.as_slice(),
+                "仅空白 PEM 必须保留原私钥"
+            );
+            assert_eq!(
+                passphrase.as_ref().map(|p| p.as_slice()),
+                Some(b"key-passphrase-42".as_slice()),
+                "口令未提供时必须保留"
+            );
+        }
+        other => panic!("expected Key kind, got {other:?}"),
+    }
+    store.save().expect("save");
+    let reopened = CredentialStore::open(&path, MASTER).expect("reopen");
+    match reopened.secret(id).expect("secret after reopen") {
+        CredentialKind::Key { pem, .. } => {
+            assert_eq!(pem.as_slice(), original.as_slice(), "空白 PEM 不可持久化为新私钥")
+        }
+        other => panic!("expected Key kind, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// 密钥换 PEM 且口令留空（None/未提供）：保留旧密钥口令。
 #[test]
 fn update_key_new_pem_keeps_existing_passphrase_when_omitted() {

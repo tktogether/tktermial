@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -287,6 +287,13 @@ impl AppState {
         kind: Option<CredentialKind>,
         clear_key_passphrase: bool,
     ) -> Result<(), AppError> {
+        // 审计/共享影响面：在加锁前读取书签引用数（凭证库锁与书签文档锁分离）。
+        let affected_hosts = self
+            .bookmarks
+            .list()
+            .iter()
+            .filter(|b| b.credential_id == Some(id))
+            .count();
         let mut slot = self.vault.lock().expect("vault slot poisoned");
         let VaultSlot::Unlocked { store, index } = &mut *slot else {
             return Err(vault_locked_error());
@@ -294,12 +301,13 @@ impl AppState {
         let previous = index.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
             AppError::Store(format!("credential {id} not found"))
         })?;
+        let old_name = previous.name.clone();
         store
             .update(id, name.clone(), kind, clear_key_passphrase)
             .map_err(cred_error)?;
         let new_kind = store.secret(id).map_err(cred_error)?;
         if let Some(entry) = index.iter_mut().find(|c| c.id == id) {
-            entry.name = name;
+            entry.name = name.clone();
             entry.kind = new_kind;
         }
         if let Err(e) = store.save() {
@@ -320,6 +328,16 @@ impl AppState {
             }
             return Err(cred_error(e));
         }
+        // 结构化审计：凭证更新（含共享凭证整体更新）的 id、旧/新名称、
+        // 影响主机数与时间（epoch 毫秒）。秘密永不入日志。
+        let at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        log::info!(
+            "credential_update id={id} old_name={old_name:?} new_name={name:?} \
+             affected_hosts={affected_hosts} at_unix_ms={at_unix_ms}"
+        );
         Ok(())
     }
 
@@ -1957,6 +1975,85 @@ mod unlock_tests {
         let list = state.vault_list().expect("list after reload");
         assert_eq!(list[0].name, "rotated-key");
         assert_eq!(list[0].has_passphrase, Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 故障注入演练（E5）：vault 落盘失败 → 删除回滚。把 vault.json 换成目录
+    /// 使原子写失败；删除必须失败且内存索引/集合保持原样；移除阻塞后重试成功。
+    #[test]
+    fn vault_delete_write_failure_rolls_back_memory_and_recovers() {
+        let dir = temp_dir("vault-delete-write-fail");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let id = state.vault_add(sample()).expect("add credential");
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault file");
+        std::fs::create_dir(&vault_path).expect("block vault path with directory");
+
+        let err = state.vault_delete(id).expect_err("vault save must fail");
+        assert!(
+            err.to_string().contains("io error"),
+            "expected io error, got {err}"
+        );
+        let list = state.vault_list().expect("list after failed delete");
+        assert_eq!(list.len(), 1, "删除失败必须回滚内存索引");
+
+        // 恢复入口：移除阻塞目录后重试同一删除。
+        std::fs::remove_dir(&vault_path).expect("remove blocking directory");
+        state.vault_delete(id).expect("retry delete after recovery");
+        assert!(state.vault_list().expect("list after retry").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 故障注入演练（E5）：bookmarks.json 写盘失败 → 书签内存不变（无幽灵），
+    /// 随后执行 UI 回滚动作删除已创建凭证；恢复路径后书签写入可重试。
+    #[test]
+    fn bookmark_write_failure_leaves_no_ghost_and_credential_rollback_works() {
+        let dir = temp_dir("bookmark-write-fail");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let credential_id = state.vault_add(sample()).expect("add credential");
+        let bookmark = tk_core::model::Bookmark {
+            id: uuid::Uuid::new_v4(),
+            name: String::from("dev-server"),
+            group_id: None,
+            host: String::from("10.0.0.8"),
+            port: 22,
+            username: String::from("root"),
+            credential_id: Some(credential_id),
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+        };
+        let bookmarks_path = dir.join("bookmarks.json");
+        std::fs::create_dir(&bookmarks_path).expect("block bookmarks path with directory");
+
+        let err = state.bookmarks.upsert(bookmark.clone()).expect_err("write must fail");
+        assert!(
+            err.to_string().contains("io error"),
+            "expected io error, got {err}"
+        );
+        assert!(
+            state.bookmarks.list().is_empty(),
+            "书签写盘失败后内存不得留下幽灵书签"
+        );
+
+        // UI 回滚动作：删除刚创建凭证；不得出现“书签引用已删凭证”的残留。
+        state
+            .vault_delete(credential_id)
+            .expect("rollback delete credential");
+        assert!(state.vault_list().expect("vault list").is_empty());
+        assert!(state.bookmarks.list().is_empty());
+
+        // 恢复入口：移除阻塞目录后，新的（未绑定凭证的）书签可正常落盘。
+        std::fs::remove_dir(&bookmarks_path).expect("remove blocking directory");
+        let recovered = tk_core::model::Bookmark {
+            credential_id: None,
+            id: uuid::Uuid::new_v4(),
+            ..bookmark
+        };
+        state.bookmarks.upsert(recovered).expect("retry bookmark write");
+        assert_eq!(state.bookmarks.list().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

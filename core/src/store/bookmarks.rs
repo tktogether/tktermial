@@ -30,17 +30,31 @@ impl BookmarkStore {
     }
 
     /// 新增或按 id 覆盖书签，并立即原子落盘。
+    ///
+    /// 写盘失败时恢复调用前的内存集合：返回 `Err` 即“磁盘与内存均未应用该
+    /// 变更”，调用方不得把错误当成“可能已保存”（防幽灵书签）。
     pub fn upsert(&self, b: Bookmark) -> Result<(), StoreError> {
         let mut doc = self.doc.lock().expect("store lock poisoned");
+        let previous = doc.bookmarks.clone();
         doc.bookmarks.upsert(b);
-        write_doc_atomic(&self.path, &doc)
+        if let Err(e) = write_doc_atomic(&self.path, &doc) {
+            doc.bookmarks = previous;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// 按 id 删除书签并立即原子落盘；id 不存在时为无操作，返回 `Ok`。
+    /// 写盘失败时恢复删除前的内存集合（错误语义同 `upsert`）。
     pub fn delete(&self, id: Uuid) -> Result<(), StoreError> {
         let mut doc = self.doc.lock().expect("store lock poisoned");
+        let previous = doc.bookmarks.clone();
         doc.bookmarks.delete(id);
-        write_doc_atomic(&self.path, &doc)
+        if let Err(e) = write_doc_atomic(&self.path, &doc) {
+            doc.bookmarks = previous;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// 将当前共享内存文档整体原子落盘。

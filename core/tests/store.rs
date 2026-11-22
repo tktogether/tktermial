@@ -1,7 +1,7 @@
 //! store 集成测试：roundtrip、删组置空、损坏文件报 Corrupt。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tk_core::model::{Bookmark, Group};
@@ -244,6 +244,105 @@ fn bookmark_favorite_field_backward_compatible() {
         Some(1_700_000_000),
         "last_connected_at survives save/load roundtrip"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// —— 写盘失败回滚（评审 Important 1：错误=磁盘与内存均未应用） ——
+
+/// 把落盘路径替换为目录，强制原子写 rename 失败（跨平台稳定的注入点）。
+fn block_store_path(path: &Path) {
+    fs::remove_file(path).expect("remove store file");
+    fs::create_dir(path).expect("replace store file with directory");
+}
+
+fn unblock_store_path(path: &Path) {
+    fs::remove_dir(path).expect("remove blocking directory");
+}
+
+#[test]
+fn bookmark_upsert_write_failure_rolls_back_memory_and_recovers() {
+    let dir = temp_dir("write-fail-upsert");
+    let path = dir.join("store.json");
+    let bookmarks = BookmarkStore::load(&path).expect("load bookmarks");
+    let b1 = sample_bookmark(Uuid::new_v4(), None);
+    let b2 = sample_bookmark(Uuid::new_v4(), None);
+
+    bookmarks.upsert(b1.clone()).expect("initial upsert writes file");
+    block_store_path(&path);
+
+    let err = bookmarks.upsert(b2.clone()).expect_err("write must fail");
+    assert!(matches!(err, StoreError::Io(_)), "got {err:?}");
+    assert_eq!(
+        bookmarks.list(),
+        vec![b1.clone()],
+        "upsert failure must roll memory back (no ghost bookmark)"
+    );
+
+    // 恢复入口：移除阻塞路径后重试同一 upsert。
+    unblock_store_path(&path);
+    bookmarks.upsert(b2.clone()).expect("retry after path recovery");
+    assert_eq!(bookmarks.list(), vec![b1, b2]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bookmark_delete_write_failure_rolls_back_memory_and_recovers() {
+    let dir = temp_dir("write-fail-delete");
+    let path = dir.join("store.json");
+    let bookmarks = BookmarkStore::load(&path).expect("load bookmarks");
+    let keep = sample_bookmark(Uuid::new_v4(), None);
+    let removed = sample_bookmark(Uuid::new_v4(), None);
+    bookmarks.upsert(keep.clone()).expect("upsert keep");
+    bookmarks.upsert(removed.clone()).expect("upsert removed");
+    block_store_path(&path);
+
+    let err = bookmarks.delete(removed.id).expect_err("write must fail");
+    assert!(matches!(err, StoreError::Io(_)), "got {err:?}");
+    assert_eq!(
+        bookmarks.list(),
+        vec![keep.clone(), removed.clone()],
+        "delete failure must keep bookmark in memory"
+    );
+
+    unblock_store_path(&path);
+    bookmarks.delete(removed.id).expect("retry delete after recovery");
+    assert_eq!(bookmarks.list(), vec![keep]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_delete_write_failure_restores_group_and_bookmark_membership() {
+    let dir = temp_dir("write-fail-group-delete");
+    let path = dir.join("store.json");
+    let group = Group {
+        id: Uuid::new_v4(),
+        name: String::from("production"),
+        parent_id: None,
+    };
+    let member = sample_bookmark(Uuid::new_v4(), Some(group.id));
+    let bookmarks = BookmarkStore::load(&path).expect("load bookmarks");
+    bookmarks.upsert(member.clone()).expect("upsert member");
+    let groups = GroupStore::load(&path).expect("load groups");
+    groups.upsert(group.clone()).expect("upsert group");
+    block_store_path(&path);
+    // 分组 upsert 已写盘成功后，阻塞路径；删除必须在落盘失败时整组回滚。
+    let err = groups.delete(group.id).expect_err("write must fail");
+    assert!(matches!(err, StoreError::Io(_)), "got {err:?}");
+    assert_eq!(groups.list(), vec![group.clone()], "group restored in memory");
+    assert_eq!(
+        bookmarks.list(),
+        vec![member.clone()],
+        "bookmark membership must be restored together"
+    );
+    assert_eq!(bookmarks.list()[0].group_id, Some(group.id));
+
+    unblock_store_path(&path);
+    groups.delete(group.id).expect("retry group delete after recovery");
+    assert!(groups.list().is_empty());
+    assert!(bookmarks.list()[0].group_id.is_none());
 
     let _ = fs::remove_dir_all(&dir);
 }
