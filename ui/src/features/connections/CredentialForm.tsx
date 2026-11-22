@@ -1,16 +1,25 @@
-//! 凭证表单（覆盖层）：凭证名称 + 类型切换（口令 / 密钥）渲染对应字段；
-//! 秘密以 type=password 输入不回显，仅本次保存上行（credentials_add 一次性
-//! 写入加密库），列表侧永不回传。zod 校验名称与秘密必填。
+//! 凭证表单（覆盖层）：名称 + 类型切换（口令 / 密钥）渲染对应字段。
+//!
+//! - 新建：秘密必填，仅本次保存上行（credentials_add 一次性写入加密库），
+//!   列表侧永不回传。
+//! - 编辑（S1）：名称预填；同类型秘密留空 = 保留（`kind` 缺省）；类型切换
+//!   必须新材料；密钥凭证 `has_passphrase` 时提供“清除密钥口令”；共享凭证
+//!   （N>1）显示影响范围警告（危险操作的整体确认留待 S2/S6）。
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { z } from 'zod'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
+import type { CredentialSummary } from './store'
 import type { CredentialFormInput } from './ConnectionForm'
 
 export type { CredentialFormInput }
 
 export interface CredentialFormProps {
+  /** null/缺省 = 新建；否则编辑回填。 */
+  credential?: CredentialSummary | null
+  /** 该凭证被多少台主机引用（共享警告用；缺省 0/1 不警告）。 */
+  usageCount?: number
   onSave: (input: CredentialFormInput) => void | Promise<void>
   onCancel: () => void
 }
@@ -21,34 +30,92 @@ const schema = z.object({
   name: z.string().trim().min(1, 'nameRequired'),
 })
 
-export default function CredentialForm({ onSave, onCancel }: CredentialFormProps) {
+function describeError(error: unknown): string {
+  return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
+}
+
+export default function CredentialForm({
+  credential = null,
+  usageCount = 0,
+  onSave,
+  onCancel,
+}: CredentialFormProps) {
   const { t } = useTranslation()
-  const [name, setName] = useState('')
-  const [mode, setMode] = useState<KindMode>('password')
+  const editing = credential !== null
+  const [name, setName] = useState(credential?.name ?? '')
+  const [mode, setMode] = useState<KindMode>(credential?.kind ?? 'password')
   const [secret, setSecret] = useState('')
   const [pem, setPem] = useState('')
   const [passphrase, setPassphrase] = useState('')
+  const [clearPassphrase, setClearPassphrase] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const savingRef = useRef(false)
+
+  /** 同类型编辑时秘密留空=保留；类型切换或新建必须新材料。 */
+  const sameKind = editing && credential.kind === mode
+  const requiresSecret = mode === 'password' && !sameKind
+  const requiresPem = mode === 'key' && !sameKind
+  const canClearPassphrase =
+    editing && credential.kind === 'key' && mode === 'key' && credential.has_passphrase === true
 
   const fieldError = (field: string): string | null => {
     const key = errors[field]
     return key === undefined ? null : t(`credentials.${key}`)
   }
 
-  const handleSubmit = (e: React.FormEvent): void => {
+  const handleSubmit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
+    if (savingRef.current) return
     const parsed = schema.safeParse({ name })
     const nextErrors: Record<string, string> = parsed.success ? {} : collectErrors(parsed.error)
-    if (mode === 'password' && secret.length === 0) nextErrors.secret = 'secretRequired'
-    if (mode === 'key' && pem.trim().length === 0) nextErrors.pem = 'pemRequired'
+    if (requiresSecret && secret.length === 0) nextErrors.secret = 'secretRequired'
+    if (requiresPem && pem.trim().length === 0) nextErrors.pem = 'pemRequired'
     setErrors(nextErrors)
+    setSaveError(null)
     if (Object.keys(nextErrors).length > 0) return
 
-    const kind =
-      mode === 'password'
-        ? { Password: { secret } }
-        : { Key: { pem, ...(passphrase.length > 0 ? { passphrase } : {}) } }
-    void onSave({ name: parsed.success ? parsed.data.name : name, kind })
+    let kind: CredentialFormInput['kind']
+    if (mode === 'password') {
+      kind = secret.length > 0 ? { Password: { secret } } : undefined
+    } else if (pem.trim().length > 0) {
+      kind = {
+        Key: {
+          pem,
+          ...(passphrase.length > 0 ? { passphrase } : {}),
+        },
+      }
+    } else if (passphrase.length > 0) {
+      // 空 PEM = 保留原私钥；仅更新密钥口令。
+      kind = { Key: { pem: '', passphrase } }
+    }
+    if (!editing && kind === undefined) {
+      // 表单校验已保证新建必填；此处兜底避免空材料上行。
+      return
+    }
+
+    const payload: CredentialFormInput = {
+      name: parsed.success ? parsed.data.name : name,
+      kind,
+      ...(editing
+        ? {
+            credentialId: credential.id,
+            clearKeyPassphrase: canClearPassphrase && clearPassphrase,
+          }
+        : {}),
+    }
+
+    savingRef.current = true
+    setSaving(true)
+    try {
+      await onSave(payload)
+    } catch (error) {
+      setSaveError(describeError(error))
+    } finally {
+      savingRef.current = false
+      setSaving(false)
+    }
   }
 
   const labeled = (id: string, label: string, node: React.ReactNode): React.ReactNode => (
@@ -76,10 +143,12 @@ export default function CredentialForm({ onSave, onCancel }: CredentialFormProps
         noValidate
         className="overlay-panel"
         role="form"
-        aria-label={t('credentials.title')}
+        aria-label={t(editing ? 'credentials.editTitle' : 'credentials.newTitle')}
         onSubmit={handleSubmit}
       >
-        <h2 className="overlay-title">{t('credentials.title')}</h2>
+        <h2 className="overlay-title">
+          {t(editing ? 'credentials.editTitle' : 'credentials.newTitle')}
+        </h2>
 
         {renderField(
           'name',
@@ -102,6 +171,12 @@ export default function CredentialForm({ onSave, onCancel }: CredentialFormProps
           </div>
         </div>
 
+        {editing && usageCount > 1 && (
+          <div className="form-warning">
+            {t('credentials.sharedWarning', { count: usageCount })}
+          </div>
+        )}
+
         {mode === 'password' &&
           renderField(
             'secret',
@@ -111,6 +186,7 @@ export default function CredentialForm({ onSave, onCancel }: CredentialFormProps
                 className="input"
                 type="password"
                 autoComplete="new-password"
+                placeholder={editing && !requiresSecret ? t('credentials.secretKeepPlaceholder') : undefined}
                 value={secret}
                 onChange={(e) => setSecret(e.target.value)}
               />
@@ -125,6 +201,7 @@ export default function CredentialForm({ onSave, onCancel }: CredentialFormProps
                   id="cred-pem"
                   className="input"
                   rows={5}
+                  placeholder={editing && !requiresPem ? t('credentials.secretKeepPlaceholder') : undefined}
                   value={pem}
                   onChange={(e) => setPem(e.target.value)}
                   style={{ paddingTop: 10, paddingBottom: 10, minHeight: 0, resize: 'vertical' }}
@@ -140,19 +217,47 @@ export default function CredentialForm({ onSave, onCancel }: CredentialFormProps
                 className="input"
                 type="password"
                 autoComplete="new-password"
+                placeholder={editing && !requiresPem ? t('credentials.secretKeepPlaceholder') : undefined}
+                disabled={canClearPassphrase && clearPassphrase}
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
               />
+              {canClearPassphrase && (
+                <span className="form-note">{t('credentials.passphraseSet')}</span>
+              )}
             </div>
+            {canClearPassphrase && (
+              <label className="checkbox-item">
+                <input
+                  type="checkbox"
+                  checked={clearPassphrase}
+                  onChange={(e) => setClearPassphrase(e.target.checked)}
+                />
+                {t('credentials.clearPassphrase')}
+              </label>
+            )}
           </>
+        )}
+
+        {editing && !sameKind && (
+          <div className="form-note">{t('credentials.typeSwitchNote')}</div>
+        )}
+        <div className="form-note">
+          {t(editing ? 'credentials.editSecretNote' : 'credentials.secretVaultNote')}
+        </div>
+
+        {saveError !== null && (
+          <div className="form-error" role="alert">
+            {t('credentials.saveFailed', { reason: saveError })}
+          </div>
         )}
 
         <div className="overlay-actions">
           <button type="button" className="btn" onClick={onCancel}>
             {t('credentials.cancel')}
           </button>
-          <button type="submit" className="btn btn-primary">
-            {t('credentials.save')}
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving ? t('credentials.saving') : t('credentials.save')}
           </button>
         </div>
       </form>

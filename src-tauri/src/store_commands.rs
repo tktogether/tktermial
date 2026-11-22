@@ -75,6 +75,19 @@ pub fn groups_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), A
 
 // —— 凭证 ——
 
+/// 上行凭证材料 → core `CredentialKind`（秘密转字节后由 Zeroizing 承载）。
+fn into_core_kind(kind: CredentialInputKind) -> CredentialKind {
+    match kind {
+        CredentialInputKind::Password { secret } => {
+            CredentialKind::Password { secret: Zeroizing::new(secret.into_bytes()) }
+        }
+        CredentialInputKind::Key { pem, passphrase } => CredentialKind::Key {
+            pem: Zeroizing::new(pem.into_bytes()),
+            passphrase: passphrase.map(|p| Zeroizing::new(p.into_bytes())),
+        },
+    }
+}
+
 /// 凭证列表：**不含任何秘密字段**（秘密仅保存时写入，永不回传前端）。
 #[tauri::command]
 pub fn credentials_list(state: State<'_, AppState>) -> Result<Vec<CredentialSummary>, AppError> {
@@ -87,16 +100,29 @@ pub fn credentials_add(
     credential: CredentialInput,
     state: State<'_, AppState>,
 ) -> Result<uuid::Uuid, AppError> {
-    let kind = match credential.kind {
-        CredentialInputKind::Password { secret } => {
-            CredentialKind::Password { secret: Zeroizing::new(secret.into_bytes()) }
-        }
-        CredentialInputKind::Key { pem, passphrase } => CredentialKind::Key {
-            pem: Zeroizing::new(pem.into_bytes()),
-            passphrase: passphrase.map(|p| Zeroizing::new(p.into_bytes())),
-        },
-    };
-    state.vault_add(Credential { id: uuid::Uuid::nil(), name: credential.name, kind })
+    state.vault_add(Credential {
+        id: uuid::Uuid::nil(),
+        name: credential.name,
+        kind: into_core_kind(credential.kind),
+    })
+}
+
+/// 更新凭证（名称/材料）；`kind` 缺省 = 保留原秘密，
+/// `clearKeyPassphrase` = 清除密钥口令（仅密钥凭证）。
+#[tauri::command]
+pub fn credentials_update(
+    id: uuid::Uuid,
+    name: String,
+    kind: Option<CredentialInputKind>,
+    clear_key_passphrase: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.vault_update(
+        id,
+        name,
+        kind.map(into_core_kind),
+        clear_key_passphrase.unwrap_or(false),
+    )
 }
 
 /// 按 id 删除凭证（幂等）。

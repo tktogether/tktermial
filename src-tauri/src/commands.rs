@@ -275,6 +275,54 @@ impl AppState {
         Ok(id)
     }
 
+    /// 更新凭证（名称/材料）并落盘；索引与内存集合同步，落盘失败时回滚两者。
+    ///
+    /// `kind=None` 保留原秘密；`clear_key_passphrase` 清除密钥口令（语义见
+    /// core `CredentialStore::update`）。保存失败时以旧名称/旧材料恢复 store 与
+    /// 索引，调用方可重试或放弃——不会留下“索引新、盘上旧”的裂缝。
+    pub fn vault_update(
+        &self,
+        id: uuid::Uuid,
+        name: String,
+        kind: Option<CredentialKind>,
+        clear_key_passphrase: bool,
+    ) -> Result<(), AppError> {
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        let VaultSlot::Unlocked { store, index } = &mut *slot else {
+            return Err(vault_locked_error());
+        };
+        let previous = index.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
+            AppError::Store(format!("credential {id} not found"))
+        })?;
+        store
+            .update(id, name.clone(), kind, clear_key_passphrase)
+            .map_err(cred_error)?;
+        let new_kind = store.secret(id).map_err(cred_error)?;
+        if let Some(entry) = index.iter_mut().find(|c| c.id == id) {
+            entry.name = name;
+            entry.kind = new_kind;
+        }
+        if let Err(e) = store.save() {
+            // 落盘失败：恢复内存集合与索引到更新前状态。旧密钥无口令时必须
+            // 显式 clear（否则 core 的同类型合并会把刚写入的新口令当作“保留”）。
+            let restore_clear = matches!(
+                &previous.kind,
+                CredentialKind::Key { passphrase: None, .. }
+            );
+            let _ = store.update(
+                id,
+                previous.name.clone(),
+                Some(previous.kind.clone()),
+                restore_clear,
+            );
+            if let Some(entry) = index.iter_mut().find(|c| c.id == id) {
+                *entry = previous;
+            }
+            return Err(cred_error(e));
+        }
+        Ok(())
+    }
+
     /// 按 id 删除凭证并落盘；id 不存在为无操作。落盘失败时回滚内存。
     pub fn vault_delete(&self, id: uuid::Uuid) -> Result<(), AppError> {
         let mut slot = self.vault.lock().expect("vault slot poisoned");
@@ -308,6 +356,10 @@ impl AppState {
                     CredentialKind::Password { .. } => "password",
                     CredentialKind::Key { .. } => "key",
                 },
+                has_passphrase: match &c.kind {
+                    CredentialKind::Password { .. } => None,
+                    CredentialKind::Key { passphrase, .. } => Some(passphrase.is_some()),
+                },
             })
             .collect())
     }
@@ -320,6 +372,8 @@ pub struct CredentialSummary {
     pub name: String,
     /// "password" | "key"。
     pub kind: &'static str,
+    /// 密钥凭证是否带口令（计算字段，不落盘）；口令凭证为 None。
+    pub has_passphrase: Option<bool>,
 }
 
 /// 凭证库状态查询结果。
@@ -1865,6 +1919,44 @@ mod unlock_tests {
         state
             .vault_unlock("new-master")
             .expect("migrated vault opens with new password");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// S1 命令层：vault_update 同步索引/落盘，has_passphrase 为计算字段；
+    /// 清除密钥口令后重开仍生效。
+    #[test]
+    fn vault_update_syncs_index_and_persists() {
+        let dir = temp_dir("vault-update");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let id = state
+            .vault_add(Credential {
+                id: uuid::Uuid::new_v4(),
+                name: String::from("dev-key"),
+                kind: CredentialKind::Key {
+                    pem: zeroize::Zeroizing::new(b"PEM".to_vec()),
+                    passphrase: Some(zeroize::Zeroizing::new(b"pass".to_vec())),
+                },
+            })
+            .expect("add key credential");
+
+        let list = state.vault_list().expect("list");
+        assert_eq!(list[0].has_passphrase, Some(true), "密钥含口令");
+
+        state
+            .vault_update(id, String::from("rotated-key"), None, true)
+            .expect("clear passphrase");
+        let list = state.vault_list().expect("list after update");
+        assert_eq!(list[0].name, "rotated-key");
+        assert_eq!(list[0].has_passphrase, Some(false), "清除后已无口令");
+
+        // 重建 AppState（Locked）→ 解锁：更新与清除均已落盘。
+        drop(state);
+        let state = AppState::init(&dir).expect("reinit");
+        state.vault_unlock(MASTER).expect("unlock");
+        let list = state.vault_list().expect("list after reload");
+        assert_eq!(list[0].name, "rotated-key");
+        assert_eq!(list[0].has_passphrase, Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

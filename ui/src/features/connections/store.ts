@@ -38,6 +38,8 @@ export interface CredentialSummary {
   name: string
   /** 认证类别名（"password" | "key"），供图签/台账"认证"列展示，不含秘密。 */
   kind: 'password' | 'key'
+  /** 密钥凭证是否带口令（计算字段，不落盘）；口令凭证为空。 */
+  has_passphrase?: boolean | null
 }
 
 /** 新建凭证载荷：秘密仅本次保存上行，后端写入加密库。 */
@@ -48,6 +50,14 @@ export type CredentialInputKind =
 export interface CredentialInput {
   name: string
   kind: CredentialInputKind
+}
+
+/** 更新凭证载荷：`kind` 缺省保留原秘密，`clearKeyPassphrase` 清除密钥口令。 */
+export interface CredentialUpdateInput {
+  id: string
+  name: string
+  kind?: CredentialInputKind
+  clearKeyPassphrase?: boolean
 }
 
 // —— 书签 ——
@@ -86,6 +96,15 @@ export async function listCredentials(): Promise<CredentialSummary[]> {
 
 export async function addCredential(input: CredentialInput): Promise<string> {
   return invoke<string>('credentials_add', { credential: input })
+}
+
+export async function updateCredential(input: CredentialUpdateInput): Promise<void> {
+  await invoke('credentials_update', {
+    id: input.id,
+    name: input.name,
+    kind: input.kind ?? null,
+    clearKeyPassphrase: input.clearKeyPassphrase ?? false,
+  })
 }
 
 export async function deleteCredential(id: string): Promise<void> {

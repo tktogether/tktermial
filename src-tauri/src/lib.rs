@@ -68,6 +68,7 @@ pub fn run() {
       store_commands::groups_delete,
       store_commands::credentials_list,
       store_commands::credentials_add,
+      store_commands::credentials_update,
       store_commands::credentials_delete,
     ])
     .run(tauri::generate_context!())

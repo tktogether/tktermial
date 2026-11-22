@@ -1071,3 +1071,15 @@ tr:hover .host-cell .copy-btn,
 .radio-item { display: inline-flex; align-items: center; gap: 6px; font: 13px/1 var(--font-ui); color: var(--text); cursor: pointer; }
 .radio-item input[type='radio'] { accent-color: var(--accent-strong); width: 14px; height: 14px; margin: 0; }
 .radio-item input[type='radio']:focus-visible { outline: 1px solid var(--accent); }
+
+/* ===== 凭证绑定态与材料说明（S1） ===== */
+
+.cred-bound { display: flex; flex-direction: column; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.cred-bound-line { font: 13px/1.5 var(--font-ui); color: var(--text); }
+.inline-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.form-warning { font: 12px/1.5 var(--font-note); color: var(--warn); }
+.form-note { font: 12px/1.5 var(--font-note); color: var(--dim-strong); }
+.form-error { font: 12px/1.5 var(--font-note); color: var(--danger); padding: 6px 0; }
+.checkbox-item { display: inline-flex; align-items: center; gap: 6px; font: 13px/1 var(--font-ui); color: var(--text); cursor: pointer; min-height: 32px; }
+.checkbox-item input[type='checkbox'] { accent-color: var(--accent-strong); width: 14px; height: 14px; margin: 0; }
+.checkbox-item input[type='checkbox']:focus-visible { outline: 1px solid var(--accent); }

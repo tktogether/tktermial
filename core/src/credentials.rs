@@ -9,7 +9,12 @@
 //!   → [`CredError::Corrupt`]；文件读写失败 → [`CredError::Io`]。
 //! - 集合语义：`add` 按调用方给定 id 追加并返回该 id；`delete` 对不存在的 id 为无操作
 //!   （与 store 层语义一致）；`secret` 对不存在的 id 返回 [`CredError::Io`]
-//!   （`ErrorKind::NotFound`，如书签引用了已删除的凭证）。
+//!   （`ErrorKind::NotFound`，如书签引用了已删除的凭证）；`update` 对不存在的 id
+//!   同样返回 NotFound。
+//! - 更新语义（S1 凭证更新面）：`kind=None` 保留原秘密；同类型密钥以空 PEM
+//!   表示保留原私钥，`passphrase=None` 表示保留原密钥口令；
+//!   `clear_key_passphrase` 优先于新口令并将密钥口令置空；跨类型切换必须携带
+//!   非空新秘密（空材料返回 `InvalidInput`，内存集合不变）。
 
 use std::fmt;
 use std::io::Write;
@@ -78,6 +83,14 @@ impl From<serde_json::Error> for CredError {
     fn from(e: serde_json::Error) -> Self {
         Self::Corrupt(e.to_string())
     }
+}
+
+/// 跨类型更新缺少新材料（拒绝且不改变集合）。
+fn new_material_required(from: &str, to: &str) -> CredError {
+    CredError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("credential type switch {from} -> {to} requires new material"),
+    ))
 }
 
 /// age 解密错误 → 凭证库错误。
@@ -233,6 +246,82 @@ impl CredentialStore {
             .lock()
             .expect("credential vault poisoned")
             .retain(|c| c.id != id);
+        Ok(())
+    }
+
+    /// 按 id 更新凭证：名称总是替换；材料按 `kind`/`clear_key_passphrase` 合并。
+    ///
+    /// - `kind=None`：保留原秘密（`clear_key_passphrase` 仅对密钥生效）。
+    /// - 同类型口令：`Some(Password)` 直接替换口令秘密。
+    /// - 同类型密钥：空 PEM 表示保留原私钥；`passphrase=None` 表示保留原口令；
+    ///   `clear_key_passphrase=true` 优先，把密钥口令置空。
+    /// - 跨类型（口令 ↔ 密钥）：必须携带非空新秘密，否则拒绝且不改变内存集合。
+    ///
+    /// 与 `add`/`delete` 一致，本方法只改内存集合；落盘由调用方 `save` 完成。
+    pub fn update(
+        &self,
+        id: uuid::Uuid,
+        name: String,
+        kind: Option<CredentialKind>,
+        clear_key_passphrase: bool,
+    ) -> Result<(), CredError> {
+        let mut vault = self.vault.lock().expect("credential vault poisoned");
+        let position = vault.iter().position(|c| c.id == id).ok_or_else(|| {
+            CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("credential not found: {id}"),
+            ))
+        })?;
+        // 先求新材料（借旧材料做合并），验证通过后才写入，保证失败不改变集合。
+        let next_kind = {
+            let existing = &vault[position];
+            match (kind, &existing.kind) {
+                (None, CredentialKind::Key { pem, .. }) => {
+                    if clear_key_passphrase {
+                        CredentialKind::Key { pem: pem.clone(), passphrase: None }
+                    } else {
+                        existing.kind.clone()
+                    }
+                }
+                (None, CredentialKind::Password { .. }) => existing.kind.clone(),
+                (
+                    Some(CredentialKind::Password { secret }),
+                    CredentialKind::Password { .. },
+                ) => CredentialKind::Password { secret },
+                (
+                    Some(CredentialKind::Key { pem, passphrase }),
+                    CredentialKind::Key {
+                        pem: existing_pem,
+                        passphrase: existing_passphrase,
+                    },
+                ) => {
+                    let pem = if pem.is_empty() { existing_pem.clone() } else { pem };
+                    let passphrase = if clear_key_passphrase {
+                        None
+                    } else {
+                        passphrase.or_else(|| existing_passphrase.clone())
+                    };
+                    CredentialKind::Key { pem, passphrase }
+                }
+                (Some(CredentialKind::Password { secret }), CredentialKind::Key { .. }) => {
+                    if secret.is_empty() {
+                        return Err(new_material_required("key", "password"));
+                    }
+                    CredentialKind::Password { secret }
+                }
+                (Some(CredentialKind::Key { pem, passphrase }), CredentialKind::Password { .. }) => {
+                    if pem.is_empty() {
+                        return Err(new_material_required("password", "key"));
+                    }
+                    CredentialKind::Key {
+                        pem,
+                        passphrase: if clear_key_passphrase { None } else { passphrase },
+                    }
+                }
+            }
+        };
+        vault[position].name = name;
+        vault[position].kind = next_kind;
         Ok(())
     }
 

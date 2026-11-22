@@ -1,9 +1,14 @@
 //! 书签表单（覆盖层，design-spec §9 台账表单走覆盖层）：zod 必填校验
-//! （host/username/name）+ 认证方式切换（不使用凭证 / 已有凭证 / 口令 / 密钥）
-//! 渲染对应字段。秘密仅本次保存上行；凭证创建与书签落库由上层（App）经
-//! store 命令完成。
+//! （host/username/name）+ 认证四选（暂不配置 / 选择已有 / 口令认证 / 密钥认证
+//! = 显式保存到凭证库）。凭证库是长期秘密唯一真相：新建/更新材料都在此显式
+//! 命名，秘密仅本次保存上行；书签只保存 credential_id。
+//!
+//! - 新建书签 id 在打开表单时生成一次（不在提交内生成）；
+//! - 编辑已绑定凭证（N=1）显示当前绑定，可“更新凭证材料”（留空保留）；
+//! - 共享凭证（N>1）显示影响范围警告，默认“另存为新凭证并仅绑定本主机”
+//!   （危险的整体更新路径留待 S2/S6 的确认流程）。
 
-import { useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { invoke } from '@tauri-apps/api/core'
 import { z } from 'zod'
@@ -25,7 +30,7 @@ interface ConnectionTestResult {
   hostKey?: ConnectionTestHostKey
 }
 
-/** 表单上行载荷：认证段由 App 层展开为凭证创建 + 书签 upsert。 */
+/** 表单上行载荷：认证段由 App 层展开为凭证创建/更新 + 书签 upsert。 */
 export type BookmarkAuthInput =
   | { type: 'none' }
   | { type: 'existing'; credentialId: string }
@@ -40,12 +45,21 @@ export interface BookmarkFormInput {
   username: string
   groupId: string | null
   auth: BookmarkAuthInput
+  /** auth=password/key 时存储的凭证名称（显式命名，非空）。 */
+  credentialName?: string
+  /** 更新目标凭证 id；null = 为当前主机新建凭证（共享凭证默认另存）。 */
+  targetCredentialId?: string | null
+  /** 仅密钥凭证更新：清除既有密钥口令。 */
+  clearKeyPassphrase?: boolean
 }
 
-/** 凭证表单上行载荷（CredentialForm 消费；kind 与 credentials_add 载荷一致）。 */
+/** 凭证表单上行载荷（CredentialForm 消费；kind 缺省=保留原秘密）。 */
 export interface CredentialFormInput {
   name: string
-  kind: CredentialInputKind
+  kind?: CredentialInputKind
+  /** 编辑既有凭证时非空；新建时缺省。 */
+  credentialId?: string
+  clearKeyPassphrase?: boolean
 }
 
 export interface ConnectionFormProps {
@@ -53,6 +67,8 @@ export interface ConnectionFormProps {
   bookmark: Bookmark | null
   groups: Group[]
   credentials: CredentialSummary[]
+  /** 凭证引用计数（id → 主机台数；共享凭证判定与“N 台主机”展示用）。 */
+  credentialUsage?: Record<string, number>
   /** 新建时的初始分组（目录内新建传入）。 */
   initialGroupId?: string | null
   onSave: (input: BookmarkFormInput) => void | Promise<void>
@@ -81,27 +97,55 @@ function collectErrors(error: z.ZodError): Record<string, string> {
   return errors
 }
 
+function describeError(error: unknown): string {
+  return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
+}
+
 export default function ConnectionForm({
   bookmark,
   groups,
   credentials,
+  credentialUsage = {},
   initialGroupId = null,
   onSave,
   onCancel,
 }: ConnectionFormProps) {
   const { t } = useTranslation()
   const hasCredentials = credentials.length > 0
+  // 打开表单时生成一次新书签 id；提交路径不再生成（防重复提交产生两本书签）。
+  const [bookmarkId] = useState(() => bookmark?.id ?? crypto.randomUUID())
   const [name, setName] = useState(bookmark?.name ?? '')
   const [host, setHost] = useState(bookmark?.host ?? '')
   const [port, setPort] = useState(String(bookmark?.port ?? 22))
   const [username, setUsername] = useState(bookmark?.username ?? '')
   const [groupId, setGroupId] = useState(bookmark?.group_id ?? initialGroupId ?? '')
-  const [authMode, setAuthMode] = useState<AuthMode>(bookmark?.credential_id != null ? 'existing' : 'none')
-  const [credentialId, setCredentialId] = useState(bookmark?.credential_id ?? (hasCredentials ? credentials[0].id : ''))
+
+  const boundCredential = useMemo(
+    () => credentials.find((c) => c.id === bookmark?.credential_id) ?? null,
+    [bookmark?.credential_id, credentials],
+  )
+  const dangling = bookmark?.credential_id != null && boundCredential === null
+  const boundUsage = boundCredential === null ? 0 : (credentialUsage[boundCredential.id] ?? 1)
+
+  const [authMode, setAuthMode] = useState<AuthMode>(
+    bookmark?.credential_id != null && boundCredential !== null ? 'existing' : 'none',
+  )
+  const [credentialId, setCredentialId] = useState(() => {
+    const boundId = bookmark?.credential_id
+    if (boundId != null && credentials.some((c) => c.id === boundId)) return boundId
+    return hasCredentials ? credentials[0].id : ''
+  })
+  // 材料区的更新目标：null = 新建（共享凭证默认另存），字符串 = credentials_update。
+  const [targetCredentialId, setTargetCredentialId] = useState<string | null>(null)
+  const [credentialName, setCredentialName] = useState('')
   const [secret, setSecret] = useState('')
   const [pem, setPem] = useState('')
   const [passphrase, setPassphrase] = useState('')
+  const [clearPassphrase, setClearPassphrase] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const savingRef = useRef(false)
   // 测试连接（Round 4/S0）：表单当前输入一次性上行，不落库；内联结果行按
   // 主机指纹观测状态（matched/unrecorded/changed）与无凭证探测渲染。
   const [testState, setTestState] = useState<{
@@ -112,16 +156,76 @@ export default function ConnectionForm({
     noAuth?: boolean
   }>({ status: 'idle' })
 
+  /** 材料区“保留既有秘密”判定（目标=当前绑定且类型未切换）。 */
+  const targetIsBound = targetCredentialId !== null && boundCredential?.id === targetCredentialId
+  const requiresNewSecret =
+    authMode === 'password' && !(targetIsBound && boundCredential?.kind === 'password')
+  const requiresNewPem =
+    authMode === 'key' && !(targetIsBound && boundCredential?.kind === 'key')
+  const canClearPassphrase =
+    authMode === 'key' && targetIsBound && boundCredential?.kind === 'key' &&
+    boundCredential.has_passphrase === true
+
+  /** 新建凭证的默认名称：<主机名> 凭证（名称优先，其次地址）。 */
+  const suggestedCredentialName = useCallback((): string => {
+    const label = name.trim() || host.trim()
+    return label === '' ? '' : `${label} ${t('credentials.autoSuffix')}`
+  }, [host, name, t])
+
+  const beginMaterial = useCallback(
+    (mode: 'password' | 'key', targetId: string | null): void => {
+      setAuthMode(mode)
+      setTargetCredentialId(targetId)
+      setCredentialName(
+        targetId !== null
+          ? credentials.find((c) => c.id === targetId)?.name ?? ''
+          : suggestedCredentialName(),
+      )
+      setSecret('')
+      setPem('')
+      setPassphrase('')
+      setClearPassphrase(false)
+      setSaveError(null)
+      setErrors({})
+    },
+    [credentials, suggestedCredentialName],
+  )
+
+  const handleAuthModeChange = (mode: AuthMode): void => {
+    setSaveError(null)
+    if (mode === 'none' || mode === 'existing') {
+      setAuthMode(mode)
+      setTargetCredentialId(null)
+      setClearPassphrase(false)
+      return
+    }
+    // 编辑态选择口令/密钥：N=1 默认更新既有材料；共享/未绑定 = 新建。
+    const target =
+      boundCredential !== null && boundUsage <= 1 ? boundCredential.id : null
+    beginMaterial(mode, target)
+  }
+
   /** 表单当前认证材料 → connection_test 载荷（serde tag=type，camelCase 变体名）。 */
   const authPayload = (): Record<string, unknown> => {
-    if (authMode === 'password') return { type: 'password', secret }
-    if (authMode === 'key')
+    if (authMode === 'password') {
+      // “留空保留”编辑语义：测试用已绑定凭证 id（秘密不出后端）。
+      if (secret.length === 0 && targetIsBound) {
+        return { type: 'credential', id: targetCredentialId }
+      }
+      return { type: 'password', secret }
+    }
+    if (authMode === 'key') {
+      if (pem.length === 0 && passphrase.length === 0 && targetIsBound) {
+        return { type: 'credential', id: targetCredentialId }
+      }
       return passphrase.length > 0 ? { type: 'key', pem, passphrase } : { type: 'key', pem }
+    }
     if (authMode === 'existing') return { type: 'credential', id: credentialId }
     return { type: 'none' }
   }
 
   const runConnectionTest = (): void => {
+    if (savingRef.current || testState.status === 'running') return
     setTestState({ status: 'running' })
     // 探测态随本次请求固化（结果返回前切换认证方式不应改变结果语义）。
     const noAuth = authMode === 'none'
@@ -145,7 +249,7 @@ export default function ConnectionForm({
       .catch((error: unknown) => {
         setTestState({
           status: 'fail',
-          message: typeof error === 'string' ? error : error instanceof Error ? error.message : String(error),
+          message: describeError(error),
         })
       })
   }
@@ -155,14 +259,26 @@ export default function ConnectionForm({
     return key === undefined ? null : t(`form.${key}`)
   }
 
-  const handleSubmit = (e: React.FormEvent): void => {
+  const handleSubmit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
+    // 防重入：state 更新前的双击也由 ref 拦截。
+    if (savingRef.current || testState.status === 'running') return
     const parsed = schema.safeParse({ name, host, port, username })
     const nextErrors: Record<string, string> = parsed.success ? {} : collectErrors(parsed.error)
-    if (authMode === 'password' && secret.length === 0) nextErrors.secret = 'passwordRequired'
-    if (authMode === 'key' && pem.trim().length === 0) nextErrors.pem = 'keyPemRequired'
-    if (authMode === 'existing' && credentialId.length === 0) nextErrors.credential = 'credentialRequired'
+    if (authMode === 'existing' && credentialId.length === 0) {
+      nextErrors.credential = 'credentialRequired'
+    }
+    if (authMode === 'password' || authMode === 'key') {
+      if (credentialName.trim().length === 0) nextErrors.credentialName = 'credentialNameRequired'
+    }
+    if (requiresNewSecret && secret.length === 0) {
+      nextErrors.secret = 'passwordRequired'
+    }
+    if (requiresNewPem && pem.trim().length === 0) {
+      nextErrors.pem = 'keyPemRequired'
+    }
     setErrors(nextErrors)
+    setSaveError(null)
     if (Object.keys(nextErrors).length > 0) return
 
     const auth: BookmarkAuthInput =
@@ -173,15 +289,36 @@ export default function ConnectionForm({
           : authMode === 'password'
             ? { type: 'password', secret }
             : { type: 'key', pem, ...(passphrase.length > 0 ? { passphrase } : {}) }
-    void onSave({
-      id: bookmark?.id ?? crypto.randomUUID(),
+
+    const payload: BookmarkFormInput = {
+      id: bookmarkId,
       name: parsed.success ? parsed.data.name : name,
       host: parsed.success ? parsed.data.host : host,
       port: parsed.success ? parsed.data.port : Number(port),
       username: parsed.success ? parsed.data.username : username,
       groupId: groupId === '' ? null : groupId,
       auth,
-    })
+      ...(authMode === 'password' || authMode === 'key'
+        ? {
+            credentialName: credentialName.trim(),
+            targetCredentialId,
+            ...(authMode === 'key' && canClearPassphrase && clearPassphrase
+              ? { clearKeyPassphrase: true }
+              : {}),
+          }
+        : {}),
+    }
+
+    savingRef.current = true
+    setSaving(true)
+    try {
+      await onSave(payload)
+    } catch (error) {
+      setSaveError(describeError(error))
+    } finally {
+      savingRef.current = false
+      setSaving(false)
+    }
   }
 
   const renderField = (field: string, node: React.ReactNode): React.ReactNode => (
@@ -199,6 +336,11 @@ export default function ConnectionForm({
       {node}
     </>
   )
+
+  const kindLabel = (kind: 'password' | 'key'): string =>
+    t(kind === 'password' ? 'credentials.kindPassword' : 'credentials.kindKey')
+
+  const materialOpen = authMode === 'password' || authMode === 'key'
 
   return (
     // 背板经 OverlayBackdrop（polish #6）：mousedown 与 mouseup 均落在层外
@@ -254,7 +396,7 @@ export default function ConnectionForm({
                 type="radio"
                 name="auth-mode"
                 checked={authMode === 'none'}
-                onChange={() => setAuthMode('none')}
+                onChange={() => handleAuthModeChange('none')}
               />
               {t('form.authNone')}
             </label>
@@ -264,7 +406,7 @@ export default function ConnectionForm({
                   type="radio"
                   name="auth-mode"
                   checked={authMode === 'existing'}
-                  onChange={() => setAuthMode('existing')}
+                  onChange={() => handleAuthModeChange('existing')}
                 />
                 {t('form.authExisting')}
               </label>
@@ -274,7 +416,7 @@ export default function ConnectionForm({
                 type="radio"
                 name="auth-mode"
                 checked={authMode === 'password'}
-                onChange={() => setAuthMode('password')}
+                onChange={() => handleAuthModeChange('password')}
               />
               {t('form.authPassword')}
             </label>
@@ -283,12 +425,58 @@ export default function ConnectionForm({
                 type="radio"
                 name="auth-mode"
                 checked={authMode === 'key'}
-                onChange={() => setAuthMode('key')}
+                onChange={() => handleAuthModeChange('key')}
               />
               {t('form.authKey')}
             </label>
           </div>
+          {dangling && <span className="field-error">{t('form.credentialDeleted')}</span>}
         </div>
+
+        {boundCredential !== null && (
+          <div className="cred-bound">
+            <div className="cred-bound-line">
+              {t('form.currentCredential', {
+                name: boundCredential.name,
+                kind: kindLabel(boundCredential.kind),
+                count: boundUsage,
+              })}
+            </div>
+            {boundUsage > 1 && (
+              <div className="form-warning">
+                {t('form.sharedWarning', { count: boundUsage })}
+              </div>
+            )}
+            <div className="inline-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => handleAuthModeChange('existing')}
+              >
+                {t('form.changeCredential')}
+              </button>
+              {boundUsage > 1 ? (
+                // 共享凭证默认安全路径：另存新凭证并只改本主机绑定；整体更新
+                // （影响 N 台）的危险确认留待 S2/S6。
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => beginMaterial(boundCredential.kind, null)}
+                >
+                  {t('form.saveAsNew')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => beginMaterial(boundCredential.kind, boundCredential.id)}
+                >
+                  {t('form.updateMaterial')}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {authMode === 'existing' &&
           renderField(
@@ -297,55 +485,99 @@ export default function ConnectionForm({
               <select id="form-credential" className="input" value={credentialId} onChange={(e) => setCredentialId(e.target.value)}>
                 {credentials.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name}
+                    {t('form.credentialOption', {
+                      name: c.name,
+                      kind: kindLabel(c.kind),
+                      count: credentialUsage[c.id] ?? 0,
+                    })}
                   </option>
                 ))}
               </select>
             )),
           )}
-        {authMode === 'password' &&
-          renderField(
-            'secret',
-            labeled('form-secret', t('form.loginPassword'), (
-              <input
-                id="form-secret"
-                className="input"
-                type="password"
-                autoComplete="new-password"
-                value={secret}
-                onChange={(e) => setSecret(e.target.value)}
-              />
-            )),
-          )}
-        {authMode === 'key' && (
+
+        {materialOpen && (
           <>
             {renderField(
-              'pem',
-              labeled('form-pem', t('form.keyPem'), (
-                <textarea
-                  id="form-pem"
+              'credentialName',
+              labeled('form-credential-name', t('form.credentialName'), (
+                <input
+                  id="form-credential-name"
                   className="input"
-                  rows={5}
-                  value={pem}
-                  onChange={(e) => setPem(e.target.value)}
-                  style={{ paddingTop: 10, paddingBottom: 10, minHeight: 0, resize: 'vertical' }}
+                  value={credentialName}
+                  onChange={(e) => setCredentialName(e.target.value)}
                 />
               )),
             )}
-            <div className="field">
-              <label className="field-label" htmlFor="form-passphrase">
-                {t('form.keyPassphrase')}
-              </label>
-              <input
-                id="form-passphrase"
-                className="input"
-                type="password"
-                autoComplete="new-password"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-              />
-            </div>
+            {authMode === 'password' &&
+              renderField(
+                'secret',
+                labeled('form-secret', t('form.loginPassword'), (
+                  <input
+                    id="form-secret"
+                    className="input"
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={!requiresNewSecret ? t('form.secretKeepPlaceholder') : undefined}
+                    value={secret}
+                    onChange={(e) => setSecret(e.target.value)}
+                  />
+                )),
+              )}
+            {authMode === 'key' && (
+              <>
+                {renderField(
+                  'pem',
+                  labeled('form-pem', t('form.keyPem'), (
+                    <textarea
+                      id="form-pem"
+                      className="input"
+                      rows={5}
+                      placeholder={!requiresNewPem ? t('form.secretKeepPlaceholder') : undefined}
+                      value={pem}
+                      onChange={(e) => setPem(e.target.value)}
+                      style={{ paddingTop: 10, paddingBottom: 10, minHeight: 0, resize: 'vertical' }}
+                    />
+                  )),
+                )}
+                <div className="field">
+                  <label className="field-label" htmlFor="form-passphrase">
+                    {t('form.keyPassphrase')}
+                  </label>
+                  <input
+                    id="form-passphrase"
+                    className="input"
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={!requiresNewPem ? t('form.secretKeepPlaceholder') : undefined}
+                    disabled={canClearPassphrase && clearPassphrase}
+                    value={passphrase}
+                    onChange={(e) => setPassphrase(e.target.value)}
+                  />
+                  {canClearPassphrase && boundCredential?.has_passphrase === true && (
+                    <span className="form-note">{t('form.passphraseSet')}</span>
+                  )}
+                </div>
+                {canClearPassphrase && (
+                  <label className="checkbox-item">
+                    <input
+                      type="checkbox"
+                      checked={clearPassphrase}
+                      onChange={(e) => setClearPassphrase(e.target.checked)}
+                    />
+                    {t('form.clearPassphrase')}
+                  </label>
+                )}
+              </>
+            )}
+            <div className="form-note">{t('form.secretVaultNote')}</div>
           </>
+        )}
+
+        {saveError !== null && (
+          <div className="form-error" role="alert">
+            {t('form.saveFailed', { reason: saveError })}
+          </div>
         )}
 
         {/* 测试连接（Round 4）：内联结果行——成功绿"已接通 · N.Ns"、失败红
@@ -382,7 +614,7 @@ export default function ConnectionForm({
           <button
             type="button"
             className="btn test-spacer"
-            disabled={testState.status === 'running'}
+            disabled={testState.status === 'running' || saving}
             onClick={runConnectionTest}
           >
             {testState.status === 'running' ? t('form.testing') : t('form.testConnection')}
@@ -390,8 +622,8 @@ export default function ConnectionForm({
           <button type="button" className="btn" onClick={onCancel}>
             {t('form.cancel')}
           </button>
-          <button type="submit" className="btn btn-primary">
-            {t('form.save')}
+          <button type="submit" className="btn btn-primary" disabled={saving || testState.status === 'running'}>
+            {saving ? t('form.saving') : t('form.save')}
           </button>
         </div>
       </form>

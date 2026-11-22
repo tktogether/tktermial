@@ -27,6 +27,7 @@ import {
   Minimize2,
   Moon,
   PanelLeft,
+  Pencil,
   Plus,
   Settings,
   Sun,
@@ -37,6 +38,7 @@ import BookmarkTree from './features/connections/BookmarkTree'
 import ConnectionForm, { type BookmarkFormInput } from './features/connections/ConnectionForm'
 import CredentialForm from './features/connections/CredentialForm'
 import type { CredentialFormInput } from './features/connections/ConnectionForm'
+import { persistBookmark } from './features/connections/save'
 import LedgerTable, { type LedgerStatus } from './features/connections/LedgerTable'
 import { formatLastConnected } from './features/connections/time-format'
 import ConfirmDialog from './components/ConfirmDialog'
@@ -51,6 +53,7 @@ import {
   listCredentials,
   listGroups,
   reparentChildrenOnDelete,
+  updateCredential,
   upsertBookmark,
   upsertGroup,
   type Bookmark,
@@ -103,6 +106,7 @@ type Overlay =
   | { type: 'editGroup'; group: Group }
   | { type: 'credentials' }
   | { type: 'newCredential' }
+  | { type: 'editCredential'; credential: CredentialSummary }
 
 /** Tauri 命令错误规整为文案（AppError 序列化字符串 / Error / 其他）。 */
 function describeError(error: unknown): string {
@@ -131,6 +135,16 @@ function AppShell() {
   const [groups, setGroups] = useState<Group[]>([])
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([])
   const [credentials, setCredentials] = useState<CredentialSummary[]>([])
+  // 凭证引用计数（S1 显示“N 台主机”与共享凭证警告；引用完整性归 S2）。
+  const credentialUsage = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const bookmark of bookmarks) {
+      if (bookmark.credential_id !== null) {
+        counts[bookmark.credential_id] = (counts[bookmark.credential_id] ?? 0) + 1
+      }
+    }
+    return counts
+  }, [bookmarks])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
   // 待确认删除的凭证（polish #3，UI 层状态）：确认后执行 removeCredential。
@@ -616,43 +630,21 @@ function AppShell() {
 
   const saveBookmark = useCallback(
     async (input: BookmarkFormInput): Promise<void> => {
-      let credentialId: string | null = null
-      if (input.auth.type === 'existing') {
-        credentialId = input.auth.credentialId
-      } else if (input.auth.type === 'password') {
-        credentialId = await addCredential({
-          name: `${input.name} ${t('credentials.autoSuffix')}`,
-          kind: { Password: { secret: input.auth.secret } },
-        })
-      } else if (input.auth.type === 'key') {
-        credentialId = await addCredential({
-          name: `${input.name} ${t('credentials.autoSuffix')}`,
-          kind: {
-            Key: {
-              pem: input.auth.pem,
-              ...(input.auth.passphrase !== undefined ? { passphrase: input.auth.passphrase } : {}),
-            },
-          },
-        })
-      }
-      // 收藏星标随既有书签保留（表单不管理 favorite；星标 toggle 走独立 upsert）。
-      const existing = bookmarks.find((b) => b.id === input.id)
-      await upsertBookmark({
-        id: input.id,
-        name: input.name,
-        group_id: input.groupId,
-        host: input.host,
-        port: input.port,
-        username: input.username,
-        credential_id: credentialId,
-        color: null,
-        favorite: existing?.favorite ?? false,
-        last_connected_at: existing?.last_connected_at ?? null,
+      // S1 显式保存：凭证库单一真相；新建凭证→书签 upsert，失败回滚删凭证。
+      // 失败错误上抛给表单（表单内错误行 + 保持覆盖层打开）。
+      await persistBookmark(input, {
+        bookmarks,
+        addCredential,
+        updateCredential,
+        upsertBookmark,
+        deleteCredential,
+        rollbackKeptMessage: (credentialName) =>
+          t('form.rollbackKept', { name: credentialName }),
       })
       setOverlay(null)
       await refresh()
     },
-    [refresh, t],
+    [bookmarks, refresh, t],
   )
 
   /** 新建/编辑分组（Round 4 分组编辑）：existing 提供时按同 id upsert 更新
@@ -699,7 +691,18 @@ function AppShell() {
 
   const saveCredential = useCallback(
     async (input: CredentialFormInput): Promise<void> => {
-      await addCredential(input)
+      if (input.credentialId !== undefined) {
+        // 编辑既有凭证：不新增，按 id 更新名称/材料。
+        await updateCredential({
+          id: input.credentialId,
+          name: input.name,
+          kind: input.kind,
+          clearKeyPassphrase: input.clearKeyPassphrase ?? false,
+        })
+      } else {
+        if (input.kind === undefined) throw new Error('credential material is required')
+        await addCredential({ name: input.name, kind: input.kind })
+      }
       setOverlay({ type: 'credentials' })
       await refresh()
     },
@@ -962,8 +965,9 @@ function AppShell() {
           bookmark={null}
           groups={groups}
           credentials={credentials}
+          credentialUsage={credentialUsage}
           initialGroupId={overlay.groupId}
-          onSave={(input) => void saveBookmark(input)}
+          onSave={(input) => saveBookmark(input)}
           onCancel={() => setOverlay(null)}
         />
       )}
@@ -972,7 +976,8 @@ function AppShell() {
           bookmark={overlay.bookmark}
           groups={groups}
           credentials={credentials}
-          onSave={(input) => void saveBookmark(input)}
+          credentialUsage={credentialUsage}
+          onSave={(input) => saveBookmark(input)}
           onCancel={() => setOverlay(null)}
         />
       )}
@@ -1006,6 +1011,14 @@ function AppShell() {
                     <button
                       type="button"
                       className="row-btn"
+                      aria-label={t('credentials.edit')}
+                      onClick={() => setOverlay({ type: 'editCredential', credential: c })}
+                    >
+                      <Pencil size={14} strokeWidth={1.5} />
+                    </button>
+                    <button
+                      type="button"
+                      className="row-btn"
                       aria-label={t('credentials.delete')}
                       onClick={() => setPendingCredential(c)}
                     >
@@ -1028,7 +1041,15 @@ function AppShell() {
         </OverlayBackdrop>
       )}
       {overlay?.type === 'newCredential' && (
-        <CredentialForm onSave={(input) => void saveCredential(input)} onCancel={() => setOverlay({ type: 'credentials' })} />
+        <CredentialForm onSave={(input) => saveCredential(input)} onCancel={() => setOverlay({ type: 'credentials' })} />
+      )}
+      {overlay?.type === 'editCredential' && (
+        <CredentialForm
+          credential={overlay.credential}
+          usageCount={credentialUsage[overlay.credential.id] ?? 0}
+          onSave={(input) => saveCredential(input)}
+          onCancel={() => setOverlay({ type: 'credentials' })}
+        />
       )}
       {/* 首连指纹确认（Round 10）：信任 → known_hosts 记录并继续连接；
        * 取消 → 中止连接且不写入。 */}
