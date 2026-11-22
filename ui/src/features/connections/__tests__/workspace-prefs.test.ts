@@ -4,8 +4,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   groupSubtreeIds,
+  loadSidebarCollapsed,
   loadWorkspacePrefs,
+  saveSidebarCollapsed,
   saveWorkspacePrefs,
+  SIDEBAR_KEY,
   WORKSPACE_PREFS_KEY,
 } from '../workspace-prefs'
 import type { Group } from '../store'
@@ -73,5 +76,33 @@ describe('groupSubtreeIds（分组过滤匹配域）', () => {
       { id: 'c', name: 'C', parent_id: 'b' },
     ]
     expect(groupSubtreeIds(deep, 'a')).toEqual(new Set(['a', 'b', 'c']))
+  })
+})
+
+describe('侧栏收起持久化（tk-sidebar，Round 5）', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+  })
+
+  it('无存档 → 展开；保存 → 恢复收起态', () => {
+    expect(loadSidebarCollapsed(window.localStorage)).toBe(false)
+    saveSidebarCollapsed(window.localStorage, true)
+    expect(window.localStorage.getItem(SIDEBAR_KEY)).toBe('1')
+    expect(loadSidebarCollapsed(window.localStorage)).toBe(true)
+  })
+
+  it('非法值回退展开；存储异常不抛错', () => {
+    window.localStorage.setItem(SIDEBAR_KEY, 'nope')
+    expect(loadSidebarCollapsed(window.localStorage)).toBe(false)
+    const throwing = {
+      getItem: () => {
+        throw new Error('denied')
+      },
+      setItem: () => {
+        throw new Error('denied')
+      },
+    } as unknown as Storage
+    expect(loadSidebarCollapsed(throwing)).toBe(false)
+    expect(() => saveSidebarCollapsed(throwing, true)).not.toThrow()
   })
 })

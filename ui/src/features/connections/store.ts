@@ -17,6 +17,9 @@ export interface Bookmark {
   username: string
   credential_id: string | null
   color: string | null
+  /** 收藏星标（M1.1 吸收段）：与 tk_core model::Bookmark::favorite 对应；
+   * 旧数据缺字段经 serde default 读为 false。 */
+  favorite: boolean
 }
 
 /** 分组（与 tk_core model::Group 一致）。 */

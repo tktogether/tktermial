@@ -18,6 +18,31 @@ export interface WorkspacePrefs {
 
 export const WORKSPACE_PREFS_KEY = 'tk-workspace-state'
 
+/** 收藏虚拟组的过滤哨兵 id：groupFilterId = 本值时台账按 favorite 过滤
+ * （虚拟分组不是真实 Group，不能走分组子树语义）。 */
+export const FAVORITES_FILTER_ID = '__favorites__'
+
+/** 侧栏收起持久化键（'1'=收起）。 */
+export const SIDEBAR_KEY = 'tk-sidebar'
+
+/** 读取侧栏收起状态（缺省=展开；非法值回退展开）。 */
+export function loadSidebarCollapsed(storage: Storage | null): boolean {
+  try {
+    return storage?.getItem(SIDEBAR_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** 持久化侧栏收起状态（写失败静默，会话内仍生效）。 */
+export function saveSidebarCollapsed(storage: Storage | null, collapsed: boolean): void {
+  try {
+    storage?.setItem(SIDEBAR_KEY, collapsed ? '1' : '0')
+  } catch {
+    // 隐私模式等写入失败：本会话内仍然生效。
+  }
+}
+
 /** 读取停留状态；无存档/形态非法/读取异常 → 默认完整内容。 */
 export function loadWorkspacePrefs(storage: Storage | null): WorkspacePrefs {
   try {

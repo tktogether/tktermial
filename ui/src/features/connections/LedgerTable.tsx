@@ -14,10 +14,11 @@
 //! 失败行（fix wave A5）：行首 2px danger 细线（tr.row-failed，CSS 承载）。
 //! 删除确认（polish #3）：ConfirmDialog 替代 window.confirm，回调语义不变。
 
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Pencil, Trash2, X } from 'lucide-react'
+import { Check, Copy, MoreHorizontal, Pencil, Star, X } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
+import { writeClipboardText } from '../../features/terminal/clipboard'
 import type { Bookmark, Group } from './store'
 
 /** 行状态（与图签状态格同源）。 */
@@ -47,6 +48,10 @@ export interface LedgerTableProps {
   groupFilterName?: string
   /** 解除分组过滤（chip ✕ / 筛选框 Esc）。 */
   onClearGroupFilter?: () => void
+  /** 收藏过滤（M1.1 吸收段：favoritesOnly=true 时仅显示 favorite 主机）。 */
+  favoritesOnly?: boolean
+  /** 收藏星标 toggle（上抛完整书签，App 层 upsert 持久化）。 */
+  onToggleFavorite?: (bookmark: Bookmark) => void
   onSelect: (bookmark: Bookmark) => void
   /** 接通选中行（筛选框 Enter / 行 Enter；§7.1 键盘动线）。 */
   onConnect: (bookmark: Bookmark) => void
@@ -62,6 +67,34 @@ export default function LedgerTable(props: LedgerTableProps) {
   const rowRefs = useRef(new Map<string, HTMLTableRowElement>())
   // 待确认删除（polish #3，UI 层状态）：确认后执行原 onDelete 回调。
   const [pendingDelete, setPendingDelete] = useState<Bookmark | null>(null)
+  // 行级"更多"下拉（Round 5）：行 id + 屏幕坐标；Esc/外部点击关闭。
+  const [moreMenu, setMoreMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  // 地址复制态（Round 5）：1.5s 后回落。
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+  const copiedTimerRef = useRef<number | null>(null)
+
+  // 下拉打开期间：Esc / 点击外部关闭。
+  useEffect(() => {
+    if (moreMenu === null) return
+    const close = (): void => setMoreMenu(null)
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('click', close)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [moreMenu])
+
+  /** 复制地址（Round 5）：写剪贴板 + "已复制"1.5s。 */
+  const copyHost = (bookmark: Bookmark): void => {
+    void writeClipboardText(`${bookmark.host}:${bookmark.port}`)
+    setCopiedId(bookmark.id)
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current)
+    copiedTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500)
+  }
 
   const rows = useMemo(() => {
     const needle = filter.trim().toLowerCase()
@@ -72,8 +105,10 @@ export default function LedgerTable(props: LedgerTableProps) {
       props.groupFilterIds !== undefined && props.groupFilterIds !== null
         ? bookmarks.filter((b) => b.group_id !== null && props.groupFilterIds!.has(b.group_id))
         : bookmarks
-    if (needle === '') return scoped
-    return scoped.filter((b) => {
+    const favoritesScoped =
+      props.favoritesOnly === true ? scoped.filter((b) => b.favorite) : scoped
+    if (needle === '') return favoritesScoped
+    return favoritesScoped.filter((b) => {
       const no = numbers.get(b.id) ?? ''
       return (
         no.toLowerCase().includes(needle) ||
@@ -82,7 +117,7 @@ export default function LedgerTable(props: LedgerTableProps) {
         groupNameOf(b.group_id).toLowerCase().includes(needle)
       )
     })
-  }, [bookmarks, filter, numbers, props.groups, props.groupFilterIds])
+  }, [bookmarks, filter, numbers, props.groups, props.groupFilterIds, props.favoritesOnly])
 
   /** 筛选结果内移动选中行（§7.1）：↑/↓ 相对当前选中行步进（无选中则
    * 分别取末行/首行，到边停住）；选中即上抛 onSelect（图签填充）。
@@ -148,10 +183,11 @@ export default function LedgerTable(props: LedgerTableProps) {
             }
           }}
         />
-        {/* 分组过滤 chip（可移除的解除入口；文本筛选叠加共存）。 */}
-        {props.groupFilterIds !== undefined && props.groupFilterIds !== null && (
+        {/* 当前组面包屑（Round 5：可移除的解除入口；文本筛选叠加共存）。 */}
+        {(props.groupFilterIds !== undefined && props.groupFilterIds !== null) ||
+        props.favoritesOnly === true ? (
           <span className="filter-chip" data-testid="ledger-group-chip">
-            {t('ledger.filterGroup', { name: props.groupFilterName ?? '' })}
+            {t('ledger.currentGroup', { name: props.groupFilterName ?? '' })}
             <button
               type="button"
               className="row-btn"
@@ -162,7 +198,7 @@ export default function LedgerTable(props: LedgerTableProps) {
               <X size={12} strokeWidth={1.5} />
             </button>
           </span>
-        )}
+        ) : null}
       </div>
       <div className="ledger-scroll">
         {rows.length === 0 ? (
@@ -179,7 +215,7 @@ export default function LedgerTable(props: LedgerTableProps) {
                 <th style={{ width: 96 }}>{t('ledger.colLast')}</th>
                 <th style={{ width: 64 }}>{t('ledger.colStatus')}</th>
                 {/* 操作列无表头（§3） */}
-                <th style={{ width: 80 }} aria-hidden="true" />
+                <th style={{ width: 168 }} aria-hidden="true" />
               </tr>
             </thead>
             <tbody id="ledger-table-body">
@@ -206,8 +242,33 @@ export default function LedgerTable(props: LedgerTableProps) {
                   >
                     <td className="mono">{numbers.get(b.id)}</td>
                     <td title={b.name}>{b.name}</td>
-                    <td className="mono" title={`${b.host}:${b.port}`}>
-                      {b.host}:{b.port}
+                    <td className="mono">
+                      <span className="host-cell" title={`${b.host}:${b.port}`}>
+                        <span className="host-text">
+                          {b.host}:{b.port}
+                        </span>
+                        <button
+                          type="button"
+                          className="copy-btn row-btn"
+                          aria-label={t('ledger.copyHost')}
+                          title={t('ledger.copyHost')}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            copyHost(b)
+                          }}
+                        >
+                          {copiedId === b.id ? (
+                            <Check size={12} strokeWidth={1.5} />
+                          ) : (
+                            <Copy size={12} strokeWidth={1.5} />
+                          )}
+                        </button>
+                        {copiedId === b.id && (
+                          <span className="copied-hint" role="status">
+                            {t('ledger.copied')}
+                          </span>
+                        )}
+                      </span>
                     </td>
                     <td className="mono">{b.credential_id !== null ? (authLabels.get(b.credential_id) ?? t('ledger.authNone')) : t('ledger.authNone')}</td>
                     <td className="mono">{t('ledger.noRecord')}</td>
@@ -220,11 +281,24 @@ export default function LedgerTable(props: LedgerTableProps) {
                       />
                     </td>
                     <td>
-                      <span className="ops">
+                      <span className="ops ops-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-row-connect"
+                          aria-label={t('ledger.rowConnect')}
+                          title={t('ledger.rowConnect')}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            props.onConnect(b)
+                          }}
+                        >
+                          {t('ledger.rowConnect')}
+                        </button>
                         <button
                           type="button"
                           className="row-btn"
                           aria-label={t('tree.ctxEdit')}
+                          title={t('tree.ctxEdit')}
                           onClick={(e) => {
                             e.stopPropagation()
                             props.onEdit(b)
@@ -234,14 +308,34 @@ export default function LedgerTable(props: LedgerTableProps) {
                         </button>
                         <button
                           type="button"
-                          className="row-btn"
-                          aria-label={t('tree.ctxDelete')}
+                          className="row-btn star-btn"
+                          aria-label={t('tree.favorites')}
+                          title={t('tree.favorites')}
                           onClick={(e) => {
                             e.stopPropagation()
-                            setPendingDelete(b)
+                            props.onToggleFavorite?.(b)
                           }}
                         >
-                          <Trash2 size={14} strokeWidth={1.5} />
+                          <Star
+                            size={14}
+                            strokeWidth={1.5}
+                            fill={b.favorite ? 'var(--accent)' : 'none'}
+                            color={b.favorite ? 'var(--accent)' : 'var(--line)'}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          className="row-btn"
+                          aria-label={t('ledger.rowMore')}
+                          title={t('ledger.rowMore')}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setMoreMenu((prev) =>
+                              prev?.id === b.id ? null : { id: b.id, x: e.clientX, y: e.clientY },
+                            )
+                          }}
+                        >
+                          <MoreHorizontal size={14} strokeWidth={1.5} />
                         </button>
                       </span>
                     </td>
@@ -252,6 +346,26 @@ export default function LedgerTable(props: LedgerTableProps) {
           </table>
         )}
       </div>
+      {moreMenu !== null && (
+        <div
+          className="ctx-menu ledger-more"
+          style={{ left: moreMenu.x, top: moreMenu.y, zIndex: 60 }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            className="ctx-item danger"
+            onClick={() => {
+              setMoreMenu(null)
+              const target = rows.find((b) => b.id === moreMenu.id)
+              if (target !== undefined) setPendingDelete(target)
+            }}
+          >
+            {t('tree.ctxDelete')}
+          </button>
+        </div>
+      )}
       <ConfirmDialog
         open={pendingDelete !== null}
         title={t('confirm.deleteTitle')}

@@ -23,9 +23,9 @@ const GROUPS: Group[] = [
 ]
 
 const BOOKMARKS: Bookmark[] = [
-  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null },
-  { id: 'b2', name: 'web-02', group_id: 'g2', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null },
-  { id: 'b3', name: 'standalone', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null },
+  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null, favorite: false },
+  { id: 'b2', name: 'web-02', group_id: 'g2', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null, favorite: true },
+  { id: 'b3', name: 'standalone', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null, favorite: false },
 ]
 
 function renderTree(props: Partial<Parameters<typeof BookmarkTree>[0]> = {}) {
@@ -36,6 +36,8 @@ function renderTree(props: Partial<Parameters<typeof BookmarkTree>[0]> = {}) {
       selectedId={null}
       contextGroupId={null}
       onGroupActivate={vi.fn()}
+      onAllActivate={vi.fn()}
+      onFavoritesActivate={vi.fn()}
       collapsedIds={new Set<string>()}
       onToggleCollapse={vi.fn()}
       onSelectBookmark={vi.fn()}
@@ -184,19 +186,19 @@ describe('BookmarkTree 编号目录', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 
-  it('Round 2/4 单行布局：书签行 = Server 图标+编号+名称(title)+主机右次要区；分组行 = Chevron+Folder+编号+名称；36px 行高与 1.4 行盒由 CSS 承载', () => {
+  it('Round 5 方案 A 纯名称行 + 行盒保障：编号(Server 图标前置)+名称(title=名称 · 主机:端口)+状态点；36px 行高与 1.4 行盒由 CSS 承载', () => {
     renderTree()
     const row = screen.getByTestId('bookmark-b1')
-    // 单行布局：名称/主机/图标同在行内（无两行结构）。
+    // 纯名称行：无主机地址段（地址全量信息由台账承载）。
     const name = row.querySelector('.tree-name')!
     expect(name.textContent).toBe('web-01')
-    expect(name.getAttribute('title')).toBe('web-01')
-    expect(row.querySelector('.tree-host')!.textContent).toBe('10.0.0.1:22')
-    expect(row.querySelector('.tree-host')!.getAttribute('title')).toBe('10.0.0.1:22')
-    // Server 图标（复审：与 Chevron/Folder 区分）且图标在编号之前（Round 4-6）。
+    expect(name.getAttribute('title')).toBe('web-01 · 10.0.0.1:22')
+    expect(row.querySelector('.tree-host')).toBeNull()
+    expect(row.querySelector('.ledger-status-dot')).toBeTruthy()
+    // Server 图标（复审：与 Chevron/Folder 区分）且图标在编号之后（编号先行）。
     expect(row.querySelector('.tree-icon')!.getAttribute('class')).toContain('lucide-server')
-    const icon = row.querySelector('.tree-icon')!
-    expect(icon.compareDocumentPosition(row.querySelector('.tree-number')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const num = row.querySelector('.tree-number')!
+    expect(row.querySelector('.tree-icon')!.compareDocumentPosition(num) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
     // 分组行：折叠钮（aria-expanded）+ Folder 图标。
     const groupRow = screen.getByTestId('group-g1').querySelector('.tree-row') as HTMLElement
     const chevron = groupRow.querySelector('.tree-chevron') as HTMLElement
@@ -272,9 +274,9 @@ describe('BookmarkTree 编号目录', () => {
     expect(document.body.textContent).not.toContain('tree.')
   })
 
-  it('Round 2 长主机地址完整渲染：host:port 原样输出（ellipsis + title 承载超宽）', () => {
+  it('Round 5 方案 A：长主机地址由 title 承载（行内纯名称，地址不占树行）', () => {
     const long: Bookmark[] = [
-      { id: 'bl', name: 'web-01', group_id: null, host: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff', port: 22022, username: 'ops', credential_id: null, color: null },
+      { id: 'bl', name: 'web-01', group_id: null, host: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff', port: 22022, username: 'ops', credential_id: null, color: null, favorite: false },
     ]
     render(
       <BookmarkTree
@@ -283,6 +285,8 @@ describe('BookmarkTree 编号目录', () => {
         selectedId={null}
         contextGroupId={null}
         onGroupActivate={vi.fn()}
+        onAllActivate={vi.fn()}
+        onFavoritesActivate={vi.fn()}
         collapsedIds={new Set<string>()}
         onToggleCollapse={vi.fn()}
         onSelectBookmark={vi.fn()}
@@ -297,8 +301,10 @@ describe('BookmarkTree 编号目录', () => {
       />,
     )
     const row = screen.getByTestId('bookmark-bl')
-    expect(row.querySelector('.tree-host')!.textContent).toBe('2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff:22022')
-    expect(row.querySelector('.tree-host')!.getAttribute('title')).toBe('2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff:22022')
+    expect(row.querySelector('.tree-host')).toBeNull()
+    expect(row.querySelector('.tree-name')!.getAttribute('title')).toBe(
+      'web-01 · 2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff:22022',
+    )
   })
 
   it('评审修复 #1：删除含子分组的分组——子分组升级为根分组，其书签保持渲染可达', () => {
@@ -310,7 +316,7 @@ describe('BookmarkTree 编号目录', () => {
       { id: 'gB', name: '华东', parent_id: 'gA' },
     ]
     const initialBookmarks: Bookmark[] = [
-      { id: 'bB', name: 'web-02', group_id: 'gB', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null },
+      { id: 'bB', name: 'web-02', group_id: 'gB', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null, favorite: false },
     ]
 
     // 内存版 App.removeGroup：升级回写（upsert 等价）→ 删除组 → 组内书签置空（core 语义）。
@@ -335,6 +341,8 @@ describe('BookmarkTree 编号目录', () => {
           selectedId={null}
           contextGroupId={null}
           onGroupActivate={vi.fn()}
+          onAllActivate={vi.fn()}
+          onFavoritesActivate={vi.fn()}
           collapsedIds={new Set<string>()}
           onToggleCollapse={vi.fn()}
           onSelectBookmark={vi.fn()}
@@ -365,5 +373,107 @@ describe('BookmarkTree 编号目录', () => {
     const root = screen.getByTestId('tree-root')
     expect(root.contains(gB)).toBe(true)
     expect(gB.contains(bB)).toBe(true)
+  })
+})
+
+describe('Round 5：置顶节点 / 计数徽章 / 纯名称行 / 编号保障', () => {
+  it('「全部」置顶节点：计数=主机总数，点击解除过滤；未过滤时选中态', () => {
+    const onAllActivate = vi.fn()
+    renderTree({ onAllActivate, contextGroupId: null })
+    const all = screen.getByTestId('tree-all')
+    expect(all.textContent).toContain('全部')
+    expect(all.textContent).toContain('(3)') // 主机总数
+    expect(all.className).toContain('context') // 未过滤=选中态
+    fireEvent.click(all)
+    expect(onAllActivate).toHaveBeenCalledTimes(1)
+    // 过滤激活时非选中态。
+    cleanup()
+    renderTree({ onAllActivate, contextGroupId: 'g1' })
+    expect(screen.getByTestId('tree-all').className).not.toContain('context')
+  })
+
+  it('「收藏」置顶虚拟组：计数=favorite 主机数，点击 toggle 过滤；激活态 accent 图标', () => {
+    const onFavoritesActivate = vi.fn()
+    renderTree({ onFavoritesActivate, contextGroupId: null })
+    const fav = screen.getByTestId('tree-favorites')
+    expect(fav.textContent).toContain('收藏')
+    expect(fav.textContent).toContain('(1)') // b2 favorite
+    fireEvent.click(fav)
+    expect(onFavoritesActivate).toHaveBeenCalledTimes(1)
+    cleanup()
+    renderTree({ onFavoritesActivate, contextGroupId: '__favorites__' })
+    expect(screen.getByTestId('tree-favorites').className).toContain('context')
+    const icon = screen.getByTestId('tree-favorites').querySelector('.tree-icon') as HTMLElement
+    expect(icon.getAttribute('style')).toContain('var(--accent)')
+  })
+
+  it('分组计数徽章：行尾缀 (n)=子树内主机数（含后代）', () => {
+    renderTree()
+    const g1 = screen.getByTestId('group-g1')
+    expect(g1.querySelector('.tree-count')!.textContent).toBe('(2)') // b1 + g2 的 b2
+    const g2 = screen.getByTestId('group-g2')
+    expect(g2.querySelector('.tree-count')!.textContent).toBe('(1)')
+  })
+
+  it('Round 5 方案 A 纯名称行：无主机地址段；title=名称 · 主机:端口；状态点存在', () => {
+    renderTree()
+    const row = screen.getByTestId('bookmark-b1')
+    expect(row.querySelector('.tree-host')).toBeNull() // 地址段移除
+    expect(row.querySelector('.tree-name')!.getAttribute('title')).toBe('web-01 · 10.0.0.1:22')
+    expect(row.querySelector('.ledger-status-dot')).toBeTruthy() // 状态点
+  })
+
+  it('编号显示保障：深嵌套（4 级）编号完整渲染且 min-width 自适应（无省略）', () => {
+    const deepGroups: Group[] = [
+      { id: 'd1', name: 'L1', parent_id: null },
+      { id: 'd2', name: 'L2', parent_id: 'd1' },
+      { id: 'd3', name: 'L3', parent_id: 'd2' },
+      { id: 'd4', name: 'L4', parent_id: 'd3' },
+    ]
+    const deepBookmarks: Bookmark[] = [
+      { id: 'bh', name: 'deep-host-with-a-very-long-name-that-must-ellipsis', group_id: 'd4', host: '10.9.9.9', port: 22, username: 'ops', credential_id: null, color: null, favorite: false },
+    ]
+    render(
+      <BookmarkTree
+        groups={deepGroups}
+        bookmarks={deepBookmarks}
+        selectedId={null}
+        contextGroupId={null}
+        onGroupActivate={vi.fn()}
+        onAllActivate={vi.fn()}
+        onFavoritesActivate={vi.fn()}
+        collapsedIds={new Set<string>()}
+        onToggleCollapse={vi.fn()}
+        onSelectBookmark={vi.fn()}
+        onOpenLocal={vi.fn()}
+        onOpenCredentials={vi.fn()}
+        onNewBookmark={vi.fn()}
+        onNewGroup={vi.fn()}
+        onEditGroup={vi.fn()}
+        onEditBookmark={vi.fn()}
+        onDeleteBookmark={vi.fn()}
+        onDeleteGroup={vi.fn()}
+      />,
+    )
+    const hostRow = screen.getByTestId('bookmark-bh')
+    const num = hostRow.querySelector('.tree-number') as HTMLElement
+    expect(num.textContent).toBe('1.1.1.1.1') // 4 层分组 + 主机 = 五段编号
+    // 编号 min-width 按最深编号字数自适应（9 字符 → ≥69px）。
+    expect(parseFloat(num.style.minWidth)).toBeGreaterThanOrEqual(69)
+    // CSS 保障断言：nowrap + flex-shrink 0。
+    const css = readFileSync(join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'), 'utf-8')
+    expect(css).toMatch(/\.tree-number\s*\{[^}]*flex-shrink:\s*0/)
+    expect(css).toMatch(/\.tree-number\s*\{[^}]*white-space:\s*nowrap/)
+    // 深层级行完整渲染：缩进 10+4×16=74px，编号/图标/名称/状态点俱在。
+    expect(hostRow.style.paddingLeft).toBe('74px')
+    expect(hostRow.querySelector('.tree-name')!.textContent).toContain('deep-host')
+  })
+
+  it('组内悬停动作组：编辑/组内新建主机/删除齐备（Plus 预置归属）', () => {
+    const onNewBookmark = vi.fn()
+    renderTree({ onNewBookmark })
+    const g1Row = screen.getByTestId('group-g1').querySelector(':scope > .tree-row') as HTMLElement
+    fireEvent.click(within(g1Row).getByRole('button', { name: '新建主机' }))
+    expect(onNewBookmark).toHaveBeenCalledWith('g1') // 归属分组预置
   })
 })

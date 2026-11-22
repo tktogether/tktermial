@@ -5,7 +5,9 @@
     "credentials": "凭证库",
     "themeToLight": "切换到浅色",
     "themeToDark": "切换到暗色",
-    "settings": "设置"
+    "settings": "设置",
+    "sidebarCollapse": "收起目录",
+    "sidebarExpand": "展开目录"
   },
   "confirm": {
     "deleteTitle": "删除确认",
@@ -45,6 +47,8 @@
     "newBookmark": "新建主机",
     "newGroup": "新建分组",
     "toggleGroup": "展开或折叠分组",
+    "all": "全部",
+    "favorites": "收藏",
     "ctxNewBookmark": "新建主机",
     "ctxNewGroup": "新建分组",
     "ctxEdit": "编辑",
@@ -75,6 +79,11 @@
     "colLast": "上次连接",
     "colStatus": "状态",
     "empty": "键入以筛选，或新建主机（Ctrl+N）",
+    "rowConnect": "连接",
+    "rowMore": "更多操作",
+    "copyHost": "复制地址",
+    "copied": "已复制",
+    "currentGroup": "当前组：{{name}}",
     "filterGroup": "分组：{{name}}",
     "clearGroupFilter": "解除分组过滤（显示全部主机）",
     "authPassword": "口令",

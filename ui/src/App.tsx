@@ -20,7 +20,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { KeyRound, Moon, Plus, Settings, Sun, Trash2 } from 'lucide-react'
+import { KeyRound, Moon, PanelLeft, Plus, Settings, Sun, Trash2 } from 'lucide-react'
 import BookmarkTree from './features/connections/BookmarkTree'
 import ConnectionForm, { type BookmarkFormInput } from './features/connections/ConnectionForm'
 import CredentialForm from './features/connections/CredentialForm'
@@ -51,7 +51,15 @@ import { closeSession, openSession, writeSessionText, type SessionKind } from '.
 import { useWorkspace, type PaneInit } from './stores/workspace'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
-import { groupSubtreeIds, loadWorkspacePrefs, saveWorkspacePrefs, type WorkspacePrefs } from './features/connections/workspace-prefs'
+import {
+  FAVORITES_FILTER_ID,
+  groupSubtreeIds,
+  loadSidebarCollapsed,
+  loadWorkspacePrefs,
+  saveSidebarCollapsed,
+  saveWorkspacePrefs,
+  type WorkspacePrefs,
+} from './features/connections/workspace-prefs'
 import { ThemeProvider } from './theme/ThemeProvider'
 import { useTheme } from './theme/theme-utils'
 
@@ -100,6 +108,8 @@ function AppShell() {
   // 停留状态（Round 4 续）：分组过滤 + 目录折叠集合，localStorage 持久化，
   // 首屏恢复"上次停留"（无存档 → 完整内容）。
   const [prefs, setPrefs] = useState<WorkspacePrefs>(() => loadWorkspacePrefs(window.localStorage))
+  // 侧栏收起（Round 5）：tk-sidebar 持久化，首屏恢复上次状态。
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => loadSidebarCollapsed(window.localStorage))
   const [headerDate] = useState(() => new Date().toLocaleDateString('zh-CN'))
 
   // —— 数据装载（解锁后） ——
@@ -321,17 +331,32 @@ function AppShell() {
   // 目录/台账共用编号推导；台账认证列 = 凭证类别名（不含秘密）。
   const numbers = useMemo(() => computeNumbers(groups, bookmarks), [groups, bookmarks])
 
-  // 分组过滤（Round 4 续）：存档 id 失效（分组已删除）时视为未过滤。
+  // 分组过滤（Round 4 续）：存档 id 失效（分组已删除）时视为未过滤；
+  // 收藏哨兵（Round 5）走 favoritesOnly 语义（虚拟组无分组子树）。
+  const favoritesOnly = prefs.groupFilterId === FAVORITES_FILTER_ID
   const effectiveGroupFilterId =
-    prefs.groupFilterId !== null && groups.some((g) => g.id === prefs.groupFilterId)
+    prefs.groupFilterId !== null &&
+    prefs.groupFilterId !== FAVORITES_FILTER_ID &&
+    groups.some((g) => g.id === prefs.groupFilterId)
       ? prefs.groupFilterId
       : null
   const groupFilterIds = useMemo(
     () => (effectiveGroupFilterId !== null ? groupSubtreeIds(groups, effectiveGroupFilterId) : null),
     [effectiveGroupFilterId, groups],
   )
-  const groupFilterName =
-    effectiveGroupFilterId !== null ? (groups.find((g) => g.id === effectiveGroupFilterId)?.name ?? '') : ''
+  const groupFilterName = favoritesOnly
+    ? t('tree.favorites')
+    : effectiveGroupFilterId !== null
+      ? (groups.find((g) => g.id === effectiveGroupFilterId)?.name ?? '')
+      : ''
+  // 侧栏持久化（状态变化即写）。
+  useEffect(() => {
+    saveSidebarCollapsed(window.localStorage, sidebarCollapsed)
+  }, [sidebarCollapsed])
+  const toggleFavorite = useCallback((bookmark: Bookmark): void => {
+    // upsert 全量书签（favorite 取反）→ 落盘；编号/分组结构不受影响。
+    void upsertBookmark({ ...bookmark, favorite: !bookmark.favorite }).then(() => refresh())
+  }, [refresh])
   // 停留状态持久化（状态变化即写；隐私模式写失败静默，会话内仍生效）。
   useEffect(() => {
     saveWorkspacePrefs(window.localStorage, prefs)
@@ -475,6 +500,8 @@ function AppShell() {
           },
         })
       }
+      // 收藏星标随既有书签保留（表单不管理 favorite；星标 toggle 走独立 upsert）。
+      const existing = bookmarks.find((b) => b.id === input.id)
       await upsertBookmark({
         id: input.id,
         name: input.name,
@@ -484,6 +511,7 @@ function AppShell() {
         username: input.username,
         credential_id: credentialId,
         color: null,
+        favorite: existing?.favorite ?? false,
       })
       setOverlay(null)
       await refresh()
@@ -620,6 +648,17 @@ function AppShell() {
   return (
     <div className="app-root">
       <header className="app-header">
+        {/* 侧栏收起开关（Round 5）：文件头左端，收起后台账占满；状态持久化。 */}
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label={sidebarCollapsed ? t('app.sidebarExpand') : t('app.sidebarCollapse')}
+          title={sidebarCollapsed ? t('app.sidebarExpand') : t('app.sidebarCollapse')}
+          aria-expanded={!sidebarCollapsed}
+          onClick={() => setSidebarCollapsed((prev) => !prev)}
+        >
+          <PanelLeft size={16} strokeWidth={1.5} />
+        </button>
         <span className="product">{t('app.product')}</span>
         <span className="meta">{t('app.workspace')}</span>
         <span className="meta">{headerDate}</span>
@@ -652,12 +691,15 @@ function AppShell() {
         </div>
       </header>
       <div className="app-main">
+        {!sidebarCollapsed && (
         <BookmarkTree
           groups={groups}
           bookmarks={bookmarks}
           selectedId={selectedId}
-          contextGroupId={effectiveGroupFilterId}
+          contextGroupId={prefs.groupFilterId}
           onGroupActivate={(group) => toggleGroupFilter(group.id)}
+          onAllActivate={clearGroupFilter}
+          onFavoritesActivate={toggleGroupFilter.bind(null, FAVORITES_FILTER_ID)}
           collapsedIds={new Set(prefs.collapsedIds)}
           onToggleCollapse={toggleGroupCollapse}
           onSelectBookmark={(bookmark) => setSelectedId(bookmark.id)}
@@ -670,6 +712,7 @@ function AppShell() {
           onDeleteBookmark={(bookmark) => void removeBookmark(bookmark)}
           onDeleteGroup={(group) => void removeGroup(group)}
         />
+        )}
         <section className="content-area">
           {tabs.length > 0 && (
             <TabBar
@@ -699,6 +742,8 @@ function AppShell() {
               groupFilterIds={groupFilterIds}
               groupFilterName={groupFilterName}
               onClearGroupFilter={clearGroupFilter}
+              favoritesOnly={favoritesOnly}
+              onToggleFavorite={toggleFavorite}
               onSelect={(bookmark) => setSelectedId(bookmark.id)}
               onConnect={connectBookmark}
               onEdit={(bookmark) => setOverlay({ type: 'editBookmark', bookmark })}

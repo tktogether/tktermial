@@ -10,7 +10,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useState } from 'react'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import LedgerTable, { type LedgerStatus } from '../LedgerTable'
 import type { Bookmark, Group } from '../store'
 import '../../../i18n'
@@ -18,9 +18,9 @@ import '../../../i18n'
 const GROUPS: Group[] = [{ id: 'g1', name: '生产机', parent_id: null }]
 
 const BOOKMARKS: Bookmark[] = [
-  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null },
-  { id: 'b2', name: 'web-02', group_id: 'g1', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null },
-  { id: 'b3', name: 'db-01', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null },
+  { id: 'b1', name: 'web-01', group_id: 'g1', host: '10.0.0.1', port: 22, username: 'ops', credential_id: null, color: null, favorite: false },
+  { id: 'b2', name: 'web-02', group_id: 'g1', host: '10.0.1.2', port: 2200, username: 'ops', credential_id: null, color: null, favorite: false },
+  { id: 'b3', name: 'db-01', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null, favorite: false },
 ]
 
 const NUMBERS = new Map([
@@ -36,6 +36,10 @@ function Harness(props: {
   groupFilterIds?: Set<string> | null
   groupFilterName?: string
   onClearGroupFilter?: () => void
+  favoritesOnly?: boolean
+  onToggleFavorite?: (b: Bookmark) => void
+  onEdit?: (b: Bookmark) => void
+  onDelete?: (b: Bookmark) => void
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   return (
@@ -49,10 +53,12 @@ function Harness(props: {
       groupFilterIds={props.groupFilterIds}
       groupFilterName={props.groupFilterName}
       onClearGroupFilter={props.onClearGroupFilter}
+      favoritesOnly={props.favoritesOnly}
+      onToggleFavorite={props.onToggleFavorite}
       onSelect={(b) => setSelectedId(b.id)}
       onConnect={props.onConnect}
-      onEdit={vi.fn()}
-      onDelete={vi.fn()}
+      onEdit={props.onEdit ?? vi.fn()}
+      onDelete={props.onDelete ?? vi.fn()}
     />
   )
 }
@@ -204,6 +210,96 @@ describe('Round 4 续：分组过滤（与文本筛选叠加，可移除 chip）
     render(<Harness onConnect={vi.fn()} groupFilterIds={new Set(['g1'])} />)
     const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除') as HTMLInputElement
     fireEvent.change(input, { target: { value: 'web-02' } })
+    expect(screen.queryByTestId('ledger-b1')).toBeNull()
+    expect(screen.getByTestId('ledger-b2')).toBeTruthy()
+  })
+})
+
+describe('Round 5：行级动作组 / 地址复制 / 面包屑 / 收藏星标', () => {
+  it('行级动作组：连接主按钮调用 onConnect（既有连接流）；编辑/星标/更多齐备', () => {
+    const onConnect = vi.fn()
+    const onToggleFavorite = vi.fn()
+    render(<Harness onConnect={onConnect} onToggleFavorite={onToggleFavorite} />)
+    const row = screen.getByTestId('ledger-b1')
+
+    fireEvent.click(within(row).getByRole('button', { name: '连接' }))
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0].id).toBe('b1')
+
+    // 星标 toggle：accent 实心（fill=var(--accent)）。
+    fireEvent.click(within(row).getByRole('button', { name: '收藏' }))
+    expect(onToggleFavorite).toHaveBeenCalledTimes(1)
+    expect(onToggleFavorite.mock.calls[0][0].id).toBe('b1')
+
+    // 编辑仍可达。
+    fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
+  })
+
+  it('"更多"下拉：删除经 ConfirmDialog 确认后回传 onDelete', () => {
+    const onDelete = vi.fn()
+    render(<Harness onConnect={vi.fn()} onDelete={onDelete} />)
+    const row = screen.getByTestId('ledger-b1')
+    fireEvent.click(within(row).getByRole('button', { name: '更多操作' }))
+    const menu = document.querySelector('.ledger-more') as HTMLElement
+    expect(menu).toBeTruthy()
+    fireEvent.click(within(menu).getByText('删除'))
+    const dialog = screen.getByRole('alertdialog')
+    expect(within(dialog).getByText('删除主机「web-01」？')).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除' }))
+    expect(onDelete).toHaveBeenCalledTimes(1)
+    expect(onDelete.mock.calls[0][0].id).toBe('b1')
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('地址列复制：hover 图标点击后"已复制"1.5s（状态行内显示）', () => {
+    vi.useFakeTimers()
+    try {
+      render(<Harness onConnect={vi.fn()} />)
+      const row = screen.getByTestId('ledger-b1')
+      fireEvent.click(within(row).getByRole('button', { name: '复制地址' }))
+      expect(screen.getByText('已复制')).toBeTruthy()
+      act(() => {
+        vi.advanceTimersByTime(1600)
+      })
+      expect(screen.queryByText('已复制')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('当前组面包屑：文案"当前组：分组名 ×"，与既有 chip 同处整合', () => {
+    render(<Harness onConnect={vi.fn()} groupFilterIds={new Set(['g1'])} groupFilterName="生产机" />)
+    expect(screen.getByTestId('ledger-group-chip').textContent).toContain('当前组：生产机')
+    // 收藏过滤哨兵同样显示面包屑。
+    cleanup()
+    render(<Harness onConnect={vi.fn()} favoritesOnly groupFilterName="收藏" />)
+    expect(screen.getByTestId('ledger-group-chip').textContent).toContain('当前组：收藏')
+  })
+
+  it('favoritesOnly：仅显示 favorite 主机（收藏虚拟组过滤语义）', () => {
+    render(<Harness onConnect={vi.fn()} favoritesOnly />)
+    expect(screen.queryByTestId('ledger-b1')).toBeNull()
+    expect(screen.queryByTestId('ledger-b2')).toBeNull()
+    expect(screen.queryByTestId('ledger-b3')).toBeNull()
+    // 无 favorite 主机 → 空态。
+    expect(screen.getByText('键入以筛选，或新建主机（Ctrl+N）')).toBeTruthy()
+    cleanup()
+    const favoriteBookmarks = BOOKMARKS.map((b, i) => ({ ...b, favorite: i === 1 }))
+    render(
+      <LedgerTable
+        bookmarks={favoriteBookmarks}
+        groups={GROUPS}
+        numbers={NUMBERS}
+        authLabels={new Map()}
+        selectedId={null}
+        statusByBookmark={new Map()}
+        favoritesOnly
+        onSelect={vi.fn()}
+        onConnect={vi.fn()}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    )
     expect(screen.queryByTestId('ledger-b1')).toBeNull()
     expect(screen.getByTestId('ledger-b2')).toBeTruthy()
   })

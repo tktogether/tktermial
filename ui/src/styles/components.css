@@ -203,7 +203,24 @@
 .tree-row.context { background: var(--sel); }
 .tree-row.selected .tree-number { color: var(--accent); }
 .tree-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.tree-number { font: 12px/1.4 var(--font-mono); color: var(--dim); flex-shrink: 0; min-width: 20px; }
+.tree-number {
+  font: 12px/1.4 var(--font-mono);
+  color: var(--dim);
+  flex-shrink: 0; /* 编号永不省略（决策人点名）：配合 nowrap + 自适应 min-width（内联） */
+  min-width: 20px;
+  white-space: nowrap;
+}
+/* 子树主机计数徽章（Round 5）：行尾缀 (n)，与过滤语义一致。 */
+.tree-count {
+  margin-left: auto;
+  font: 12px/1.4 var(--font-mono);
+  color: var(--dim);
+  flex-shrink: 0;
+}
+.tree-row:hover .tree-count { display: none; } /* 悬停让位行内动作组 */
+/* 置顶虚拟节点（全部/收藏）：样式同分组行（Medium），选中态 .context。 */
+.tree-virtual { font-weight: 500; }
+.tree-icon-active { color: var(--accent); }
 /* 名称（Round 4-6）：ellipsis + title；最小可用宽 72px——常见 8 字符名
  * 完整显示，右侧次要区先让位（复审 R2-3）。 */
 .tree-name {
@@ -212,23 +229,11 @@
   flex-shrink: 1;
 }
 .tree-bookmark .tree-name { min-width: 72px; }
-/* 右侧次要区（主机地址）：等宽 dim、basis 96px 右对齐；空间不足时先于
- * 名称收缩至隐藏（flex-shrink 4 压过名称的 1），完整值由 title 承担。 */
-.tree-host {
-  flex: 0 1 96px;
-  min-width: 0;
-  margin-left: auto;
-  text-align: right;
-  font: 12px/1.4 var(--font-mono);
-  color: var(--dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+/* 树行（Round 5 方案 A）：纯名称行——地址全量信息由台账承载（title tooltip
+ * = 名称 · 主机:端口）。 */
 .tree-row .row-actions { display: none; gap: 2px; margin-left: auto; }
 .tree-row:hover .row-actions,
 .tree-row:focus-within .row-actions { display: inline-flex; }
-.tree-row:hover .tree-host,
-.tree-row:focus-within .tree-host { display: none; }
 
 /* 树形层级（Round 2 修正）：depth 每级 16px 作用在行内容起点（行内联
  * padding-left，BookmarkTree 承载）；辅助线为子级容器内的 1px --line
@@ -377,6 +382,22 @@
   text-overflow: ellipsis;
 }
 .ledger-table td.mono { font-family: var(--font-mono); color: var(--dim-strong); }
+/* 地址列复制（Round 5）：hover 浮现复制图标，点击后"已复制"1.5s。 */
+.host-cell { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
+.host-cell .host-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-cell .copy-btn { width: 20px; height: 20px; visibility: hidden; }
+tr:hover .host-cell .copy-btn,
+.host-cell:hover .copy-btn { visibility: visible; }
+.copied-hint { font: 11px/1 var(--font-ui); color: var(--green-text); white-space: nowrap; }
+/* 行级动作组（Round 5）：连接主按钮 + 编辑/星标/更多；hover 浮现。 */
+.ops-actions { gap: 4px; align-items: center; }
+.btn-row-connect {
+  min-height: 24px;
+  padding: 0 10px;
+  font: 500 12px/1 var(--font-ui);
+  white-space: nowrap;
+}
+.star-btn { color: var(--line); }
 .ledger-table tbody tr { cursor: pointer; }
 .ledger-table tbody tr:hover { background: var(--sel); }
 .ledger-table tbody tr.selected { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }

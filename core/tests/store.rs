@@ -34,6 +34,7 @@ fn sample_bookmark(id: Uuid, group_id: Option<Uuid>) -> Bookmark {
         username: String::from("root"),
         credential_id: None,
         color: None,
+        favorite: false,
     }
 }
 
@@ -187,6 +188,51 @@ fn bookmark_store_save_after_group_delete_keeps_nulled_group_id() {
         None,
         "disk must keep the nulled group_id after the existing bookmark store's save"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// M1.1 吸收段：收藏星标（favorite）字段——旧格式（无 favorite 字段）向后
+/// 兼容为 false；roundtrip 保留 true。
+#[test]
+fn bookmark_favorite_field_backward_compatible() {
+    let dir = temp_dir("favorite-compat");
+    let path = dir.join("bookmarks.json");
+
+    // 1. 旧格式落盘：bookmarks 数组条目不带 favorite 字段。
+    let legacy = serde_json::json!({
+        "bookmarks": [
+            {
+                "id": "11111111-2222-3333-4444-555555555555",
+                "name": "legacy-host",
+                "group_id": null,
+                "host": "10.0.0.1",
+                "port": 22,
+                "username": "root",
+                "credential_id": null,
+                "color": null
+            }
+        ],
+        "groups": []
+    });
+    std::fs::write(&path, serde_json::to_vec(&legacy).expect("serialize legacy")).expect("write legacy");
+
+    let store = BookmarkStore::load(&path).expect("load legacy store");
+    let bookmarks = store.list();
+    assert_eq!(bookmarks.len(), 1, "legacy entry loads");
+    assert!(!bookmarks[0].favorite, "missing favorite field defaults to false");
+
+    // 2. 新格式 roundtrip：favorite=true 落盘再读回保持。
+    let mut favorite = store.list()[0].clone();
+    favorite.favorite = true;
+    favorite.name = String::from("favorite-host");
+    store.upsert(favorite).expect("upsert favorite");
+    drop(store);
+
+    let reopened = BookmarkStore::load(&path).expect("reload");
+    let bookmarks = reopened.list();
+    assert_eq!(bookmarks.len(), 1);
+    assert!(bookmarks[0].favorite, "favorite survives save/load roundtrip");
 
     let _ = fs::remove_dir_all(&dir);
 }
