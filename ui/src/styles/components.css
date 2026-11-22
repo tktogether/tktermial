@@ -733,8 +733,7 @@ tr:hover .host-cell .copy-btn,
 .sftp-panel-collapse:hover { background: var(--cell); color: var(--text); }
 .sftp-panel-collapse:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .sftp-panel-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
-.sftp-panel-content { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; }
-.sftp-panel-placeholder { font: 12px/1.5 var(--font-ui); color: var(--dim); }
+.sftp-panel-content { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .sftp-panel-note {
   flex: 1;
   display: flex;
@@ -759,6 +758,129 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-panel-rail:hover { background: var(--cell); color: var(--text); }
 .sftp-panel-rail:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+/* ===== 远端浏览器（SFTP 面板内容区，M2a Task 7） =====
+ * 工具行（面包屑 + 新建目录）+ 列表/状态区。行 36px 紧凑、悬停 --sel；
+ * 名称单行 ellipsis（title 全名）、大小等宽 dim 右对齐、修改时间 dim。
+ * 全部直角、1px、token 色，滚动条沿用全局自定义样式。 */
+
+.remote-browser { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+/* 工具行：面包屑横向可滚（深路径不换行、不挤压动作按钮）。 */
+.sftp-toolbar {
+  height: 36px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px 0 6px;
+  border-bottom: 1px solid var(--line);
+}
+.sftp-breadcrumb {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+.sftp-breadcrumb::-webkit-scrollbar { display: none; }
+.sftp-crumb-group { display: inline-flex; align-items: center; flex-shrink: 0; }
+.sftp-crumb-sep { flex-shrink: 0; color: var(--dim); font: 12px/1 var(--font-mono); }
+.sftp-crumb {
+  flex-shrink: 0;
+  min-height: 26px;
+  padding: 0 2px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 12px/1 var(--font-mono);
+  cursor: pointer;
+}
+.sftp-crumb:hover { background: var(--cell); color: var(--text); }
+.sftp-crumb:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-crumb.current { color: var(--text); }
+.sftp-crumb:disabled { color: var(--disabled); cursor: default; }
+.sftp-crumb:disabled:hover { background: transparent; }
+.sftp-new-folder { flex-shrink: 0; }
+
+/* 动作失败条（新建/重命名/删除）：i18n 原因 + 原始错误 title。 */
+.sftp-action-error {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--cell);
+  color: var(--danger);
+  font: 12px/1.5 var(--font-note);
+  word-break: break-all;
+}
+
+.sftp-list { flex: 1; min-height: 0; overflow: auto; }
+.sftp-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) 64px 84px;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 8px;
+  color: var(--text);
+  font: 13px/1.4 var(--font-ui);
+  white-space: nowrap;
+}
+.sftp-row.dir { cursor: pointer; }
+.sftp-row:hover { background: var(--sel); }
+.sftp-icon { color: var(--dim-strong); }
+.sftp-name { overflow: hidden; text-overflow: ellipsis; }
+.sftp-size { text-align: right; font: 12px/1.4 var(--font-mono); color: var(--dim); }
+.sftp-mtime { text-align: right; font: 12px/1.4 var(--font-ui); color: var(--dim); }
+/* 悬停动作区覆盖右侧元数据列（36px 行内固定 24px 图标按钮）。 */
+.sftp-row-actions {
+  display: none;
+  position: absolute;
+  right: 4px;
+  top: 6px;
+  align-items: center;
+  gap: 2px;
+  padding-left: 4px;
+  background: var(--sel);
+}
+.sftp-row:hover .sftp-row-actions,
+.sftp-row:focus-within .sftp-row-actions { display: inline-flex; }
+.sftp-row:hover .sftp-size,
+.sftp-row:hover .sftp-mtime,
+.sftp-row:focus-within .sftp-size,
+.sftp-row:focus-within .sftp-mtime { visibility: hidden; }
+
+/* loading 骨架：与行同网格的占位块；不参与鼠标/读屏。 */
+.sftp-loading { flex: 1; min-height: 0; overflow: hidden; }
+.sftp-row.skeleton { pointer-events: none; }
+.sftp-skel-icon { width: 14px; height: 14px; background: var(--cell); }
+.sftp-skel-name { width: 70%; height: 10px; background: var(--cell); }
+.sftp-skel-meta { width: 100%; height: 10px; background: var(--cell); }
+.sftp-skel-meta.short { width: 80%; justify-self: end; }
+
+/* empty / error 状态区。 */
+.sftp-list-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  text-align: center;
+  font: 12px/1.6 var(--font-note);
+  color: var(--dim-strong);
+}
+.sftp-error-text { max-width: 100%; word-break: break-all; }
+.sftp-retry { min-height: 32px; padding: 0 14px; }
+
+/* 输入对话框（TextPromptDialog）：沿用 confirm-dialog 同族窄面板语法；
+ * 输入框占满整行，聚焦 accent 描边由 .input:focus 承载。 */
+.prompt-dialog { min-width: 360px; max-width: 440px; }
+.prompt-dialog .input { width: 100%; box-sizing: border-box; }
 
 .session-placeholder {
   flex: 1;

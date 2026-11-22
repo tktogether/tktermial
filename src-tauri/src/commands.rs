@@ -1600,6 +1600,54 @@ pub async fn remote_stat_exists(
         .is_some())
 }
 
+/// 创建远端目录（Task 1 `SftpSession::mkdir` 薄封装；单层，不建父目录）。
+#[tauri::command]
+pub async fn remote_mkdir(
+    session_id: u64,
+    remote_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    let sftp = service.sftp(session_id).await?;
+    sftp.mkdir(&remote_path)
+        .await
+        .map_err(|e| AppError::Ssh(e.to_string()))
+}
+
+/// 重命名远端文件或目录（Task 1 `SftpSession::rename` 薄封装）。
+#[tauri::command]
+pub async fn remote_rename(
+    session_id: u64,
+    from_path: String,
+    to_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    let sftp = service.sftp(session_id).await?;
+    sftp.rename(&from_path, &to_path)
+        .await
+        .map_err(|e| AppError::Ssh(e.to_string()))
+}
+
+/// 删除远端文件或目录（目录走 Task 1 递归删除：先内容后目录，符号链接
+/// 删除链接本身）。`is_dir` 由前端条目类型给出，避免额外一次 stat RTT。
+#[tauri::command]
+pub async fn remote_remove(
+    session_id: u64,
+    remote_path: String,
+    is_dir: bool,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    let sftp = service.sftp(session_id).await?;
+    if is_dir {
+        sftp.remove_dir_recursive(&remote_path).await
+    } else {
+        sftp.remove_file(Path::new(&remote_path)).await
+    }
+    .map_err(|e| AppError::Ssh(e.to_string()))
+}
+
 /// 列出本地目录（真实 fs；不存在/不可读以错误返回）。
 #[tauri::command]
 pub fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {

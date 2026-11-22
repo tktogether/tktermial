@@ -54,6 +54,10 @@ pub fn run() {
       commands::transfer_retry,
       commands::remote_list,
       commands::remote_stat_exists,
+      // 远端管理动作（M2a Task 7：新建目录/重命名/删除薄封装）
+      commands::remote_mkdir,
+      commands::remote_rename,
+      commands::remote_remove,
       commands::local_list_dir,
       // 台账/目录/凭证库（Task 11）
       store_commands::bookmarks_list,

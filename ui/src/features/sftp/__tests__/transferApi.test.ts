@@ -11,9 +11,12 @@ import {
   listLocalDirectory,
   listRemoteDirectory,
   listTransfers,
+  mkdirRemote,
   pauseTransfer,
   progressEventName,
   remotePathExists,
+  removeRemote,
+  renameRemote,
   resumeTransfer,
   retryTransfer,
   watchTransfer,
@@ -138,6 +141,30 @@ describe('SFTP 浏览命令', () => {
     const local = await listLocalDirectory('C:/tmp')
     expect(invokeMock).toHaveBeenNthCalledWith(3, 'local_list_dir', { path: 'C:/tmp' })
     expect(local[0]).toMatchObject({ name: 'a.bin', is_dir: false, size: 12 })
+  })
+})
+
+describe('远端管理命令（Task 7 薄封装）', () => {
+  it('mkdir/rename/remove 顶层参数 camelCase，命令名与 Rust 端一致', async () => {
+    await mkdirRemote(3, '/home/user/newdir')
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'remote_mkdir', {
+      sessionId: 3,
+      remotePath: '/home/user/newdir',
+    })
+
+    await renameRemote(3, '/home/user/old.txt', '/home/user/new.txt')
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'remote_rename', {
+      sessionId: 3,
+      fromPath: '/home/user/old.txt',
+      toPath: '/home/user/new.txt',
+    })
+
+    await removeRemote(3, '/home/user/docs', true)
+    expect(invokeMock).toHaveBeenNthCalledWith(3, 'remote_remove', {
+      sessionId: 3,
+      remotePath: '/home/user/docs',
+      isDir: true,
+    })
   })
 })
 

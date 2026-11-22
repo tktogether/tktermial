@@ -184,6 +184,18 @@ describe('SftpPanel 外壳（页签级、焦点跟随）', () => {
     expect(screen.queryByTestId('sftp-panel-content')).toBeNull()
     expect(paneId).toBeTruthy()
   })
+
+  it('远端会话展开 → 内容区挂载远端浏览器（Task 7），占位文案移除', () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
+    renderPanel(tabId, paneId)
+    pressPanelShortcut()
+
+    expect(screen.getByTestId('sftp-panel-content')).toBeTruthy()
+    expect(screen.getByTestId('remote-browser')).toBeTruthy()
+    expect(screen.getByTestId('remote-browser').getAttribute('data-session-id')).toBe('101')
+    expect(screen.getByTestId('remote-browser').getAttribute('data-host-id')).toBe('bm-1')
+    expect(screen.queryByText('文件浏览与传输队列')).toBeNull()
+  })
 })
 
 describe('SftpPanel 收起/展开（Ctrl+Shift+F 全局开关）', () => {

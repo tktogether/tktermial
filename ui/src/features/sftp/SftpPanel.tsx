@@ -18,6 +18,7 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { PanelRight } from 'lucide-react'
 import { useWorkspace } from '../../stores/workspace'
+import RemoteBrowser from './RemoteBrowser'
 
 /** 文件栏宽度边界与默认值（brief 固定：280-520px，默认 320）。 */
 const WIDTH_MIN = 280
@@ -160,9 +161,10 @@ export default function SftpPanel({ tabId, activePaneId }: SftpPanelProps) {
                   {t('sftp.panelLocalDisabled')}
                 </div>
               ) : sessionId !== null ? (
-                // 占位：远端/本地浏览器与传输队列由后续任务挂进内容区。
                 <div className="sftp-panel-content" data-testid="sftp-panel-content">
-                  <span className="sftp-panel-placeholder">{t('sftp.panelPlaceholder')}</span>
+                  {/* Task 7：远端浏览器挂入内容区；焦点切到另一 pane 时以
+                      sessionId 重挂载（路径状态回到根，不做跨会话猜测）。 */}
+                  <RemoteBrowser key={sessionId} hostId={hostId} sessionId={sessionId} />
                 </div>
               ) : (
                 <div className="sftp-panel-note" data-testid="sftp-panel-pending">

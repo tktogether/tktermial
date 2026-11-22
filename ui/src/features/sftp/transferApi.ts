@@ -163,6 +163,29 @@ export async function remotePathExists(
   return invoke<boolean>('remote_stat_exists', { sessionId, remotePath })
 }
 
+/** 创建远端目录（Task 1 `SftpSession::mkdir` 的薄封装，单层不建父目录）。 */
+export async function mkdirRemote(sessionId: number, remotePath: string): Promise<void> {
+  await invoke('remote_mkdir', { sessionId, remotePath })
+}
+
+/** 重命名远端文件或目录。 */
+export async function renameRemote(
+  sessionId: number,
+  fromPath: string,
+  toPath: string,
+): Promise<void> {
+  await invoke('remote_rename', { sessionId, fromPath, toPath })
+}
+
+/** 删除远端文件或目录（目录按递归删除语义，由后端执行）。 */
+export async function removeRemote(
+  sessionId: number,
+  remotePath: string,
+  isDir: boolean,
+): Promise<void> {
+  await invoke('remote_remove', { sessionId, remotePath, isDir })
+}
+
 /** 列出本地目录（不存在/不可读以错误返回，不当作空目录）。 */
 export async function listLocalDirectory(path: string): Promise<LocalEntry[]> {
   return invoke<LocalEntry[]>('local_list_dir', { path })

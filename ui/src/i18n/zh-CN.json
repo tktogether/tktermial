@@ -17,7 +17,8 @@
   "confirm": {
     "deleteTitle": "删除确认",
     "cancel": "取消",
-    "confirmDelete": "删除"
+    "confirmDelete": "删除",
+    "ok": "确定"
   },
   "hostkey": {
     "title": "首次连接 · 主机指纹确认",
@@ -205,7 +206,25 @@
     "panelResize": "拖拽调节文件栏宽度",
     "panelLocalDisabled": "本地会话不提供文件栏",
     "panelPending": "会话尚未建立",
-    "panelPlaceholder": "文件浏览与传输队列"
+    "path": "路径",
+    "parent": "上级目录",
+    "newFolder": "新建目录",
+    "newFolderTitle": "新建目录",
+    "rename": "重命名",
+    "renameTitle": "重命名",
+    "delete": "删除",
+    "nameLabel": "名称",
+    "nameRequired": "名称不能为空",
+    "nameNoSlash": "名称不能包含 /",
+    "empty": "此目录为空",
+    "loading": "正在加载目录…",
+    "loadError": "目录读取失败：{{reason}}",
+    "retry": "重试",
+    "actionFailed": "操作失败：{{reason}}",
+    "noSize": "—",
+    "confirmDeleteFile": "删除文件「{{name}}」？",
+    "confirmDeleteDir": "删除目录「{{name}}」及其全部内容？此操作不可撤销。",
+    "dragDirHint": "目录传输 M2a 之后"
   },
   "tabs": {
     "label": "会话页签"
