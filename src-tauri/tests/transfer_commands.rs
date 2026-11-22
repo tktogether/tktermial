@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tktermial_lib::commands::{
-    ensure_overwrite_authorized, finalize_local, item_to_dto, job_to_item, part_path_for,
-    resolve_conflict, verify_transfer_complete, ConflictDecision, ConflictStrategy, ExistsFuture,
-    TargetProbe, TransferJob,
+    ensure_overwrite_authorized, finalize_local, item_to_dto, job_to_item,
+    part_path_belongs_to_target, part_path_for, resolve_conflict, verify_transfer_complete,
+    ConflictDecision, ConflictStrategy, ExistsFuture, TargetProbe, TransferJob,
 };
 use tktermial_lib::local_fs::list_dir;
 use tktermial_lib::transfers::{
@@ -77,6 +77,8 @@ fn upload_job() -> TransferJob {
         local_path: String::from("/local/source.bin"),
         remote_path: String::from("/remote/target.bin"),
         conflict: None,
+        part_path: None,
+        offset: None,
     }
 }
 
@@ -87,6 +89,8 @@ fn download_job() -> TransferJob {
         local_path: String::from("/local/target.bin"),
         remote_path: String::from("/remote/source.bin"),
         conflict: None,
+        part_path: None,
+        offset: None,
     }
 }
 
@@ -109,6 +113,62 @@ fn transfer_job_maps_to_item_with_direction_specific_target() {
     assert_eq!(download.remote_path, "/remote/source.bin", "download keeps remote source");
     assert_eq!(download.local_path, "/local/renamed.bin", "download target is local path");
     assert_eq!(download.size, 1024, "size from remote stat");
+}
+
+/// 恢复请求：旧 `part_path` 与 `offset` 原样进入队列条目（实际长度由服务校正）。
+#[test]
+fn transfer_job_maps_restore_part_path_and_offset() {
+    let mut job = upload_job();
+    job.part_path = Some(String::from("/remote/target.bin.42.part"));
+    job.offset = Some(700);
+    let item = job_to_item(&job, String::from("/remote/target.bin"), 1000);
+    assert_eq!(
+        item.part_path, "/remote/target.bin.42.part",
+        "restore reuses the caller-provided part path"
+    );
+    assert_eq!(item.offset, 700, "stored offset seeds the initial view");
+    assert_eq!(item.size, 1000, "size still comes from source stat");
+}
+
+/// 普通入队不携带恢复字段：缺失的 part_path/offset/conflict 反序列化为 None。
+#[test]
+fn transfer_job_missing_restore_fields_deserializes() {
+    let json = r#"{"session_id":7,"direction":"upload","local_path":"/local/a","remote_path":"/remote/b"}"#;
+    let job: TransferJob = serde_json::from_str(json).expect("normal job deserializes");
+    assert!(job.conflict.is_none());
+    assert!(job.part_path.is_none());
+    assert!(job.offset.is_none());
+}
+
+/// 恢复 part 路径必须形如 `{target}.{旧id}.part`，拒绝任意文件复用。
+#[test]
+fn restore_part_path_must_belong_to_target() {
+    assert!(part_path_belongs_to_target(
+        "/remote/target.bin",
+        "/remote/target.bin.42.part"
+    ));
+    assert!(part_path_belongs_to_target(
+        "C:\\Users\\me\\Downloads\\file.zip",
+        "C:\\Users\\me\\Downloads\\file.zip.3.part"
+    ));
+    for probe in [
+        "",
+        "/remote/target.bin",
+        "/remote/target.bin.part",
+        "/remote/target.bin.42.PART",
+        "/remote/target.bin.42.part.extra",
+        "/remote/target.bin..part",
+        "/remote/target.bin.-1.part",
+        "/remote/target.bin.1a.part",
+        "/remote/target-other.bin.42.part",
+        "/remote/target.bin/../evil.42.part",
+        "/etc/passwd",
+    ] {
+        assert!(
+            !part_path_belongs_to_target("/remote/target.bin", probe),
+            "must reject {probe:?}"
+        );
+    }
 }
 
 /// `.part` 命名契约：`{目标路径}.{transferId}.part`（只认本任务自己的 part）。
@@ -277,6 +337,10 @@ fn transfer_item_to_dto_maps_offset_and_state() {
     assert_eq!(dto.bytes_done, 512, "offset exposed as bytes_done");
     assert_eq!(dto.size, 2048, "size mapped");
     assert_eq!(dto.state, TransferState::Paused, "state mapped");
+    assert_eq!(
+        dto.part_path, "/local/out.bin.5.part",
+        "part path exposed for restart restore persistence"
+    );
     assert_eq!(dto.error.as_deref(), Some("paused"), "error mapped");
 }
 

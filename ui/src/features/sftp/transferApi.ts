@@ -30,6 +30,10 @@ export interface TransferJob {
   remote_path: string
   /** 缺省时先做冲突预判（存在则返回 conflict=true，不入队）。 */
   conflict?: ConflictStrategy
+  /** 恢复续传：旧进程创建、后端校验属于目标的 `.part` 路径。 */
+  part_path?: string
+  /** 旧进度元数据；实际 offset 以后端 `.part` 长度为权威。 */
+  offset?: number
 }
 
 /** `transfer_add` 单项结果；Skip 策略与冲突预判时 id 缺省。 */
@@ -49,6 +53,8 @@ export interface TransferItemDto {
   size: number
   bytes_done: number
   state: TransferState
+  /** 本次任务创建的 `.part` 路径；前端持久化后供重启恢复复用。 */
+  part_path: string
   error?: string
 }
 

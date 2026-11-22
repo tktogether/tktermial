@@ -37,7 +37,12 @@ function viewItem(patch: Partial<TransferItemView> = {}): TransferItemView {
 }
 
 function seed(items: TransferItemView[]): void {
-  useTransferStore.setState({ items, activeHostSessions: {} })
+  useTransferStore.setState({
+    items,
+    activeHostSessions: {},
+    pendingProgress: {},
+    pendingDone: {},
+  })
 }
 
 function readStorage(): unknown {
@@ -60,12 +65,23 @@ const RESTORE_RECORD = {
   state: 'running',
   bytesDone: 512,
   size: 2048,
+  partPath: 'C:/tmp/x.bin.3.part',
 }
 
 beforeEach(() => {
   invokeMock.mockReset()
+  // reconcile 的默认快照为空；具体用例按需覆盖单次返回值。
+  invokeMock.mockImplementation((command: string) => {
+    if (command === 'transfer_list') return Promise.resolve([])
+    return Promise.resolve(undefined)
+  })
   window.localStorage.clear()
-  useTransferStore.setState({ items: [], activeHostSessions: {} })
+  useTransferStore.setState({
+    items: [],
+    activeHostSessions: {},
+    pendingProgress: {},
+    pendingDone: {},
+  })
 })
 
 describe('进度/完成事件', () => {
@@ -132,7 +148,7 @@ describe('进度/完成事件', () => {
 })
 
 describe('入队登记与持久化', () => {
-  it('trackEnqueued 按请求+结果登记 queued 视图；冲突/跳过项不入列', () => {
+  it('trackEnqueued 按请求+结果登记 queued 视图；冲突/跳过项不入列', async () => {
     const requests: EnqueueRequest[] = [
       {
         hostId: 'host-a',
@@ -160,7 +176,7 @@ describe('入队登记与持久化', () => {
       },
     ]
 
-    const ids = useTransferStore.getState().trackEnqueued(requests, [
+    const ids = await useTransferStore.getState().trackEnqueued(requests, [
       { id: 3 },
       { conflict: true, rename_candidate: '/home/user/b (1).bin' },
       { id: 4, rename_candidate: 'C:/tmp/c (1).bin' },
@@ -194,8 +210,8 @@ describe('入队登记与持久化', () => {
     expect(JSON.stringify(persisted)).not.toMatch(/secret|password|passphrase|token/i)
   })
 
-  it('持久化 roundtrip：done 不落盘、failed 保留；重启后置 restore-pending', () => {
-    useTransferStore.getState().trackEnqueued(
+  it('持久化 roundtrip：done 不落盘、failed 保留；重启后置 restore-pending', async () => {
+    await useTransferStore.getState().trackEnqueued(
       [
         {
           hostId: 'host-a',
@@ -236,7 +252,12 @@ describe('入队登记与持久化', () => {
     expect(JSON.stringify(persisted)).not.toMatch(/secret|password|passphrase|token/i)
 
     // 模拟进程重启：内存清空 + restoreFromStorage。
-    useTransferStore.setState({ items: [], activeHostSessions: {} })
+    useTransferStore.setState({
+      items: [],
+      activeHostSessions: {},
+      pendingProgress: {},
+      pendingDone: {},
+    })
     expect(useTransferStore.getState().restoreFromStorage()).toBe(1)
     const restored = useTransferStore.getState().items[0]
     expect(restored.state).toBe('restore-pending')
@@ -251,8 +272,8 @@ describe('入队登记与持久化', () => {
     expect(restored.error).toBeUndefined()
   })
 
-  it('进度事件不实时落盘（设计规范：仅在暂停/失败点持久化）', () => {
-    useTransferStore.getState().trackEnqueued(
+  it('进度事件不实时落盘（设计规范：仅在暂停/失败点持久化）', async () => {
+    await useTransferStore.getState().trackEnqueued(
       [
         {
           hostId: 'host-a',
@@ -271,13 +292,13 @@ describe('入队登记与持久化', () => {
     expect(persisted[0]).toMatchObject({ state: 'queued', bytesDone: 0 })
   })
 
-  it('恢复行使用独立本地 id：重启后新任务的同号进度不会串到恢复行', () => {
+  it('恢复行使用独立本地 id：重启后新任务的同号进度不会串到恢复行', async () => {
     writePersisted([RESTORE_RECORD])
     useTransferStore.getState().restoreFromStorage()
     const restoredId = useTransferStore.getState().items[0].id
     expect(restoredId).toBeLessThan(0)
 
-    useTransferStore.getState().trackEnqueued(
+    await useTransferStore.getState().trackEnqueued(
       [
         {
           hostId: 'host-a',
@@ -299,10 +320,10 @@ describe('入队登记与持久化', () => {
     expect(live).toMatchObject({ state: 'running', bytesDone: 5 })
   })
 
-  it('多次重启不丢行：恢复行（负 id）与新任务同号各自保留', () => {
+  it('多次重启不丢行：恢复行（负 id）与新任务同号各自保留', async () => {
     writePersisted([RESTORE_RECORD])
     useTransferStore.getState().restoreFromStorage()
-    useTransferStore.getState().trackEnqueued(
+    await useTransferStore.getState().trackEnqueued(
       [
         {
           hostId: 'host-a',
@@ -323,7 +344,12 @@ describe('入队登记与持久化', () => {
     expect(liveRow?.id).toBe(3)
 
     // 第二次重启：恢复行重新编号，与新进程 id 不冲突，两条都在。
-    useTransferStore.setState({ items: [], activeHostSessions: {} })
+    useTransferStore.setState({
+      items: [],
+      activeHostSessions: {},
+      pendingProgress: {},
+      pendingDone: {},
+    })
     expect(useTransferStore.getState().restoreFromStorage()).toBe(2)
     const ids = useTransferStore.getState().items.map((item) => item.id)
     expect(new Set(ids).size).toBe(2)
@@ -340,9 +366,153 @@ describe('入队登记与持久化', () => {
       { ...RESTORE_RECORD, direction: 'sideways' },
       { ...RESTORE_RECORD, hostId: 42 },
       { ...RESTORE_RECORD, sessionId: -1 },
+      { ...RESTORE_RECORD, partPath: '' },
     ])
     expect(useTransferStore.getState().restoreFromStorage()).toBe(0)
     expect(useTransferStore.getState().items).toEqual([])
+  })
+})
+
+describe('reconcile 与迟到终态', () => {
+  it('入队后 reconcile 从 transfer_list 捕获 partPath 并持久化', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 3,
+            session_id: 7,
+            direction: 'upload',
+            local_path: 'C:/tmp/a.bin',
+            remote_path: '/home/user/a.bin',
+            size: 100,
+            bytes_done: 0,
+            state: 'queued',
+            part_path: '/home/user/a.bin.3.part',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await useTransferStore.getState().trackEnqueued(
+      [
+        {
+          hostId: 'host-a',
+          sessionId: 7,
+          direction: 'upload',
+          localPath: 'C:/tmp/a.bin',
+          remotePath: '/home/user/a.bin',
+          size: 100,
+        },
+      ],
+      [{ id: 3 }],
+    )
+
+    const item = useTransferStore.getState().items[0]
+    expect(item.partPath).toBe('/home/user/a.bin.3.part')
+    expect(readStorage()).toEqual([
+      expect.objectContaining({
+        id: 3,
+        state: 'queued',
+        partPath: '/home/user/a.bin.3.part',
+      }),
+    ])
+  })
+
+  it('done 先于行到达：缓冲后 reconcile 补齐行且状态正确', async () => {
+    // 事件先到（store 尚无该 id 的行）。
+    useTransferStore.getState().applyDone(9, { ok: true })
+    expect(useTransferStore.getState().items).toEqual([])
+    expect(useTransferStore.getState().pendingDone[9]).toEqual({ ok: true })
+
+    // 抽屉打开/入队后对账：后端快照补行（hostId 未知为 null）。
+    invokeMock.mockResolvedValueOnce([
+      {
+        id: 9,
+        session_id: 7,
+        direction: 'download',
+        local_path: 'C:/tmp/done.bin',
+        remote_path: '/home/user/done.bin',
+        size: 100,
+        bytes_done: 100,
+        state: 'done',
+        part_path: 'C:/tmp/done.bin.9.part',
+      },
+    ])
+    await useTransferStore.getState().reconcile()
+
+    const item = useTransferStore.getState().items.find((row) => row.id === 9)
+    expect(item).toMatchObject({
+      state: 'done',
+      bytesDone: 100,
+      size: 100,
+      speedBps: 0,
+      partPath: 'C:/tmp/done.bin.9.part',
+    })
+    expect(useTransferStore.getState().pendingDone[9]).toBeUndefined()
+  })
+
+  it('reconcile 先建行、随后登记不重复且保留终态并补 hostId', async () => {
+    invokeMock.mockResolvedValueOnce([
+      {
+        id: 3,
+        session_id: 7,
+        direction: 'upload',
+        local_path: 'C:/tmp/a.bin',
+        remote_path: '/home/user/a.bin',
+        size: 10,
+        bytes_done: 10,
+        state: 'done',
+        part_path: '/home/user/a.bin.3.part',
+      },
+    ])
+    await useTransferStore.getState().reconcile()
+    expect(useTransferStore.getState().items).toHaveLength(1)
+    expect(useTransferStore.getState().items[0]).toMatchObject({
+      id: 3,
+      hostId: null,
+      state: 'done',
+    })
+
+    await useTransferStore.getState().trackEnqueued(
+      [
+        {
+          hostId: 'host-a',
+          sessionId: 7,
+          direction: 'upload',
+          localPath: 'C:/tmp/a.bin',
+          remotePath: '/home/user/a.bin',
+          size: 10,
+        },
+      ],
+      [{ id: 3 }],
+    )
+    const items = useTransferStore.getState().items
+    expect(items).toHaveLength(1)
+    expect(items[0]).toMatchObject({ id: 3, hostId: 'host-a', state: 'done' })
+  })
+
+  it('行登记时消费缓冲终态（快速失败任务不会永久 queued）', async () => {
+    useTransferStore.getState().applyDone(7, { ok: false, error: 'boom' })
+
+    await useTransferStore.getState().trackEnqueued(
+      [
+        {
+          hostId: 'host-a',
+          sessionId: 7,
+          direction: 'upload',
+          localPath: 'C:/tmp/fast.bin',
+          remotePath: '/home/user/fast.bin',
+          size: 10,
+        },
+      ],
+      [{ id: 7 }],
+    )
+
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('failed')
+    expect(item.error).toBe('boom')
+    expect(useTransferStore.getState().pendingDone[7]).toBeUndefined()
   })
 })
 
@@ -391,6 +561,8 @@ describe('restore-pending 会话门控与恢复', () => {
           direction: 'download',
           local_path: 'C:/tmp/x.bin',
           remote_path: '/home/user/x.bin',
+          part_path: 'C:/tmp/x.bin.3.part',
+          offset: 512,
         },
       ],
     })
@@ -406,9 +578,15 @@ describe('restore-pending 会话门控与恢复', () => {
       size: 2048,
       bytesDone: 512,
       speedBps: 0,
+      partPath: 'C:/tmp/x.bin.3.part',
     })
     expect(readStorage()).toEqual([
-      expect.objectContaining({ id: 41, sessionId: 22, state: 'queued' }),
+      expect.objectContaining({
+        id: 41,
+        sessionId: 22,
+        state: 'queued',
+        partPath: 'C:/tmp/x.bin.3.part',
+      }),
     ])
   })
 
@@ -425,6 +603,29 @@ describe('restore-pending 会话门控与恢复', () => {
       sessionId: 22,
       state: 'queued',
     })
+  })
+
+  it('并发 restore 只产生一次 transfer_add（local id in-flight guard）', async () => {
+    writePersisted([RESTORE_RECORD])
+    useTransferStore.getState().restoreFromStorage()
+    useTransferStore.getState().registerHostSession('host-a', 22)
+    const restoredId = useTransferStore.getState().items[0].id
+    let addCalls = 0
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_add') {
+        addCalls += 1
+        return Promise.resolve([{ id: 41 }])
+      }
+      if (command === 'transfer_list') return Promise.resolve([])
+      return Promise.resolve(undefined)
+    })
+
+    const first = useTransferStore.getState().restore(restoredId)
+    const second = useTransferStore.getState().restore(restoredId)
+
+    expect(await second).toBeNull()
+    expect(await first).toBe(41)
+    expect(addCalls).toBe(1)
   })
 
   it('restore 无活跃会话时不发 IPC 并保持 restore-pending', async () => {
@@ -510,6 +711,22 @@ describe('任务动作联动后端', () => {
     const item = useTransferStore.getState().items[0]
     expect(item.state).toBe('queued')
     expect(item.error).toBeUndefined()
+  })
+
+  it('并发 resume 只发一次 transfer_resume', async () => {
+    seed([viewItem({ id: 5, state: 'paused' })])
+    let resumeCalls = 0
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_resume') resumeCalls += 1
+      return Promise.resolve(undefined)
+    })
+
+    const first = useTransferStore.getState().resume(5)
+    const second = useTransferStore.getState().resume(5)
+
+    expect(await second).toBe(false)
+    expect(await first).toBe(true)
+    expect(resumeCalls).toBe(1)
   })
 
   it('状态不允许的动作不发 IPC', async () => {

@@ -539,6 +539,66 @@ async fn resume_realigns_to_actual_part_size() {
     assert_eq!(starts[1].1, 2_000, "resume offset follows actual part size, not stored offset");
 }
 
+/// 3b. 恢复请求沿用旧 `.part`：runner 从盘上实际长度起传（不信任请求 offset）。
+#[tokio::test]
+async fn restore_with_supplied_part_path_starts_from_actual_length() {
+    let (fake, _stops, _gate) = make_fake(
+        FakeMode::Stream { chunk: 20_000, delay: Duration::from_millis(2) },
+        200_000,
+    );
+    let service = make_service(&fake);
+    let part = "restore-existing.42.part";
+    fake.set_written(part, 80_000);
+
+    let mut transfer = item(1, part, 200_000);
+    transfer.offset = 150_000; // 旧进度元数据故意领先于实际 .part
+    let id = service.add(transfer);
+
+    eventually(|| find(&service, id).state == TransferState::Done).await;
+    let starts = fake.starts.lock().expect("starts lock").clone();
+    assert_eq!(starts.len(), 1, "restore starts one attempt");
+    assert_eq!(
+        starts[0].1, 80_000,
+        "runner starts from actual .part length, not requested offset"
+    );
+    assert_eq!(fake.finalized.lock().expect("finalized lock").len(), 1);
+    assert_eq!(find(&service, id).offset, 200_000);
+}
+
+/// 3c. 恢复 part 超过源大小：启动前 Failed，不再传输/收尾。
+#[tokio::test]
+async fn restore_part_longer_than_source_fails_before_transfer() {
+    let (fake, _stops, _gate) = make_fake(FakeMode::Block, 100_000);
+    let service = make_service(&fake);
+    let part = "restore-oversized.42.part";
+    fake.set_written(part, 150_000);
+
+    let mut transfer = item(1, part, 100_000);
+    transfer.offset = 150_000;
+    let id = service.add(transfer);
+
+    eventually(|| find(&service, id).state == TransferState::Failed).await;
+    let failed = find(&service, id);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("exceeds source size"),
+        "reason: {:?}",
+        failed.error
+    );
+    assert!(
+        fake.starts.lock().expect("starts lock").is_empty(),
+        "oversized part must not start a transfer"
+    );
+    assert_eq!(
+        fake.finalize_calls.load(Ordering::SeqCst),
+        0,
+        "oversized part must not finalize"
+    );
+}
+
 /// 4. cancel 终止任务、删除 .part 并移除队列条目；不触发 finalize。
 #[tokio::test]
 async fn cancel_removes_part_and_queue_entry() {

@@ -754,6 +754,14 @@ pub struct TransferJob {
     pub remote_path: String,
     /// `None` 时先做冲突预判（存在即回传 conflict=true，不入队）。
     pub conflict: Option<ConflictStrategy>,
+    /// 恢复续传：旧进程创建的 `.part` 路径（`{目标路径}.{旧id}.part`）。
+    /// 提供时沿用该文件并以其实际长度为权威 offset；必须属于本次解析后的
+    /// 目标路径，防止把任意文件当 part 续传/删除。
+    #[serde(default)]
+    pub part_path: Option<String>,
+    /// 旧进度元数据（初始展示值）；实际恢复点由服务按 `.part` 长度校正。
+    #[serde(default)]
+    pub offset: Option<u64>,
 }
 
 /// `transfer_add` 的单项结果：
@@ -806,6 +814,8 @@ pub struct TransferItemDto {
     /// 已传字节数（`TransferItem.offset` 的 IPC 名称）。
     pub bytes_done: u64,
     pub state: TransferState,
+    /// 本次任务创建的 `.part` 路径（前端持久化后供重启恢复复用）。
+    pub part_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -821,6 +831,7 @@ pub fn item_to_dto(item: &TransferItem) -> TransferItemDto {
         size: item.size,
         bytes_done: item.offset,
         state: item.state,
+        part_path: item.part_path.clone(),
         error: item.error.clone(),
     }
 }
@@ -983,8 +994,32 @@ pub fn part_path_for(target: &str, transfer_id: u64) -> String {
     format!("{target}.{transfer_id}.part")
 }
 
+/// 恢复提供的 `.part` 是否属于本次解析目标（`{target}.{旧id}.part`）。
+///
+/// 只接受与目标同前缀、后缀为十进制旧任务 id 的 part 路径，避免前端把
+/// 任意路径伪装成 part（续传写入或取消删除会触碰该文件）。
+pub fn part_path_belongs_to_target(target: &str, part_path: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let Some(suffix) = part_path.strip_prefix(target) else {
+        return false;
+    };
+    let Some(suffix) = suffix.strip_prefix('.') else {
+        return false;
+    };
+    let Some(id_text) = suffix.strip_suffix(".part") else {
+        return false;
+    };
+    !id_text.is_empty()
+        && id_text.bytes().all(|byte| byte.is_ascii_digit())
+        && id_text.parse::<u64>().is_ok_and(|id| id > 0)
+}
+
 /// 请求 DTO → 队列条目：方向决定“解析后的目标路径”（冲突重命名后）落在
 /// 远端（Upload）还是本地（Download）；`size` 来自源指纹/远端 stat。
+/// 恢复请求携带的旧 `part_path`/`offset` 原样落位：`.part` 实际长度由服务
+/// 在尝试启动前探测并校正 offset。
 pub fn job_to_item(job: &TransferJob, target: String, size: u64) -> TransferItem {
     let mut item = TransferItem {
         id: 0,
@@ -992,9 +1027,9 @@ pub fn job_to_item(job: &TransferJob, target: String, size: u64) -> TransferItem
         direction: job.direction,
         local_path: job.local_path.clone(),
         remote_path: job.remote_path.clone(),
-        part_path: String::new(),
+        part_path: job.part_path.clone().unwrap_or_default(),
         size,
-        offset: 0,
+        offset: job.offset.unwrap_or(0),
         state: TransferState::Queued,
         error: None,
         overwrite_authorized: matches!(job.conflict, Some(ConflictStrategy::Overwrite)),
@@ -1438,6 +1473,15 @@ pub async fn transfer_add(
         };
 
         let decision = resolve_job_conflict(&state, &mut sftp_sessions, job).await?;
+        // 恢复续传的 part 必须属于本次解析后的目标（重命名后的最终目标）。
+        if let ConflictDecision::Queue { target, .. } = &decision
+            && let Some(part_path) = job.part_path.as_deref()
+            && !part_path_belongs_to_target(target, part_path)
+        {
+            return Err(AppError::Transfer(format!(
+                "restore part path does not match target: {part_path}"
+            )));
+        }
         prepared.push((job, size, decision));
     }
 
@@ -1459,10 +1503,14 @@ pub async fn transfer_add(
                 rename_candidate,
             } => {
                 let part_base = target.clone();
-                let id = transfers.add_with_part_path(
-                    job_to_item(job, target, size),
-                    move |id| part_path_for(&part_base, id),
-                );
+                let item = job_to_item(job, target, size);
+                // 恢复请求沿用旧 `.part`（服务启动前按实际长度校正 offset）；
+                // 新任务按服务分配的 id 生成自己的 part 路径。
+                let id = if job.part_path.is_some() {
+                    transfers.add(item)
+                } else {
+                    transfers.add_with_part_path(item, move |id| part_path_for(&part_base, id))
+                };
                 results.push(TransferAddResult {
                     id: Some(id),
                     conflict: None,

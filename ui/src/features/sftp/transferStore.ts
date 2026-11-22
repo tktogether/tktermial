@@ -3,13 +3,19 @@
 //!
 //! 持久化（localStorage `tk-transfers`）纪律：
 //! - 只落盘未完成/可重试条目的无秘密元数据（方向/本地/远端路径/size/
-//!   sessionId/hostId/id/state/bytesDone）；凭证、口令等秘密从不进入传输条目；
+//!   sessionId/hostId/id/state/bytesDone/partPath）；凭证、口令等秘密从不
+//!   进入传输条目；
 //! - 进度按设计规范只在暂停/失败点落盘（不随 100ms 进度事件逐条写）；
 //! - done 不落盘；failed 落盘（`.part` 保留，重启后可恢复/重试）；
 //! - 重启 `restoreFromStorage()` 把所有未完成条目置 `restore-pending`。
-//!   恢复按钮仅在条目所属 hostId（书签 uuid）存在活跃会话时可用；resume
-//!   以旧任务元数据 + 该主机的新 sessionId 重新 `transfer_add`，实际 offset
-//!   由后端按 `.part` 长度裁定（本地 bytesDone 仅作展示）。
+//!   恢复按钮仅在条目所属 hostId（书签 uuid）存在活跃会话时可用；restore
+//!   以旧任务元数据（含后端分配的 `.part` 路径）+ 该主机的新 sessionId
+//!   重新 `transfer_add`；实际 offset 由后端按旧 `.part` 长度裁定。
+//!
+//! 终态同步：后端在 `transfer_add` 返回前就可能完成（快速任务），事件可能
+//! 先于 store 行到达。`reconcile()` 用 `transfer_list` 按 id 合并状态/错误/
+//! partPath；未知 id 的 progress/done 事件先入 pending 缓冲，行登记或
+//! reconcile 时消费，避免行永久停在 queued。
 //!
 //! 行身份：后端任务 id 是进程内自增的，重启后新任务可能复用旧 id。恢复行
 //! 因此使用独立的负数本地 id（-1、-2…），进度/完成事件不会串到恢复行；
@@ -20,12 +26,15 @@ import { create } from 'zustand'
 import {
   addTransfers,
   cancelTransfer,
+  listTransfers,
   pauseTransfer,
   resumeTransfer,
   retryTransfer,
   type TransferAddResult,
   type TransferDirection,
   type TransferDonePayload,
+  type TransferItemDto,
+  type TransferJob,
   type TransferProgressPayload,
   type TransferState,
 } from './transferApi'
@@ -48,6 +57,8 @@ export interface TransferItemView {
   bytesDone: number
   size: number
   speedBps: number
+  /** 后端为该任务分配的 `.part` 路径（经 transfer_list 捕获；恢复时回传）。 */
+  partPath?: string
   error?: string
 }
 
@@ -72,6 +83,7 @@ interface PersistedTransferItem {
   state: TransferStateView
   bytesDone: number
   size: number
+  partPath?: string
 }
 
 export interface TransferStoreState {
@@ -79,8 +91,15 @@ export interface TransferStoreState {
   /** hostId（书签 uuid）→ 当前活跃会话 id 列表（进程内，不持久化）。
    * 同主机可多会话（分屏/多页签），任一存活即可恢复。 */
   activeHostSessions: Record<string, number[]>
-  /** 登记后端入队结果：有 id 的项进入队列视图（冲突/跳过项忽略）。 */
-  trackEnqueued(requests: EnqueueRequest[], results: TransferAddResult[]): number[]
+  /** 行登记前到达的未知 id 进度（只保留最新一条）。 */
+  pendingProgress: Record<number, TransferProgressPayload>
+  /** 行登记前到达的未知 id 完成事件。 */
+  pendingDone: Record<number, TransferDonePayload>
+  /** 登记后端入队结果：有 id 的项进入队列视图（冲突/跳过项忽略），消费
+   * 缓冲事件，并立即 `transfer_list` 对账（捕获 partPath/终态）。 */
+  trackEnqueued(requests: EnqueueRequest[], results: TransferAddResult[]): Promise<number[]>
+  /** 以 `transfer_list` 按 id 合并后端状态/partPath/错误（抽屉打开时亦可调）。 */
+  reconcile(): Promise<void>
   /** `transfer://progress/{id}`：更新字节/尺寸/速度；排队项转 running。 */
   applyProgress(id: number, payload: TransferProgressPayload): void
   /** `transfer://done/{id}`：成功置 done、失败置 failed。 */
@@ -138,8 +157,18 @@ function isRestorableState(value: unknown): value is TransferStateView {
 /** 持久化值的形态校验（存档可能来自旧版本/被篡改；非法条目丢弃）。 */
 function parsePersistedItem(value: unknown): PersistedTransferItem | null {
   if (!isRecord(value)) return null
-  const { id, sessionId, hostId, direction, localPath, remotePath, state, bytesDone, size } =
-    value
+  const {
+    id,
+    sessionId,
+    hostId,
+    direction,
+    localPath,
+    remotePath,
+    state,
+    bytesDone,
+    size,
+    partPath,
+  } = value
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id === 0) return null
   if (!isPositiveInteger(sessionId)) return null
   if (hostId !== null && typeof hostId !== 'string') return null
@@ -148,6 +177,7 @@ function parsePersistedItem(value: unknown): PersistedTransferItem | null {
   if (typeof remotePath !== 'string' || remotePath === '') return null
   if (!isRestorableState(state)) return null
   if (!isNonNegativeInteger(bytesDone) || !isNonNegativeInteger(size)) return null
+  if (partPath !== undefined && (typeof partPath !== 'string' || partPath === '')) return null
   return {
     id,
     sessionId,
@@ -158,6 +188,7 @@ function parsePersistedItem(value: unknown): PersistedTransferItem | null {
     state,
     bytesDone,
     size,
+    ...(partPath === undefined ? {} : { partPath }),
   }
 }
 
@@ -173,6 +204,7 @@ function toPersistedItem(item: TransferItemView): PersistedTransferItem | null {
     state: item.state,
     bytesDone: item.bytesDone,
     size: item.size,
+    ...(item.partPath === undefined ? {} : { partPath: item.partPath }),
   }
 }
 
@@ -200,12 +232,104 @@ function sessionForHost(
   return sessions[sessions.length - 1]
 }
 
+/** 后端队列行 → 视图行（reconcile 发现 store 未登记的 id 时创建）。 */
+function viewFromDto(dto: TransferItemDto): TransferItemView {
+  return {
+    id: dto.id,
+    sessionId: dto.session_id,
+    hostId: null,
+    direction: dto.direction,
+    localPath: dto.local_path,
+    remotePath: dto.remote_path,
+    state: dto.state,
+    bytesDone: dto.bytes_done,
+    size: dto.size,
+    speedBps: 0,
+    ...(dto.part_path === '' ? {} : { partPath: dto.part_path }),
+    ...(dto.error === undefined ? {} : { error: dto.error }),
+  }
+}
+
+/** 以后端快照合并既有视图行；store 已收到的终态（done/failed）不被旧快照降级。 */
+function mergeDto(item: TransferItemView, dto: TransferItemDto): TransferItemView {
+  const terminal = item.state === 'done' || item.state === 'failed'
+  const state = terminal ? item.state : dto.state
+  return {
+    ...item,
+    sessionId: dto.session_id,
+    direction: dto.direction,
+    localPath: dto.local_path,
+    remotePath: dto.remote_path,
+    size: dto.size,
+    bytesDone: dto.bytes_done,
+    state,
+    speedBps: state === 'running' ? item.speedBps : 0,
+    error: terminal ? item.error : dto.error,
+    ...(dto.part_path === '' ? {} : { partPath: dto.part_path }),
+  }
+}
+
+function omitKey<T>(record: Record<number, T>, key: number): Record<number, T> {
+  const next = { ...record }
+  delete next[key]
+  return next
+}
+
+/** 消费未知 id 缓冲事件（progress 先于 done；done 终态覆盖）。 */
+function consumePendingEvents(
+  items: TransferItemView[],
+  pendingProgress: Record<number, TransferProgressPayload>,
+  pendingDone: Record<number, TransferDonePayload>,
+): {
+  items: TransferItemView[]
+  pendingProgress: Record<number, TransferProgressPayload>
+  pendingDone: Record<number, TransferDonePayload>
+} {
+  let nextItems = items
+  let progress = pendingProgress
+  let done = pendingDone
+  for (const item of items) {
+    const progressEvent = progress[item.id]
+    if (progressEvent !== undefined) {
+      nextItems = patchItem(nextItems, item.id, (current) => ({
+        ...current,
+        bytesDone: progressEvent.bytes_done,
+        size: progressEvent.size,
+        speedBps: progressEvent.speed_bps,
+        state: current.state === 'queued' ? 'running' : current.state,
+      }))
+      progress = omitKey(progress, item.id)
+    }
+    const doneEvent = done[item.id]
+    if (doneEvent !== undefined) {
+      nextItems = patchItem(nextItems, item.id, (current) => ({
+        ...current,
+        state: doneEvent.ok ? 'done' : 'failed',
+        bytesDone: doneEvent.ok ? current.size : current.bytesDone,
+        speedBps: 0,
+        error: doneEvent.ok ? undefined : doneEvent.error,
+      }))
+      done = omitKey(done, item.id)
+    }
+  }
+  return { items: nextItems, pendingProgress: progress, pendingDone: done }
+}
+
+/** 恢复动作 in-flight guard（以本地行 id 为键）：并发第二次直接返回。 */
+const restoreInFlight = new Set<number>()
+
+/** 暂停任务 resume 的 in-flight guard（以任务 id 为键）。 */
+const resumeInFlight = new Set<number>()
+
 export const useTransferStore = create<TransferStoreState>()((set, get) => ({
   items: [],
   activeHostSessions: {},
+  pendingProgress: {},
+  pendingDone: {},
 
-  trackEnqueued(requests, results) {
-    const next = [...get().items]
+  async trackEnqueued(requests, results) {
+    let next = [...get().items]
+    const known = new Set(next.map((item) => item.id))
     const ids: number[] = []
     requests.forEach((request, index) => {
       const result = results[index]
@@ -213,55 +337,136 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       if (!isPositiveInteger(id)) return
       // Rename 策略下候选名是最终目标：上传改远端路径、下载改本地路径。
       const renamed = result?.rename_candidate
-      next.push({
-        id,
-        sessionId: request.sessionId,
-        hostId: request.hostId,
-        direction: request.direction,
-        localPath:
-          request.direction === 'download' && renamed !== undefined
-            ? renamed
-            : request.localPath,
-        remotePath:
-          request.direction === 'upload' && renamed !== undefined
-            ? renamed
-            : request.remotePath,
-        state: 'queued',
-        bytesDone: 0,
-        size: request.size,
-        speedBps: 0,
-      })
+      const targetLocal =
+        request.direction === 'download' && renamed !== undefined
+          ? renamed
+          : request.localPath
+      const targetRemote =
+        request.direction === 'upload' && renamed !== undefined
+          ? renamed
+          : request.remotePath
+      if (known.has(id)) {
+        // reconcile 可能先于登记创建了该行：补 hostId/会话/尺寸，保留终态。
+        next = patchItem(next, id, (current) => ({
+          ...current,
+          sessionId: request.sessionId,
+          hostId: request.hostId,
+          direction: request.direction,
+          localPath: targetLocal,
+          remotePath: targetRemote,
+          size: request.size,
+        }))
+      } else {
+        next.push({
+          id,
+          sessionId: request.sessionId,
+          hostId: request.hostId,
+          direction: request.direction,
+          localPath: targetLocal,
+          remotePath: targetRemote,
+          state: 'queued',
+          bytesDone: 0,
+          size: request.size,
+          speedBps: 0,
+        })
+        known.add(id)
+      }
       ids.push(id)
     })
-    set({ items: next })
-    persist(next)
+    // 先消费行登记前到达的事件（快速任务 done 先于 add 返回）。
+    const consumed = consumePendingEvents(
+      next,
+      get().pendingProgress,
+      get().pendingDone,
+    )
+    set({
+      items: consumed.items,
+      pendingProgress: consumed.pendingProgress,
+      pendingDone: consumed.pendingDone,
+    })
+    persist(consumed.items)
+    // 后端在 add 返回前可能已完成：立即对账捕获终态/partPath。
+    await get().reconcile()
     return ids
   },
 
+  async reconcile() {
+    let rows: TransferItemDto[]
+    try {
+      rows = await listTransfers()
+    } catch {
+      // 对账失败不阻断入队/抽屉：内存状态仍可用，下次重试。
+      return
+    }
+    if (!Array.isArray(rows)) return
+    let next = get().items
+    const known = new Set(next.map((item) => item.id))
+    for (const dto of rows) {
+      if (!isPositiveInteger(dto.id)) continue
+      if (known.has(dto.id)) {
+        next = patchItem(next, dto.id, (item) => mergeDto(item, dto))
+      } else {
+        next = [...next, viewFromDto(dto)]
+        known.add(dto.id)
+      }
+    }
+    const consumed = consumePendingEvents(
+      next,
+      get().pendingProgress,
+      get().pendingDone,
+    )
+    set({
+      items: consumed.items,
+      pendingProgress: consumed.pendingProgress,
+      pendingDone: consumed.pendingDone,
+    })
+    persist(consumed.items)
+  },
+
   applyProgress(id, payload) {
-    if (findItem(get().items, id) === undefined) return
-    const next = patchItem(get().items, id, (item) => ({
-      ...item,
+    const item = findItem(get().items, id)
+    if (item === undefined) {
+      // 行尚未登记：缓存最新进度，登记/对账时消费（仅后端正 id）。
+      if (isPositiveInteger(id)) {
+        set((state) => ({
+          pendingProgress: { ...state.pendingProgress, [id]: payload },
+        }))
+      }
+      return
+    }
+    const next = patchItem(get().items, id, (current) => ({
+      ...current,
       bytesDone: payload.bytes_done,
       size: payload.size,
       speedBps: payload.speed_bps,
       // 迟到进度不得把已暂停/待恢复条目复活为 running。
-      state: item.state === 'queued' ? 'running' : item.state,
+      state: current.state === 'queued' ? 'running' : current.state,
     }))
     set({ items: next })
     // 不在此落盘：设计规范要求进度只在暂停/失败点持久化（10Hz 电平不写盘）。
   },
 
   applyDone(id, payload) {
-    if (findItem(get().items, id) === undefined) return
-    const next = patchItem(get().items, id, (item) => ({
-      ...item,
+    const item = findItem(get().items, id)
+    if (item === undefined) {
+      // 行尚未登记：缓存终态，登记/对账时消费，避免行永久停在 queued。
+      if (isPositiveInteger(id)) {
+        set((state) => ({ pendingDone: { ...state.pendingDone, [id]: payload } }))
+      }
+      return
+    }
+    const next = patchItem(get().items, id, (current) => ({
+      ...current,
       state: payload.ok ? 'done' : 'failed',
-      bytesDone: payload.ok ? item.size : item.bytesDone,
+      bytesDone: payload.ok ? current.size : current.bytesDone,
       speedBps: 0,
       error: payload.ok ? undefined : payload.error,
     }))
-    set({ items: next })
+    set({
+      items: next,
+      pendingProgress: omitKey(get().pendingProgress, id),
+      pendingDone: omitKey(get().pendingDone, id),
+    })
     persist(next)
   },
 
@@ -282,6 +487,8 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
   },
 
   async resume(id) {
+    // 并发第二次直接返回（await 期间同一行不再发第二条 resume）。
+    if (resumeInFlight.has(id)) return false
     const item = findItem(get().items, id)
     if (item === undefined) return false
     if (item.state === 'restore-pending') {
@@ -290,16 +497,21 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       return newId !== null
     }
     if (item.state !== 'paused') return false
-    await resumeTransfer(id)
-    const next = patchItem(get().items, id, (current) => ({
-      ...current,
-      state: 'queued',
-      speedBps: 0,
-      error: undefined,
-    }))
-    set({ items: next })
-    persist(next)
-    return true
+    resumeInFlight.add(id)
+    try {
+      await resumeTransfer(id)
+      const next = patchItem(get().items, id, (current) => ({
+        ...current,
+        state: 'queued',
+        speedBps: 0,
+        error: undefined,
+      }))
+      set({ items: next })
+      persist(next)
+      return true
+    } finally {
+      resumeInFlight.delete(id)
+    }
   },
 
   async cancel(id) {
@@ -335,34 +547,55 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
   },
 
   async restore(id) {
-    const item = findItem(get().items, id)
-    if (item === undefined || item.state !== 'restore-pending') return null
-    const sessionId = sessionForHost(get().activeHostSessions, item.hostId)
-    if (sessionId === null) return null
-    const results = await addTransfers([
-      {
+    // in-flight guard：并发第二次 restore 直接返回，避免双入队/隐形任务。
+    if (restoreInFlight.has(id)) return null
+    restoreInFlight.add(id)
+    try {
+      const item = findItem(get().items, id)
+      if (item === undefined || item.state !== 'restore-pending') return null
+      const sessionId = sessionForHost(get().activeHostSessions, item.hostId)
+      if (sessionId === null) return null
+      // 旧任务元数据 + 旧 `.part` 路径 + 旧 offset：后端按 `.part` 实际长度
+      // 校正恢复点，并校验 part 必须属于目标（不接受任意路径）。
+      const job: TransferJob = {
         session_id: sessionId,
         direction: item.direction,
         local_path: item.localPath,
         remote_path: item.remotePath,
-      },
-    ])
-    const newId = results[0]?.id
-    if (!isPositiveInteger(newId)) {
-      // 目标冲突且无策略：保持 restore-pending，等用户选择冲突策略。
-      return null
+        offset: item.bytesDone,
+      }
+      if (item.partPath !== undefined) job.part_path = item.partPath
+      const results = await addTransfers([job])
+      const newId = results[0]?.id
+      if (!isPositiveInteger(newId)) {
+        // 目标冲突且无策略：保持 restore-pending，等用户选择冲突策略。
+        return null
+      }
+      const next = patchItem(get().items, id, (current) => ({
+        ...current,
+        id: newId,
+        sessionId,
+        state: 'queued',
+        speedBps: 0,
+        error: undefined,
+      }))
+      // 新 id 的 done/progress 事件可能已先于本次登记到达：先消费缓冲。
+      const consumed = consumePendingEvents(
+        next,
+        get().pendingProgress,
+        get().pendingDone,
+      )
+      set({
+        items: consumed.items,
+        pendingProgress: consumed.pendingProgress,
+        pendingDone: consumed.pendingDone,
+      })
+      persist(consumed.items)
+      await get().reconcile()
+      return newId
+    } finally {
+      restoreInFlight.delete(id)
     }
-    const next = patchItem(get().items, id, (current) => ({
-      ...current,
-      id: newId,
-      sessionId,
-      state: 'queued',
-      speedBps: 0,
-      error: undefined,
-    }))
-    set({ items: next })
-    persist(next)
-    return newId
   },
 
   restoreFromStorage() {
@@ -399,6 +632,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
         bytesDone: record.bytesDone,
         size: record.size,
         speedBps: 0,
+        ...(record.partPath === undefined ? {} : { partPath: record.partPath }),
       })
     }
     set({ items: restored })
