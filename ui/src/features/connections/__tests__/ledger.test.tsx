@@ -23,12 +23,6 @@ const BOOKMARKS: Bookmark[] = [
   { id: 'b3', name: 'db-01', group_id: null, host: '10.9.9.9', port: 22, username: 'root', credential_id: null, color: null, favorite: false },
 ]
 
-const NUMBERS = new Map([
-  ['b1', '1'],
-  ['b2', '2'],
-  ['b3', '3'],
-])
-
 /** 受控 selectedId 的测试挂载（与 App 同构：onSelect 写回选中态）。 */
 function Harness(props: {
   onConnect: (bookmark: Bookmark) => void
@@ -37,6 +31,7 @@ function Harness(props: {
   groupFilterName?: string
   onClearGroupFilter?: () => void
   favoritesOnly?: boolean
+  ungroupedOnly?: boolean
   onToggleFavorite?: (b: Bookmark) => void
   onEdit?: (b: Bookmark) => void
   onDelete?: (b: Bookmark) => void
@@ -46,7 +41,6 @@ function Harness(props: {
     <LedgerTable
       bookmarks={BOOKMARKS}
       groups={GROUPS}
-      numbers={NUMBERS}
       authLabels={new Map()}
       selectedId={selectedId}
       statusByBookmark={props.statusByBookmark ?? new Map()}
@@ -54,6 +48,7 @@ function Harness(props: {
       groupFilterName={props.groupFilterName}
       onClearGroupFilter={props.onClearGroupFilter}
       favoritesOnly={props.favoritesOnly}
+      ungroupedOnly={props.ungroupedOnly}
       onToggleFavorite={props.onToggleFavorite}
       onSelect={(b) => setSelectedId(b.id)}
       onConnect={props.onConnect}
@@ -71,7 +66,7 @@ describe('LedgerTable 台账', () => {
   it('A4 筛选框键盘动线：↑/↓ 在筛选结果中移动选中行，Enter 接通选中行，Esc 清除筛选', () => {
     const onConnect = vi.fn()
     render(<Harness onConnect={onConnect} />)
-    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除') as HTMLInputElement
+    const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除') as HTMLInputElement
 
     // 筛选 "web" → 结果只剩 web-01/web-02。
     fireEvent.change(input, { target: { value: 'web' } })
@@ -106,7 +101,7 @@ describe('LedgerTable 台账', () => {
     }
 
     // ↓↓ 选中第二行后：选中行 tabIndex=0，可 Tab 进入；行内 Enter 接通。
-    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除')
+    const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除')
     fireEvent.keyDown(input, { key: 'ArrowDown' })
     fireEvent.keyDown(input, { key: 'ArrowDown' })
     const selectedRow = document.querySelector('.ledger-table tbody tr.selected') as HTMLElement
@@ -134,6 +129,11 @@ describe('LedgerTable 台账', () => {
     expect(failed.className).toContain('row-failed')
     const normal = screen.getByTestId('ledger-b1')
     expect(normal.className).not.toContain('row-failed')
+    // 状态点渲染语义（Round 5 裁定）：失败/已建=有状态点，未校验=不渲染。
+    expect(failed.querySelector('.ledger-status-dot')).toBeTruthy()
+    expect(normal.querySelector('.ledger-status-dot')).toBeTruthy()
+    const unverified = screen.getByTestId('ledger-b3')
+    expect(unverified.querySelector('.ledger-status-dot')).toBeNull()
   })
 
   it('micro-fix 行 Enter 阻断冒泡：window 级 Enter 监听不触发（App 全局处理器不双开）', () => {
@@ -149,7 +149,7 @@ describe('LedgerTable 台账', () => {
 
     // ↓ 选中一行后行内 Enter：行内 onConnect 恰一次，window 监听未收到
     //（stopPropagation 阻断，runTitleAction 不再双开）。
-    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除')
+    const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除')
     fireEvent.keyDown(input, { key: 'ArrowDown' })
     const row = document.querySelector('.ledger-table tbody tr.selected') as HTMLElement
     row.focus()
@@ -164,7 +164,7 @@ describe('LedgerTable 台账', () => {
   it('筛选无结果时显示空态文案；Enter 无选中不触发接通', () => {
     const onConnect = vi.fn()
     render(<Harness onConnect={onConnect} />)
-    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除') as HTMLInputElement
+    const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除') as HTMLInputElement
 
     fireEvent.change(input, { target: { value: 'no-such-host' } })
     expect(screen.getByText('键入以筛选，或新建主机（Ctrl+N）')).toBeTruthy()
@@ -198,7 +198,7 @@ describe('Round 4 续：分组过滤（与文本筛选叠加，可移除 chip）
     )
     expect(screen.getByTestId('ledger-group-chip').textContent).toContain('生产机')
 
-    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除')
+    const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除')
     fireEvent.keyDown(input, { key: 'Escape' })
     expect(onClearGroupFilter).toHaveBeenCalledTimes(1)
 
@@ -208,7 +208,7 @@ describe('Round 4 续：分组过滤（与文本筛选叠加，可移除 chip）
 
   it('分组过滤与文本筛选叠加：子树内再按文本命中', () => {
     render(<Harness onConnect={vi.fn()} groupFilterIds={new Set(['g1'])} />)
-    const input = screen.getByLabelText('键入以筛选（编号/名称/主机）· Esc 清除') as HTMLInputElement
+    const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除') as HTMLInputElement
     fireEvent.change(input, { target: { value: 'web-02' } })
     expect(screen.queryByTestId('ledger-b1')).toBeNull()
     expect(screen.getByTestId('ledger-b2')).toBeTruthy()
@@ -289,8 +289,7 @@ describe('Round 5：行级动作组 / 地址复制 / 面包屑 / 收藏星标', 
       <LedgerTable
         bookmarks={favoriteBookmarks}
         groups={GROUPS}
-        numbers={NUMBERS}
-        authLabels={new Map()}
+          authLabels={new Map()}
         selectedId={null}
         statusByBookmark={new Map()}
         favoritesOnly
@@ -302,5 +301,15 @@ describe('Round 5：行级动作组 / 地址复制 / 面包屑 / 收藏星标', 
     )
     expect(screen.queryByTestId('ledger-b1')).toBeNull()
     expect(screen.getByTestId('ledger-b2')).toBeTruthy()
+  })
+})
+
+describe('Round 5 续：未分组过滤（ungroupedOnly）', () => {
+  it('仅显示 group_id=null 主机；面包屑显示 未分组', () => {
+    render(<Harness onConnect={vi.fn()} ungroupedOnly groupFilterName="未分组" />)
+    expect(screen.getByTestId('ledger-b3')).toBeTruthy() // 未分组
+    expect(screen.queryByTestId('ledger-b1')).toBeNull()
+    expect(screen.queryByTestId('ledger-b2')).toBeNull()
+    expect(screen.getByTestId('ledger-group-chip').textContent).toContain('当前组：未分组')
   })
 })

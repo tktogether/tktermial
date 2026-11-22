@@ -35,8 +35,6 @@ const STATUS_DOT_CLASS: Record<LedgerStatus, string> = {
 export interface LedgerTableProps {
   bookmarks: Bookmark[]
   groups: Group[]
-  /** id → 显示编号（目录遍历推导，与编号目录一致）。 */
-  numbers: Map<string, string>
   /** credential id → 认证类别名（口令/密钥/—）。 */
   authLabels: Map<string, string>
   selectedId: string | null
@@ -50,6 +48,8 @@ export interface LedgerTableProps {
   onClearGroupFilter?: () => void
   /** 收藏过滤（M1.1 吸收段：favoritesOnly=true 时仅显示 favorite 主机）。 */
   favoritesOnly?: boolean
+  /** 未分组过滤（Round 5 裁定：ungroupedOnly=true 时仅显示 group_id=null 主机）。 */
+  ungroupedOnly?: boolean
   /** 收藏星标 toggle（上抛完整书签，App 层 upsert 持久化）。 */
   onToggleFavorite?: (bookmark: Bookmark) => void
   onSelect: (bookmark: Bookmark) => void
@@ -61,7 +61,7 @@ export interface LedgerTableProps {
 
 export default function LedgerTable(props: LedgerTableProps) {
   const { t } = useTranslation()
-  const { bookmarks, numbers, authLabels, selectedId, statusByBookmark } = props
+  const { bookmarks, authLabels, selectedId, statusByBookmark } = props
   const [filter, setFilter] = useState('')
   // 行元素引用表：键盘移动选中行后按 roving tabindex 跟随焦点。
   const rowRefs = useRef(new Map<string, HTMLTableRowElement>())
@@ -107,17 +107,19 @@ export default function LedgerTable(props: LedgerTableProps) {
         : bookmarks
     const favoritesScoped =
       props.favoritesOnly === true ? scoped.filter((b) => b.favorite) : scoped
-    if (needle === '') return favoritesScoped
-    return favoritesScoped.filter((b) => {
-      const no = numbers.get(b.id) ?? ''
+    const ungroupedScoped =
+      props.ungroupedOnly === true
+        ? favoritesScoped.filter((b) => b.group_id === null)
+        : favoritesScoped
+    if (needle === '') return ungroupedScoped
+    return ungroupedScoped.filter((b) => {
       return (
-        no.toLowerCase().includes(needle) ||
         b.name.toLowerCase().includes(needle) ||
         `${b.host}:${b.port}`.toLowerCase().includes(needle) ||
         groupNameOf(b.group_id).toLowerCase().includes(needle)
       )
     })
-  }, [bookmarks, filter, numbers, props.groups, props.groupFilterIds, props.favoritesOnly])
+  }, [bookmarks, filter, props.groups, props.groupFilterIds, props.favoritesOnly, props.ungroupedOnly])
 
   /** 筛选结果内移动选中行（§7.1）：↑/↓ 相对当前选中行步进（无选中则
    * 分别取末行/首行，到边停住）；选中即上抛 onSelect（图签填充）。
@@ -185,7 +187,8 @@ export default function LedgerTable(props: LedgerTableProps) {
         />
         {/* 当前组面包屑（Round 5：可移除的解除入口；文本筛选叠加共存）。 */}
         {(props.groupFilterIds !== undefined && props.groupFilterIds !== null) ||
-        props.favoritesOnly === true ? (
+        props.favoritesOnly === true ||
+        props.ungroupedOnly === true ? (
           <span className="filter-chip" data-testid="ledger-group-chip">
             {t('ledger.currentGroup', { name: props.groupFilterName ?? '' })}
             <button
@@ -207,9 +210,8 @@ export default function LedgerTable(props: LedgerTableProps) {
           <table className="ledger-table">
             <thead>
               <tr>
-                <th style={{ width: 56 }}>{t('ledger.colNo')}</th>
-                {/* 名称列无定宽：fixed 布局下取剩余宽度（列宽失衡修正）。 */}
-                <th>{t('ledger.colName')}</th>
+                {/* 首列=名称（Round 5 续：编号系统移除）；min-width 保证完整显示。 */}
+                <th style={{ minWidth: 160 }}>{t('ledger.colName')}</th>
                 <th style={{ width: 180 }}>{t('ledger.colHost')}</th>
                 <th style={{ width: 72 }}>{t('ledger.colAuth')}</th>
                 <th style={{ width: 96 }}>{t('ledger.colLast')}</th>
@@ -240,7 +242,6 @@ export default function LedgerTable(props: LedgerTableProps) {
                     onClick={() => props.onSelect(b)}
                     onKeyDown={(e) => onRowKeyDown(e, b)}
                   >
-                    <td className="mono">{numbers.get(b.id)}</td>
                     <td title={b.name}>{b.name}</td>
                     <td className="mono">
                       <span className="host-cell" title={`${b.host}:${b.port}`}>
@@ -273,12 +274,16 @@ export default function LedgerTable(props: LedgerTableProps) {
                     <td className="mono">{b.credential_id !== null ? (authLabels.get(b.credential_id) ?? t('ledger.authNone')) : t('ledger.authNone')}</td>
                     <td className="mono">{t('ledger.noRecord')}</td>
                     <td>
-                      <span
-                        className={`ledger-status-dot ${STATUS_DOT_CLASS[status]}`}
-                        role="img"
-                        aria-label={status}
-                        title={status}
-                      />
+                      {/* 未校验=无有意义状态，不渲染占位方块（Round 5 裁定：
+                       * 状态点仅在协商中/已建立/失败/断开出现）。 */}
+                      {status !== 'unverified' && (
+                        <span
+                          className={`ledger-status-dot ${STATUS_DOT_CLASS[status]}`}
+                          role="img"
+                          aria-label={status}
+                          title={status}
+                        />
+                      )}
                     </td>
                     <td>
                       <span className="ops ops-actions">

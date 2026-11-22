@@ -163,13 +163,20 @@
 /* ===== 编号目录（200px 面板） ===== */
 
 .tree-panel {
-  width: 200px;
+  /* 宽度内联承载（Round 5 续：可拖拽 180-400px，App tk-sidebar-width）。 */
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   background: var(--panel);
   border-right: 1px solid var(--line);
 }
+.tree-resizer {
+  width: 4px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: var(--line);
+}
+.tree-resizer:hover { background: var(--accent); }
 .tree-title {
   height: 40px;
   display: flex;
@@ -201,15 +208,7 @@
 /* 上下文分组（Round 4-5）：点击分组行设为归属上下文——底色提示、不抢
  * 主机行选中态（accent 竖条与编号 accent 色仍归选中主机行）。 */
 .tree-row.context { background: var(--sel); }
-.tree-row.selected .tree-number { color: var(--accent); }
 .tree-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.tree-number {
-  font: 12px/1.4 var(--font-mono);
-  color: var(--dim);
-  flex-shrink: 0; /* 编号永不省略（决策人点名）：配合 nowrap + 自适应 min-width（内联） */
-  min-width: 20px;
-  white-space: nowrap;
-}
 /* 子树主机计数徽章（Round 5）：行尾缀 (n)，与过滤语义一致。 */
 .tree-count {
   margin-left: auto;
@@ -230,8 +229,9 @@
 }
 .tree-bookmark .tree-name { min-width: 72px; }
 /* 树行（Round 5 方案 A）：纯名称行——地址全量信息由台账承载（title tooltip
- * = 名称 · 主机:端口）。 */
+ * = 名称 · 主机:端口）；状态点右对齐（行尾垂直居中，fb-5 对齐复核）。 */
 .tree-row .row-actions { display: none; gap: 2px; margin-left: auto; }
+.tree-row > .ledger-status-dot { margin-left: auto; flex-shrink: 0; }
 .tree-row:hover .row-actions,
 .tree-row:focus-within .row-actions { display: inline-flex; }
 
@@ -351,10 +351,11 @@
 .ledger-scroll { flex: 1; overflow: auto; }
 /* 台账列宽（polish：列宽失衡修正）：table-layout fixed + 各数据列定宽，
  * 名称列取剩余宽度——长名称/长主机不再把"主机:端口"列值推到远端，
- * 整体布局稳定；min-width 兜底窄窗口（横向滚动而非挤压）。 */
+ * 整体布局稳定；min-width 兜底窄窗口（横向滚动而非挤压）。
+ * Round 5 续：编号列移除，首列=名称（min-width 保证完整显示原则）。 */
 .ledger-table {
   width: 100%;
-  min-width: 640px;
+  min-width: 860px;
   table-layout: fixed;
   border-collapse: collapse;
 }
@@ -383,8 +384,11 @@
 }
 .ledger-table td.mono { font-family: var(--font-mono); color: var(--dim-strong); }
 /* 地址列复制（Round 5）：hover 浮现复制图标，点击后"已复制"1.5s。 */
-.host-cell { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
-.host-cell .host-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-cell { display: inline-flex; align-items: flex-start; gap: 4px; min-width: 0; max-width: 100%; }
+/* 主机地址完整显示（Round 5 续 显示完整第一原则）：overflow-wrap anywhere
+ * 断行（比 break-all 更优：URL 在 ./:  等天然断点优先断行，避免词中碎断），
+ * 列宽 220px 下常见地址单行放下。 */
+.host-cell .host-text { overflow-wrap: anywhere; white-space: normal; line-height: 1.5; }
 .host-cell .copy-btn { width: 20px; height: 20px; visibility: hidden; }
 tr:hover .host-cell .copy-btn,
 .host-cell:hover .copy-btn { visibility: visible; }
@@ -518,9 +522,8 @@ tr:hover .host-cell .copy-btn,
 .connect-error {
   font: 12px/1.5 var(--font-note);
   color: var(--danger);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  word-break: break-all;
+  white-space: normal;
 }
 /* 终端容器（fix wave B2）：容器顶部 8px 留白，首行字形不再被上缘裁切
  * （验收截图 04 问题）。fit addon 的行数 = 容器 computed height − .xterm
@@ -595,6 +598,16 @@ tr:hover .host-cell .copy-btn,
   text-overflow: ellipsis;
 }
 .tb-cell.grow { flex: 1; }
+/* 名称/备注格（Round 5 续 显示完整第一原则）：两行换行优先，超长省略 +
+ * title 承载完整值（ellipsis 最后手段且必配 tooltip）。 */
+.tb-value.wrap2 {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
 /* 状态格翻转（fix wave A5，spec §8 状态变更提示；micro-fix 改 accent 首帧）：
  * 状态值变化时 React 挂 flash 类 200ms——keyframes 从 accent 底 200ms 回落
  * 透明（§7.2"格底 accent 闪 200ms 回落"，§8 全页唯一 accent 面积变化），

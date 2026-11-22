@@ -2,14 +2,13 @@
 //! 主机叶子 + 右键菜单（新建/编辑/删除）+ 底部常驻动作行 + 附录区（本机 /
 //! 凭证库）。
 //!
-//! 树行布局（Round 5 方案 A，纯名称）：depth 每级 16px 直接作用到行内容起点
-//! （行内联 padding-left 承载）；主机行 = 编号 + Server 图标 + 名称（ellipsis，
-//! title = 名称 · 主机:端口——地址全量信息由台账承载）+ 状态点（与台账状态
-//! 列同源，上层 statusByBookmark 下发，缺省未校验）。分组行 = Chevron 折叠 +
-//! Folder 图标 + 编号 + 名称（ellipsis）+ 子树主机计数徽章 (n)。**编号显示
-//! 保障**：编号 span nowrap + flex-shrink 0（永不省略），min-width 按树内
-//! 最深编号字数自适应（深层级 4.1.1.1 完整显示，名称才允许 ellipsis）。
-//! 行高 36px；分组行 Medium、主机行 Regular（§5）。
+//! 树行布局（Round 5 方案 A 纯名称 + Round 5 续去编号裁定）：depth 每级
+//! 16px 直接作用到行内容起点（行内联 padding-left 承载）；主机行 = Server
+//! 图标 + 名称（ellipsis，title = 名称 · 主机:端口——地址全量信息由台账
+//! 承载）+ 状态点（与台账状态列同源，上层 statusByBookmark 下发，缺省未
+//! 校验）。分组行 = Chevron 折叠 + Folder 图标 + 名称 + 子树主机计数徽章
+//! (n)。编号系统整体移除（决策人裁定：编号即身份概念否决）。行高 36px；
+//! 分组行 Medium、主机行 Regular（§5）。
 //!
 //! 置顶虚拟节点（Round 5）：「全部」（LayoutGrid，计数=主机总数，点击=解除
 //! 分组过滤）与「收藏」（Star，计数=favorite 主机数，点击=favorites 过滤
@@ -35,8 +34,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
-import { computeNumbers, type Bookmark, type Group } from './store'
-import { FAVORITES_FILTER_ID } from './workspace-prefs'
+import type { Bookmark, Group } from './store'
+import { FAVORITES_FILTER_ID, UNGROUPED_FILTER_ID } from './workspace-prefs'
 import type { LedgerStatus } from './LedgerTable'
 
 /** 行内基础左 padding（px）与每级缩进（px）——与 CSS .tree-row padding 对应。 */
@@ -68,6 +67,8 @@ interface PendingConfirm {
 }
 
 export interface BookmarkTreeProps {
+  /** 侧栏宽度（Round 5 续：可拖拽 180-400px，App 持久化）。 */
+  width: number
   groups: Group[]
   bookmarks: Bookmark[]
   selectedId: string | null
@@ -79,6 +80,8 @@ export interface BookmarkTreeProps {
   onAllActivate: () => void
   /** 点击「收藏」节点：favorites 过滤 toggle。 */
   onFavoritesActivate: () => void
+  /** 点击「未分组」虚拟分组：ungrouped 过滤 toggle。 */
+  onUngroupedActivate: () => void
   /** 折叠集合（App 持久化，tk-workspace-state.collapsedIds）。 */
   collapsedIds: ReadonlySet<string>
   onToggleCollapse: (groupId: string) => void
@@ -99,7 +102,6 @@ export interface BookmarkTreeProps {
 export default function BookmarkTree(props: BookmarkTreeProps) {
   const { t } = useTranslation()
   const { groups, bookmarks, selectedId, contextGroupId, collapsedIds } = props
-  const numbers = computeNumbers(groups, bookmarks)
   const [menu, setMenu] = useState<CtxMenu | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const [pending, setPending] = useState<PendingConfirm | null>(null)
@@ -141,17 +143,6 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   }, [groups, bookmarks])
 
   const favoriteCount = bookmarks.filter((b) => b.favorite).length
-
-  /** 编号显示保障（决策人点名）：min-width 按树内最深编号字数自适应
-   * （mono 12px ≈ 7.2px/字符 + 余量），配合 nowrap + flex-shrink 0，
-   * 任何层级深度编号完整显示、永不省略。 */
-  const numberMinWidth = useMemo(() => {
-    let maxLen = 1
-    for (const no of numbers.values()) {
-      if (no.length > maxLen) maxLen = no.length
-    }
-    return Math.max(20, Math.ceil(maxLen * 7.2) + 4)
-  }, [numbers])
 
   /** 删除确认（polish #3）：确认后仍上抛同一回调，语义不变。 */
   const confirmDeleteGroup = (group: Group): void => {
@@ -210,6 +201,7 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
    * title = 名称 · 主机:端口）+ 状态点。地址全量信息由台账承载。 */
   const renderBookmark = (bookmark: Bookmark, depth: number): React.ReactNode => {
     const status: LedgerStatus = props.statusByBookmark?.get(bookmark.id) ?? 'unverified'
+    // 未校验=无有意义状态，不渲染占位方块（Round 5 裁定）；断开=line 熄灭暗态。
     const dotClass =
       status === 'established'
         ? 'status-green'
@@ -227,14 +219,11 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         onClick={() => props.onSelectBookmark(bookmark)}
         onContextMenu={(e) => bookmarkMenu(bookmark, e)}
       >
-        <span className="tree-number" style={{ minWidth: numberMinWidth }}>
-          {numbers.get(bookmark.id)}
-        </span>
         <Server size={14} strokeWidth={1.5} aria-hidden="true" className="tree-icon" />
         <span className="tree-name" title={`${bookmark.name} · ${bookmark.host}:${bookmark.port}`}>
           {bookmark.name}
         </span>
-        <span className={`ledger-status-dot ${dotClass}`} aria-hidden="true" />
+        {status !== 'unverified' && <span className={`ledger-status-dot ${dotClass}`} aria-hidden="true" />}
         <span className="row-actions">
           <button
             type="button"
@@ -292,9 +281,6 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
             <ChevronRight size={14} strokeWidth={1.5} />
           </button>
           <Folder size={14} strokeWidth={1.5} aria-hidden="true" className="tree-icon" />
-          <span className="tree-number" style={{ minWidth: numberMinWidth }}>
-            {numbers.get(group.id)}
-          </span>
           <span className="tree-name" title={group.name}>
             {group.name}
           </span>
@@ -350,6 +336,49 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
     )
   }
 
+  /** 「未分组」虚拟分组（Round 5 裁定：顶层不散落主机行）：group_id=null 的
+   * 主机归入本组渲染（depth 1 缩进/辅助线/折叠同分组）；计数徽章、点击=
+   * ungrouped 过滤 toggle、选中态同分组行；虚拟组本身不可删除/编辑/新建。 */
+  const renderUngrouped = (): React.ReactNode => {
+    const ungrouped = bookmarksOf(null)
+    if (ungrouped.length === 0) return null
+    const expanded = !collapsedIds.has(UNGROUPED_FILTER_ID)
+    const count = ungrouped.length
+    return (
+      <div data-testid="tree-ungrouped" className="tree-branch tree-group">
+        <div
+          className={`tree-row${contextGroupId === UNGROUPED_FILTER_ID ? ' context' : ''}`}
+          title={t('tree.ungrouped')}
+          onClick={() => props.onUngroupedActivate()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            className="tree-chevron"
+            aria-expanded={expanded}
+            aria-label={t('tree.toggleGroup')}
+            title={t('tree.toggleGroup')}
+            onClick={(e) => {
+              e.stopPropagation()
+              props.onToggleCollapse(UNGROUPED_FILTER_ID)
+            }}
+          >
+            <ChevronRight size={14} strokeWidth={1.5} />
+          </button>
+          <Folder size={14} strokeWidth={1.5} aria-hidden="true" className="tree-icon" />
+          <span className="tree-name">{t('tree.ungrouped')}</span>
+          <span className="tree-count">({count})</span>
+        </div>
+        {expanded && (
+          <div className="tree-children">
+            <span aria-hidden="true" className="tree-guide" style={{ left: guideOffset(0) }} />
+            {ungrouped.map((bookmark) => renderBookmark(bookmark, 1))}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   /** 置顶虚拟节点（Round 5）：全部 / 收藏——样式同分组行（.context 选中态），
    * 计数徽章同语法，点击上抛 App toggle（无折叠/无右键/无行内动作）。 */
   const renderVirtual = (props_: {
@@ -380,7 +409,7 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   )
 
   return (
-    <aside className="tree-panel">
+    <aside className="tree-panel" style={{ width: props.width }}>
       <div className="tree-title">{t('tree.title')}</div>
       <div className="tree-scroll" data-testid="tree-root">
         {renderVirtual({
@@ -402,7 +431,7 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
           onActivate: props.onFavoritesActivate,
         })}
         {childrenOf(null).map((group) => renderGroup(group, 0))}
-        {bookmarksOf(null).map((bookmark) => renderBookmark(bookmark, 0))}
+        {renderUngrouped()}
       </div>
       <div className="tree-appendix">
         <div

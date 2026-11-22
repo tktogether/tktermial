@@ -22,6 +22,9 @@ export const WORKSPACE_PREFS_KEY = 'tk-workspace-state'
  * （虚拟分组不是真实 Group，不能走分组子树语义）。 */
 export const FAVORITES_FILTER_ID = '__favorites__'
 
+/** 未分组虚拟组的过滤哨兵 id（groupFilterId = 本值时台账按 group_id=null 过滤）。 */
+export const UNGROUPED_FILTER_ID = '__ungrouped__'
+
 /** 侧栏收起持久化键（'1'=收起）。 */
 export const SIDEBAR_KEY = 'tk-sidebar'
 
@@ -40,6 +43,37 @@ export function saveSidebarCollapsed(storage: Storage | null, collapsed: boolean
     storage?.setItem(SIDEBAR_KEY, collapsed ? '1' : '0')
   } catch {
     // 隐私模式等写入失败：本会话内仍然生效。
+  }
+}
+
+/** 侧栏宽度持久化键与边界（显示完整第一原则：用户可拖宽侧栏看全名称）。 */
+export const SIDEBAR_WIDTH_KEY = 'tk-sidebar-width'
+export const SIDEBAR_WIDTH_MIN = 180
+export const SIDEBAR_WIDTH_MAX = 400
+export const SIDEBAR_WIDTH_DEFAULT = 200
+
+export function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return SIDEBAR_WIDTH_DEFAULT
+  return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(width)))
+}
+
+/** 读取侧栏宽度（缺省 200；无存档回默认、非法/越界值夹紧）。 */
+export function loadSidebarWidth(storage: Storage | null): number {
+  try {
+    const raw = storage?.getItem(SIDEBAR_WIDTH_KEY)
+    if (raw === null || raw === undefined || raw.trim() === '') return SIDEBAR_WIDTH_DEFAULT
+    return clampSidebarWidth(Number(raw))
+  } catch {
+    return SIDEBAR_WIDTH_DEFAULT
+  }
+}
+
+/** 持久化侧栏宽度（写失败静默）。 */
+export function saveSidebarWidth(storage: Storage | null, width: number): void {
+  try {
+    storage?.setItem(SIDEBAR_WIDTH_KEY, String(clampSidebarWidth(width)))
+  } catch {
+    // 写失败静默。
   }
 }
 

@@ -30,7 +30,6 @@ import ConfirmDialog from './components/ConfirmDialog'
 import OverlayBackdrop from './components/OverlayBackdrop'
 import {
   addCredential,
-  computeNumbers,
   deleteBookmark as apiDeleteBookmark,
   deleteCredential,
   deleteGroup as apiDeleteGroup,
@@ -53,11 +52,16 @@ import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
 import {
   FAVORITES_FILTER_ID,
+  UNGROUPED_FILTER_ID,
+  clampSidebarWidth,
   groupSubtreeIds,
   loadSidebarCollapsed,
+  loadSidebarWidth,
   loadWorkspacePrefs,
   saveSidebarCollapsed,
+  saveSidebarWidth,
   saveWorkspacePrefs,
+  SIDEBAR_WIDTH_DEFAULT,
   type WorkspacePrefs,
 } from './features/connections/workspace-prefs'
 import { ThemeProvider } from './theme/ThemeProvider'
@@ -105,11 +109,32 @@ function AppShell() {
   const openGenRef = useRef(new Map<string, number>())
   // PSReadLine 历史预测注入定时器（Round 4-8）：卸载时全部清除。
   const injectionTimersRef = useRef(new Set<ReturnType<typeof setTimeout>>())
+  // 侧栏宽度 ref（拖拽结束持久化用——state 闭包在拖拽会话中不刷新）。
+  const sidebarWidthRef = useRef(loadSidebarWidth(window.localStorage))
   // 停留状态（Round 4 续）：分组过滤 + 目录折叠集合，localStorage 持久化，
   // 首屏恢复"上次停留"（无存档 → 完整内容）。
   const [prefs, setPrefs] = useState<WorkspacePrefs>(() => loadWorkspacePrefs(window.localStorage))
   // 侧栏收起（Round 5）：tk-sidebar 持久化，首屏恢复上次状态。
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => loadSidebarCollapsed(window.localStorage))
+  // 侧栏宽度（Round 5 续）：可拖拽调节（180-400px），tk-sidebar-width 持久化，
+  // 双击分隔条复位 200px——显示完整第一原则：用户可拖宽看全名称。
+  const [sidebarWidth, setSidebarWidth] = useState(() => loadSidebarWidth(window.localStorage))
+  const startSidebarResize = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
+    e.preventDefault()
+    const main = e.currentTarget.parentElement
+    if (main === null) return
+    const mainLeft = main.getBoundingClientRect().left
+    const move = (ev: PointerEvent): void => {
+      setSidebarWidth(clampSidebarWidth(ev.clientX - mainLeft))
+    }
+    const stop = (): void => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', stop)
+      saveSidebarWidth(window.localStorage, sidebarWidthRef.current)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', stop)
+  }, [])
   const [headerDate] = useState(() => new Date().toLocaleDateString('zh-CN'))
 
   // —— 数据装载（解锁后） ——
@@ -328,12 +353,10 @@ function AppShell() {
     [bookmarks, selectedId],
   )
 
-  // 目录/台账共用编号推导；台账认证列 = 凭证类别名（不含秘密）。
-  const numbers = useMemo(() => computeNumbers(groups, bookmarks), [groups, bookmarks])
-
   // 分组过滤（Round 4 续）：存档 id 失效（分组已删除）时视为未过滤；
   // 收藏哨兵（Round 5）走 favoritesOnly 语义（虚拟组无分组子树）。
   const favoritesOnly = prefs.groupFilterId === FAVORITES_FILTER_ID
+  const ungroupedOnly = prefs.groupFilterId === UNGROUPED_FILTER_ID
   const effectiveGroupFilterId =
     prefs.groupFilterId !== null &&
     prefs.groupFilterId !== FAVORITES_FILTER_ID &&
@@ -346,13 +369,43 @@ function AppShell() {
   )
   const groupFilterName = favoritesOnly
     ? t('tree.favorites')
-    : effectiveGroupFilterId !== null
-      ? (groups.find((g) => g.id === effectiveGroupFilterId)?.name ?? '')
-      : ''
+    : ungroupedOnly
+      ? t('tree.ungrouped')
+      : effectiveGroupFilterId !== null
+        ? (groups.find((g) => g.id === effectiveGroupFilterId)?.name ?? '')
+        : ''
   // 侧栏持久化（状态变化即写）。
   useEffect(() => {
     saveSidebarCollapsed(window.localStorage, sidebarCollapsed)
   }, [sidebarCollapsed])
+  // WebView2 组合器保险（用户实测 resize 后内容停滞在旧尺寸、边缘露底色）：
+  // resize 时强制一次 GPU 层提交 + 回流，令组合器呈现新帧。
+  useEffect(() => {
+    let raf = 0
+    const onResize = (): void => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(() => {
+        document.body.style.transform = 'translateZ(0)'
+        void document.body.offsetHeight
+        requestAnimationFrame(() => {
+          document.body.style.transform = ''
+        })
+      })
+    }
+    window.addEventListener('resize', onResize)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      cancelAnimationFrame(raf)
+    }
+  }, [])
+  useEffect(() => {
+    sidebarWidthRef.current = sidebarWidth
+    saveSidebarWidth(window.localStorage, sidebarWidth)
+  }, [sidebarWidth])
+  const resetSidebarWidth = useCallback((): void => {
+    setSidebarWidth(SIDEBAR_WIDTH_DEFAULT)
+    saveSidebarWidth(window.localStorage, SIDEBAR_WIDTH_DEFAULT)
+  }, [])
   const toggleFavorite = useCallback((bookmark: Bookmark): void => {
     // upsert 全量书签（favorite 取反）→ 落盘；编号/分组结构不受影响。
     void upsertBookmark({ ...bookmark, favorite: !bookmark.favorite }).then(() => refresh())
@@ -692,7 +745,9 @@ function AppShell() {
       </header>
       <div className="app-main">
         {!sidebarCollapsed && (
+        <>
         <BookmarkTree
+          width={sidebarWidth}
           groups={groups}
           bookmarks={bookmarks}
           selectedId={selectedId}
@@ -700,6 +755,7 @@ function AppShell() {
           onGroupActivate={(group) => toggleGroupFilter(group.id)}
           onAllActivate={clearGroupFilter}
           onFavoritesActivate={toggleGroupFilter.bind(null, FAVORITES_FILTER_ID)}
+          onUngroupedActivate={toggleGroupFilter.bind(null, UNGROUPED_FILTER_ID)}
           collapsedIds={new Set(prefs.collapsedIds)}
           onToggleCollapse={toggleGroupCollapse}
           onSelectBookmark={(bookmark) => setSelectedId(bookmark.id)}
@@ -712,6 +768,18 @@ function AppShell() {
           onDeleteBookmark={(bookmark) => void removeBookmark(bookmark)}
           onDeleteGroup={(group) => void removeGroup(group)}
         />
+        {/* 侧栏拖宽分隔条（Round 5 续）：180-400px，双击复位 200。 */}
+        {!sidebarCollapsed && (
+          <div
+            className="tree-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t('app.sidebarResize')}
+            onPointerDown={startSidebarResize}
+            onDoubleClick={resetSidebarWidth}
+          />
+        )}
+        </>
         )}
         <section className="content-area">
           {tabs.length > 0 && (
@@ -735,7 +803,6 @@ function AppShell() {
             <LedgerTable
               bookmarks={bookmarks}
               groups={groups}
-              numbers={numbers}
               authLabels={authLabels}
               selectedId={selectedId}
               statusByBookmark={statusByBookmark}
@@ -743,6 +810,7 @@ function AppShell() {
               groupFilterName={groupFilterName}
               onClearGroupFilter={clearGroupFilter}
               favoritesOnly={favoritesOnly}
+              ungroupedOnly={ungroupedOnly}
               onToggleFavorite={toggleFavorite}
               onSelect={(bookmark) => setSelectedId(bookmark.id)}
               onConnect={connectBookmark}

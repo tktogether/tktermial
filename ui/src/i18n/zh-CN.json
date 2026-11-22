@@ -7,7 +7,8 @@
     "themeToDark": "切换到暗色",
     "settings": "设置",
     "sidebarCollapse": "收起目录",
-    "sidebarExpand": "展开目录"
+    "sidebarExpand": "展开目录",
+    "sidebarResize": "拖拽调节目录宽度（双击复位）"
   },
   "confirm": {
     "deleteTitle": "删除确认",
@@ -49,6 +50,7 @@
     "toggleGroup": "展开或折叠分组",
     "all": "全部",
     "favorites": "收藏",
+    "ungrouped": "未分组",
     "ctxNewBookmark": "新建主机",
     "ctxNewGroup": "新建分组",
     "ctxEdit": "编辑",
@@ -71,8 +73,7 @@
     "cancel": "取消"
   },
   "ledger": {
-    "filterPlaceholder": "键入以筛选（编号/名称/主机）· Esc 清除",
-    "colNo": "编号",
+    "filterPlaceholder": "键入以筛选（名称/主机）· Esc 清除",
     "colName": "名称",
     "colHost": "主机:端口",
     "colAuth": "认证",

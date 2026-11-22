@@ -31,6 +31,7 @@ const BOOKMARKS: Bookmark[] = [
 function renderTree(props: Partial<Parameters<typeof BookmarkTree>[0]> = {}) {
   return render(
     <BookmarkTree
+      width={200}
       groups={GROUPS}
       bookmarks={BOOKMARKS}
       selectedId={null}
@@ -38,6 +39,7 @@ function renderTree(props: Partial<Parameters<typeof BookmarkTree>[0]> = {}) {
       onGroupActivate={vi.fn()}
       onAllActivate={vi.fn()}
       onFavoritesActivate={vi.fn()}
+      onUngroupedActivate={vi.fn()}
       collapsedIds={new Set<string>()}
       onToggleCollapse={vi.fn()}
       onSelectBookmark={vi.fn()}
@@ -90,7 +92,8 @@ describe('BookmarkTree 编号目录', () => {
     expect(g2Row.style.paddingLeft).toBe('26px') // 10 + 1×16
     expect(b1.style.paddingLeft).toBe('26px') // g1 子级：10 + 1×16
     expect(b2.style.paddingLeft).toBe('42px') // g2 子级：10 + 2×16
-    expect(b3.style.paddingLeft).toBe('10px') // 根层书签
+    // b3 在「未分组」虚拟分组内（Round 5 续：顶层不散落主机行），depth 1。
+    expect(b3.style.paddingLeft).toBe('26px')
   })
 
   it('Round 2：展开的父组下方渲染 1px 层级辅助线元素（tree-guide，绝对定位）', () => {
@@ -186,19 +189,19 @@ describe('BookmarkTree 编号目录', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 
-  it('Round 5 方案 A 纯名称行 + 行盒保障：编号(Server 图标前置)+名称(title=名称 · 主机:端口)+状态点；36px 行高与 1.4 行盒由 CSS 承载', () => {
+  it('Round 5 方案 A 纯名称行（去编号裁定）+ 行盒保障：图标+名称(title=名称 · 主机:端口)+状态点；36px 行高与 1.4 行盒由 CSS 承载', () => {
     renderTree()
     const row = screen.getByTestId('bookmark-b1')
-    // 纯名称行：无主机地址段（地址全量信息由台账承载）。
+    // 纯名称行：无主机地址段、无编号段（编号系统整体移除）。
     const name = row.querySelector('.tree-name')!
     expect(name.textContent).toBe('web-01')
     expect(name.getAttribute('title')).toBe('web-01 · 10.0.0.1:22')
     expect(row.querySelector('.tree-host')).toBeNull()
-    expect(row.querySelector('.ledger-status-dot')).toBeTruthy()
-    // Server 图标（复审：与 Chevron/Folder 区分）且图标在编号之后（编号先行）。
+    expect(row.querySelector('.tree-number')).toBeNull()
+    // 未校验状态不渲染状态点（Round 5 裁定：灰色占位方块去除）。
+    expect(row.querySelector('.ledger-status-dot')).toBeNull()
+    // Server 图标（复审：与 Chevron/Folder 区分）。
     expect(row.querySelector('.tree-icon')!.getAttribute('class')).toContain('lucide-server')
-    const num = row.querySelector('.tree-number')!
-    expect(row.querySelector('.tree-icon')!.compareDocumentPosition(num) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
     // 分组行：折叠钮（aria-expanded）+ Folder 图标。
     const groupRow = screen.getByTestId('group-g1').querySelector('.tree-row') as HTMLElement
     const chevron = groupRow.querySelector('.tree-chevron') as HTMLElement
@@ -209,6 +212,7 @@ describe('BookmarkTree 编号目录', () => {
     const css = readFileSync(join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'), 'utf-8')
     expect(css).toMatch(/\.tree-row\s*\{[^}]*height:\s*36px/)
     expect(css).toMatch(/\.tree-row\s*\{[^}]*font:\s*13px\/1\.4/)
+    expect(css).not.toMatch(/\.tree-number\s*\{/)
   })
 
   it('Round 2/4 分组折叠：ChevronRight 切换（上抛 onToggleCollapse），折叠后子级不渲染，展开恢复', () => {
@@ -280,6 +284,7 @@ describe('BookmarkTree 编号目录', () => {
     ]
     render(
       <BookmarkTree
+        width={200}
         groups={[]}
         bookmarks={long}
         selectedId={null}
@@ -287,6 +292,7 @@ describe('BookmarkTree 编号目录', () => {
         onGroupActivate={vi.fn()}
         onAllActivate={vi.fn()}
         onFavoritesActivate={vi.fn()}
+        onUngroupedActivate={vi.fn()}
         collapsedIds={new Set<string>()}
         onToggleCollapse={vi.fn()}
         onSelectBookmark={vi.fn()}
@@ -336,6 +342,7 @@ describe('BookmarkTree 编号目录', () => {
       }
       return (
         <BookmarkTree
+          width={200}
           groups={groups}
           bookmarks={bookmarks}
           selectedId={null}
@@ -343,6 +350,7 @@ describe('BookmarkTree 编号目录', () => {
           onGroupActivate={vi.fn()}
           onAllActivate={vi.fn()}
           onFavoritesActivate={vi.fn()}
+          onUngroupedActivate={vi.fn()}
           collapsedIds={new Set<string>()}
           onToggleCollapse={vi.fn()}
           onSelectBookmark={vi.fn()}
@@ -415,15 +423,16 @@ describe('Round 5：置顶节点 / 计数徽章 / 纯名称行 / 编号保障', 
     expect(g2.querySelector('.tree-count')!.textContent).toBe('(1)')
   })
 
-  it('Round 5 方案 A 纯名称行：无主机地址段；title=名称 · 主机:端口；状态点存在', () => {
+  it('Round 5 方案 A 纯名称行：无主机地址段；title=名称 · 主机:端口；未校验无状态点', () => {
     renderTree()
     const row = screen.getByTestId('bookmark-b1')
     expect(row.querySelector('.tree-host')).toBeNull() // 地址段移除
     expect(row.querySelector('.tree-name')!.getAttribute('title')).toBe('web-01 · 10.0.0.1:22')
-    expect(row.querySelector('.ledger-status-dot')).toBeTruthy() // 状态点
+    // 未校验状态不渲染状态点（Round 5 裁定：灰色占位方块去除）。
+    expect(row.querySelector('.ledger-status-dot')).toBeNull()
   })
 
-  it('编号显示保障：深嵌套（4 级）编号完整渲染且 min-width 自适应（无省略）', () => {
+  it('去编号裁定：深嵌套（4 级）行渲染无编号段，缩进照常（名称才是信息主体）', () => {
     const deepGroups: Group[] = [
       { id: 'd1', name: 'L1', parent_id: null },
       { id: 'd2', name: 'L2', parent_id: 'd1' },
@@ -435,6 +444,7 @@ describe('Round 5：置顶节点 / 计数徽章 / 纯名称行 / 编号保障', 
     ]
     render(
       <BookmarkTree
+        width={200}
         groups={deepGroups}
         bookmarks={deepBookmarks}
         selectedId={null}
@@ -442,6 +452,7 @@ describe('Round 5：置顶节点 / 计数徽章 / 纯名称行 / 编号保障', 
         onGroupActivate={vi.fn()}
         onAllActivate={vi.fn()}
         onFavoritesActivate={vi.fn()}
+        onUngroupedActivate={vi.fn()}
         collapsedIds={new Set<string>()}
         onToggleCollapse={vi.fn()}
         onSelectBookmark={vi.fn()}
@@ -456,17 +467,14 @@ describe('Round 5：置顶节点 / 计数徽章 / 纯名称行 / 编号保障', 
       />,
     )
     const hostRow = screen.getByTestId('bookmark-bh')
-    const num = hostRow.querySelector('.tree-number') as HTMLElement
-    expect(num.textContent).toBe('1.1.1.1.1') // 4 层分组 + 主机 = 五段编号
-    // 编号 min-width 按最深编号字数自适应（9 字符 → ≥69px）。
-    expect(parseFloat(num.style.minWidth)).toBeGreaterThanOrEqual(69)
-    // CSS 保障断言：nowrap + flex-shrink 0。
-    const css = readFileSync(join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'), 'utf-8')
-    expect(css).toMatch(/\.tree-number\s*\{[^}]*flex-shrink:\s*0/)
-    expect(css).toMatch(/\.tree-number\s*\{[^}]*white-space:\s*nowrap/)
-    // 深层级行完整渲染：缩进 10+4×16=74px，编号/图标/名称/状态点俱在。
+    // 编号段整体移除（决策人裁定：编号即身份概念否决）。
+    expect(hostRow.querySelector('.tree-number')).toBeNull()
+    // 深层级行完整渲染：缩进 10+4×16=74px，图标/名称/状态点俱在。
     expect(hostRow.style.paddingLeft).toBe('74px')
+    expect(hostRow.querySelector('.tree-icon')).toBeTruthy()
     expect(hostRow.querySelector('.tree-name')!.textContent).toContain('deep-host')
+    // 未校验状态不渲染状态点（Round 5 裁定）。
+    expect(hostRow.querySelector('.ledger-status-dot')).toBeNull()
   })
 
   it('组内悬停动作组：编辑/组内新建主机/删除齐备（Plus 预置归属）', () => {
@@ -475,5 +483,62 @@ describe('Round 5：置顶节点 / 计数徽章 / 纯名称行 / 编号保障', 
     const g1Row = screen.getByTestId('group-g1').querySelector(':scope > .tree-row') as HTMLElement
     fireEvent.click(within(g1Row).getByRole('button', { name: '新建主机' }))
     expect(onNewBookmark).toHaveBeenCalledWith('g1') // 归属分组预置
+  })
+})
+
+describe('Round 5 续：未分组虚拟分组（顶层不散落主机行）', () => {
+  it('group_id 为空的主机渲染于「未分组」虚拟分组内（折叠/计数/点击过滤）', () => {
+    const onUngroupedActivate = vi.fn()
+    const onToggleCollapse = vi.fn()
+    renderTree({ onUngroupedActivate, onToggleCollapse })
+
+    const ungrouped = screen.getByTestId('tree-ungrouped')
+    expect(ungrouped.textContent).toContain('未分组')
+    expect(ungrouped.textContent).toContain('(1)') // b3 无分组
+    // b3 在未分组组内渲染（不在根层散落），depth 1 缩进。
+    const b3 = screen.getByTestId('bookmark-b3')
+    expect(ungrouped.contains(b3)).toBe(true)
+    expect(b3.style.paddingLeft).toBe('26px')
+
+    // 点击 → ungrouped 过滤 toggle；选中态。
+    fireEvent.click(ungrouped.querySelector('.tree-row')!)
+    expect(onUngroupedActivate).toHaveBeenCalledTimes(1)
+    cleanup()
+    renderTree({ onUngroupedActivate, onToggleCollapse, contextGroupId: '__ungrouped__' })
+    expect(screen.getByTestId('tree-ungrouped').querySelector('.tree-row')!.className).toContain('context')
+    // 折叠语义与分组一致（collapsedIds 承载哨兵 id）。
+    cleanup()
+    renderTree({ onUngroupedActivate, onToggleCollapse, collapsedIds: new Set(['__ungrouped__']) })
+    expect(screen.queryByTestId('bookmark-b3')).toBeNull()
+    expect(screen.getByTestId('tree-ungrouped')).toBeTruthy()
+  })
+
+  it('全部主机有归属时「未分组」不渲染', () => {
+    const grouped: Bookmark[] = BOOKMARKS.map((b) => ({ ...b, group_id: 'g1' }))
+    render(
+      <BookmarkTree
+        width={200}
+        groups={GROUPS}
+        bookmarks={grouped}
+        selectedId={null}
+        contextGroupId={null}
+        onGroupActivate={vi.fn()}
+        onAllActivate={vi.fn()}
+        onFavoritesActivate={vi.fn()}
+        onUngroupedActivate={vi.fn()}
+        collapsedIds={new Set<string>()}
+        onToggleCollapse={vi.fn()}
+        onSelectBookmark={vi.fn()}
+        onOpenLocal={vi.fn()}
+        onOpenCredentials={vi.fn()}
+        onNewBookmark={vi.fn()}
+        onNewGroup={vi.fn()}
+        onEditGroup={vi.fn()}
+        onEditBookmark={vi.fn()}
+        onDeleteBookmark={vi.fn()}
+        onDeleteGroup={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('tree-ungrouped')).toBeNull()
   })
 })

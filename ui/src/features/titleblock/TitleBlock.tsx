@@ -72,10 +72,13 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
     return () => window.clearTimeout(timer)
   }, [phase])
 
-  const cell = (label: string, value: string, grow = false): React.ReactNode => (
+  /** 常驻详情格（Round 5 续 显示完整第一原则）：名称/备注两行换行优先，
+   * 超长再省略（-webkit-line-clamp 2）+ title 承载完整值；其余格单行
+   * ellipsis（值域短：认证/指纹/时间）。 */
+  const cell = (label: string, value: string, grow = false, wrap2 = false): React.ReactNode => (
     <div className={`tb-cell${grow ? ' grow' : ''}`}>
       <span className="tb-label">{label}</span>
-      <span className="tb-value" title={value}>
+      <span className={`tb-value${wrap2 ? ' wrap2' : ''}`} title={value}>
         {value}
       </span>
     </div>
@@ -83,7 +86,7 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
 
   return (
     <footer className="titleblock" aria-label={t('titleblock.title')}>
-      {cell(t('titleblock.name'), fields.name, true)}
+      {cell(t('titleblock.name'), fields.name, true, true)}
       {cell(t('titleblock.host'), fields.hostPort)}
       {cell(t('titleblock.auth'), fields.authLabel)}
       {cell(t('titleblock.fingerprint'), fields.fingerprint)}
@@ -92,7 +95,7 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
         <span className="tb-label">{t('titleblock.status')}</span>
         <span className={`tb-value ${phase}`}>{statusValue}</span>
       </div>
-      {cell(t('titleblock.note'), fields.note, true)}
+      {cell(t('titleblock.note'), fields.note, true, true)}
       <div className="tb-action">
         <button
           type="button"

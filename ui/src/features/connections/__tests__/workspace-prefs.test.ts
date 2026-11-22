@@ -3,12 +3,16 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  clampSidebarWidth,
   groupSubtreeIds,
   loadSidebarCollapsed,
+  loadSidebarWidth,
   loadWorkspacePrefs,
   saveSidebarCollapsed,
+  saveSidebarWidth,
   saveWorkspacePrefs,
   SIDEBAR_KEY,
+  SIDEBAR_WIDTH_KEY,
   WORKSPACE_PREFS_KEY,
 } from '../workspace-prefs'
 import type { Group } from '../store'
@@ -104,5 +108,27 @@ describe('侧栏收起持久化（tk-sidebar，Round 5）', () => {
     } as unknown as Storage
     expect(loadSidebarCollapsed(throwing)).toBe(false)
     expect(() => saveSidebarCollapsed(throwing, true)).not.toThrow()
+  })
+})
+
+describe('侧栏宽度持久化（tk-sidebar-width，Round 5 续）', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+  })
+
+  it('无存档 → 默认 200；保存 → 恢复', () => {
+    expect(loadSidebarWidth(window.localStorage)).toBe(200)
+    saveSidebarWidth(window.localStorage, 360)
+    expect(loadSidebarWidth(window.localStorage)).toBe(360)
+  })
+
+  it('越界值夹紧 180-400；非法值回退 200', () => {
+    expect(clampSidebarWidth(999)).toBe(400)
+    expect(clampSidebarWidth(50)).toBe(180)
+    expect(clampSidebarWidth(Number.NaN)).toBe(200)
+    window.localStorage.setItem(SIDEBAR_WIDTH_KEY, '999')
+    expect(loadSidebarWidth(window.localStorage)).toBe(400)
+    window.localStorage.setItem(SIDEBAR_WIDTH_KEY, 'garbage')
+    expect(loadSidebarWidth(window.localStorage)).toBe(200)
   })
 })
