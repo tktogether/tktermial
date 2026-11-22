@@ -134,10 +134,11 @@ struct PendingHostKeyGuard {
 
 impl Drop for PendingHostKeyGuard {
     fn drop(&mut self) {
-        self.pending
-            .lock()
-            .expect("hostkey pending poisoned")
-            .remove(&self.token);
+        // Drop 内不得 panic（可能处于 unwind/取消路径）：锁中毒时放弃移除，
+        // 由 session_open 的幂等清理兜底。
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.token);
+        }
     }
 }
 

@@ -587,7 +587,12 @@ function AppShell() {
     const tab = useWorkspace.getState().tabs.find((t) => t.id === tabId)
     const sessionIds = useWorkspace.getState().closeTab(tabId)
     if (tab !== undefined) {
-      for (const pane of tab.panes) openGenRef.current.delete(pane.id)
+      for (const pane of tab.panes) {
+        openGenRef.current.delete(pane.id)
+        // 关闭页签统一清空该页签 pane 的指纹备注：提示虽已解决，但
+        // session_open 的拒绝可能尚未到达，避免迟到的备注残留（S4 评审 Minor①）。
+        hostkeyNoteRef.current.delete(pane.id)
+      }
     }
     removeHostkeyPrompts((entry) => entry.tabId === tabId, true)
     for (const id of sessionIds) void closeSession(id).catch(() => {})
@@ -598,6 +603,9 @@ function AppShell() {
   const handleClosePane = useCallback((tabId: string, paneId: string): void => {
     const sessionId = useWorkspace.getState().closePane(tabId, paneId)
     openGenRef.current.delete(paneId)
+    // 即便该 pane 的提示已解决（备注尚待 session_open 拒绝落位），关闭时
+    // 一并清空，防止迟到备注残留（S4 评审 Minor①）。
+    hostkeyNoteRef.current.delete(paneId)
     removeHostkeyPrompts((entry) => entry.tabId === tabId && entry.paneId === paneId, true)
     if (sessionId !== null) void closeSession(sessionId).catch(() => {})
   }, [removeHostkeyPrompts])

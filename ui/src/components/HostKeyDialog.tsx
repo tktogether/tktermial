@@ -9,7 +9,7 @@
 //! 关闭路径：显式按钮 / Esc（=拒绝——与 ConfirmDialog 同族交互）；背板
 //! 不关闭（防误触）。
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
 export interface HostKeyDialogProps {
@@ -58,12 +58,30 @@ export default function HostKeyDialog({
     setCheck(false)
   }
 
+  // 动作按压归属（S4 评审 E-1）：鼠标按下时记录当前提示 token；旧提示上
+  // 按下的抬起（队列已推进）不得激活新提示。token 变化即作废旧归属，新提示
+  // 在自身 mousedown 或键盘激活（detail=0）时重新解锁；双击第二击
+  // （detail>1）一律忽略，避免一次双击连续接受/拒绝两条提示。
+  const pressTokenRef = useRef<string | null>(null)
+  useEffect(() => {
+    pressTokenRef.current = null
+  }, [promptToken])
+  const allowAction = (e: ReactMouseEvent<HTMLButtonElement>): boolean => {
+    if (e.detail > 1) return false
+    if (e.detail > 0 && pressTokenRef.current !== promptToken) return false
+    return true
+  }
+  const recordPress = (): void => {
+    pressTokenRef.current = promptToken
+  }
+
   useEffect(() => {
     if (!open) return
     // 队列推进到下一提示时焦点回到[取消]（初始焦点契约，S4）。
     cancelRef.current?.focus()
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onRejectRef.current()
+      // Esc 长按的自动重复不得连续拒绝多条提示（S4 评审 E-1）。
+      if (e.key === 'Escape' && !e.repeat) onRejectRef.current()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -110,7 +128,10 @@ export default function HostKeyDialog({
                 ref={cancelRef}
                 type="button"
                 className="btn hostkey-cancel"
-                onClick={onReject}
+                onMouseDown={recordPress}
+                onClick={(e) => {
+                  if (allowAction(e)) onReject()
+                }}
               >
                 {t('hostkey.cancelChanged')}
               </button>
@@ -126,7 +147,10 @@ export default function HostKeyDialog({
                 type="button"
                 className="btn btn-danger hostkey-update"
                 disabled={!check}
-                onClick={onAccept}
+                onMouseDown={recordPress}
+                onClick={(e) => {
+                  if (allowAction(e)) onAccept()
+                }}
               >
                 {t('hostkey.update')}
               </button>
@@ -139,10 +163,25 @@ export default function HostKeyDialog({
             </div>
             <p className="overlay-hint">{t('hostkey.hint')}</p>
             <div className="overlay-actions">
-              <button ref={cancelRef} type="button" className="btn" onClick={onReject}>
+              <button
+                ref={cancelRef}
+                type="button"
+                className="btn"
+                onMouseDown={recordPress}
+                onClick={(e) => {
+                  if (allowAction(e)) onReject()
+                }}
+              >
                 {t('hostkey.cancel')}
               </button>
-              <button type="button" className="btn btn-primary" onClick={onAccept}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onMouseDown={recordPress}
+                onClick={(e) => {
+                  if (allowAction(e)) onAccept()
+                }}
+              >
                 {t('hostkey.trust')}
               </button>
             </div>

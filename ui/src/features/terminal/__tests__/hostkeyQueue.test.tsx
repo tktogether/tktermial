@@ -148,6 +148,24 @@ function changedPayload(presented: string, stored: string, host = '10.0.0.8'): u
   }
 }
 
+/** 首连确认载荷（无已记录指纹，无复选框门控）。 */
+function firstPayload(presented: string, host = '10.0.0.8'): unknown {
+  return {
+    host,
+    port: 22,
+    fingerprint: presented,
+    needs_confirm: true,
+    kind: 'first',
+  }
+}
+
+/** 指纹答复调用（过滤其它 invoke 记录）。 */
+function hostkeyRespondCalls(): unknown[][] {
+  return invokeMock.mock.calls
+    .filter(([command]) => command === 'session_hostkey_respond')
+    .map(([, args]) => args as unknown[])
+}
+
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === 'undefined') {
     vi.stubGlobal(
@@ -382,6 +400,84 @@ describe('S4 提示队列', () => {
     })
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
     act(() => state.sessionOpens[0].reject('ssh error: ssh host key rejected'))
+  })
+})
+
+describe('S4 评审 E-1：队列推进与输入手势绑定', () => {
+  it('两个首连提示排队：快速双击接受只答复当前条，下一条仍显示', async () => {
+    const state: BackendState = { bookmarks: [bookmark()], credentials: [credential()], sessionOpens: [] }
+    installBackend(state)
+    render(<App />)
+    await connect(state, 2)
+    const events = await waitForHostkeyEvents(2)
+    act(() => emitEvent(events[0], firstPayload('SHA256:FirstA', '10.0.0.8')))
+    act(() => emitEvent(events[1], firstPayload('SHA256:FirstB', '10.0.0.9')))
+    await screen.findByRole('alertdialog')
+    expect(screen.getByText('SHA256:FirstA')).toBeTruthy()
+
+    const trust = screen.getByRole('button', { name: '信任并连接' })
+    // 真实双击：首击（detail=1）接受 A，第二击（detail=2）落在已推进的 B 上。
+    fireEvent.mouseDown(trust)
+    fireEvent.click(trust, { detail: 1 })
+    fireEvent.click(screen.getByRole('button', { name: '信任并连接' }), { detail: 2 })
+
+    expect(hostkeyRespondCalls()).toEqual([{ token: tokenOf(events[0]), accept: true }])
+    // 第二条仍显示，未被同一次双击接受（不得为另一主机写入 known_hosts）。
+    expect(screen.getByText('SHA256:FirstB')).toBeTruthy()
+
+    fireEvent.mouseDown(screen.getByRole('button', { name: '取消' }))
+    fireEvent.click(screen.getByRole('button', { name: '取消' }), { detail: 1 })
+    expect(hostkeyRespondCalls()).toEqual([
+      { token: tokenOf(events[0]), accept: true },
+      { token: tokenOf(events[1]), accept: false },
+    ])
+  })
+
+  it('Esc 自动重复不得连续拒绝多条提示', async () => {
+    const state: BackendState = { bookmarks: [bookmark()], credentials: [credential()], sessionOpens: [] }
+    installBackend(state)
+    render(<App />)
+    await connect(state, 2)
+    const events = await waitForHostkeyEvents(2)
+    act(() => emitEvent(events[0], firstPayload('SHA256:FirstA', '10.0.0.8')))
+    act(() => emitEvent(events[1], firstPayload('SHA256:FirstB', '10.0.0.9')))
+    await screen.findByRole('alertdialog')
+
+    fireEvent.keyDown(window, { key: 'Escape', repeat: true })
+    expect(hostkeyRespondCalls()).toEqual([])
+    expect(screen.getByText('SHA256:FirstA')).toBeTruthy()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(hostkeyRespondCalls()).toEqual([{ token: tokenOf(events[0]), accept: false }])
+    await waitFor(() => expect(screen.getByText('SHA256:FirstB')).toBeTruthy())
+    expect(hostkeyRespondCalls()).toHaveLength(1)
+  })
+
+  it('旧提示按下、超时推进后在新提示上松开不得答复新提示', async () => {
+    const state: BackendState = { bookmarks: [bookmark()], credentials: [credential()], sessionOpens: [] }
+    installBackend(state)
+    render(<App />)
+    await connect(state, 2)
+    const events = await waitForHostkeyEvents(2)
+    act(() => emitEvent(events[0], firstPayload('SHA256:FirstA', '10.0.0.8')))
+    act(() => emitEvent(events[1], firstPayload('SHA256:FirstB', '10.0.0.9')))
+    await screen.findByRole('alertdialog')
+
+    // 在 A 的[信任并连接]上按下鼠标，按住期间 A 的确认期限到达。
+    fireEvent.mouseDown(screen.getByRole('button', { name: '信任并连接' }))
+    act(() => state.sessionOpens[0].reject('ssh error: ssh host key prompt timed out'))
+    await waitFor(() => expect(screen.getByText('SHA256:FirstB')).toBeTruthy())
+
+    // 抬起（无新提示上的 mousedown）：不得落到 B。
+    fireEvent.click(screen.getByRole('button', { name: '信任并连接' }), { detail: 1 })
+    expect(hostkeyRespondCalls()).toEqual([])
+    expect(screen.getByText('SHA256:FirstB')).toBeTruthy()
+
+    // 在 B 上重新按下并单击：正常接受。
+    const trustB = screen.getByRole('button', { name: '信任并连接' })
+    fireEvent.mouseDown(trustB)
+    fireEvent.click(trustB, { detail: 1 })
+    expect(hostkeyRespondCalls()).toEqual([{ token: tokenOf(events[1]), accept: true }])
   })
 })
 
