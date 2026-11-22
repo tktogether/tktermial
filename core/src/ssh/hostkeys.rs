@@ -4,8 +4,8 @@
 //!   OpenSSH 形态的 `SHA256:<base64>`。
 //! - 首连（无记录）经 [`HostKeyConfirm`] 策略确认后写入指纹；
 //! - 已存记录与服务器指纹不一致 → 交互策略经确认后以 CAS
-//!   （[`KnownHosts::replace`]）更新记录；拒绝或非交互策略 →
-//!   [`SshError::HostKeyChanged`] 拒绝继续。
+//!   （[`KnownHosts::replace`]）更新记录（拒绝报 [`SshError::HostKeyRejected`]）；
+//!   非交互策略报 [`SshError::HostKeyChanged`] 拒绝继续。
 
 use std::future::Future;
 use std::io;
@@ -54,13 +54,15 @@ pub struct KnownHostEntry {
     pub fingerprint: String,
 }
 
-/// 主机指纹确认策略：known_hosts 文件路径 + 可选的首连确认回调。
+/// 主机指纹确认策略：known_hosts 文件路径 + 可选的指纹确认回调。
 ///
-/// - [`HostKeyConfirm::auto`]：首连自动信任并记录指纹（自动化/集成测试用）。
-/// - [`HostKeyConfirm::prompted`]：首连经回调向上层确认指纹（交互场景）。
+/// - [`HostKeyConfirm::auto`]：首连自动信任并记录指纹（自动化/集成测试用）；
+///   已存指纹不匹配时报 [`SshError::HostKeyChanged`]。
+/// - [`HostKeyConfirm::prompted`]：首连与**指纹变更**均经回调向上层确认
+///   （交互场景）；变更接受后以 CAS 更新记录，拒绝报
+///   [`SshError::HostKeyRejected`]。
 /// - [`HostKeyConfirm::observe`]：只观测不落盘——无记录放行且不写，匹配放行，
-///   变更报错（"测试连接"等不得建立信任的探测路径）。
-/// - 三种模式下，已存指纹不匹配时一律报 [`SshError::HostKeyChanged`]。
+///   变更报 [`SshError::HostKeyChanged`]（"测试连接"等不得建立信任的探测路径）。
 pub struct HostKeyConfirm {
     known_hosts: PathBuf,
     prompt: Option<HostKeyPrompt>,
@@ -78,7 +80,8 @@ impl HostKeyConfirm {
         }
     }
 
-    /// 询问模式：首连经 `prompt` 向上层确认指纹，确认通过才记录。
+    /// 询问模式：首连与指纹变更均经 `prompt` 向上层确认。首连确认通过才
+    /// 记录；变更确认通过后以 CAS（`replace`）更新记录，拒绝则中止。
     pub fn prompted(known_hosts: impl Into<PathBuf>, prompt: HostKeyPrompt) -> Self {
         Self {
             known_hosts: known_hosts.into(),
@@ -238,6 +241,14 @@ fn entry_key(host: &str, port: u16) -> String {
     format!("{host}:{port}")
 }
 
+/// 当前 epoch 毫秒（审计日志用；时钟异常回退 0）。
+fn now_unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// 进程内自增序号，保证同一次调用使用独占的临时文件名。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -349,7 +360,15 @@ pub(super) async fn verify_host_key(
                 return Err(SshError::HostKeyRejected);
             }
             match known.replace(host, port, &stored, &fingerprint) {
-                Ok(ReplaceOutcome::Replaced) => Ok(true),
+                Ok(ReplaceOutcome::Replaced) => {
+                    // E2：CAS 成功即记结果。此处位于握手校验阶段（认证之前），
+                    // 后续认证失败/超时不会吞掉“记录已更新”的审计事实。
+                    log::info!(
+                        "hostkey_changed_replaced host={host} port={port} stored={stored} presented={fingerprint} at_unix_ms={}",
+                        now_unix_millis()
+                    );
+                    Ok(true)
+                }
                 Ok(ReplaceOutcome::Conflict) => Err(SshError::HostKeyRecordConflict),
                 Err(e) => Err(SshError::HostKeyWriteFailed(e.to_string())),
             }
@@ -408,6 +427,36 @@ mod tests {
     }
     use std::io::ErrorKind;
     use std::path::PathBuf;
+    use std::sync::{Mutex, Once};
+
+    /// 审计日志捕获（E2 用）：进程内一次性安装，测试按唯一 host 过滤记录。
+    struct CaptureLogger;
+
+    static CAPTURE_LOGGER: CaptureLogger = CaptureLogger;
+    static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static CAPTURE_LOGGER_INIT: Once = Once::new();
+
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            CAPTURED_LOGS
+                .lock()
+                .expect("capture log lock poisoned")
+                .push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn init_capture_logger() {
+        CAPTURE_LOGGER_INIT.call_once(|| {
+            let _ = log::set_logger(&CAPTURE_LOGGER);
+            log::set_max_level(log::LevelFilter::Info);
+        });
+    }
 
     /// 每个用例独占的临时文件路径（uuid 命名，进程内唯一）。
     fn temp_path(tag: &str) -> PathBuf {
@@ -535,6 +584,42 @@ mod tests {
             Some("SHA256:other"),
             "other entries preserved"
         );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// E2：CAS 替换成功时**立即**写结果审计（hostkey_changed_replaced），
+    /// 不依赖后续认证/连接成功。此处是握手校验阶段，认证发生在其后，因此
+    /// 认证失败不会丢失“记录已更新”的审计事实。
+    #[test]
+    fn changed_accept_logs_replaced_result_at_cas_stage() {
+        init_capture_logger();
+        let path = temp_path("prompt-changed-audit");
+        let host = format!("audit-{}.example", uuid::Uuid::new_v4());
+        std::fs::write(&path, format!("{host}:22 SHA256:old-record\n")).unwrap();
+        let presented_fp = fingerprint_of(&presented());
+        let prompt: HostKeyPrompt =
+            Box::new(|_info: HostKeyPromptInfo| Box::pin(async move { true }));
+        let mut confirm = HostKeyConfirm::prompted(&path, prompt);
+        let accepted = futures_block(verify_host_key(&mut confirm, &host, 22, &presented()))
+            .expect("changed accept connects");
+        assert!(accepted, "changed accept returns true");
+        assert_eq!(
+            KnownHosts::new(&path).lookup(&host, 22).unwrap().as_deref(),
+            Some(presented_fp.as_str()),
+            "record replaced before authentication"
+        );
+
+        let logs = CAPTURED_LOGS.lock().expect("capture log lock poisoned");
+        assert!(
+            logs.iter().any(|line| {
+                line.contains("hostkey_changed_replaced")
+                    && line.contains(&format!("host={host}"))
+                    && line.contains("port=22")
+                    && line.contains(&presented_fp)
+            }),
+            "replaced audit emitted at CAS stage; captured: {logs:?}"
+        );
+        drop(logs);
         std::fs::remove_file(&path).unwrap();
     }
 

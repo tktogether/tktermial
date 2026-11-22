@@ -12,6 +12,7 @@ name = "tk_core"
 
 [dependencies]
 age = "0.11"
+log = "0.4"
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "3.0"
 serde = { version = "1.0", features = ["derive"] }

@@ -11,13 +11,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
 use tk_core::credentials::CredentialKind;
 use tk_core::ssh::{
-    HostKeyConfirm, KnownHosts, ReplaceOutcome, SshAuth, SshConfig, SshError, SshSession,
+    HostKeyConfirm, HostKeyPrompt, HostKeyPromptInfo, KnownHosts, ReplaceOutcome, SshAuth, SshConfig,
+    SshError, SshSession,
 };
 
 /// 无口令的 ed25519 测试私钥（OpenSSH PEM，仅用于本测试）。
@@ -55,6 +57,35 @@ fn temp_dir(label: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
+}
+
+/// 审计日志捕获（E2 集成用例）：本测试二进制内一次性安装。
+struct AuditLogger;
+
+static AUDIT_LOGGER: AuditLogger = AuditLogger;
+static AUDIT_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static AUDIT_LOGGER_INIT: Once = Once::new();
+
+impl log::Log for AuditLogger {
+    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        AUDIT_LOGS
+            .lock()
+            .expect("audit log lock poisoned")
+            .push(record.args().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+fn init_audit_logger() {
+    AUDIT_LOGGER_INIT.call_once(|| {
+        let _ = log::set_logger(&AUDIT_LOGGER);
+        log::set_max_level(log::LevelFilter::Info);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +645,60 @@ async fn changed_host_fingerprint_reports_host_key_changed() {
             "changed host fingerprint must yield SshError::HostKeyChanged {{ stored, presented }}, got {other:?}"
         ),
     }
+}
+
+#[tokio::test]
+#[ignore = "需要真实 SSH 主机：设置 TKTERMIAL_SSH_TEST_HOST/USER/PATH 后以 --ignored 运行"]
+async fn changed_accept_then_auth_failure_keeps_record_and_audit() {
+    let Some((host, port, user)) = base_env() else {
+        eprintln!("TKTERMIAL_SSH_TEST_HOST/USER 未设置，跳过");
+        return;
+    };
+    // 故意口令错误：握手阶段接受指纹变更后，认证必须失败。
+    let password = std::env::var("TKTERMIAL_SSH_TEST_PATH").unwrap_or_default();
+    let dir = temp_dir("changed-auth-fail");
+    let kh_path = dir.join("known_hosts");
+    let old = "SHA256:fake-old-fingerprint-auth-failure-case";
+    KnownHosts::new(&kh_path)
+        .record(&host, port, old)
+        .expect("seed stale known_hosts");
+    init_audit_logger();
+
+    let prompt: HostKeyPrompt =
+        Box::new(|_info: HostKeyPromptInfo| Box::pin(async move { true }));
+    let confirm = HostKeyConfirm::prompted(kh_path.clone(), prompt);
+    let cfg = SshConfig {
+        host: host.clone(),
+        port,
+        username: user,
+        auth: SshAuth::Password(Zeroizing::new(format!("{password}-definitely-wrong"))),
+    };
+    let result = connect_within_timeout(cfg, confirm).await;
+    assert!(
+        matches!(result, Err(SshError::Auth)),
+        "wrong password after accepted host key change must yield Auth, got {result:?}"
+    );
+
+    // CAS 在握手阶段完成：即使认证失败，记录也已更新。
+    let stored = KnownHosts::new(&kh_path)
+        .lookup(&host, port)
+        .expect("known_hosts readable")
+        .expect("record present");
+    assert_ne!(stored, old, "record replaced before authentication");
+    assert!(stored.starts_with("SHA256:"), "stored fingerprint is SHA256");
+
+    // 结果审计在 CAS 成功处写入，与认证结果无关。
+    let logs = AUDIT_LOGS.lock().expect("audit log lock poisoned");
+    assert!(
+        logs.iter().any(|line| {
+            line.contains("hostkey_changed_replaced")
+                && line.contains(&format!("host={host}"))
+                && line.contains(&format!("port={port}"))
+        }),
+        "replaced audit must exist after auth failure; captured: {logs:?}"
+    );
+    drop(logs);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

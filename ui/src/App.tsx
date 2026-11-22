@@ -119,6 +119,22 @@ function describeError(error: unknown): string {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
 }
 
+/** 指纹提示是否必须按“变更”门控（D3）处理：
+ * - `kind='changed'`；或
+ * - 携带非空 `stored_fingerprint`（即使 kind 缺失/为 first）。
+ * 该兜底防止旧版或不完整载荷把“已记录指纹不一致”降级为无复选框、可直接
+ * 接受的首连形态（E1）。 */
+function isChangedHostKeyPrompt(
+  info: Pick<SessionHostKeyInfo, 'kind' | 'stored_fingerprint'>,
+): boolean {
+  return (
+    info.kind === 'changed' ||
+    (info.stored_fingerprint !== undefined &&
+      info.stored_fingerprint !== null &&
+      info.stored_fingerprint !== '')
+  )
+}
+
 function App() {
   // 主题 Provider 包裹全应用（含解锁前的 vault 覆盖层）：暗色默认，
   // 状态持久化（tk-theme），切换零动效（design-spec §4/§8）。
@@ -1257,7 +1273,7 @@ function AppShell() {
        * 记录保持原值（失败备注由 beginOpen 的 catch 落位）。 */}
       <HostKeyDialog
         open={hostkeyPrompt !== null}
-        mode={hostkeyPrompt?.kind === 'changed' ? 'changed' : 'first'}
+        mode={hostkeyPrompt !== null && isChangedHostKeyPrompt(hostkeyPrompt) ? 'changed' : 'first'}
         host={hostkeyPrompt?.host ?? ''}
         port={hostkeyPrompt?.port ?? 22}
         fingerprint={hostkeyPrompt?.fingerprint ?? ''}
@@ -1275,7 +1291,7 @@ function AppShell() {
           if (prompt === null) return
           hostkeyNoteRef.current.set(
             prompt.paneId,
-            prompt.kind === 'changed'
+            isChangedHostKeyPrompt(prompt)
               ? t('hostkey.changedRejectedNote')
               : t('hostkey.firstRejectedNote'),
           )

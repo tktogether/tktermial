@@ -59,9 +59,12 @@ pub enum SessionEvent {
 }
 
 /// 主机指纹确认类别（事件载荷 `kind`）：首连确认 / 已记录指纹变更确认。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// 反序列化缺省为 `First`（旧版/不完整载荷的安全默认；UI 仍以
+/// `stored_fingerprint` 非空兜底为 changed）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum HostKeyPromptKind {
+    #[default]
     First,
     Changed,
 }
@@ -69,7 +72,7 @@ pub enum HostKeyPromptKind {
 /// 主机指纹回报（Round 10/S3）：首连/变更确认与已建立后的指纹展示共用。
 /// `needs_confirm=true` 时上层须弹确认对话框并等待答复（return 值）；
 /// false 时仅回传指纹供图签展示（立即 return true）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostKeyInfo {
     pub host: String,
     pub port: u16,
@@ -77,16 +80,13 @@ pub struct HostKeyInfo {
     pub fingerprint: String,
     /// 首连或指纹变更需用户确认。
     pub needs_confirm: bool,
-    /// 确认类别：`first`=首连、`changed`=已记录指纹变更。
+    /// 确认类别：`first`=首连、`changed`=已记录指纹变更；缺省 `first`。
+    #[serde(default)]
     pub kind: HostKeyPromptKind,
     /// 已记录指纹（首连为 `None`；变更时供弹窗显示旧值）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_fingerprint: Option<String>,
 }
-
-/// 指纹变更确认已接受的审计元数据：(host, port, stored, presented)。
-/// 仅用于连接成功后记一条结构化日志（`hostkey_changed_replaced`）。
-type AcceptedHostKeyChange = (String, u16, String, String);
 
 /// 指纹回报回调：返回是否信任（`needs_confirm=false` 时应直接 true）。
 pub type HostKeyReporter =
@@ -471,17 +471,14 @@ impl SessionService {
         // 沿用 TOFU 自动信任；交互命令层（commands::session_open）已禁止
         // 无 reporter 的 SSH 开放（S0 承接）。
         // 变更类别由 core 的 HostKeyPromptInfo.stored 判定（Some=已记录指纹
-        // 与出示值不一致）。
-        let changed_prompt: Arc<Mutex<Option<AcceptedHostKeyChange>>> =
-            Arc::new(Mutex::new(None));
+        // 与出示值不一致）。CAS 成功的结果日志由 core 在 replace 成功处直接
+        // 记录（认证之前），本层不再以连接成功作为审计前提（E2）。
         let confirm = match &hostkey {
             Some(reporter) => {
                 let reporter = Arc::clone(reporter);
-                let changed = Arc::clone(&changed_prompt);
                 let prompt: tk_core::ssh::HostKeyPrompt =
                     Box::new(move |info: tk_core::ssh::HostKeyPromptInfo| {
                         let reporter = Arc::clone(&reporter);
-                        let changed = Arc::clone(&changed);
                         // 变更检测/首连确认的审计线索（指纹值非秘密，含时间）。
                         log::info!(
                             "hostkey_prompt host={} port={} kind={} stored={} presented={} at_unix_ms={}",
@@ -492,14 +489,6 @@ impl SessionService {
                             info.presented,
                             now_epoch_millis()
                         );
-                        if let Some(stored) = &info.stored {
-                            *changed.lock().expect("changed prompt lock poisoned") = Some((
-                                info.host.clone(),
-                                info.port,
-                                stored.clone(),
-                                info.presented.clone(),
-                            ));
-                        }
                         let kind = if info.stored.is_some() {
                             HostKeyPromptKind::Changed
                         } else {
@@ -538,17 +527,7 @@ impl SessionService {
                 log_hostkey_outcome(&cfg_host, cfg_port, &e);
                 AppError::Ssh(e.to_string())
             })?;
-        // 变更确认已被接受且连接成功 → core 的 CAS 已落盘（审计闭环）。
-        if let Some((host, port, stored, presented)) = changed_prompt
-            .lock()
-            .expect("changed prompt lock poisoned")
-            .take()
-        {
-            log::info!(
-                "hostkey_changed_replaced host={host} port={port} stored={stored} presented={presented} at_unix_ms={}",
-                now_epoch_millis()
-            );
-        }
+        // 变更确认接受后的“记录已替换”审计由 core 在 CAS 成功时写（E2）。
         let channel = session
             .shell_channel_with_progress(Some(&on_stage))
             .await
@@ -827,6 +806,34 @@ mod hostkey_payload_tests {
             json.get("stored_fingerprint").is_none(),
             "first-connect payload omits stored fingerprint"
         );
+    }
+
+    /// E1：载荷缺 `kind` 时反序列化默认 `First`；显式 changed 正常解析。
+    /// UI 侧另有 stored_fingerprint 非空兜底，二者共同防止变更提示降级为
+    /// 可直接接受的首连形态。
+    #[test]
+    fn hostkey_info_defaults_kind_to_first_when_absent() {
+        let json = serde_json::json!({
+            "host": "db-01",
+            "port": 2222,
+            "fingerprint": "SHA256:presented",
+            "needs_confirm": true
+        });
+        let info: HostKeyInfo = serde_json::from_value(json).expect("missing kind deserializes");
+        assert_eq!(info.kind, HostKeyPromptKind::First);
+        assert_eq!(info.stored_fingerprint, None);
+
+        let json = serde_json::json!({
+            "host": "db-01",
+            "port": 2222,
+            "fingerprint": "SHA256:presented",
+            "needs_confirm": true,
+            "kind": "changed",
+            "stored_fingerprint": "SHA256:stored"
+        });
+        let info: HostKeyInfo = serde_json::from_value(json).expect("changed deserializes");
+        assert_eq!(info.kind, HostKeyPromptKind::Changed);
+        assert_eq!(info.stored_fingerprint.as_deref(), Some("SHA256:stored"));
     }
 }
 

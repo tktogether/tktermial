@@ -415,6 +415,85 @@ describe('S3 指纹变更确认（App 事件消费）', () => {
     })
     expect(screen.queryByRole('alertdialog')).toBeNull()
   })
+
+  it('E1：载荷缺 kind 但携带 stored_fingerprint → 仍按变更门控（复选框/禁用更新）', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark()],
+      credentials: [credential()],
+      sessionOpen: null,
+    }
+    installBackend(state)
+    render(<App />)
+
+    const row = await screen.findByTestId('ledger-b1')
+    fireEvent.click(within(row).getByRole('button', { name: '连接' }))
+    const hostkeyEvent = await waitForHostkeyEvent()
+    // 旧版/不完整载荷：无 kind，但有已记录指纹（实际是变更请求）。
+    act(() =>
+      emitEvent(hostkeyEvent, {
+        host: '10.0.0.8',
+        port: 22,
+        fingerprint: 'SHA256:PresentedNew',
+        needs_confirm: true,
+        stored_fingerprint: 'SHA256:StoredOld',
+      }),
+    )
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.getAttribute('aria-label')).toBe('主机指纹已变更')
+    expect(screen.getByText('SHA256:StoredOld')).toBeTruthy()
+    const update = screen.getByRole('button', { name: '更新记录并连接' })
+    expect(update).toHaveProperty('disabled', true)
+    // 取消按变更语义落备注（不降级为首连）。
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消并断开' }))
+    const token = hostkeyEvent.slice('session://hostkey/'.length)
+    expect(invokeMock).toHaveBeenCalledWith('session_hostkey_respond', { token, accept: false })
+    act(() => state.sessionOpen?.reject('ssh error: ssh host key rejected'))
+    await waitFor(() => {
+      expect(pane().status).toBe('failed')
+    })
+    expect(pane().reason).toBe('主机指纹变更 · 未信任，记录未更新')
+  })
+
+  it('E3：提示打开时程序化关闭页签 → 答复拒绝并撤销提示（内部路径可执行）', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark()],
+      credentials: [credential()],
+      sessionOpen: null,
+    }
+    installBackend(state)
+    render(<App />)
+
+    const row = await screen.findByTestId('ledger-b1')
+    fireEvent.click(within(row).getByRole('button', { name: '连接' }))
+    const hostkeyEvent = await waitForHostkeyEvent()
+    act(() =>
+      emitEvent(hostkeyEvent, {
+        host: '10.0.0.8',
+        port: 22,
+        fingerprint: 'SHA256:PresentedNew',
+        needs_confirm: true,
+        kind: 'changed',
+        stored_fingerprint: 'SHA256:StoredOld',
+      }),
+    )
+    await screen.findByRole('alertdialog')
+
+    // 模态 backdrop 阻止真实指针到达页签关闭位（S4 负责用户可达的关闭清理）；
+    // 本用例验证 App 关闭处理器的撤销/拒绝路径本身可执行。
+    fireEvent.click(screen.getByRole('button', { name: '关闭会话' }))
+
+    const token = hostkeyEvent.slice('session://hostkey/'.length)
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_hostkey_respond', {
+        token,
+        accept: false,
+      })
+    })
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(useWorkspace.getState().tabs).toHaveLength(0)
+    act(() => state.sessionOpen?.reject('ssh error: ssh host key rejected'))
+  })
 })
 
 describe('S0 承接：交互重连必带 hostkey 确认通道（不静默信任）', () => {
