@@ -10,6 +10,12 @@
 //! 续传裁定：`.part` 实际长度是权威 offset 来源。每次尝试启动前读取实际
 //! 长度与源指纹：指纹与首次记录不一致 → 拒绝并置 Failed；长度与存储
 //! offset 不一致 → 以实际长度重新判定恢复点（长度越过目标大小 → Failed）。
+//! 新尝试在探测前等待上一尝试（含收尾/清理）完全退出，避免同一 `.part`
+//! 出现重叠 writer 或陈旧 offset。
+//!
+//! 收尾优先：finalize（rename）开始后 pause/cancel 被拒绝、会话关闭不再
+//! 改写状态，rename 返回后按当前尝试落 Done/Failed；避免“目标已改名却
+//! 报 Paused”及随后从零重传、二次 rename。
 //!
 //! 事件：进度按每任务 100ms 窗口聚合（≤10Hz，窗口余量在任务收尾时必发）；
 //! 经注入的 [`EventEmitter`] 发出类型化事件，A4 映射为
@@ -216,6 +222,9 @@ struct RecordData {
     cancel_requested: bool,
     /// 正在执行（含探测/传输/收尾）的代次；None 表示无在途尝试。
     active_attempt: Option<u64>,
+    /// finalize（rename）已开始：收尾完成优先，期间拒绝 pause/cancel，
+    /// 会话关闭不再改写状态（见 [`TransferService::pause`] 注释）。
+    finalizing: bool,
     /// 与 `attempt` 同步的代次快照（进度回调无锁校验，避免暂停/重排后
     /// 旧尝试继续发进度事件导致单任务超过 10Hz）。
     generation: Arc<AtomicU64>,
@@ -250,6 +259,7 @@ impl TransferService {
                 pause_requested: false,
                 cancel_requested: false,
                 active_attempt: None,
+                finalizing: false,
                 generation: Arc::new(AtomicU64::new(0)),
                 reported: Arc::new(AtomicU64::new(initial_offset)),
                 token: CancellationToken::new(),
@@ -271,6 +281,9 @@ impl TransferService {
     }
 
     /// 暂停（置取消信号，保留 .part 与 offset）。
+    ///
+    /// finalize 已开始后拒绝暂停（完成优先）：rename 已提交，若仍置 Paused
+    /// 会导致目标已存在而条目可恢复，恢复又会从零重传并二次 rename。
     pub fn pause(&self, id: u64) -> Result<(), AppError> {
         let record = self.inner.record(id)?;
         let mut data = record.data.lock().expect("transfer record poisoned");
@@ -284,6 +297,13 @@ impl TransferService {
                     "transfer {id} cannot be paused from state {other:?}"
                 )));
             }
+        }
+        // 收尾已开始（rename 在途）：完成优先，不再接受暂停（否则目标已改名
+        // 而条目停在 Paused，后续 resume 会从零重传并二次 rename）。
+        if data.finalizing {
+            return Err(AppError::Transfer(format!(
+                "transfer {id} cannot be paused while finalizing"
+            )));
         }
         data.pause_requested = true;
         data.token.cancel();
@@ -359,6 +379,9 @@ impl TransferService {
     }
 
     /// 取消（终止任务、删除本任务 .part、移除队列条目）。
+    ///
+    /// finalize 已开始后拒绝取消（完成优先）：目标可能已改名，删除记录与
+    /// `.part` 无法撤销已提交的 rename。
     pub fn cancel(&self, id: u64) -> Result<(), AppError> {
         let record = self.inner.record(id)?;
         let snapshot = {
@@ -368,6 +391,11 @@ impl TransferService {
             }
             if data.item.state == TransferState::Done {
                 return Err(AppError::Transfer(format!("transfer {id} is already done")));
+            }
+            if data.finalizing {
+                return Err(AppError::Transfer(format!(
+                    "transfer {id} cannot be cancelled while finalizing"
+                )));
             }
             data.cancel_requested = true;
             data.pause_requested = false;
@@ -460,7 +488,10 @@ impl TransferService {
             .collect();
         for record in records {
             let mut data = record.data.lock().expect("transfer record poisoned");
-            if data.item.session_id == session_id && data.item.state == TransferState::Running {
+            if data.item.session_id == session_id
+                && data.item.state == TransferState::Running
+                && !data.finalizing
+            {
                 data.pause_requested = true;
                 data.token.cancel();
                 data.attempt += 1;
@@ -496,6 +527,7 @@ impl ServiceInner {
         data.token = CancellationToken::new();
         data.pause_requested = false;
         data.cancel_requested = false;
+        data.finalizing = false;
         data.item.state = TransferState::Queued;
         data.item.error = None;
         data.reported = Arc::new(AtomicU64::new(data.item.offset));
@@ -536,6 +568,10 @@ impl ServiceInner {
     }
 
     async fn run_attempt(self: Arc<Self>, record: Arc<Record>, id: u64, attempt: u64) {
+        // 上一尝试（传输/收尾/清理）完全退出后才探测 `.part`：暂停后立即
+        // resume 时旧 writer 可能仍在协作取消的最后一轮往返内，先等它停止
+        // 再读权威长度，避免第二个 writer 重叠写或使用陈旧 offset。
+        wait_until_stopped(&record).await;
         // 全局并发信号量：同时 Running（含启动探测）≤ MAX_CONCURRENT_TRANSFERS。
         let _permit = match Arc::clone(&self.permits).acquire_owned().await {
             Ok(permit) => permit,
@@ -665,23 +701,24 @@ impl ServiceInner {
         reporter.finish();
         let reported_bytes = reporter.bytes_done();
 
-        // 收尾：仅当尝试仍为当前代次且未被暂停/取消时 rename part→目标。
+        // 收尾：仅在尝试仍为当前代次时开始 rename，并在同一把记录锁内立起
+        // finalizing（此后 pause/cancel 被拒绝、会话关闭不改写状态），保证
+        // “已改名”与终态判定一致：await 返回后仍按当前尝试落 Done/Failed。
         let finalize_result = if result.is_ok() {
-            let should_finalize = {
-                let data = record.data.lock().expect("transfer record poisoned");
-                Self::attempt_current(&data, attempt)
+            let finalize_job = {
+                let mut data = record.data.lock().expect("transfer record poisoned");
+                if Self::attempt_current(&data, attempt) {
+                    data.finalizing = true;
+                    let mut snapshot = data.item.clone();
+                    snapshot.offset = reported_bytes.min(snapshot.size);
+                    Some(snapshot)
+                } else {
+                    None
+                }
             };
-            if should_finalize {
-                let mut snapshot = record
-                    .data
-                    .lock()
-                    .expect("transfer record poisoned")
-                    .item
-                    .clone();
-                snapshot.offset = reported_bytes.min(snapshot.size);
-                Some((self.hooks.finalize)(snapshot).await)
-            } else {
-                None
+            match finalize_job {
+                Some(snapshot) => Some((self.hooks.finalize)(snapshot).await),
+                None => None,
             }
         } else {
             None
@@ -701,6 +738,7 @@ impl ServiceInner {
             let mut data = record.data.lock().expect("transfer record poisoned");
             if data.active_attempt == Some(attempt) {
                 data.active_attempt = None;
+                data.finalizing = false;
             }
             let current = Self::attempt_current(&data, attempt);
             if !current {

@@ -10,10 +10,13 @@
 //! 6. on_session_closed → 该会话 Running 任务 → Paused；
 //! 7. 进度节流：1ms/次 × 200 次进度 → 单任务进度事件 ≤ 21；
 //! 8. 源指纹变化 → resume 拒绝（置 Failed 并说明，不发起第二次传输）；
-//! 9. finalize 失败 → Failed 且保留 .part（成功才置 Done）。
+//! 9. finalize 失败 → Failed 且保留 .part（成功才置 Done）；
+//! 10. finalize 期间 pause → 拒绝改写，收尾完成优先（终态 Done、目标存在）；
+//! 11. 不等待旧 writer 停止即 resume → 新 writer 等旧 writer 退出后再探测，
+//!     不重叠写、不使用陈旧 offset。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,6 +55,17 @@ struct Fake {
     fingerprint: Mutex<TransferFingerprint>,
     /// 非 None 时 finalize 返回该错误（模拟 rename 失败）。
     finalize_error: Mutex<Option<String>>,
+    /// finalize 是否等待 gate（模拟 rename 的真实网络耗时窗口）。
+    finalize_waits: AtomicBool,
+    /// finalize 进入次数（测试据此确认收尾已开始）。
+    finalize_calls: AtomicUsize,
+    /// 每个 `.part` 同时写入的 writer 数与观测峰值（重叠写检测）。
+    writers: Mutex<HashMap<String, usize>>,
+    max_writers: Mutex<HashMap<String, usize>>,
+    /// 取消后模拟在途块落地并延迟退出（制造旧 writer 尚未停止的窗口）。
+    stop_grace: Mutex<Duration>,
+    /// finalize 成功后“目标文件”存在性（remote_path → size）。
+    targets: Mutex<HashMap<String, u64>>,
     /// finalize 回调收到的 part_path。
     finalized: Mutex<Vec<String>>,
     /// remove_part 回调收到的 part_path。
@@ -79,10 +93,22 @@ impl Fake {
             .expect("starts lock")
             .push((job.id, job.offset));
         let mut written = job.offset;
+        let part = job.part_path.clone();
         self.written
             .lock()
             .expect("written lock")
-            .insert(job.part_path.clone(), written);
+            .insert(part.clone(), written);
+        {
+            let mut writers = self.writers.lock().expect("writers lock");
+            let count = writers.entry(part.clone()).or_insert(0);
+            *count += 1;
+            let current = *count;
+            let mut max = self.max_writers.lock().expect("max writers lock");
+            let peak = max.entry(part.clone()).or_insert(0);
+            if current > *peak {
+                *peak = current;
+            }
+        }
 
         match self.mode.clone() {
             FakeMode::Block => {
@@ -102,12 +128,19 @@ impl Fake {
                 }
             }
             FakeMode::Stream { chunk, delay } => {
+                let grace = *self.stop_grace.lock().expect("stop grace lock");
                 while written < job.size {
                     if token.is_cancelled() {
+                        self.stop_after_cancel(&part, &mut written, job.size, chunk, &progress, grace)
+                            .await;
                         break;
                     }
                     tokio::select! {
-                        _ = token.cancelled() => break,
+                        _ = token.cancelled() => {
+                            self.stop_after_cancel(&part, &mut written, job.size, chunk, &progress, grace)
+                                .await;
+                            break;
+                        },
                         _ = tokio::time::sleep(delay) => {}
                     }
                     let n = chunk.min(job.size - written);
@@ -115,15 +148,61 @@ impl Fake {
                     self.written
                         .lock()
                         .expect("written lock")
-                        .insert(job.part_path.clone(), written);
+                        .insert(part.clone(), written);
                     progress(n);
                 }
             }
         }
 
+        {
+            let remaining = {
+                let mut writers = self.writers.lock().expect("writers lock");
+                let count = writers.entry(part.clone()).or_insert(0);
+                *count = count.saturating_sub(1);
+                *count
+            };
+            if remaining == 0 {
+                self.writers.lock().expect("writers lock").remove(&part);
+            }
+        }
         self.active.fetch_sub(1, Ordering::SeqCst);
         let _ = self.stop_tx.send((job.id, written));
         Ok(())
+    }
+
+    /// 取消后模拟“在途块已落地 + 一次网络往返延迟”才退出。
+    async fn stop_after_cancel(
+        &self,
+        part_path: &str,
+        written: &mut u64,
+        size: u64,
+        chunk: u64,
+        progress: &ProgressFn,
+        grace: Duration,
+    ) {
+        if grace.is_zero() {
+            return;
+        }
+        if *written < size {
+            let n = chunk.min(size - *written);
+            *written += n;
+            self.written
+                .lock()
+                .expect("written lock")
+                .insert(part_path.to_owned(), *written);
+            progress(n);
+        }
+        tokio::time::sleep(grace).await;
+    }
+
+    /// 该 `.part` 观测到的同时 writer 峰值。
+    fn max_writers_for(&self, part_path: &str) -> usize {
+        self.max_writers
+            .lock()
+            .expect("max writers lock")
+            .get(part_path)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// `.part` 当前记录长度（未记录为 0）。
@@ -192,6 +271,12 @@ fn make_fake(
             mtime_secs: Some(1_700_000_000),
         }),
         finalize_error: Mutex::new(None),
+        finalize_waits: AtomicBool::new(false),
+        finalize_calls: AtomicUsize::new(0),
+        writers: Mutex::new(HashMap::new()),
+        max_writers: Mutex::new(HashMap::new()),
+        stop_grace: Mutex::new(Duration::ZERO),
+        targets: Mutex::new(HashMap::new()),
         finalized: Mutex::new(Vec::new()),
         removed: Mutex::new(Vec::new()),
         events: Mutex::new(Vec::new()),
@@ -235,6 +320,18 @@ fn make_service(fake: &Arc<Fake>) -> TransferService {
         Arc::new(move |item: TransferItem| {
             let fake = Arc::clone(&fake);
             Box::pin(async move {
+                fake.finalize_calls.fetch_add(1, Ordering::SeqCst);
+                if fake.finalize_waits.load(Ordering::SeqCst) {
+                    let mut gate = fake.gate.clone();
+                    loop {
+                        if *gate.borrow() {
+                            break;
+                        }
+                        if gate.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 if let Some(error) = fake
                     .finalize_error
                     .lock()
@@ -243,6 +340,10 @@ fn make_service(fake: &Arc<Fake>) -> TransferService {
                 {
                     return Err(error);
                 }
+                fake.targets
+                    .lock()
+                    .expect("targets lock")
+                    .insert(item.remote_path.clone(), item.size);
                 fake.finalized
                     .lock()
                     .expect("finalized lock")
@@ -582,4 +683,82 @@ async fn finalize_failure_marks_failed_and_keeps_part() {
             .any(|event| matches!(event, TransferEvent::Done { ok: false, .. })),
         "failure reported via done event"
     );
+}
+
+/// 10. finalize 期间 pause：收尾已开始则拒绝暂停，完成优先。
+#[tokio::test]
+async fn pause_during_finalize_is_rejected_and_transfer_completes() {
+    let (fake, _stops, gate) = make_fake(
+        FakeMode::Stream { chunk: 20_000, delay: Duration::from_millis(2) },
+        200_000,
+    );
+    fake.finalize_waits.store(true, Ordering::SeqCst);
+    let service = make_service(&fake);
+    let part = "pause-during-finalize.part";
+    let remote = format!("/remote/{part}");
+    let id = service.add(item(1, part, 200_000));
+
+    eventually(|| fake.finalize_calls.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(find(&service, id).state, TransferState::Running);
+    let rejection = service
+        .pause(id)
+        .expect_err("pause during finalize must be rejected");
+    assert!(rejection.to_string().contains("finalizing"), "reason: {rejection}");
+    assert_eq!(find(&service, id).state, TransferState::Running, "state untouched");
+
+    gate.send(true).expect("release finalize");
+    eventually(|| find(&service, id).state == TransferState::Done).await;
+    let done = find(&service, id);
+    assert_eq!(done.offset, 200_000);
+    assert!(done.error.is_none());
+    assert_eq!(fake.finalized.lock().expect("finalized lock").len(), 1);
+    assert_eq!(
+        fake.targets.lock().expect("targets lock").get(&remote),
+        Some(&200_000),
+        "target exists after rename"
+    );
+    assert_eq!(
+        fake.starts.lock().expect("starts lock").len(),
+        1,
+        "no restarted transfer from zero"
+    );
+}
+
+/// 11. 不等待旧 writer 退出即 resume：新尝试先等待旧尝试停止。
+#[tokio::test]
+async fn resume_without_waiting_for_stop_does_not_overlap_writers() {
+    let (fake, mut stops, _gate) = make_fake(
+        FakeMode::Stream { chunk: 20_000, delay: Duration::from_millis(2) },
+        200_000,
+    );
+    // 取消后旧 writer 还会落一个在途块并延迟 200ms 才退出。
+    *fake.stop_grace.lock().expect("stop grace lock") = Duration::from_millis(200);
+    let service = make_service(&fake);
+    let part = "resume-overlap.part";
+    let id = service.add(item(1, part, 200_000));
+
+    eventually(|| find(&service, id).offset >= 3_000).await;
+    service.pause(id).expect("pause running transfer");
+    // 故意不等待 next_stop：旧 writer 仍在 cancel grace 内。
+    service.resume(id).expect("resume paused transfer immediately");
+    eventually(|| find(&service, id).state == TransferState::Done).await;
+
+    let starts = fake.starts.lock().expect("starts lock").clone();
+    assert_eq!(starts.len(), 2, "exactly two writers");
+    assert_eq!(
+        fake.max_writers_for(part),
+        1,
+        "previous writer stopped before the next writer started"
+    );
+    let (_, old_stop) = next_stop(&mut stops).await;
+    let (stop_id, new_stop) = next_stop(&mut stops).await;
+    assert_eq!(stop_id, id);
+    assert_eq!(
+        starts[1].1, old_stop,
+        "new writer offset must include bytes landed by the previous writer"
+    );
+    assert_eq!(new_stop, 200_000);
+    let done = find(&service, id);
+    assert_eq!(done.offset, 200_000);
+    assert_eq!(fake.finalized.lock().expect("finalized lock").len(), 1);
 }
