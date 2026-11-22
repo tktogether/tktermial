@@ -16,11 +16,26 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use russh_sftp::client::SftpSession as RusshSftpSession;
+use russh_sftp::client::{Config as SftpConfig, SftpSession as RusshSftpSession};
 use russh_sftp::protocol::{StatusCode, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::SshError;
+
+/// SFTP 客户端管线配置：为高延迟广域链路抬高在途请求数与写包粒度。
+///
+/// russh-sftp 默认值（写 16×32KiB ≈ 512KiB 在途）在 ~300ms RTT 下封顶约
+/// 1.5 MiB/s，实测恰好压住上传吞吐；本配置将写管线抬到 64×64KiB（4MiB
+/// 在途）、读保持大粒度 256KiB×24（6MiB 在途），使吞吐由链路带宽而非
+/// 往返延迟决定。全部为客户端侧上限，对服务器无协议要求。
+fn sftp_pipeline_config() -> SftpConfig {
+    SftpConfig {
+        max_concurrent_writes: 64,
+        max_write_packet_len: 65536,
+        max_concurrent_reads: 24,
+        ..SftpConfig::default()
+    }
+}
 
 /// 本地分块大小：每次从本地文件读入、写入远端的字节数。
 ///
@@ -68,21 +83,36 @@ impl super::SshSession {
     /// 依次申请会话通道、请求 `sftp` 子系统（确认在本方法内等待并消费，与
     /// [`super::SshSession::shell_channel`] 一致，服务器拒绝时立即报错），
     /// 最后完成 SFTP 版本握手。
+    ///
+    /// 与 shell_channel 相同：确认等待期间服务器可能插发流控消息
+    /// （实测 OpenSSH 在确认前后发送 WindowAdjusted），就地消费不丢字节；
+    /// 其余非预期消息视为异常报错。
     pub async fn sftp(&mut self) -> Result<SftpSession, SshError> {
         let mut channel = self.handle.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
-        match channel.wait().await {
-            Some(russh::ChannelMsg::Success) => {}
-            Some(russh::ChannelMsg::Failure) => {
-                return Err(SshError::Connect("server rejected sftp subsystem request".into()));
-            }
-            _ => {
-                return Err(SshError::Connect(
-                    "channel closed while confirming sftp subsystem request".into(),
-                ));
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Success) => break,
+                Some(russh::ChannelMsg::Failure) => {
+                    return Err(SshError::Connect(
+                        "server rejected sftp subsystem request".into(),
+                    ));
+                }
+                Some(russh::ChannelMsg::WindowAdjusted { .. }) => continue,
+                Some(other) => {
+                    return Err(SshError::Connect(format!(
+                        "unexpected message while confirming sftp subsystem request: {other:?}"
+                    )));
+                }
+                None => {
+                    return Err(SshError::Connect(
+                        "channel closed while confirming sftp subsystem request".into(),
+                    ));
+                }
             }
         }
-        let inner = RusshSftpSession::new(channel.into_stream()).await?;
+        let inner = RusshSftpSession::new_with_config(channel.into_stream(), sftp_pipeline_config())
+            .await?;
         Ok(SftpSession { inner })
     }
 }

@@ -163,6 +163,11 @@ impl SshSession {
     /// 服务器对两个请求的确认在本方法内等待并消费：任一请求被拒或通道在
     /// 确认前关闭即报错，避免返回一个永远不会产出 shell 数据的通道；
     /// 后续 `wait()` 流里因此不再出现 Success/Failure 确认消息。
+    ///
+    /// 等待期间服务器可能插发流控消息（实测 Debian OpenSSH 在 pty 与 shell
+    /// 确认之间发送 WindowAdjusted）——此类消息就地消费，不影响数据流；
+    /// 其余非预期消息（Data/Eof 等）视为异常报错，保证 T8 数据泵的字节流
+    /// 不被本方法截流。
     pub async fn shell_channel(&mut self) -> Result<russh::Channel<russh::client::Msg>, SshError> {
         let mut channel = self.handle.channel_open_session().await?;
         channel
@@ -170,15 +175,25 @@ impl SshSession {
             .await?;
         channel.request_shell(true).await?;
         for what in ["pty", "shell"] {
-            match channel.wait().await {
-                Some(russh::ChannelMsg::Success) => {}
-                Some(russh::ChannelMsg::Failure) => {
-                    return Err(SshError::Connect(format!("server rejected {what} request")));
-                }
-                _ => {
-                    return Err(SshError::Connect(format!(
-                        "channel closed while confirming {what} request"
-                    )));
+            loop {
+                match channel.wait().await {
+                    Some(russh::ChannelMsg::Success) => break,
+                    Some(russh::ChannelMsg::Failure) => {
+                        return Err(SshError::Connect(format!(
+                            "server rejected {what} request"
+                        )));
+                    }
+                    Some(russh::ChannelMsg::WindowAdjusted { .. }) => continue,
+                    Some(other) => {
+                        return Err(SshError::Connect(format!(
+                            "unexpected message while confirming {what} request: {other:?}"
+                        )));
+                    }
+                    None => {
+                        return Err(SshError::Connect(format!(
+                            "channel closed while confirming {what} request"
+                        )));
+                    }
                 }
             }
         }

@@ -322,7 +322,10 @@ async fn key_auth_connects() {
         eprintln!("TKTERMIAL_SSH_TEST_HOST/USER/KEY 未设置，跳过");
         return;
     };
-    let key_path = std::env::var("TKTERMIAL_SSH_TEST_KEY").expect("TKTERMIAL_SSH_TEST_KEY set");
+    let Ok(key_path) = std::env::var("TKTERMIAL_SSH_TEST_KEY") else {
+        eprintln!("TKTERMIAL_SSH_TEST_KEY 未设置，跳过密钥认证用例");
+        return;
+    };
     let pem = fs::read_to_string(Path::new(&key_path)).expect("read private key file");
     let passphrase = std::env::var("TKTERMIAL_SSH_TEST_KEY_PASSPHRASE").ok();
     let (_, confirm) = temp_known_hosts();
