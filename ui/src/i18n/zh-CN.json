@@ -200,5 +200,21 @@
   },
   "tabs": {
     "label": "会话页签"
+  },
+  "transfer": {
+    "directionUpload": "上传",
+    "directionDownload": "下载",
+    "stateQueued": "排队中",
+    "stateRunning": "传输中",
+    "statePaused": "已暂停",
+    "stateDone": "已完成",
+    "stateFailed": "失败",
+    "stateRestorePending": "待恢复",
+    "actionPause": "暂停",
+    "actionResume": "恢复",
+    "actionCancel": "取消",
+    "actionRetry": "重试",
+    "actionRestore": "恢复",
+    "restoreHint": "重新打开该主机会话后可恢复"
   }
 }
