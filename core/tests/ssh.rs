@@ -18,7 +18,8 @@ use zeroize::Zeroizing;
 
 use tk_core::credentials::CredentialKind;
 use tk_core::ssh::{
-    HostKeyConfirm, HostKeyPrompt, HostKeyPromptInfo, KnownHosts, ReplaceOutcome, SshAuth, SshConfig,
+    HostKeyConfirm, HostKeyDecision, HostKeyPrompt, HostKeyPromptInfo, KnownHosts, ReplaceOutcome,
+    SshAuth, SshConfig,
     SshError, SshSession,
 };
 
@@ -664,8 +665,9 @@ async fn changed_accept_then_auth_failure_keeps_record_and_audit() {
         .expect("seed stale known_hosts");
     init_audit_logger();
 
-    let prompt: HostKeyPrompt =
-        Box::new(|_info: HostKeyPromptInfo| Box::pin(async move { true }));
+    let prompt: HostKeyPrompt = Box::new(|_info: HostKeyPromptInfo| {
+        Box::pin(async move { HostKeyDecision::Accept })
+    });
     let confirm = HostKeyConfirm::prompted(kh_path.clone(), prompt);
     let cfg = SshConfig {
         host: host.clone(),

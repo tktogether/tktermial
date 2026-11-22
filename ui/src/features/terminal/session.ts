@@ -156,8 +156,13 @@ export interface SessionHostKeyInfo {
 /** 指纹确认答复回调（accept=true 继续连接，false 中止）。 */
 export type HostKeyResponder = (accept: boolean) => void
 
-/** 指纹回报回调（needs_confirm=true 时须调用 responder 答复）。 */
-export type HostKeyListener = (info: SessionHostKeyInfo, respond: HostKeyResponder) => void
+/** 指纹回报回调（needs_confirm=true 时须调用 responder 答复）。
+ * `token` 为本次 session_open 的关联 id（提示队列身份/复选框复位依据）。 */
+export type HostKeyListener = (
+  info: SessionHostKeyInfo,
+  respond: HostKeyResponder,
+  token: string,
+) => void
 
 /** 首连/变更指纹确认答复（session_hostkey_respond）。 */
 export async function respondHostKey(token: string, accept: boolean): Promise<void> {
@@ -196,9 +201,13 @@ export async function openSession(
     if (onHostkey !== undefined) {
       unlisteners.push(
         await listen<SessionHostKeyInfo>(`session://hostkey/${token}`, (event) => {
-          onHostkey(event.payload, (accepted) => {
-            void respondHostKey(token, accepted)
-          })
+          onHostkey(
+            event.payload,
+            (accepted) => {
+              void respondHostKey(token, accepted)
+            },
+            token,
+          )
         }),
       )
     }

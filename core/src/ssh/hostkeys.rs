@@ -33,10 +33,24 @@ pub struct HostKeyPromptInfo {
     pub presented: String,
 }
 
-/// 主机指纹确认回调：返回是否信任该主机。上层通常弹出确认对话框等待用户
-/// 选择，因此为异步回调。变更场景的接受结果由 core 以 CAS 方式落盘。
+/// 主机指纹确认结果（S4）：上层等待用户答复时可区分“同意/拒绝/确认期限
+/// 到达”。`Timeout` 由确认方（会话层独立 5 分钟期限）产生，core 据此返回
+/// [`SshError::HostKeyPromptTimeout`]，不得降级为用户拒绝或自动信任。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyDecision {
+    /// 用户确认信任（首连记录 / 变更 CAS 更新后继续）。
+    Accept,
+    /// 用户拒绝（连接中止，known_hosts 不写入）。
+    Reject,
+    /// 确认等待超过独立期限（连接中止，known_hosts 不写入）。
+    Timeout,
+}
+
+/// 主机指纹确认回调：返回确认结果。上层通常弹出确认对话框等待用户选择，
+/// 因此为异步回调；`Timeout` 表示确认期限到达。变更场景的接受结果由 core
+/// 以 CAS 方式落盘。
 pub type HostKeyPrompt =
-    Box<dyn Fn(HostKeyPromptInfo) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+    Box<dyn Fn(HostKeyPromptInfo) -> Pin<Box<dyn Future<Output = HostKeyDecision> + Send>> + Send + Sync>;
 
 /// CAS 更新结果：旧值匹配=已替换；旧值已被其他写入改变/记录不存在=冲突
 /// （文件不被修改）。
@@ -349,15 +363,17 @@ pub(super) async fn verify_host_key(
                     presented: fingerprint,
                 });
             };
-            let accepted = prompt(HostKeyPromptInfo {
+            let decision = prompt(HostKeyPromptInfo {
                 host: host.to_string(),
                 port,
                 stored: Some(stored.clone()),
                 presented: fingerprint.clone(),
             })
             .await;
-            if !accepted {
-                return Err(SshError::HostKeyRejected);
+            match decision {
+                HostKeyDecision::Accept => {}
+                HostKeyDecision::Reject => return Err(SshError::HostKeyRejected),
+                HostKeyDecision::Timeout => return Err(SshError::HostKeyPromptTimeout),
             }
             match known.replace(host, port, &stored, &fingerprint) {
                 Ok(ReplaceOutcome::Replaced) => {
@@ -375,7 +391,7 @@ pub(super) async fn verify_host_key(
         }
         None if !confirm.trust_new => Ok(true),
         None => {
-            let accepted = match &mut confirm.prompt {
+            let decision = match &mut confirm.prompt {
                 Some(prompt) => {
                     prompt(HostKeyPromptInfo {
                         host: host.to_string(),
@@ -385,17 +401,21 @@ pub(super) async fn verify_host_key(
                     })
                     .await
                 }
-                None => true,
+                None => HostKeyDecision::Accept,
             };
-            if accepted {
-                known.record(host, port, &fingerprint).map_err(|e| {
-                    SshError::HostKeyWriteFailed(e.to_string())
-                })?;
-                Ok(true)
-            } else {
-                // 上层拒绝信任（Round 10）：握手中止；known_hosts 不写入
-                // （下次连接仍按首连处理）。
-                Err(SshError::HostKeyRejected)
+            match decision {
+                HostKeyDecision::Accept => {
+                    known.record(host, port, &fingerprint).map_err(|e| {
+                        SshError::HostKeyWriteFailed(e.to_string())
+                    })?;
+                    Ok(true)
+                }
+                HostKeyDecision::Reject => {
+                    // 上层拒绝信任（Round 10）：握手中止；known_hosts 不写入
+                    // （下次连接仍按首连处理）。
+                    Err(SshError::HostKeyRejected)
+                }
+                HostKeyDecision::Timeout => Err(SshError::HostKeyPromptTimeout),
             }
         }
     }
@@ -404,8 +424,8 @@ pub(super) async fn verify_host_key(
 #[cfg(test)]
 mod tests {
     use super::{
-        fingerprint_of, read_entries, verify_host_key, HostKeyConfirm, HostKeyPrompt,
-        HostKeyPromptInfo, KnownHosts,
+        fingerprint_of, read_entries, verify_host_key, HostKeyConfirm, HostKeyDecision,
+        HostKeyPrompt, HostKeyPromptInfo, KnownHosts,
     };
     use crate::ssh::SshError;
     use russh::keys::PublicKeyOrCertificate;
@@ -419,9 +439,9 @@ mod tests {
         PublicKeyOrCertificate::from(key)
     }
 
-    fn prompted_confirm(path: &std::path::Path, accept: bool) -> HostKeyConfirm {
+    fn prompted_confirm(path: &std::path::Path, decision: HostKeyDecision) -> HostKeyConfirm {
         let prompt: HostKeyPrompt = Box::new(move |_info: HostKeyPromptInfo| {
-            Box::pin(async move { accept })
+            Box::pin(async move { decision })
         });
         HostKeyConfirm::prompted(path, prompt)
     }
@@ -528,7 +548,7 @@ mod tests {
     #[test]
     fn prompted_accept_records_fingerprint() {
         let path = temp_path("prompt-accept");
-        let mut confirm = prompted_confirm(&path, true);
+        let mut confirm = prompted_confirm(&path, HostKeyDecision::Accept);
         let accepted = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
             .expect("accept path returns Ok(true)");
         assert!(accepted, "accept path returns true");
@@ -543,7 +563,7 @@ mod tests {
     #[test]
     fn prompted_reject_errors_without_recording() {
         let path = temp_path("prompt-reject");
-        let mut confirm = prompted_confirm(&path, false);
+        let mut confirm = prompted_confirm(&path, HostKeyDecision::Reject);
         let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
             .expect_err("reject must error");
         assert!(matches!(err, SshError::HostKeyRejected), "got {err}");
@@ -567,7 +587,7 @@ mod tests {
                 assert_eq!(info.port, 22);
                 assert_eq!(info.stored.as_deref(), Some("SHA256:old-record"));
                 assert_eq!(info.presented, expected);
-                true
+                HostKeyDecision::Accept
             })
         });
         let mut confirm = HostKeyConfirm::prompted(&path, prompt);
@@ -598,7 +618,9 @@ mod tests {
         std::fs::write(&path, format!("{host}:22 SHA256:old-record\n")).unwrap();
         let presented_fp = fingerprint_of(&presented());
         let prompt: HostKeyPrompt =
-            Box::new(|_info: HostKeyPromptInfo| Box::pin(async move { true }));
+            Box::new(|_info: HostKeyPromptInfo| {
+                Box::pin(async move { HostKeyDecision::Accept })
+            });
         let mut confirm = HostKeyConfirm::prompted(&path, prompt);
         let accepted = futures_block(verify_host_key(&mut confirm, &host, 22, &presented()))
             .expect("changed accept connects");
@@ -629,7 +651,7 @@ mod tests {
         let path = temp_path("prompt-changed-reject");
         std::fs::write(&path, "host1:22 SHA256:old-record\n").unwrap();
         let before = std::fs::read(&path).unwrap();
-        let mut confirm = prompted_confirm(&path, false);
+        let mut confirm = prompted_confirm(&path, HostKeyDecision::Reject);
         let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
             .expect_err("changed reject must error");
         assert!(matches!(err, SshError::HostKeyRejected), "got {err}");
@@ -655,7 +677,7 @@ mod tests {
                 KnownHosts::new(&path)
                     .record("host1", 22, "SHA256:concurrent-writer")
                     .expect("simulate concurrent writer");
-                true
+                HostKeyDecision::Accept
             })
         });
         let mut confirm = HostKeyConfirm::prompted(&path, prompt);
@@ -756,7 +778,7 @@ mod tests {
     fn prompted_accept_write_failure_fails_closed() {
         let base = temp_path("write-fail");
         let path = base.join("missing-dir").join("known_hosts");
-        let mut confirm = prompted_confirm(&path, true);
+        let mut confirm = prompted_confirm(&path, HostKeyDecision::Accept);
         let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
             .expect_err("write failure must fail closed");
         match err {
@@ -785,6 +807,41 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "broken-line-without-separator\n",
             "observe must leave corrupt file untouched"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// S4：确认等待独立期限到达（上层以 `HostKeyDecision::Timeout` 回报）→
+    /// 专用错误 `HostKeyPromptTimeout`，首连不写入任何记录。
+    #[test]
+    fn prompted_first_timeout_errors_without_recording() {
+        let path = temp_path("prompt-first-timeout");
+        let mut confirm = prompted_confirm(&path, HostKeyDecision::Timeout);
+        let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect_err("timeout must error");
+        assert!(matches!(err, SshError::HostKeyPromptTimeout), "got {err}");
+        assert!(
+            KnownHosts::new(&path).lookup("host1", 22).unwrap().is_none(),
+            "timeout must not record"
+        );
+        assert!(!path.exists(), "known_hosts file not created on timeout");
+    }
+
+    /// S4：变更确认超时与“用户拒绝”区分：返回 `HostKeyPromptTimeout` 而非
+    /// `HostKeyRejected`，已记录指纹保持原样（不更新）。
+    #[test]
+    fn prompted_changed_timeout_keeps_record_and_reports_prompt_timeout() {
+        let path = temp_path("prompt-changed-timeout");
+        std::fs::write(&path, "host1:22 SHA256:old-record\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut confirm = prompted_confirm(&path, HostKeyDecision::Timeout);
+        let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect_err("changed timeout must error");
+        assert!(matches!(err, SshError::HostKeyPromptTimeout), "got {err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "timeout must not update known_hosts"
         );
         std::fs::remove_file(&path).unwrap();
     }

@@ -111,9 +111,9 @@ pub enum VaultSlot {
     },
 }
 
-/// 首连/指纹变更确认的待答复项（S3）：token → 答复通道 + 审计元数据。
-/// `session_hostkey_respond` 取出发送答复并写用户决定日志；超时/会话失败后
-/// 悬挂项清理归 S4（提示生命周期）。
+/// 首连/指纹变更确认的待答复项（S3/S4）：token → 答复通道 + 审计元数据。
+/// `session_hostkey_respond` 取出发送答复并写用户决定日志；reporter 的
+/// Drop 守卫保证答复/事件失败/连接失败/确认期限各路径都不遗留悬挂 sender。
 struct PendingHostKey {
     sender: tokio::sync::oneshot::Sender<bool>,
     host: String,
@@ -121,6 +121,88 @@ struct PendingHostKey {
     kind: HostKeyPromptKind,
     stored_fingerprint: Option<String>,
     presented_fingerprint: String,
+}
+
+/// 待答复项的 Drop 守卫（S4）：reporter future 在任何路径结束（答复送达、
+/// 事件发送失败、连接失败/取消、确认期限到达后被上层丢弃）时移除本 token
+/// 的 pending 条目，保证没有悬挂的无接收方 sender，迟到答复只得到
+/// “not pending”。
+struct PendingHostKeyGuard {
+    pending: Arc<Mutex<HashMap<String, PendingHostKey>>>,
+    token: String,
+}
+
+impl Drop for PendingHostKeyGuard {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .expect("hostkey pending poisoned")
+            .remove(&self.token);
+    }
+}
+
+/// 指纹事件发送器（事件名已由调用方绑定；错误以字符串回传供 reporter 记录）。
+type HostKeyEmitter = Arc<dyn Fn(&HostKeyInfo) -> Result<(), String> + Send + Sync>;
+
+/// 构造指纹确认 reporter（S4，命令层）：`needs_confirm=false` 仅发展示事件
+/// 并放行；确认请求先登记 pending 再发事件（前端收到即可答复，无“答复早于
+/// 登记”窗口），随后等待答复。事件发送失败 → 撤销登记并按拒绝处理
+/// （fail closed）。
+fn build_hostkey_reporter(
+    emit: HostKeyEmitter,
+    token: String,
+    pending: Arc<Mutex<HashMap<String, PendingHostKey>>>,
+) -> HostKeyReporter {
+    Arc::new(move |info: HostKeyInfo| -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = bool> + Send>,
+    > {
+        let emit = Arc::clone(&emit);
+        let token = token.clone();
+        let pending = Arc::clone(&pending);
+        Box::pin(async move {
+            if !info.needs_confirm {
+                if let Err(e) = emit(&info) {
+                    log::warn!("emit hostkey info event failed: {e}");
+                }
+                return true;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pending.lock().expect("hostkey pending poisoned").insert(
+                token.clone(),
+                PendingHostKey {
+                    sender: tx,
+                    host: info.host.clone(),
+                    port: info.port,
+                    kind: info.kind,
+                    stored_fingerprint: info.stored_fingerprint.clone(),
+                    presented_fingerprint: info.fingerprint.clone(),
+                },
+            );
+            let _guard = PendingHostKeyGuard {
+                pending: Arc::clone(&pending),
+                token: token.clone(),
+            };
+            if let Err(e) = emit(&info) {
+                log::warn!("emit hostkey event failed: {e}");
+                return false;
+            }
+            // 接收端丢弃（连接已失败/取消/确认期限到达）视为拒绝；
+            // 守卫在返回时清理 pending（答复路径已由 respond 取走）。
+            rx.await.unwrap_or(false)
+        })
+    })
+}
+
+/// 取走待答复项（答复/清理的唯一入口）：不存在即返回 not pending。
+fn take_hostkey_pending(
+    pending: &Mutex<HashMap<String, PendingHostKey>>,
+    token: &str,
+) -> Result<PendingHostKey, AppError> {
+    pending
+        .lock()
+        .expect("hostkey pending poisoned")
+        .remove(token)
+        .ok_or_else(|| AppError::Store("hostkey prompt not pending".into()))
 }
 
 /// Tauri 管理的应用状态。
@@ -146,9 +228,9 @@ pub struct AppState {
     transfers: RwLock<Option<Arc<TransferService>>>,
     /// 下载源指纹缓存（同步探针读取；命令层异步刷新）。
     download_fingerprints: DownloadFingerprints,
-    /// 首连/变更指纹确认的待答复表（Round 10/S3）：token → 答复通道与审计
-    /// 元数据。`session_hostkey_respond` 取出发送答复；超时/会话失败后悬挂项
-    /// 清理归 S4。
+    /// 首连/变更指纹确认的待答复表（Round 10/S3/S4）：token → 答复通道与审计
+    /// 元数据。`session_hostkey_respond` 取出发送答复；reporter 的 Drop 守卫
+    /// 在答复/失败/确认期限路径清理，不遗留悬挂 sender。
     hostkey_pending: Arc<Mutex<HashMap<String, PendingHostKey>>>,
 }
 
@@ -718,63 +800,27 @@ pub async fn session_open(
     let transfers = state.transfers();
     // 进度通道：capacity 8 > 阶段数 5，全程 try_send 不阻塞连接路径。
     let (progress_tx, mut progress_rx) = mpsc::channel::<ConnectProgressMark>(8);
-    // 首连/变更指纹回报（Round 10/S3）：token 与进度共用（前端同一 uuid 注册
-    // 两类事件监听）。needs_confirm=true → 发 session://hostkey/{token} 并挂起
-    // 等待 session_hostkey_respond；false → 仅回传指纹（立即放行）。
-    // 先登记待答复项再发事件：前端收到事件后可立即答复，不留"答复早于登记"
-    // 的竞态窗口；发出失败则撤销登记并拒绝（fail closed）。
+    // 首连/变更指纹回报（Round 10/S3/S4）：token 与进度共用（前端同一 uuid
+    // 注册两类事件监听）。needs_confirm=true → 发 session://hostkey/{token}
+    // 并挂起等待 session_hostkey_respond；false → 仅回传指纹（立即放行）。
+    // 登记/答复/失败/超时的 pending 清理见 build_hostkey_reporter 的 Drop 守卫。
     let hostkey_reporter: Option<HostKeyReporter> = progress_token.as_ref().map(|token| {
         let app = app.clone();
-        let token = token.clone();
-        let pending = Arc::clone(&state.hostkey_pending);
-        Arc::new(move |info: HostKeyInfo| -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = bool> + Send>,
-        > {
-            let app = app.clone();
-            let token = token.clone();
-            let pending = Arc::clone(&pending);
-            Box::pin(async move {
-                if !info.needs_confirm {
-                    if let Err(e) = app.emit(&format!("session://hostkey/{token}"), &info) {
-                        log::warn!("emit hostkey info event failed: {e}");
-                    }
-                    return true;
-                }
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                pending.lock().expect("hostkey pending poisoned").insert(
-                    token.clone(),
-                    PendingHostKey {
-                        sender: tx,
-                        host: info.host.clone(),
-                        port: info.port,
-                        kind: info.kind,
-                        stored_fingerprint: info.stored_fingerprint.clone(),
-                        presented_fingerprint: info.fingerprint.clone(),
-                    },
-                );
-                if let Err(e) = app.emit(&format!("session://hostkey/{token}"), &info) {
-                    log::warn!("emit hostkey event failed: {e}");
-                    pending.lock().expect("hostkey pending poisoned").remove(&token);
-                    return false;
-                }
-                // 接收端丢弃（连接已失败/取消）视为拒绝。
-                rx.await.unwrap_or(false)
-            })
-        }) as HostKeyReporter
+        let event_name = format!("session://hostkey/{token}");
+        let emit: HostKeyEmitter =
+            Arc::new(move |info| app.emit(&event_name, info).map_err(|e| e.to_string()));
+        build_hostkey_reporter(
+            emit,
+            token.clone(),
+            Arc::clone(&state.hostkey_pending),
+        )
     });
-    // SSH 连接全程 30s 超时（Round 10 C）；本地会话不加。
-    let is_ssh = matches!(kind, SessionKind::Ssh { .. });
-    let open = service.open_with(kind, Some(progress_tx), hostkey_reporter);
-    let result = if is_ssh {
-        match tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), open).await {
-            Ok(result) => result,
-            Err(_) => Err(AppError::Ssh("connection timeout (30s)".into())),
-        }
-    } else {
-        open.await
-    };
-    // 连接成功或失败都撤销该 token 的待答复项：提示等待已随连接结束，
-    // 之后的答复不再有效（超时/失败的完整提示生命周期清理归 S4）。
+    // S4：SSH 连接超时拆分为服务层的“活动时间预算 30s + 指纹确认独立期限
+    // 5 分钟”；确认等待暂停连接预算，因此命令层不再以整体 30 秒包住 open
+    // （否则确认框一出现就会被吞掉）。本地会话无该超时。
+    let result = service.open_with(kind, Some(progress_tx), hostkey_reporter).await;
+    // 连接成功或失败都撤销该 token 的待答复项（幂等兜底）：reporter 的 Drop
+    // 守卫已在答复/失败/确认期限/取消路径清理，此处覆盖 open 返回后的残留。
     if let Some(token) = progress_token.as_ref() {
         state
             .hostkey_pending
@@ -836,12 +882,7 @@ pub fn session_hostkey_respond(
     accept: bool,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    let entry = state
-        .hostkey_pending
-        .lock()
-        .expect("hostkey pending poisoned")
-        .remove(&token)
-        .ok_or_else(|| AppError::Store("hostkey prompt not pending".into()))?;
+    let entry = take_hostkey_pending(&state.hostkey_pending, &token)?;
     // 审计：host/port/类别/决定/时间/送达；指纹值非秘密，不含认证材料。
     // delivered=false 表示等待方已被连接失败/超时丢弃（决定未生效）。
     let delivered = entry.sender.send(accept).is_ok();
@@ -920,8 +961,6 @@ pub async fn session_close(id: SessionId, state: State<'_, AppState>) -> Result<
 
 /// "测试连接"超时（秒）：覆盖慢链路 dial+handshake+auth+shell 全流程。
 const CONNECTION_TEST_TIMEOUT_SECS: u64 = 30;
-/// SSH 会话建立全程超时（秒；Round 10 C）：含首连指纹确认等待。本地会话不加。
-const CONNECT_TIMEOUT_SECS: u64 = 30;
 
 /// "测试连接"认证材料：来自表单当前输入，一次性上行，不落库。
 /// `Credential` 为已有凭证 id——服务端从已解锁凭证库解出秘密（秘密永不回传前端）。
@@ -2787,5 +2826,85 @@ mod unlock_tests {
         state.bookmarks.upsert(recovered).expect("retry bookmark write");
         assert_eq!(state.bookmarks.list().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— S4：指纹确认待答复项的请求生命周期 ——
+
+    fn hostkey_info(needs_confirm: bool) -> HostKeyInfo {
+        HostKeyInfo {
+            host: "10.0.0.8".into(),
+            port: 22,
+            fingerprint: "SHA256:presented".into(),
+            needs_confirm,
+            kind: HostKeyPromptKind::Changed,
+            stored_fingerprint: Some("SHA256:stored".into()),
+        }
+    }
+
+    fn pending_map() -> Arc<Mutex<HashMap<String, PendingHostKey>>> {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    /// 确认等待被上层取消（独立确认期限到达 / 连接终止）→ pending 条目随
+    /// future 丢弃立即清理，不遗留无接收方的 sender。
+    #[tokio::test]
+    async fn cancelled_prompt_future_clears_pending_entry() {
+        let pending = pending_map();
+        let reporter =
+            build_hostkey_reporter(Arc::new(|_| Ok(())), "token-cancel".into(), Arc::clone(&pending));
+        let future = reporter(hostkey_info(true));
+        // 零时长 timeout：先 poll 一次（登记 pending 并等待答复），随即取消。
+        let _ = tokio::time::timeout(Duration::from_millis(0), future).await;
+        assert!(
+            pending.lock().expect("pending lock").is_empty(),
+            "cancelled prompt must not leave a pending sender behind"
+        );
+    }
+
+    /// 答复路径：pending 条目被取走 → 决定送达等待方 → 表内清空。
+    #[tokio::test]
+    async fn answered_prompt_is_taken_and_delivered() {
+        let pending = pending_map();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready = Arc::new(Mutex::new(Some(ready_tx)));
+        let emit = Arc::new(move |_info: &HostKeyInfo| {
+            if let Some(tx) = ready.lock().expect("ready lock").take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        });
+        let reporter = build_hostkey_reporter(emit, "token-answer".into(), Arc::clone(&pending));
+        let handle = tokio::spawn(async move { reporter(hostkey_info(true)).await });
+        ready_rx.await.expect("prompt event emitted and pending registered");
+        let entry = take_hostkey_pending(&pending, "token-answer").expect("pending entry");
+        assert_eq!(pending.lock().expect("pending lock").len(), 0);
+        entry.sender.send(false).expect("decision delivered to waiter");
+        assert!(!handle.await.expect("reporter task"), "response false is delivered");
+    }
+
+    /// 事件发送失败（fail closed）：不挂起等待、按拒绝返回，pending 不残留。
+    #[tokio::test]
+    async fn emit_failure_rejects_and_clears_pending() {
+        let pending = pending_map();
+        let reporter = build_hostkey_reporter(
+            Arc::new(|_info: &HostKeyInfo| Err("emit failed".into())),
+            "token-emit-fail".into(),
+            Arc::clone(&pending),
+        );
+        assert!(!reporter(hostkey_info(true)).await, "emit failure must reject");
+        assert!(
+            pending.lock().expect("pending lock").is_empty(),
+            "emit failure must not leave a pending sender"
+        );
+    }
+
+    /// 已建立后的展示回报（needs_confirm=false）：不登记 pending、立即放行。
+    #[tokio::test]
+    async fn display_only_report_does_not_register_pending() {
+        let pending = pending_map();
+        let reporter =
+            build_hostkey_reporter(Arc::new(|_| Ok(())), "token-display".into(), Arc::clone(&pending));
+        assert!(reporter(hostkey_info(false)).await);
+        assert!(pending.lock().expect("pending lock").is_empty());
     }
 }

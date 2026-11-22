@@ -14,6 +14,9 @@ import { useTranslation } from 'react-i18next'
 
 export interface HostKeyDialogProps {
   open: boolean
+  /** 本次提示的关联 token：复选框/焦点按提示复位（S4）。同一内容连续出现
+   * 的两条提示也因 token 不同而归零，不复用上一轮的同意。 */
+  promptToken?: string
   /** 确认类别：首连（缺省）/ 指纹变更。 */
   mode?: 'first' | 'changed'
   host: string
@@ -28,6 +31,7 @@ export interface HostKeyDialogProps {
 
 export default function HostKeyDialog({
   open,
+  promptToken = '',
   mode = 'first',
   host,
   port,
@@ -44,9 +48,9 @@ export default function HostKeyDialog({
     onRejectRef.current = onReject
   }, [onReject])
 
-  // 变更模式的必选确认框：每次出现新提示（open/身份参数变化）都归零，
-  // 避免上一轮的勾选带入下一条提示。
-  const identity = `${open ? 'open' : 'closed'}|${mode}|${host}|${port}|${storedFingerprint ?? ''}|${fingerprint}`
+  // 变更模式的必选确认框：每条新提示（token 或身份参数变化）都归零，
+  // 避免上一轮的勾选带入下一条提示；同内容连续提示靠 token 区分（S4）。
+  const identity = `${promptToken}|${open ? 'open' : 'closed'}|${mode}|${host}|${port}|${storedFingerprint ?? ''}|${fingerprint}`
   const [check, setCheck] = useState(false)
   const [checkIdentity, setCheckIdentity] = useState(identity)
   if (checkIdentity !== identity) {
@@ -56,13 +60,14 @@ export default function HostKeyDialog({
 
   useEffect(() => {
     if (!open) return
+    // 队列推进到下一提示时焦点回到[取消]（初始焦点契约，S4）。
     cancelRef.current?.focus()
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') onRejectRef.current()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open])
+  }, [open, promptToken])
 
   if (!open) return null
 

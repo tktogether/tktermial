@@ -16,7 +16,8 @@ mod sftp;
 
 pub use auth::{load_key, SshAuth};
 pub use hostkeys::{
-    HostKeyConfirm, HostKeyPrompt, HostKeyPromptInfo, KnownHostEntry, KnownHosts, ReplaceOutcome,
+    HostKeyConfirm, HostKeyDecision, HostKeyPrompt, HostKeyPromptInfo, KnownHostEntry, KnownHosts,
+    ReplaceOutcome,
 };
 pub use sftp::{source_fingerprint, RemoteEntry, SftpSession, TransferFingerprint};
 

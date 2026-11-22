@@ -23,8 +23,8 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use tk_core::credentials::CredentialStore;
 use tk_core::ssh::{
-    ChannelMsg, ConnectProgress, ConnectStage, HostKeyConfirm, SshAuth, SshChannelReadHalf,
-    SshChannelWriteHalf, SshConfig, SftpSession, SshSession,
+    ChannelMsg, ConnectProgress, ConnectStage, HostKeyConfirm, HostKeyDecision, HostKeyPromptInfo,
+    SshAuth, SshChannelReadHalf, SshChannelWriteHalf, SshConfig, SftpSession, SshSession,
 };
 use tk_core::store::BookmarkStore;
 use tokio::sync::mpsc;
@@ -56,6 +56,165 @@ pub enum SessionEvent {
     Output(Vec<u8>),
     /// 会话退出；恰好发送一次，之后通道关闭。
     Closed(String),
+}
+
+/// SSH 连接（拨号/握手/认证/pty/shell）的活动时间预算（秒）。
+/// S4：进入主机指纹确认后该预算挂起（见 [`ConnectDeadline`]），确认等待由
+/// [`HOSTKEY_PROMPT_TIMEOUT`] 独立限界，不再计入 30 秒连接超时。
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 主机指纹确认独立期限（秒）：首连/变更弹窗等待用户答复的硬上限。
+pub const HOSTKEY_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// 连接预算耗尽的错误文案（与既有前端分类/文案契约保持一致）。
+pub const CONNECT_TIMEOUT_MESSAGE: &str = "connection timeout (30s)";
+
+/// 连接预算耗尽（拨号/握手等活动时间超过 [`CONNECT_TIMEOUT`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectTimeout;
+
+/// 可暂停的活动时间预算（S4）：只有“未处于主机指纹确认等待”的时间消耗
+/// 预算；确认期间挂起、期满后按暂停时长顺延。用于把 30 秒拨号/握手超时与
+/// 独立 5 分钟确认期限解耦。
+pub struct ConnectDeadline {
+    state: Mutex<DeadlineState>,
+    /// 暂停深度变化通知（watch 版本号），唤醒等待超时的 select。
+    changed: watch::Sender<u64>,
+}
+
+struct DeadlineState {
+    /// 当前截止时刻（暂停期间不再推进）。
+    deadline: tokio::time::Instant,
+    /// 当前暂停嵌套层数（0=计时中）。
+    pause_depth: usize,
+    /// 进入暂停的时刻（仅 depth 0→1 时记录）。
+    paused_at: tokio::time::Instant,
+}
+
+impl ConnectDeadline {
+    /// 新建预算：从当前时刻起算 `budget` 的活动时间。
+    pub fn new(budget: std::time::Duration) -> Self {
+        let now = tokio::time::Instant::now();
+        let (changed, _) = watch::channel(0u64);
+        Self {
+            state: Mutex::new(DeadlineState {
+                deadline: now + budget,
+                pause_depth: 0,
+                paused_at: now,
+            }),
+            changed,
+        }
+    }
+
+    /// 进入暂停（返回的守卫在 Drop 时恢复计时；未 Drop 前预算不推进）。
+    /// 支持嵌套：仅最外层暂停影响计时。
+    pub fn pause(self: &Arc<Self>) -> ConnectPauseGuard {
+        {
+            let mut state = self.state.lock().expect("connect deadline poisoned");
+            if state.pause_depth == 0 {
+                state.paused_at = tokio::time::Instant::now();
+            }
+            state.pause_depth += 1;
+        }
+        self.bump();
+        ConnectPauseGuard {
+            deadline: Arc::clone(self),
+        }
+    }
+
+    /// 运行 `future`，超过活动时间预算返回 [`ConnectTimeout`]；预算耗尽时
+    /// future 被丢弃（连接中止）。
+    pub async fn run<F: std::future::Future>(
+        &self,
+        future: F,
+    ) -> Result<F::Output, ConnectTimeout> {
+        tokio::select! {
+            biased;
+            output = future => Ok(output),
+            _ = self.wait_expired() => Err(ConnectTimeout),
+        }
+    }
+
+    /// 等待预算耗尽；暂停期间挂起，恢复后重新计算剩余活动时间。
+    async fn wait_expired(&self) {
+        loop {
+            // 先订阅再读状态：避免“读状态后、等待前”发生的暂停/恢复变更
+            // 丢失唤醒（watch 版本号保证已发生的变更在 changed() 中可见）。
+            let mut changed = self.changed.subscribe();
+            let deadline = {
+                let state = self.state.lock().expect("connect deadline poisoned");
+                if state.pause_depth > 0 {
+                    None
+                } else {
+                    Some(state.deadline)
+                }
+            };
+            match deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => {
+                            let state = self.state.lock().expect("connect deadline poisoned");
+                            if state.pause_depth == 0
+                                && tokio::time::Instant::now() >= state.deadline
+                            {
+                                return;
+                            }
+                        }
+                        _ = changed.changed() => {}
+                    }
+                }
+                None => {
+                    let _ = changed.changed().await;
+                }
+            }
+        }
+    }
+
+    fn bump(&self) {
+        self.changed.send_modify(|version| {
+            *version = version.wrapping_add(1);
+        });
+    }
+}
+
+/// 暂停守卫：Drop 时恢复预算计时（把本次暂停时长顺延到截止时刻）。
+pub struct ConnectPauseGuard {
+    deadline: Arc<ConnectDeadline>,
+}
+
+impl Drop for ConnectPauseGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .deadline
+                .state
+                .lock()
+                .expect("connect deadline poisoned");
+            if state.pause_depth > 0 {
+                state.pause_depth -= 1;
+                if state.pause_depth == 0 {
+                    let paused_for = tokio::time::Instant::now() - state.paused_at;
+                    state.deadline += paused_for;
+                }
+            }
+        }
+        self.deadline.bump();
+    }
+}
+
+/// 主机指纹确认等待（S4）：暂停连接预算并施加独立确认期限。
+/// 返回 `Timeout` 时 core 报 `SshError::HostKeyPromptTimeout`（与用户拒绝
+/// 区分）；守卫在函数返回/取消（连接终止）时立即恢复预算。
+async fn run_hostkey_prompt(
+    reporter: &HostKeyReporter,
+    info: HostKeyInfo,
+    prompt_timeout: std::time::Duration,
+    deadline: &Arc<ConnectDeadline>,
+) -> HostKeyDecision {
+    let _pause = deadline.pause();
+    match tokio::time::timeout(prompt_timeout, reporter(info)).await {
+        Ok(true) => HostKeyDecision::Accept,
+        Ok(false) => HostKeyDecision::Reject,
+        Err(_) => HostKeyDecision::Timeout,
+    }
 }
 
 /// 主机指纹确认类别（事件载荷 `kind`）：首连确认 / 已记录指纹变更确认。
@@ -230,6 +389,16 @@ impl SessionService {
         progress: Option<mpsc::Sender<ConnectProgressMark>>,
         hostkey: Option<HostKeyReporter>,
     ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
+        // S4 收紧（S3 裁定 Minor）：无 reporter 的 SSH 自动信任回退仅保留给
+        // crate 内单元测试的显式调用；生产构建（含集成测试构建的库）一律
+        // 拒绝——交互命令层 session_open 已强制携带确认通道，禁止静默
+        // TOFU 建立信任。
+        #[cfg(not(test))]
+        if matches!(&kind, SessionKind::Ssh { .. }) && hostkey.is_none() {
+            return Err(AppError::Ssh(
+                "interactive ssh open requires a host-key confirmation channel".into(),
+            ));
+        }
         match kind {
             SessionKind::Local { shell } => self.open_local(shell).await,
             SessionKind::Ssh { bookmark_id } => self.open_ssh(bookmark_id, progress, hostkey).await,
@@ -467,18 +636,24 @@ impl SessionService {
         };
         // Round 10/S3：首连/变更确认接线——有 reporter 时用 prompted 策略
         // （弹确认框等待用户答复；首连拒绝不写 known_hosts，变更接受由 core
-        // 以 CAS 更新记录）。无 reporter 仅限会话服务直接调用/自动化测试，
-        // 沿用 TOFU 自动信任；交互命令层（commands::session_open）已禁止
-        // 无 reporter 的 SSH 开放（S0 承接）。
+        // 以 CAS 更新记录）。无 reporter 仅限 crate 内单元测试（open_with 在
+        // 非 test 构建已拒绝），生产/集成构建不存在自动信任路径（S0/S4）。
         // 变更类别由 core 的 HostKeyPromptInfo.stored 判定（Some=已记录指纹
         // 与出示值不一致）。CAS 成功的结果日志由 core 在 replace 成功处直接
         // 记录（认证之前），本层不再以连接成功作为审计前提（E2）。
+        //
+        // S4 定时拆分：活动时间预算（30s）在确认等待期间挂起；确认期限
+        // （5 分钟）独立计，到期返回 HostKeyDecision::Timeout → core 报
+        // HostKeyPromptTimeout。
+        let deadline = Arc::new(ConnectDeadline::new(CONNECT_TIMEOUT));
         let confirm = match &hostkey {
             Some(reporter) => {
                 let reporter = Arc::clone(reporter);
+                let deadline = Arc::clone(&deadline);
                 let prompt: tk_core::ssh::HostKeyPrompt =
-                    Box::new(move |info: tk_core::ssh::HostKeyPromptInfo| {
+                    Box::new(move |info: HostKeyPromptInfo| {
                         let reporter = Arc::clone(&reporter);
+                        let deadline = Arc::clone(&deadline);
                         // 变更检测/首连确认的审计线索（指纹值非秘密，含时间）。
                         log::info!(
                             "hostkey_prompt host={} port={} kind={} stored={} presented={} at_unix_ms={}",
@@ -496,14 +671,19 @@ impl SessionService {
                         };
                         let stored_fingerprint = info.stored.clone();
                         Box::pin(async move {
-                            reporter(HostKeyInfo {
-                                host: info.host,
-                                port: info.port,
-                                fingerprint: info.presented,
-                                needs_confirm: true,
-                                kind,
-                                stored_fingerprint,
-                            })
+                            run_hostkey_prompt(
+                                &reporter,
+                                HostKeyInfo {
+                                    host: info.host,
+                                    port: info.port,
+                                    fingerprint: info.presented,
+                                    needs_confirm: true,
+                                    kind,
+                                    stored_fingerprint,
+                                },
+                                HOSTKEY_PROMPT_TIMEOUT,
+                                &deadline,
+                            )
                             .await
                         })
                     });
@@ -521,17 +701,31 @@ impl SessionService {
                 });
             }
         });
-        let mut session = SshSession::connect_with_progress(cfg, confirm, Some(&on_stage))
-            .await
-            .map_err(|e| {
-                log_hostkey_outcome(&cfg_host, cfg_port, &e);
-                AppError::Ssh(e.to_string())
-            })?;
-        // 变更确认接受后的“记录已替换”审计由 core 在 CAS 成功时写（E2）。
-        let channel = session
-            .shell_channel_with_progress(Some(&on_stage))
-            .await
-            .map_err(|e| AppError::Ssh(e.to_string()))?;
+        // S4：拨号/握手/认证/pty/shell 合并为“活动时间”预算；指纹确认等待
+        // 由 run_hostkey_prompt 暂停该预算，不消耗 30 秒。
+        let network = async {
+            let mut session = SshSession::connect_with_progress(cfg, confirm, Some(&on_stage))
+                .await
+                .map_err(|e| {
+                    log_hostkey_outcome(&cfg_host, cfg_port, &e);
+                    AppError::Ssh(e.to_string())
+                })?;
+            // 变更确认接受后的“记录已替换”审计由 core 在 CAS 成功时写（E2）。
+            let channel = session
+                .shell_channel_with_progress(Some(&on_stage))
+                .await
+                .map_err(|e| AppError::Ssh(e.to_string()))?;
+            Ok::<_, AppError>((session, channel))
+        };
+        let (session, channel) = deadline.run(network).await.map_err(|ConnectTimeout| {
+            log::warn!(
+                "ssh_connect_timeout host={} port={} at_unix_ms={}",
+                cfg_host,
+                cfg_port,
+                now_epoch_millis()
+            );
+            AppError::Ssh(CONNECT_TIMEOUT_MESSAGE.to_string())
+        })??;
         // Round 10：已建立态回传指纹（needs_confirm=false，图签"指纹"格显示；
         // known_hosts 已在握手校验时记录/匹配）。kind 仅确认弹窗有语义，
         // 展示回报固定为 first 且不触发确认。
@@ -905,5 +1099,117 @@ mod last_connected_tests {
         assert!(matches!(err, AppError::BookmarkNotFound(_)), "got {err}");
         assert!(store.list().is_empty(), "no rows written");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// —— 连接预算与指纹确认独立期限（S4） ——
+
+#[cfg(test)]
+mod connect_deadline_tests {
+    use super::{
+        run_hostkey_prompt, ConnectDeadline, ConnectTimeout, HostKeyInfo, HostKeyPromptKind,
+        HostKeyReporter,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tk_core::ssh::HostKeyDecision;
+
+    /// 待确认请求载荷（needs_confirm=true）。
+    fn prompt_info() -> HostKeyInfo {
+        HostKeyInfo {
+            host: "10.0.0.8".into(),
+            port: 22,
+            fingerprint: "SHA256:presented".into(),
+            needs_confirm: true,
+            kind: HostKeyPromptKind::First,
+            stored_fingerprint: None,
+        }
+    }
+
+    /// 永不答复的 reporter（模拟用户长时间不操作）。
+    fn silent_reporter() -> HostKeyReporter {
+        Arc::new(|_info: HostKeyInfo| Box::pin(std::future::pending::<bool>()))
+    }
+
+    /// 确认期限 5 分钟（虚拟时钟）：到期返回 Timeout（core 据此报
+    /// HostKeyPromptTimeout），不再无限挂起。
+    #[tokio::test(start_paused = true)]
+    async fn prompt_deadline_yields_timeout_decision() {
+        let deadline = Arc::new(ConnectDeadline::new(Duration::from_secs(30)));
+        let decision = run_hostkey_prompt(
+            &silent_reporter(),
+            prompt_info(),
+            Duration::from_secs(300),
+            &deadline,
+        )
+        .await;
+        assert_eq!(
+            decision,
+            HostKeyDecision::Timeout,
+            "5-minute prompt deadline must yield Timeout, not Accept/Reject"
+        );
+    }
+
+    /// 确认等待挂起连接预算：30 秒按“活动时间”计，300 秒确认等待不消耗
+    /// 拨号/握手预算（否则确认框一打开就会被 30 秒超时吞掉）。
+    #[tokio::test(start_paused = true)]
+    async fn prompt_wait_does_not_consume_connect_budget() {
+        let deadline = Arc::new(ConnectDeadline::new(Duration::from_secs(30)));
+        let reporter: HostKeyReporter = Arc::new(|_info: HostKeyInfo| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                true
+            })
+        });
+        let deadline_for_prompt = Arc::clone(&deadline);
+        let result = deadline
+            .run(async move {
+                // 预算内活动 10s → 进入确认（120s，暂停计时）→ 恢复后活动 10s。
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let decision = run_hostkey_prompt(
+                    &reporter,
+                    prompt_info(),
+                    Duration::from_secs(300),
+                    &deadline_for_prompt,
+                )
+                .await;
+                assert_eq!(decision, HostKeyDecision::Accept);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                "connected"
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "prompt wait must not count toward the 30s connect budget"
+        );
+    }
+
+    /// 无确认等待时预算仍然生效：活动工作超过 30 秒即超时。
+    #[tokio::test(start_paused = true)]
+    async fn connect_budget_expires_for_slow_active_work() {
+        let deadline = Arc::new(ConnectDeadline::new(Duration::from_secs(30)));
+        let result = deadline
+            .run(async {
+                tokio::time::sleep(Duration::from_secs(31)).await;
+                "late"
+            })
+            .await;
+        assert!(
+            matches!(result, Err(ConnectTimeout)),
+            "31s of active work must exceed the 30s budget"
+        );
+    }
+
+    /// 未进入确认等待的快速路径不受预算影响。
+    #[tokio::test(start_paused = true)]
+    async fn fast_work_completes_within_budget() {
+        let deadline = Arc::new(ConnectDeadline::new(Duration::from_secs(30)));
+        let result = deadline
+            .run(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                "connected"
+            })
+            .await;
+        assert!(result.is_ok(), "10s of active work is within the 30s budget");
     }
 }
