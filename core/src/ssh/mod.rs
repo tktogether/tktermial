@@ -16,7 +16,7 @@ mod sftp;
 
 pub use auth::{load_key, SshAuth};
 pub use hostkeys::{HostKeyConfirm, HostKeyPrompt, KnownHosts};
-pub use sftp::SftpSession;
+pub use sftp::{RemoteEntry, SftpSession};
 
 /// 通道消息类型（`russh::Channel` 的 `wait` 流产出）；从 ssh 模块重导出，
 /// 供终端层与测试使用而不必直接依赖 russh 路径。

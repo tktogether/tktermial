@@ -5,6 +5,10 @@
 //! - [`SftpSession::upload`] / [`SftpSession::download`]：顺序分块读写——
 //!   本地按固定块读入、逐块 `write_all` 到远端（或反向），返回传输字节数；
 //!   块内报文拆分与流水线确认由 russh-sftp 按 SFTP 包上限处理；
+//! - [`SftpSession::list_dir`] / [`SftpSession::mkdir`] /
+//!   [`SftpSession::rename`] / [`SftpSession::remove_dir_recursive`] /
+//!   [`SftpSession::stat`]：远端目录浏览与管理（列表按目录优先、名称
+//!   大小写不敏感升序稳定排序；stat 对不存在的路径返回 `None`）；
 //! - 错误统一归入 [`SshError`]：远端 `NoSuchFile` / `PermissionDenied` 映射为
 //!   [`SshError::Io`]（保留 `NotFound` / `PermissionDenied` 错误类别，调用方可
 //!   区分），其余远端状态与传输/协议异常归入 [`SshError::Connect`]；
@@ -77,6 +81,24 @@ fn remote_path(path: &Path) -> Result<String, SshError> {
         )))
 }
 
+/// 远端路径的条目名：POSIX 路径最后一段（忽略末尾 `/`；根路径保留 `/`）。
+fn entry_name(path: &str) -> String {
+    match path.rsplit('/').find(|component| !component.is_empty()) {
+        Some(name) => name.to_owned(),
+        None => path.to_owned(),
+    }
+}
+
+/// 目录列表排序：目录优先，其后按名称大小写不敏感字典序升序；稳定排序
+/// 使大小写不敏感比较相等的条目保持服务器返回顺序。
+fn sort_entries(entries: &mut [RemoteEntry]) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
 impl super::SshSession {
     /// 在当前会话上打开 SFTP 子系统。
     ///
@@ -115,6 +137,21 @@ impl super::SshSession {
             .await?;
         Ok(SftpSession { inner })
     }
+}
+
+/// 远端目录中的一个条目（列表行与 stat 结果的统一形态）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEntry {
+    /// 条目名（不含父目录）。
+    pub name: String,
+    /// 条目完整远端路径（POSIX `/` 分隔，与 `read_dir` 入参拼接）。
+    pub path: String,
+    /// 是否为目录。
+    pub is_dir: bool,
+    /// 文件大小（字节）；服务器未提供时为 0。
+    pub size: u64,
+    /// 修改时间（自 Unix 纪元起的秒数）；服务器未提供时为 `None`。
+    pub mtime: Option<u64>,
 }
 
 /// 一条就绪的 SFTP 会话。
@@ -182,6 +219,82 @@ impl SftpSession {
         Ok(total)
     }
 
+    /// 列出远端目录内容。
+    ///
+    /// 返回的条目已按契约排序：目录优先，其后按名称大小写不敏感字典序
+    /// 升序（稳定）。`.` / `..` 由协议层过滤，不进入结果。
+    pub async fn list_dir(&self, path: &str) -> Result<Vec<RemoteEntry>, SshError> {
+        let mut entries = Vec::new();
+        for entry in self.inner.read_dir(path).await? {
+            let metadata = entry.metadata();
+            entries.push(RemoteEntry {
+                name: entry.file_name(),
+                path: entry.path(),
+                is_dir: metadata.is_dir(),
+                size: metadata.size.unwrap_or(0),
+                mtime: metadata.mtime.map(u64::from),
+            });
+        }
+        sort_entries(&mut entries);
+        Ok(entries)
+    }
+
+    /// 创建远端目录（单层，不隐含创建父目录）。
+    pub async fn mkdir(&self, path: &str) -> Result<(), SshError> {
+        self.inner.create_dir(path).await?;
+        Ok(())
+    }
+
+    /// 重命名远端文件或目录。
+    pub async fn rename(&self, from: &str, to: &str) -> Result<(), SshError> {
+        self.inner.rename(from, to).await?;
+        Ok(())
+    }
+
+    /// 递归删除远端目录及其全部内容。
+    ///
+    /// 先深度遍历删除文件，再自底向上删除目录；符号链接按文件删除
+    /// （删除链接本身，不跟随到链接目标）。
+    pub async fn remove_dir_recursive(&self, path: &str) -> Result<(), SshError> {
+        let mut pending = vec![path.to_owned()];
+        let mut dirs_to_remove = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in self.inner.read_dir(&dir).await? {
+                if entry.metadata().is_dir() {
+                    pending.push(entry.path());
+                } else {
+                    self.inner.remove_file(entry.path()).await?;
+                }
+            }
+            // 先序收集：子目录必然在父目录之后入列，逆序删除即先内容后目录。
+            dirs_to_remove.push(dir);
+        }
+        for dir in dirs_to_remove.iter().rev() {
+            self.inner.remove_dir(dir).await?;
+        }
+        Ok(())
+    }
+
+    /// 查询远端路径元数据；路径不存在时返回 `None`，其余错误照常返回。
+    pub async fn stat(&self, path: &str) -> Result<Option<RemoteEntry>, SshError> {
+        match self.inner.metadata(path).await {
+            Ok(metadata) => Ok(Some(RemoteEntry {
+                name: entry_name(path),
+                path: path.to_owned(),
+                is_dir: metadata.is_dir(),
+                size: metadata.size.unwrap_or(0),
+                mtime: metadata.mtime.map(u64::from),
+            })),
+            // 仅“不存在”归一为 None；权限拒绝等仍按既有错误分类上抛。
+            Err(russh_sftp::client::error::Error::Status(status))
+                if status.status_code == StatusCode::NoSuchFile =>
+            {
+                Ok(None)
+            }
+            Err(other) => Err(other.into()),
+        }
+    }
+
     /// 删除远端文件。
     pub async fn remove_file(&self, remote: &Path) -> Result<(), SshError> {
         let remote = remote_path(remote)?;
@@ -199,10 +312,24 @@ impl SftpSession {
 
 #[cfg(test)]
 mod tests {
-    use super::remote_path;
+    use super::RemoteEntry;
     use super::SshError;
+    use super::entry_name;
+    use super::remote_path;
+    use super::sort_entries;
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
+
+    /// 构造一条排序用条目（路径与大小不参与排序）。
+    fn entry(name: &str, is_dir: bool) -> RemoteEntry {
+        RemoteEntry {
+            name: name.to_owned(),
+            path: format!("/dir/{name}"),
+            is_dir,
+            size: 0,
+            mtime: None,
+        }
+    }
 
     #[cfg(windows)]
     use std::os::windows::ffi::OsStringExt as _;
@@ -236,5 +363,55 @@ mod tests {
             Err(SshError::Io(io)) => assert_eq!(io.kind(), ErrorKind::InvalidData),
             other => panic!("non-utf8 remote path must yield Io(InvalidData), got {other:?}"),
         }
+    }
+
+    /// 目录列表排序契约：目录优先，其后按名称大小写不敏感字典序升序。
+    #[test]
+    fn sort_entries_puts_directories_first_then_case_insensitive_names() {
+        let mut entries = vec![
+            entry("b-file.txt", false),
+            entry("Z-dir", true),
+            entry("a-file.txt", false),
+            entry("a-dir", true),
+            entry("A-dir", true),
+        ];
+        sort_entries(&mut entries);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["a-dir", "A-dir", "Z-dir", "a-file.txt", "b-file.txt"]
+        );
+    }
+
+    /// 大小写不敏感比较相等的条目保持服务器返回顺序（稳定排序）。
+    #[test]
+    fn sort_entries_is_stable_for_case_insensitively_equal_names() {
+        let mut entries = vec![
+            entry("A.txt", false),
+            entry("a.txt", false),
+            entry("B.txt", false),
+        ];
+        sort_entries(&mut entries);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["A.txt", "a.txt", "B.txt"]);
+    }
+
+    /// 复用既有 encoder：中文与空格路径按 UTF-8 原样传递，不转义不截断。
+    #[test]
+    fn remote_path_preserves_chinese_and_spaces() {
+        let path = Path::new("/tmp/测试 目录/文件 1.txt");
+        assert_eq!(
+            remote_path(path).expect("utf-8 path accepted"),
+            "/tmp/测试 目录/文件 1.txt"
+        );
+    }
+
+    /// stat 的条目名取 POSIX 路径最后一段；根路径保留 `/`。
+    #[test]
+    fn entry_name_is_last_posix_component() {
+        assert_eq!(entry_name("/home/user/file.txt"), "file.txt");
+        assert_eq!(entry_name("/home/user/"), "user");
+        assert_eq!(entry_name("/"), "/");
+        assert_eq!(entry_name("file.txt"), "file.txt");
     }
 }
