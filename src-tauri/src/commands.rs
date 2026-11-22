@@ -27,8 +27,10 @@
 //!   口令正常打开。迁移后文件即新口令密文，该分支不再触发。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -37,15 +39,36 @@ use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tk_core::credentials::{CredError, Credential, CredentialKind, CredentialStore};
-use tk_core::ssh::{HostKeyConfirm, SshAuth, SshConfig, SshSession};
+use tk_core::ssh::{
+    HostKeyConfirm, RemoteEntry, SftpSession, SshAuth, SshConfig, SshError, SshSession,
+    TransferFingerprint,
+};
 use tk_core::store::{BookmarkStore, GroupStore};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::local_fs::LocalEntryDto;
 use crate::session::{
     AppError, ConnectProgressMark, HostKeyInfo, HostKeyReporter, SessionEvent, SessionId, SessionKind,
     SessionService,
 };
+use crate::transfers::{
+    done_event_name, progress_event_name, Direction, EventEmitter, FinalizeFn, FingerprintProbe,
+    PartLenProbe, RemovePartFn, TransferEvent, TransferHooks, TransferItem, TransferRunner,
+    TransferService, TransferState,
+};
+
+/// 下载源指纹缓存（Task 3 交接点 3）：服务侧探测为同步注入，下载源在远端，
+/// 命令层必须在 add/resume/retry 前异步 stat 源并刷新本缓存。`None` 表示
+/// 源已确认不存在（resume 时据此拒绝续传并置 Failed）。
+pub type DownloadFingerprints = Arc<Mutex<HashMap<(u64, String), Option<TransferFingerprint>>>>;
+
+/// 收尾（rename part→目标）自带超时：finalizing 期间 pause/cancel/会话关闭
+/// 均被服务拒绝，rename 悬挂必须有上限；超时置 Failed 并保留 `.part`。
+pub const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 冲突重命名的候选探测上限（`name (n)` 连续占用时避免无限探测）。
+const MAX_RENAME_ATTEMPTS: u32 = 1000;
 
 /// 凭证库槽位：启动时探测落盘状态，解锁/创建后持有内存 store 与凭证索引。
 pub enum VaultSlot {
@@ -71,7 +94,13 @@ pub struct AppState {
     /// 凭证库槽位（Mutex 串行化 unlock/create 竞态）。
     pub vault: Mutex<VaultSlot>,
     /// 会话服务：凭证库就绪后装配；`session_open` 前置条件。
-    service: RwLock<Option<Arc<SessionService>>>,
+    /// `Arc` 使传输服务钩子能读取同一槽位（解锁后自动可见）。
+    service: Arc<RwLock<Option<Arc<SessionService>>>>,
+    /// 传输服务（Task 4）：Tauri setup 内 [`AppState::install_transfers`] 装配
+    /// （需要 AppHandle 转发事件）；测试装配的 AppState 可为 None。
+    transfers: RwLock<Option<Arc<TransferService>>>,
+    /// 下载源指纹缓存（同步探针读取；命令层异步刷新）。
+    download_fingerprints: DownloadFingerprints,
     /// 首连指纹确认的待答复表（Round 10）：token → oneshot 发送端。
     /// `session_hostkey_respond` 取出发送答复；超时/会话失败后悬挂项清理。
     hostkey_pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
@@ -113,7 +142,9 @@ impl AppState {
             bookmarks,
             groups,
             vault: Mutex::new(vault),
-            service: RwLock::new(None),
+            service: Arc::new(RwLock::new(None)),
+            transfers: RwLock::new(None),
+            download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -132,6 +163,28 @@ impl AppState {
         self.service
             .read()
             .expect("service lock poisoned")
+            .clone()
+    }
+
+    /// 装配传输服务（Tauri setup 调用一次）：事件经 `app.emit` 转发，
+    /// SFTP/指纹钩子读取本状态的会话槽位与下载指纹缓存。
+    pub fn install_transfers(&self, app: AppHandle) {
+        let hooks = transfer_hooks(
+            app,
+            Arc::clone(&self.service),
+            Arc::clone(&self.download_fingerprints),
+        );
+        *self
+            .transfers
+            .write()
+            .expect("transfers lock poisoned") = Some(Arc::new(TransferService::new(hooks)));
+    }
+
+    /// 已装配的传输服务；未装配（仅测试装配路径）时 `None`。
+    pub fn transfers(&self) -> Option<Arc<TransferService>> {
+        self.transfers
+            .read()
+            .expect("transfers lock poisoned")
             .clone()
     }
 
@@ -364,7 +417,15 @@ fn migrate_legacy_empty_password_vault(path: &Path, new_password: &str) -> Resul
 }
 
 /// 把会话事件通道转发为 Tauri 事件；`Closed` 事件后停止。
-fn spawn_emitter(app: AppHandle, id: SessionId, mut rx: mpsc::Receiver<SessionEvent>) {
+///
+/// `Closed` 同时通知传输服务：该会话的 Running 任务转 Paused（保留 `.part`
+/// 与 offset），后续 resume/retry 因会话已关闭被拒绝。
+fn spawn_emitter(
+    app: AppHandle,
+    id: SessionId,
+    mut rx: mpsc::Receiver<SessionEvent>,
+    transfers: Option<Arc<TransferService>>,
+) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
             match event {
@@ -372,6 +433,9 @@ fn spawn_emitter(app: AppHandle, id: SessionId, mut rx: mpsc::Receiver<SessionEv
                     let _ = app.emit(&format!("session://output/{id}"), data);
                 }
                 SessionEvent::Closed(reason) => {
+                    if let Some(transfers) = &transfers {
+                        transfers.on_session_closed(id);
+                    }
                     let _ = app.emit(&format!("session://closed/{id}"), reason);
                     break;
                 }
@@ -396,6 +460,8 @@ pub async fn session_open(
     state: State<'_, AppState>,
 ) -> Result<SessionId, AppError> {
     let service = state.service().ok_or_else(vault_locked_error)?;
+    // 传输服务（Task 4）：Closed 事件挂接 on_session_closed；未装配时仅跳过。
+    let transfers = state.transfers();
     // 进度通道：capacity 8 > 阶段数 5，全程 try_send 不阻塞连接路径。
     let (progress_tx, mut progress_rx) = mpsc::channel::<ConnectProgressMark>(8);
     // 首连指纹回报（Round 10）：token 与进度共用（前端同一 uuid 注册两类
@@ -447,7 +513,7 @@ pub async fn session_open(
         }
     }
     let (id, rx) = result?;
-    spawn_emitter(app, id, rx);
+    spawn_emitter(app, id, rx, transfers);
     Ok(id)
 }
 
@@ -536,11 +602,17 @@ pub async fn session_resize(
     service.resize(id, cols, rows).await
 }
 
-/// 关闭会话（幂等）。
+/// 关闭会话（幂等）。显式关闭同时暂停该会话的传输任务：输出闸门随会话
+/// 条目移除而丢弃，泵的 `Closed` 事件可能无法到达事件转发器，故在此直接
+/// 调用 `on_session_closed`（与 Closed 事件挂接幂等）。
 #[tauri::command]
 pub async fn session_close(id: SessionId, state: State<'_, AppState>) -> Result<(), AppError> {
     let service = state.service().ok_or_else(vault_locked_error)?;
-    service.close(id).await
+    let result = service.close(id).await;
+    if let Some(transfers) = state.transfers() {
+        transfers.on_session_closed(id);
+    }
+    result
 }
 
 // —— 测试连接（Round 4：表单内联连通性验证，材料不落库） ——
@@ -652,6 +724,766 @@ pub async fn connection_test(
             error: Some(format!("connection test timed out ({CONNECTION_TEST_TIMEOUT_SECS}s)")),
         }),
     }
+}
+
+// —— 传输 IPC（Task 4，M2a） ——
+//
+// 命令层只做参数装配、冲突预判与源指纹异步刷新；队列/并发/暂停恢复由
+// Task 3 的 [`TransferService`] 承担。事件经 `app.emit` 转发：
+// `transfer://progress/{id}`（`{bytes_done, size, speed_bps}`，服务已按
+// 100ms 窗口聚合）与 `transfer://done/{id}`（`{ok, error?}`）。
+//
+// `.part` 命名带任务 id（`{目标路径}.{transferId}.part`）：id 由服务分配，
+// 故经 [`TransferService::add_with_part_path`] 在插入前构造路径。
+
+/// 冲突策略（前端 ConflictDialog 三分支；线格式 `overwrite`/`skip`/`rename`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConflictStrategy {
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+/// `transfer_add` 的单项入队请求。
+#[derive(Debug, Clone, Deserialize)]
+pub struct TransferJob {
+    pub session_id: u64,
+    pub direction: Direction,
+    pub local_path: String,
+    pub remote_path: String,
+    /// `None` 时先做冲突预判（存在即回传 conflict=true，不入队）。
+    pub conflict: Option<ConflictStrategy>,
+}
+
+/// `transfer_add` 的单项结果：
+/// - 已入队：`id`（Rename 策略另带 `rename_candidate`）；
+/// - 存在冲突且未指定策略：`conflict=true` 与候选名（该任务未入队）；
+/// - Skip 策略：全部字段缺省（该任务未入队）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TransferAddResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rename_candidate: Option<String>,
+}
+
+/// 远端目录条目（`remote_list` 行）。
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteEntryDto {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// 修改时间（自 Unix 纪元起的秒数）；服务器未提供时缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u64>,
+}
+
+impl From<RemoteEntry> for RemoteEntryDto {
+    fn from(entry: RemoteEntry) -> Self {
+        Self {
+            name: entry.name,
+            path: entry.path,
+            is_dir: entry.is_dir,
+            size: entry.size,
+            mtime: entry.mtime,
+        }
+    }
+}
+
+/// 队列条目（`transfer_list` 行）。
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferItemDto {
+    pub id: u64,
+    pub session_id: u64,
+    pub direction: Direction,
+    pub local_path: String,
+    pub remote_path: String,
+    pub size: u64,
+    /// 已传字节数（`TransferItem.offset` 的 IPC 名称）。
+    pub bytes_done: u64,
+    pub state: TransferState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `TransferItem` → 队列 DTO（任务 id 升序由服务保证）。
+pub fn item_to_dto(item: &TransferItem) -> TransferItemDto {
+    TransferItemDto {
+        id: item.id,
+        session_id: item.session_id,
+        direction: item.direction,
+        local_path: item.local_path.clone(),
+        remote_path: item.remote_path.clone(),
+        size: item.size,
+        bytes_done: item.offset,
+        state: item.state,
+        error: item.error.clone(),
+    }
+}
+
+/// 进度事件载荷（`transfer://progress/{id}`）。
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferProgressPayload {
+    pub bytes_done: u64,
+    pub size: u64,
+    pub speed_bps: u64,
+}
+
+/// 完成事件载荷（`transfer://done/{id}`）。
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferDonePayload {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 存在性探针返回的 boxed future（冲突预判与测试注入共用）。
+pub type ExistsFuture = Pin<Box<dyn Future<Output = Result<bool, AppError>> + Send>>;
+
+/// 冲突预判的存在性探针：远端（SFTP stat）或本地（fs metadata）。
+pub trait TargetProbe: Send + Sync {
+    fn exists(&self, path: String) -> ExistsFuture;
+}
+
+/// 远端存在性探针（Upload 冲突预判）。
+pub struct SftpProbe {
+    pub sftp: Arc<SftpSession>,
+}
+
+impl TargetProbe for SftpProbe {
+    fn exists(&self, path: String) -> ExistsFuture {
+        let sftp = Arc::clone(&self.sftp);
+        Box::pin(async move {
+            Ok(sftp
+                .stat(&path)
+                .await
+                .map_err(|e| AppError::Ssh(e.to_string()))?
+                .is_some())
+        })
+    }
+}
+
+/// 本地存在性探针（Download 冲突预判）。
+pub struct LocalProbe;
+
+impl TargetProbe for LocalProbe {
+    fn exists(&self, path: String) -> ExistsFuture {
+        Box::pin(async move {
+            match tokio::fs::metadata(&path).await {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(AppError::Io(e)),
+            }
+        })
+    }
+}
+
+/// 冲突预判结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictDecision {
+    /// 入队：`target` 为最终目标路径（Rename 时已是候选路径）。
+    Queue {
+        target: String,
+        rename_candidate: Option<String>,
+    },
+    /// 目标存在且未指定策略：回传 conflict=true（不入队）。
+    Conflict { rename_candidate: String },
+    /// Skip 策略：目标存在，该任务不入队。
+    Skip,
+}
+
+/// 冲突预判：目标不存在直接按原路径入队；存在时按策略裁定。
+///
+/// Rename 的候选名为 `{name} ({n})`（保留扩展名，n 从 1 起递增到首个
+/// 不存在的路径）；未指定策略时同样生成候选名供前端 ConflictDialog 展示。
+pub async fn resolve_conflict(
+    target: &str,
+    conflict: Option<ConflictStrategy>,
+    probe: &dyn TargetProbe,
+) -> Result<ConflictDecision, AppError> {
+    if !probe.exists(target.to_owned()).await? {
+        return Ok(ConflictDecision::Queue {
+            target: target.to_owned(),
+            rename_candidate: None,
+        });
+    }
+    match conflict {
+        Some(ConflictStrategy::Overwrite) => Ok(ConflictDecision::Queue {
+            target: target.to_owned(),
+            rename_candidate: None,
+        }),
+        Some(ConflictStrategy::Skip) => Ok(ConflictDecision::Skip),
+        None | Some(ConflictStrategy::Rename) => {
+            let candidate = find_free_rename_candidate(target, probe).await?;
+            if conflict.is_none() {
+                Ok(ConflictDecision::Conflict {
+                    rename_candidate: candidate,
+                })
+            } else {
+                let candidate_target = replace_file_name(target, &candidate);
+                Ok(ConflictDecision::Queue {
+                    target: candidate_target,
+                    rename_candidate: Some(candidate),
+                })
+            }
+        }
+    }
+}
+
+/// 按 `{name} ({n})` 生成首个不存在的候选名（保留扩展名）。
+async fn find_free_rename_candidate(
+    target: &str,
+    probe: &dyn TargetProbe,
+) -> Result<String, AppError> {
+    let name = file_name_of(target);
+    for n in 1..=MAX_RENAME_ATTEMPTS {
+        let candidate = renamed_file_name(name, n);
+        if !probe.exists(replace_file_name(target, &candidate)).await? {
+            return Ok(candidate);
+        }
+    }
+    Err(AppError::Transfer(format!(
+        "no free rename candidate for {target} after {MAX_RENAME_ATTEMPTS} attempts"
+    )))
+}
+
+/// 路径最后一段（同时接受 `/` 与 `\`，远端与本地路径共用）。
+fn file_name_of(path: &str) -> &str {
+    match path.rfind(['/', '\\']) {
+        Some(index) => &path[index + 1..],
+        None => path,
+    }
+}
+
+/// 把目标路径的文件名替换为 `candidate`（保留原分隔符与目录前缀）。
+fn replace_file_name(target: &str, candidate: &str) -> String {
+    match target.rfind(['/', '\\']) {
+        Some(index) => format!("{}{candidate}", &target[..=index]),
+        None => candidate.to_owned(),
+    }
+}
+
+/// `name (n)`：扩展名之前插入（`a.txt` → `a (1).txt`）；无扩展名/点文件
+/// 直接追加（`README` → `README (1)`、`.bashrc` → `.bashrc (1)`）。
+fn renamed_file_name(name: &str, n: u32) -> String {
+    match name.rfind('.') {
+        Some(index) if index > 0 && index + 1 < name.len() => {
+            format!("{} ({n}){}", &name[..index], &name[index..])
+        }
+        _ => format!("{name} ({n})"),
+    }
+}
+
+/// `.part` 路径契约：`{目标路径}.{transferId}.part`（本任务只恢复自己的 part）。
+pub fn part_path_for(target: &str, transfer_id: u64) -> String {
+    format!("{target}.{transfer_id}.part")
+}
+
+/// 请求 DTO → 队列条目：方向决定“解析后的目标路径”（冲突重命名后）落在
+/// 远端（Upload）还是本地（Download）；`size` 来自源指纹/远端 stat。
+pub fn job_to_item(job: &TransferJob, target: String, size: u64) -> TransferItem {
+    let mut item = TransferItem {
+        id: 0,
+        session_id: job.session_id,
+        direction: job.direction,
+        local_path: job.local_path.clone(),
+        remote_path: job.remote_path.clone(),
+        part_path: String::new(),
+        size,
+        offset: 0,
+        state: TransferState::Queued,
+        error: None,
+    };
+    match job.direction {
+        Direction::Upload => item.remote_path = target,
+        Direction::Download => item.local_path = target,
+    }
+    item
+}
+
+/// 装配生产传输钩子：事件转发、SFTP/本地字节搬运、收尾（30s 超时）、
+/// `.part` 清理与源指纹探测（上传读本地 fs，下载读命令层刷新后的缓存）。
+fn transfer_hooks(
+    app: AppHandle,
+    service_slot: Arc<RwLock<Option<Arc<SessionService>>>>,
+    download_fingerprints: DownloadFingerprints,
+) -> TransferHooks {
+    let emit_app = app.clone();
+    let emit: EventEmitter = Arc::new(move |event| match event {
+        TransferEvent::Progress {
+            id,
+            bytes_done,
+            size,
+            speed_bps,
+        } => {
+            let payload = TransferProgressPayload {
+                bytes_done,
+                size,
+                speed_bps,
+            };
+            if let Err(e) = emit_app.emit(&progress_event_name(id), payload) {
+                log::warn!("emit transfer progress {id} failed: {e}");
+            }
+        }
+        TransferEvent::Done { id, ok, error } => {
+            let payload = TransferDonePayload { ok, error };
+            if let Err(e) = emit_app.emit(&done_event_name(id), payload) {
+                log::warn!("emit transfer done {id} failed: {e}");
+            }
+        }
+    });
+
+    let fingerprint_cache = Arc::clone(&download_fingerprints);
+    let fingerprint: FingerprintProbe = Arc::new(move |item: TransferItem| match item.direction {
+        Direction::Upload => tk_core::ssh::source_fingerprint(Path::new(&item.local_path))
+            .map_err(|e| e.to_string()),
+        Direction::Download => {
+            let cache = fingerprint_cache
+                .lock()
+                .expect("transfer fingerprints poisoned");
+            match cache.get(&(item.session_id, item.remote_path.clone())) {
+                Some(Some(fingerprint)) => Ok(fingerprint.clone()),
+                Some(None) => Err(format!(
+                    "download source {} does not exist",
+                    item.remote_path
+                )),
+                None => Err(format!(
+                    "download source fingerprint for {} was not refreshed",
+                    item.remote_path
+                )),
+            }
+        }
+    });
+
+    let service_for_parts = Arc::clone(&service_slot);
+    let part_len: PartLenProbe = Arc::new(move |item: TransferItem| {
+        let service = Arc::clone(&service_for_parts);
+        Box::pin(async move {
+            match item.direction {
+                Direction::Upload => {
+                    let sftp = open_sftp_for(&service, item.session_id).await?;
+                    Ok(sftp
+                        .stat(&item.part_path)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map(|entry| entry.size)
+                        .unwrap_or(0))
+                }
+                Direction::Download => match tokio::fs::metadata(&item.part_path).await {
+                    Ok(metadata) => Ok(metadata.len()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(e) => Err(e.to_string()),
+                },
+            }
+        })
+    });
+
+    let service_for_runner = Arc::clone(&service_slot);
+    let transfer: TransferRunner = Arc::new(move |job, progress, token| {
+        let service = Arc::clone(&service_for_runner);
+        Box::pin(async move {
+            let work = async {
+                let sftp = open_sftp_for(&service, job.session_id).await?;
+                match job.direction {
+                    Direction::Upload => sftp
+                        .upload_offset(
+                            Path::new(&job.local_path),
+                            &job.part_path,
+                            job.offset,
+                            {
+                                let progress = Arc::clone(&progress);
+                                move |delta| progress(delta)
+                            },
+                        )
+                        .await
+                        .map(|_| ()),
+                    Direction::Download => sftp
+                        .download_offset(
+                            &job.remote_path,
+                            Path::new(&job.part_path),
+                            job.offset,
+                            {
+                                let progress = Arc::clone(&progress);
+                                move |delta| progress(delta)
+                            },
+                        )
+                        .await
+                        .map(|_| ()),
+                }
+                .map_err(|e| e.to_string())
+            };
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => Err("transfer cancelled".to_owned()),
+                result = work => result,
+            }
+        })
+    });
+
+    let service_for_finalize = Arc::clone(&service_slot);
+    let finalize: FinalizeFn = Arc::new(move |item: TransferItem| {
+        let service = Arc::clone(&service_for_finalize);
+        Box::pin(async move {
+            let work = async {
+                match item.direction {
+                    Direction::Upload => {
+                        let sftp = open_sftp_for(&service, item.session_id).await?;
+                        finalize_remote(&sftp, &item.part_path, &item.remote_path).await
+                    }
+                    Direction::Download => {
+                        finalize_local(Path::new(&item.part_path), Path::new(&item.local_path)).await
+                    }
+                }
+            };
+            match tokio::time::timeout(FINALIZE_TIMEOUT, work).await {
+                Ok(result) => result,
+                Err(_) => Err(format!(
+                    "finalize timed out after {}s; .part retained",
+                    FINALIZE_TIMEOUT.as_secs()
+                )),
+            }
+        })
+    });
+
+    let service_for_remove = Arc::clone(&service_slot);
+    let remove_part: RemovePartFn = Arc::new(move |item: TransferItem| {
+        let service = Arc::clone(&service_for_remove);
+        Box::pin(async move {
+            match item.direction {
+                Direction::Upload => {
+                    let sftp = open_sftp_for(&service, item.session_id).await?;
+                    match sftp.remove_file(Path::new(&item.part_path)).await {
+                        Ok(()) => Ok(()),
+                        Err(SshError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Direction::Download => match tokio::fs::remove_file(&item.part_path).await {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                },
+            }
+        })
+    });
+
+    TransferHooks {
+        transfer,
+        finalize,
+        remove_part,
+        fingerprint,
+        part_len,
+        emit,
+    }
+}
+
+/// 钩子内获取当前会话的 SFTP 通道（错误为字符串，与注入接口一致）。
+async fn open_sftp_for(
+    service: &RwLock<Option<Arc<SessionService>>>,
+    session_id: u64,
+) -> Result<SftpSession, String> {
+    let service = service
+        .read()
+        .expect("service lock poisoned")
+        .clone()
+        .ok_or_else(|| "credential vault is locked".to_owned())?;
+    service.sftp(session_id).await.map_err(|e| e.to_string())
+}
+
+/// 远端收尾：rename `.part` → 目标名。若服务器不支持覆盖重命名（目标已存在，
+/// 例如 Windows OpenSSH），在确认源与目标均存在时先删目标再重试一次
+/// （Overwrite 为用户明确选择，非静默覆盖）。
+async fn finalize_remote(sftp: &SftpSession, part: &str, target: &str) -> Result<(), String> {
+    match sftp.rename(part, target).await {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            let part_exists = sftp
+                .stat(part)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some();
+            let target_exists = sftp
+                .stat(target)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some();
+            if !part_exists || !target_exists {
+                return Err(first.to_string());
+            }
+            sftp.remove_file(Path::new(target))
+                .await
+                .map_err(|e| e.to_string())?;
+            sftp.rename(part, target)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// 本地收尾：Windows 的 rename 不覆盖既有目标，先移除目标再把 `.part`
+/// 改名为目标名（传输已完整结束，`.part` 在失败时保留）。
+async fn finalize_local(part: &Path, target: &Path) -> Result<(), String> {
+    if !tokio::fs::try_exists(part).await.map_err(|e| e.to_string())? {
+        return Err(format!(".part no longer exists: {}", part.display()));
+    }
+    if tokio::fs::try_exists(target).await.map_err(|e| e.to_string())? {
+        tokio::fs::remove_file(target)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tokio::fs::rename(part, target)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 命令层要求传输服务已装配。
+fn require_transfers(state: &AppState) -> Result<Arc<TransferService>, AppError> {
+    state
+        .transfers()
+        .ok_or_else(|| AppError::Transfer("transfer service is not initialized".into()))
+}
+
+/// 按 id 读取队列条目快照（用于 resume/retry 的下载源指纹刷新）。
+fn transfer_item(transfers: &TransferService, id: u64) -> Result<TransferItem, AppError> {
+    transfers
+        .list()
+        .into_iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| AppError::Transfer(format!("transfer not found: {id}")))
+}
+
+/// 异步读取远端源 stat 并刷新下载指纹缓存（`None` 表示源不存在）。
+async fn refresh_download_fingerprint(
+    state: &AppState,
+    session_id: u64,
+    remote_path: &str,
+) -> Result<Option<TransferFingerprint>, AppError> {
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    let sftp = service.sftp(session_id).await?;
+    let entry = sftp
+        .stat(remote_path)
+        .await
+        .map_err(|e| AppError::Ssh(e.to_string()))?;
+    // v1 传输以文件为粒度（目录由 UI 逐文件展开）；拒绝目录源，避免把空
+    // size 的目录当文件下载。
+    if entry.as_ref().is_some_and(|entry| entry.is_dir) {
+        return Err(AppError::Transfer(format!(
+            "remote source is a directory: {remote_path}"
+        )));
+    }
+    let fingerprint = entry.map(|entry| TransferFingerprint {
+        size: entry.size,
+        mtime_secs: entry.mtime,
+    });
+    state
+        .download_fingerprints
+        .lock()
+        .expect("transfer fingerprints poisoned")
+        .insert((session_id, remote_path.to_owned()), fingerprint.clone());
+    Ok(fingerprint)
+}
+
+/// 单个 job 的冲突预判：Upload 远端 / Download 本地的“目标”存在性。
+async fn resolve_job_conflict(
+    state: &AppState,
+    sftp_sessions: &mut HashMap<u64, Arc<SftpSession>>,
+    job: &TransferJob,
+) -> Result<ConflictDecision, AppError> {
+    match job.direction {
+        Direction::Upload => {
+            let sftp = ensure_sftp(sftp_sessions, state, job.session_id).await?;
+            let probe = SftpProbe { sftp };
+            resolve_conflict(&job.remote_path, job.conflict, &probe).await
+        }
+        Direction::Download => {
+            let probe = LocalProbe;
+            resolve_conflict(&job.local_path, job.conflict, &probe).await
+        }
+    }
+}
+
+/// 命令内复用同一会话的 SFTP 通道（避免逐 job 重复握手）。
+async fn ensure_sftp(
+    sftp_sessions: &mut HashMap<u64, Arc<SftpSession>>,
+    state: &AppState,
+    session_id: u64,
+) -> Result<Arc<SftpSession>, AppError> {
+    if let Some(sftp) = sftp_sessions.get(&session_id) {
+        return Ok(Arc::clone(sftp));
+    }
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    let sftp = Arc::new(service.sftp(session_id).await?);
+    sftp_sessions.insert(session_id, Arc::clone(&sftp));
+    Ok(sftp)
+}
+
+/// 入队一批传输（前端唯一入口）。
+///
+/// 两阶段：先逐项做源校验、指纹刷新与冲突预判（任何一项失败则整批不入队，
+/// 调用方不会收到部分 id 却留下无主队列条目）；全部通过后再统一入队。
+/// - Upload 读取本地源指纹；Download 异步 stat 远端源并刷新指纹缓存；
+/// - 目标存在且 `conflict=None` → 该项返回 `conflict=true`（不入队）；
+/// - Overwrite 按原目标、Skip 不入队、Rename 按 `{name} ({n})` 候选入队。
+#[tauri::command]
+pub async fn transfer_add(
+    jobs: Vec<TransferJob>,
+    state: State<'_, AppState>,
+) -> Result<Vec<TransferAddResult>, AppError> {
+    let transfers = require_transfers(&state)?;
+    let mut sftp_sessions: HashMap<u64, Arc<SftpSession>> = HashMap::new();
+    let mut prepared = Vec::with_capacity(jobs.len());
+
+    for job in &jobs {
+        // 源校验 + 尺寸/指纹准备。
+        let size = match job.direction {
+            Direction::Upload => {
+                let metadata = std::fs::metadata(&job.local_path).map_err(AppError::Io)?;
+                if !metadata.is_file() {
+                    return Err(AppError::Transfer(format!(
+                        "local source is not a file: {}",
+                        job.local_path
+                    )));
+                }
+                tk_core::ssh::source_fingerprint(Path::new(&job.local_path))
+                    .map_err(AppError::Io)?
+                    .size
+            }
+            Direction::Download => {
+                let fingerprint =
+                    refresh_download_fingerprint(&state, job.session_id, &job.remote_path).await?;
+                let Some(fingerprint) = fingerprint else {
+                    return Err(AppError::Ssh(format!(
+                        "remote source not found: {}",
+                        job.remote_path
+                    )));
+                };
+                fingerprint.size
+            }
+        };
+
+        let decision = resolve_job_conflict(&state, &mut sftp_sessions, job).await?;
+        prepared.push((job, size, decision));
+    }
+
+    let mut results = Vec::with_capacity(prepared.len());
+    for (job, size, decision) in prepared {
+        match decision {
+            ConflictDecision::Skip => results.push(TransferAddResult {
+                id: None,
+                conflict: None,
+                rename_candidate: None,
+            }),
+            ConflictDecision::Conflict { rename_candidate } => results.push(TransferAddResult {
+                id: None,
+                conflict: Some(true),
+                rename_candidate: Some(rename_candidate),
+            }),
+            ConflictDecision::Queue {
+                target,
+                rename_candidate,
+            } => {
+                let part_base = target.clone();
+                let id = transfers.add_with_part_path(
+                    job_to_item(job, target, size),
+                    move |id| part_path_for(&part_base, id),
+                );
+                results.push(TransferAddResult {
+                    id: Some(id),
+                    conflict: None,
+                    rename_candidate,
+                });
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// 队列快照（按任务 id 升序）。
+#[tauri::command]
+pub fn transfer_list(state: State<'_, AppState>) -> Vec<TransferItemDto> {
+    state
+        .transfers()
+        .map(|transfers| transfers.list().iter().map(item_to_dto).collect())
+        .unwrap_or_default()
+}
+
+/// 暂停任务（保留 `.part` 与 offset）。
+#[tauri::command]
+pub async fn transfer_pause(id: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    require_transfers(&state)?.pause(id)
+}
+
+/// 恢复暂停任务。下载方向先异步刷新远端源指纹，服务随后同步复核
+/// （源变化 → 拒绝续传并置 Failed）。
+#[tauri::command]
+pub async fn transfer_resume(id: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    let transfers = require_transfers(&state)?;
+    let item = transfer_item(&transfers, id)?;
+    if item.direction == Direction::Download {
+        refresh_download_fingerprint(&state, item.session_id, &item.remote_path).await?;
+    }
+    transfers.resume(id)
+}
+
+/// 取消任务。返回早于 `.part` 清理完成——前端按事件/队列列表收敛，
+/// 不得把命令返回视为清理已完成。
+#[tauri::command]
+pub async fn transfer_cancel(id: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    require_transfers(&state)?.cancel(id)
+}
+
+/// 重试失败任务。下载方向先异步刷新远端源指纹，任务启动时复核。
+#[tauri::command]
+pub async fn transfer_retry(id: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    let transfers = require_transfers(&state)?;
+    let item = transfer_item(&transfers, id)?;
+    if item.direction == Direction::Download {
+        refresh_download_fingerprint(&state, item.session_id, &item.remote_path).await?;
+    }
+    transfers.retry(id)
+}
+
+/// 列出远端目录（Task 1 `SftpSession::list_dir` 的 DTO 映射）。
+#[tauri::command]
+pub async fn remote_list(
+    session_id: u64,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<RemoteEntryDto>, AppError> {
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    let sftp = service.sftp(session_id).await?;
+    let entries = sftp
+        .list_dir(&path)
+        .await
+        .map_err(|e| AppError::Ssh(e.to_string()))?;
+    Ok(entries.into_iter().map(RemoteEntryDto::from).collect())
+}
+
+/// 远端路径是否存在（前端上传前的显式冲突检查用；transfer_add 内部
+/// 也走同一 stat 语义）。
+#[tauri::command]
+pub async fn remote_stat_exists(
+    session_id: u64,
+    remote_path: String,
+    state: State<'_, AppState>,
+) -> Result<bool, AppError> {
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    let sftp = service.sftp(session_id).await?;
+    Ok(sftp
+        .stat(&remote_path)
+        .await
+        .map_err(|e| AppError::Ssh(e.to_string()))?
+        .is_some())
+}
+
+/// 列出本地目录（真实 fs；不存在/不可读以错误返回）。
+#[tauri::command]
+pub fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
+    crate::local_fs::list_dir(&path).map_err(AppError::Io)
 }
 
 // —— 解锁路径测试（Round 4 解锁性能） ——

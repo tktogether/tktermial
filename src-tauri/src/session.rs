@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use tk_core::credentials::CredentialStore;
 use tk_core::ssh::{
     ChannelMsg, ConnectProgress, ConnectStage, HostKeyConfirm, SshAuth, SshChannelReadHalf,
-    SshChannelWriteHalf, SshConfig, SshSession,
+    SshChannelWriteHalf, SshConfig, SftpSession, SshSession,
 };
 use tk_core::store::BookmarkStore;
 use tokio::sync::mpsc;
@@ -245,6 +245,24 @@ impl SessionService {
                     .map_err(|e| AppError::Ssh(e.to_string()))
             }
         }
+    }
+
+    /// 在当前 SSH 会话上打开一条新的 SFTP 子系统通道（M2a Task 4）。
+    ///
+    /// 每次调用建立独立 SFTP 会话，调用方独占使用（浏览命令与传输执行互不
+    /// 共享句柄）；底层 SSH 连接与会话同生灭，会话关闭后调用返回错误。
+    /// 本地 PTY 会话没有 SFTP 能力，以错误拒绝。
+    pub async fn sftp(&self, id: SessionId) -> Result<SftpSession, AppError> {
+        let io = self.get(id)?;
+        let SessionIoKind::Ssh(ssh) = &io.kind else {
+            return Err(AppError::Ssh(format!("session {id} is not an ssh session")));
+        };
+        ssh.session
+            .lock()
+            .await
+            .sftp()
+            .await
+            .map_err(|e| AppError::Ssh(e.to_string()))
     }
 
     /// 放行会话的输出闸门：attach 前产生的输出事件按序冲刷给已注册的

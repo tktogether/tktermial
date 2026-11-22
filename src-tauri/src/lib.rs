@@ -2,6 +2,7 @@ use commands::AppState;
 use tauri::Manager;
 
 pub mod commands;
+pub mod local_fs;
 pub mod session;
 pub mod store_commands;
 pub mod transfers;
@@ -21,6 +22,9 @@ pub fn run() {
       // 应用状态：书签/分组/凭证（口令覆盖层交互）落在应用数据目录；
       // 会话服务在凭证库解锁/创建后装配（Task 11）。
       let state = AppState::init(&app.path().app_data_dir()?)?;
+      // 传输服务（M2a Task 4）：需要 AppHandle 转发 transfer:// 事件；钩子
+      // 读取会话槽位，凭证库解锁后即可用。
+      state.install_transfers(app.handle().clone());
       app.manage(state);
       Ok(())
     })
@@ -41,6 +45,16 @@ pub fn run() {
       commands::vault_create,
       // 测试连接（Round 4：表单内联连通性验证）
       commands::connection_test,
+      // 传输队列与 SFTP 浏览（M2a Task 4）
+      commands::transfer_add,
+      commands::transfer_list,
+      commands::transfer_pause,
+      commands::transfer_resume,
+      commands::transfer_cancel,
+      commands::transfer_retry,
+      commands::remote_list,
+      commands::remote_stat_exists,
+      commands::local_list_dir,
       // 台账/目录/凭证库（Task 11）
       store_commands::bookmarks_list,
       store_commands::bookmarks_upsert,

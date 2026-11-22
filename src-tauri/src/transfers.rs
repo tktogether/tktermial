@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tk_core::ssh::TransferFingerprint;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
@@ -39,15 +40,17 @@ pub const MAX_CONCURRENT_TRANSFERS: usize = 3;
 /// 进度聚合窗口（brief 固定：每任务 ≤10Hz）。
 pub const PROGRESS_WINDOW: Duration = Duration::from_millis(100);
 
-/// 传输方向。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 传输方向（IPC 线格式：`upload` / `download`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Direction {
     Upload,
     Download,
 }
 
-/// 传输任务状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 传输任务状态（IPC 线格式：`queued` / `running` / `paused` / `done` / `failed`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TransferState {
     Queued,
     Running,
@@ -75,6 +78,8 @@ pub struct TransferItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferJob {
     pub id: u64,
+    /// 发起任务的会话（执行器据此打开 SFTP 通道）。
+    pub session_id: u64,
     pub direction: Direction,
     pub local_path: String,
     pub remote_path: String,
@@ -246,8 +251,26 @@ impl TransferService {
     }
 
     /// 入队并返回任务 id（`item.id` 被服务覆盖）。
-    pub fn add(&self, mut item: TransferItem) -> u64 {
+    pub fn add(&self, item: TransferItem) -> u64 {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        self.insert_new(item, id)
+    }
+
+    /// 入队并按服务分配的 id 生成 `.part` 路径（`{name}.{transferId}.part`）。
+    ///
+    /// 命令层需要把任务 id 写进 `.part` 命名（恢复只认本任务创建的 part），
+    /// 而 id 只有服务能分配，故由本方法在插入前回调调用方构造路径。
+    pub fn add_with_part_path<F>(&self, mut item: TransferItem, part_path: F) -> u64
+    where
+        F: FnOnce(u64) -> String,
+    {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        item.part_path = part_path(id);
+        self.insert_new(item, id)
+    }
+
+    /// 以已分配 id 插入队列（`add` / `add_with_part_path` 共用）。
+    fn insert_new(&self, mut item: TransferItem, id: u64) -> u64 {
         item.id = id;
         item.state = TransferState::Queued;
         item.error = None;
@@ -674,6 +697,7 @@ impl ServiceInner {
             data.active_attempt = Some(attempt);
             let job = TransferJob {
                 id,
+                session_id: data.item.session_id,
                 direction: data.item.direction,
                 local_path: data.item.local_path.clone(),
                 remote_path: data.item.remote_path.clone(),
