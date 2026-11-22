@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tk_core::credentials::{CredError, Credential, CredentialKind, CredentialStore};
 use tk_core::ssh::{
-    HostKeyConfirm, RemoteEntry, SftpSession, SshAuth, SshConfig, SshError, SshSession,
+    HostKeyConfirm, KnownHosts, RemoteEntry, SftpSession, SshAuth, SshConfig, SshError, SshSession,
     TransferFingerprint,
 };
 use tk_core::store::{BookmarkStore, GroupStore};
@@ -637,13 +637,74 @@ pub enum ConnectionTestAuth {
     Credential { id: uuid::Uuid },
 }
 
-/// "测试连接"结果：成功带总耗时；失败带后端原因原文（前端按既有错误文案
-/// 分类渲染红色结果行）。
+/// 测试连接观测到的主机指纹状态（前端四态渲染依据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionTestHostKeyState {
+    /// 有已记录且与服务器出示值一致的指纹。
+    Matched,
+    /// 无记录：本次仅观测，未写入 known_hosts（正式接通时将要求确认）。
+    Unrecorded,
+    /// 已记录与出示值不一致（本次测试失败）。
+    Changed,
+}
+
+/// 测试连接的主机指纹观测结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConnectionTestHostKey {
+    pub state: ConnectionTestHostKeyState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented: Option<String>,
+}
+
+impl ConnectionTestHostKey {
+    /// 已记录且匹配：携带已记录指纹。
+    pub fn matched(stored: String) -> Self {
+        Self {
+            state: ConnectionTestHostKeyState::Matched,
+            stored: Some(stored),
+            presented: None,
+        }
+    }
+
+    /// 无记录（观察模式未写盘）。
+    pub fn unrecorded() -> Self {
+        Self {
+            state: ConnectionTestHostKeyState::Unrecorded,
+            stored: None,
+            presented: None,
+        }
+    }
+
+    /// 指纹变更：携带旧（已记录）与新（本次出示）指纹。
+    pub fn changed(stored: String, presented: String) -> Self {
+        Self {
+            state: ConnectionTestHostKeyState::Changed,
+            stored: Some(stored),
+            presented: Some(presented),
+        }
+    }
+
+    /// 非变更结果的基础状态：连接前已存在记录 → matched，否则 unrecorded。
+    fn for_stored_record(stored: Option<String>) -> Self {
+        match stored {
+            Some(stored) => Self::matched(stored),
+            None => Self::unrecorded(),
+        }
+    }
+}
+
+/// "测试连接"结果：成功带总耗时与主机指纹观测状态；失败带后端原因原文
+/// （前端按既有错误文案分类渲染红色结果行，变更态另附旧/新指纹）。
 #[derive(Debug, Serialize)]
 pub struct ConnectionTestResult {
     pub ok: bool,
     pub elapsed_ms: u64,
     pub error: Option<String>,
+    #[serde(rename = "hostKey")]
+    pub host_key: ConnectionTestHostKey,
 }
 
 /// 测试连接：表单当前 host/username/认证材料发起一次性 SSH 连接
@@ -680,7 +741,15 @@ pub async fn connection_test(
         }
     };
 
-    let confirm = HostKeyConfirm::auto(state.data_dir.join("known_hosts"));
+    // S0：测试连接只观测指纹，禁止写 known_hosts / 建立信任（交互路径不得
+    // 回退 auto，否则首连确认被静默旁路）。连接前读取已记录值仅用于区分
+    // matched/unrecorded 两种成功态；变更态由 SshError 携带旧/新指纹。
+    let known_hosts_path = state.data_dir.join("known_hosts");
+    let stored_before = KnownHosts::new(&known_hosts_path)
+        .lookup(&host, port)
+        .ok()
+        .flatten();
+    let confirm = HostKeyConfirm::observe(&known_hosts_path);
     let started = std::time::Instant::now();
     // 占位认证字段仅用于 None 路径的 SshConfig 完整性（connect_no_auth 不读它）。
     let placeholder_auth = SshAuth::Password(Zeroizing::new(String::new()));
@@ -694,34 +763,48 @@ pub async fn connection_test(
 
     let attempt = tokio::time::timeout(Duration::from_secs(CONNECTION_TEST_TIMEOUT_SECS), async move {
         let mut session = if has_auth {
-            SshSession::connect(cfg, confirm)
-                .await
-                .map_err(|e| AppError::Ssh(e.to_string()))?
+            SshSession::connect(cfg, confirm).await?
         } else {
-            SshSession::connect_no_auth(cfg, confirm)
-                .await
-                .map_err(|e| AppError::Ssh(e.to_string()))?
+            SshSession::connect_no_auth(cfg, confirm).await?
         };
         // 有认证材料时连 shell 通道（完整链路）；仅探测时握手成功即视为可达。
         if has_auth {
-            session
-                .shell_channel()
-                .await
-                .map_err(|e| AppError::Ssh(e.to_string()))?;
+            session.shell_channel().await?;
         }
-        session.disconnect().await.map_err(|e| AppError::Ssh(e.to_string()))?;
-        Ok::<(), AppError>(())
+        session.disconnect().await?;
+        Ok::<(), SshError>(())
     })
     .await;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
+    // 变更态优先取错误携带的旧/新指纹；其余结果按连接前记录区分 matched/
+    // unrecorded（连接状态下 observe 保证匹配方可成功）。
+    let host_key = match &attempt {
+        Ok(Err(SshError::HostKeyChanged { stored, presented })) => {
+            ConnectionTestHostKey::changed(stored.clone(), presented.clone())
+        }
+        _ => ConnectionTestHostKey::for_stored_record(stored_before),
+    };
+    // 错误原文沿用 `AppError::Ssh` 的序列化形态（前端既有文案与分类不变）。
+    let error_message = |e: &SshError| AppError::Ssh(e.to_string()).to_string();
     match attempt {
-        Ok(Ok(())) => Ok(ConnectionTestResult { ok: true, elapsed_ms, error: None }),
-        Ok(Err(e)) => Ok(ConnectionTestResult { ok: false, elapsed_ms, error: Some(e.to_string()) }),
+        Ok(Ok(())) => Ok(ConnectionTestResult {
+            ok: true,
+            elapsed_ms,
+            error: None,
+            host_key,
+        }),
+        Ok(Err(e)) => Ok(ConnectionTestResult {
+            ok: false,
+            elapsed_ms,
+            error: Some(error_message(&e)),
+            host_key,
+        }),
         Err(_) => Ok(ConnectionTestResult {
             ok: false,
             elapsed_ms,
             error: Some(format!("connection test timed out ({CONNECTION_TEST_TIMEOUT_SECS}s)")),
+            host_key,
         }),
     }
 }

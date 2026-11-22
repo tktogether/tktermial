@@ -68,9 +68,10 @@ pub enum SshError {
     /// 认证失败：口令被拒绝或公钥不被服务器接受。
     #[error("ssh authentication failed")]
     Auth,
-    /// 服务器主机指纹与 known_hosts 已存记录不符（疑似中间人攻击）。
+    /// 服务器主机指纹与 known_hosts 已存记录不符（疑似中间人攻击）；
+    /// 携带旧（已记录）与新（本次出示）指纹，供交互流程展示与确认。
     #[error("ssh host key fingerprint changed")]
-    HostKeyChanged,
+    HostKeyChanged { stored: String, presented: String },
     /// 认证材料无效：PEM 解析失败、密钥口令错误、口令非 UTF-8 等。
     #[error("invalid ssh credential: {0}")]
     Credential(String),

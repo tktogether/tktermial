@@ -10,11 +10,19 @@ import { z } from 'zod'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import type { Bookmark, CredentialInputKind, CredentialSummary, Group } from './store'
 
+/** connection_test 观测到的主机指纹状态（与后端 ConnectionTestHostKey 对应）。 */
+interface ConnectionTestHostKey {
+  state: 'matched' | 'unrecorded' | 'changed'
+  stored?: string
+  presented?: string
+}
+
 /** connection_test 返回载荷（与后端 ConnectionTestResult 对应）。 */
 interface ConnectionTestResult {
   ok: boolean
   elapsed_ms: number
   error: string | null
+  hostKey?: ConnectionTestHostKey
 }
 
 /** 表单上行载荷：认证段由 App 层展开为凭证创建 + 书签 upsert。 */
@@ -94,10 +102,15 @@ export default function ConnectionForm({
   const [pem, setPem] = useState('')
   const [passphrase, setPassphrase] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
-  // 测试连接（Round 4）：表单当前输入一次性上行，不落库；内联结果行。
-  const [testState, setTestState] = useState<
-    { status: 'idle' | 'running' | 'ok' | 'fail'; message?: string; elapsedMs?: number }
-  >({ status: 'idle' })
+  // 测试连接（Round 4/S0）：表单当前输入一次性上行，不落库；内联结果行按
+  // 主机指纹观测状态（matched/unrecorded/changed）与无凭证探测渲染。
+  const [testState, setTestState] = useState<{
+    status: 'idle' | 'running' | 'ok' | 'fail'
+    message?: string
+    elapsedMs?: number
+    hostKey?: ConnectionTestHostKey
+    noAuth?: boolean
+  }>({ status: 'idle' })
 
   /** 表单当前认证材料 → connection_test 载荷（serde tag=type，camelCase 变体名）。 */
   const authPayload = (): Record<string, unknown> => {
@@ -110,6 +123,8 @@ export default function ConnectionForm({
 
   const runConnectionTest = (): void => {
     setTestState({ status: 'running' })
+    // 探测态随本次请求固化（结果返回前切换认证方式不应改变结果语义）。
+    const noAuth = authMode === 'none'
     void invoke<ConnectionTestResult>('connection_test', {
       host,
       port: Number(port),
@@ -118,9 +133,13 @@ export default function ConnectionForm({
     })
       .then((result) => {
         if (result.ok) {
-          setTestState({ status: 'ok', elapsedMs: result.elapsed_ms })
+          setTestState({ status: 'ok', elapsedMs: result.elapsed_ms, hostKey: result.hostKey, noAuth })
         } else {
-          setTestState({ status: 'fail', message: result.error ?? 'unknown error' })
+          setTestState({
+            status: 'fail',
+            message: result.error ?? 'unknown error',
+            hostKey: result.hostKey,
+          })
         }
       })
       .catch((error: unknown) => {
@@ -338,10 +357,22 @@ export default function ConnectionForm({
           >
             {testState.status === 'running' && t('form.testing')}
             {testState.status === 'ok' &&
-              t('form.testOk', { seconds: ((testState.elapsedMs ?? 0) / 1000).toFixed(1) })}
+              (testState.noAuth
+                ? t('form.testProbeOk')
+                : testState.hostKey?.state === 'unrecorded'
+                  ? t('form.testOkUnrecorded', { seconds: ((testState.elapsedMs ?? 0) / 1000).toFixed(1) })
+                  : t('form.testOk', { seconds: ((testState.elapsedMs ?? 0) / 1000).toFixed(1) }))}
             {testState.status === 'fail' && (
               <span className="reason" title={testState.message}>
                 {t('form.testFailPrefix')} {testState.message}
+              </span>
+            )}
+            {testState.status === 'fail' && testState.hostKey?.state === 'changed' && (
+              <span className="hostkey-note">
+                {t('form.testHostKeyChanged', {
+                  stored: testState.hostKey.stored ?? '—',
+                  presented: testState.hostKey.presented ?? '—',
+                })}
               </span>
             )}
           </div>

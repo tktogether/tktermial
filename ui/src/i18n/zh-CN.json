@@ -136,6 +136,9 @@
     "testConnection": "测试连接",
     "testing": "测试中…",
     "testOk": "已接通 · {{seconds}}s",
+    "testOkUnrecorded": "已接通 · {{seconds}}s · 主机指纹未记录（接通时将确认）",
+    "testHostKeyChanged": "主机指纹已变更（已记录 {{stored}} / 当前 {{presented}}）；接通时将要求确认",
+    "testProbeOk": "可达 · 未认证（已完成 SSH 握手）",
     "testFailPrefix": "测试失败：",
     "save": "保存",
     "cancel": "取消"

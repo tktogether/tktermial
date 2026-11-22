@@ -187,7 +187,12 @@ describe('CredentialForm 凭证表单', () => {
 
 describe('Round 4 测试连接（表单内联结果）', () => {
   it('点击测试连接：connection_test 收到表单当前输入（口令材料）；成功显示"已接通 · N.Ns"', async () => {
-    invokeMock.mockResolvedValueOnce({ ok: true, elapsed_ms: 1234, error: null })
+    invokeMock.mockResolvedValueOnce({
+      ok: true,
+      elapsed_ms: 1234,
+      error: null,
+      hostKey: { state: 'matched', stored: 'SHA256:recorded' },
+    })
     render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
 
     fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'web-01' } })
@@ -219,6 +224,55 @@ describe('Round 4 测试连接（表单内联结果）', () => {
     resolveLater({ ok: false, elapsed_ms: 999, error: 'ssh connect failed: dial failed' })
     expect(await screen.findByText((_, el) => el?.className === 'test-result fail')).toBeTruthy()
     expect(screen.getByText((_, el) => el?.className === 'test-result fail')!.textContent).toContain('dial failed')
+  })
+
+  it('未记录指纹：成功行追加"主机指纹未记录（接通时将确认）"', async () => {
+    invokeMock.mockResolvedValueOnce({
+      ok: true,
+      elapsed_ms: 800,
+      error: null,
+      hostKey: { state: 'unrecorded' },
+    })
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证' }))
+    fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+
+    expect(
+      await screen.findByText('已接通 · 0.8s · 主机指纹未记录（接通时将确认）'),
+    ).toBeTruthy()
+  })
+
+  it('指纹变更：保留原错误并追加旧/新指纹与"接通时将要求确认"', async () => {
+    invokeMock.mockResolvedValueOnce({
+      ok: false,
+      elapsed_ms: 600,
+      error: 'ssh error: ssh host key fingerprint changed',
+      hostKey: { state: 'changed', stored: 'SHA256:old', presented: 'SHA256:new' },
+    })
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证' }))
+    fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+
+    const row = await screen.findByText((_, el) => el?.className === 'test-result fail')
+    expect(row.textContent).toContain('ssh host key fingerprint changed')
+    expect(row.textContent).toContain(
+      '主机指纹已变更（已记录 SHA256:old / 当前 SHA256:new）；接通时将要求确认',
+    )
+  })
+
+  it('无凭证探测：成功行显示"可达 · 未认证（已完成 SSH 握手）"', async () => {
+    invokeMock.mockResolvedValueOnce({
+      ok: true,
+      elapsed_ms: 400,
+      error: null,
+      hostKey: { state: 'unrecorded' },
+    })
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+
+    expect(await screen.findByText('可达 · 未认证（已完成 SSH 握手）')).toBeTruthy()
   })
 
   it('已有凭证模式：auth 载荷为 { type: "credential", id }（秘密不出后端）', async () => {

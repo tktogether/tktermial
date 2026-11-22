@@ -25,10 +25,14 @@ pub type HostKeyPrompt = Box<dyn Fn(String) -> Pin<Box<dyn Future<Output = bool>
 ///
 /// - [`HostKeyConfirm::auto`]：首连自动信任并记录指纹（自动化/集成测试用）。
 /// - [`HostKeyConfirm::prompted`]：首连经回调向上层确认指纹（交互场景）。
-/// - 两种模式下，已存指纹不匹配时一律报 [`SshError::HostKeyChanged`]。
+/// - [`HostKeyConfirm::observe`]：只观测不落盘——无记录放行且不写，匹配放行，
+///   变更报错（"测试连接"等不得建立信任的探测路径）。
+/// - 三种模式下，已存指纹不匹配时一律报 [`SshError::HostKeyChanged`]。
 pub struct HostKeyConfirm {
     known_hosts: PathBuf,
     prompt: Option<HostKeyPrompt>,
+    /// 无记录时是否建立信任（写入指纹）；`observe` 恒为 `false`。
+    trust_new: bool,
 }
 
 impl HostKeyConfirm {
@@ -37,6 +41,7 @@ impl HostKeyConfirm {
         Self {
             known_hosts: known_hosts.into(),
             prompt: None,
+            trust_new: true,
         }
     }
 
@@ -45,6 +50,18 @@ impl HostKeyConfirm {
         Self {
             known_hosts: known_hosts.into(),
             prompt: Some(prompt),
+            trust_new: true,
+        }
+    }
+
+    /// 观测模式：无记录 → 放行且**不写** known_hosts；匹配 → 放行；变更 →
+    /// [`SshError::HostKeyChanged`]（携带旧/新指纹）。用于"测试连接"等不得
+    /// 建立信任的探测路径，正式接通仍由 `prompted`/`auto` 建立记录。
+    pub fn observe(known_hosts: impl Into<PathBuf>) -> Self {
+        Self {
+            known_hosts: known_hosts.into(),
+            prompt: None,
+            trust_new: false,
         }
     }
 }
@@ -171,8 +188,9 @@ fn fingerprint_of(presented: &PublicKeyOrCertificate) -> String {
 
 /// TOFU 校验：
 /// - 已存指纹匹配 → 信任；
-/// - 已存指纹不匹配 → [`SshError::HostKeyChanged`]；
-/// - 无记录 → 经确认策略（回调或自动信任）同意后写入指纹并信任。
+/// - 已存指纹不匹配 → [`SshError::HostKeyChanged`]（携带旧/新指纹）；
+/// - 无记录 → 信任策略（`trust_new`）下经确认回调（或自动）同意后写入指纹；
+///   `observe` 策略（`trust_new = false`）直接放行且不写文件。
 pub(super) async fn verify_host_key(
     confirm: &mut HostKeyConfirm,
     host: &str,
@@ -183,7 +201,11 @@ pub(super) async fn verify_host_key(
     let known = KnownHosts::new(&confirm.known_hosts);
     match known.lookup(host, port)? {
         Some(stored) if stored == fingerprint => Ok(true),
-        Some(_) => Err(SshError::HostKeyChanged),
+        Some(stored) => Err(SshError::HostKeyChanged {
+            stored,
+            presented: fingerprint,
+        }),
+        None if !confirm.trust_new => Ok(true),
         None => {
             let accepted = match &mut confirm.prompt {
                 Some(prompt) => prompt(fingerprint.clone()).await,
@@ -203,7 +225,9 @@ pub(super) async fn verify_host_key(
 
 #[cfg(test)]
 mod tests {
-    use super::{HostKeyConfirm, HostKeyPrompt, KnownHosts, read_entries, verify_host_key};
+    use super::{
+        fingerprint_of, HostKeyConfirm, HostKeyPrompt, KnownHosts, read_entries, verify_host_key,
+    };
     use crate::ssh::SshError;
     use russh::keys::PublicKeyOrCertificate;
 
@@ -315,6 +339,123 @@ mod tests {
         assert!(matches!(err, SshError::Connect(ref m) if m.contains("user rejected host key")), "got {err}");
         assert!(KnownHosts::new(&path).lookup("host1", 22).unwrap().is_none(), "nothing recorded");
         assert!(!path.exists(), "known_hosts file not created on reject");
+    }
+
+    /// S0：observe 策略对无记录主机放行且**不写** known_hosts——文件不存在
+    /// 时不创建，已有其他记录时字节级保持不变。
+    #[test]
+    fn observe_unrecorded_host_passes_without_writing() {
+        // 已存在但无本机记录：内容必须原样保留。
+        let path = temp_path("observe-unrecorded");
+        std::fs::write(&path, "# existing\nhost2:22 SHA256:EXISTING\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut confirm = HostKeyConfirm::observe(&path);
+        let accepted = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect("observe unrecorded host passes");
+        assert!(accepted, "unrecorded host is accepted");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "observe must not write known_hosts"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        // 文件不存在：放行后仍不存在（不隐式创建）。
+        let missing = temp_path("observe-missing");
+        let mut confirm = HostKeyConfirm::observe(&missing);
+        let accepted = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect("observe unrecorded host passes");
+        assert!(accepted, "unrecorded host is accepted");
+        assert!(!missing.exists(), "observe must not create known_hosts");
+    }
+
+    /// S0：observe 策略对已记录且匹配的主机放行，且不重写记录文件。
+    #[test]
+    fn observe_matching_record_passes_without_rewriting() {
+        let path = temp_path("observe-match");
+        let fingerprint = fingerprint_of(&presented());
+        KnownHosts::new(&path)
+            .record("host1", 22, &fingerprint)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut confirm = HostKeyConfirm::observe(&path);
+        let accepted = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect("matching record passes");
+        assert!(accepted, "matching stored fingerprint is accepted");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "observe must not rewrite known_hosts"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// S0：observe 策略对已记录但不匹配的主机返回错误，并携带旧/新指纹。
+    #[test]
+    fn observe_changed_record_reports_stored_and_presented() {
+        let path = temp_path("observe-changed");
+        std::fs::write(&path, "host1:22 SHA256:old-record\n").unwrap();
+        let expected_presented = fingerprint_of(&presented());
+        let mut confirm = HostKeyConfirm::observe(&path);
+        let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect_err("changed fingerprint must error");
+        match err {
+            SshError::HostKeyChanged { stored, presented } => {
+                assert_eq!(
+                    stored, "SHA256:old-record",
+                    "stored fingerprint is reported"
+                );
+                assert_eq!(
+                    presented, expected_presented,
+                    "presented fingerprint is reported"
+                );
+            }
+            other => panic!("expected HostKeyChanged, got {other}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "host1:22 SHA256:old-record\n",
+            "observe must not rewrite known_hosts on mismatch"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// 信任边界写失败：known_hosts 所在目录不存在时记录写入报
+    /// [`SshError::Io`]，连接失败关闭（不得在未记录的情况下放行）。
+    /// 该分支属于 prompted/auto 的建信任路径；observe 本身不写盘。
+    #[test]
+    fn prompted_accept_write_failure_fails_closed() {
+        let base = temp_path("write-fail");
+        let path = base.join("missing-dir").join("known_hosts");
+        let mut confirm = prompted_confirm(&path, true);
+        let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect_err("write failure must fail closed");
+        match err {
+            SshError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+            other => panic!("expected SshError::Io(NotFound), got {other}"),
+        }
+        assert!(!path.exists(), "no fingerprint file after failed write");
+    }
+
+    /// S0 失败态：known_hosts 读取失败（损坏行）时 observe 必须失败关闭，
+    /// 不得把解析失败当作"无记录"而放行。
+    #[test]
+    fn observe_corrupt_known_hosts_fails_closed() {
+        let path = temp_path("observe-corrupt");
+        std::fs::write(&path, "broken-line-without-separator\n").unwrap();
+        let mut confirm = HostKeyConfirm::observe(&path);
+        let err = futures_block(verify_host_key(&mut confirm, "host1", 22, &presented()))
+            .expect_err("corrupt known_hosts must fail closed");
+        match err {
+            SshError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+            other => panic!("expected SshError::Io(InvalidData), got {other}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "broken-line-without-separator\n",
+            "observe must leave corrupt file untouched"
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// 最小 async 驱动（测试环境无 tokio feature 依赖时用）：轮询阻塞等待。

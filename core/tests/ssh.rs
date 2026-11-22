@@ -444,8 +444,47 @@ async fn changed_host_fingerprint_reports_host_key_changed() {
         .expect("tamper known_hosts");
 
     let result = connect_within_timeout(cfg, HostKeyConfirm::auto(kh_path)).await;
+    match result {
+        Err(SshError::HostKeyChanged { stored, presented }) => {
+            assert_eq!(
+                stored, "SHA256:fake-mitm-fingerprint-0000=",
+                "error carries the stored fingerprint"
+            );
+            assert!(
+                presented.starts_with("SHA256:"),
+                "error carries the presented fingerprint, got {presented}"
+            );
+        }
+        other => panic!(
+            "changed host fingerprint must yield SshError::HostKeyChanged {{ stored, presented }}, got {other:?}"
+        ),
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要真实 SSH 主机：设置 TKTERMIAL_SSH_TEST_HOST/USER/PORT 后以 --ignored 运行"]
+async fn observe_first_connect_does_not_write_known_hosts() {
+    let Some((host, port, _user)) = base_env() else {
+        eprintln!("TKTERMIAL_SSH_TEST_HOST/USER 未设置，跳过");
+        return;
+    };
+    let dir = temp_dir("observe-no-write");
+    let kh_path = dir.join("known_hosts");
+    let confirm = HostKeyConfirm::observe(kh_path.clone());
+    // 无认证探测即覆盖 observe 路径的握手校验；connect_no_auth 不读 auth。
+    let cfg = SshConfig {
+        host,
+        port,
+        username: String::new(),
+        auth: SshAuth::Password(Zeroizing::new(String::new())),
+    };
+    let mut session = tokio::time::timeout(Duration::from_secs(30), SshSession::connect_no_auth(cfg, confirm))
+        .await
+        .expect("ssh handshake exceeded 30s")
+        .expect("observe first connect should pass");
+    session.disconnect().await.expect("disconnect");
     assert!(
-        matches!(result, Err(SshError::HostKeyChanged)),
-        "changed host fingerprint must yield SshError::HostKeyChanged, got {result:?}"
+        !kh_path.exists(),
+        "observe must not create known_hosts on first connect"
     );
 }
