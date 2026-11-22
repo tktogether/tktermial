@@ -997,12 +997,52 @@ pub fn job_to_item(job: &TransferJob, target: String, size: u64) -> TransferItem
         offset: 0,
         state: TransferState::Queued,
         error: None,
+        overwrite_authorized: matches!(job.conflict, Some(ConflictStrategy::Overwrite)),
     };
     match job.direction {
         Direction::Upload => item.remote_path = target,
         Direction::Download => item.local_path = target,
     }
     item
+}
+
+/// 完成校验：本次尝试实际复制字节数必须恰好补齐 `offset → size`。
+///
+/// 源在传输中被截断/重写时（或核心偏移原语提前 EOF），`Ok(total)` 的 total
+/// 会小于剩余大小；若不校验，短 `.part` 会被 rename 成目标并上报 Done。
+/// 不等即拒绝收尾（服务置 Failed、保留 `.part`）。
+pub fn verify_transfer_complete(
+    job: &crate::transfers::TransferJob,
+    copied: u64,
+) -> Result<(), String> {
+    let done = job.offset.checked_add(copied).ok_or_else(|| {
+        format!(
+            "transfer size overflow: offset {} + copied {copied}",
+            job.offset
+        )
+    })?;
+    if done != job.size {
+        return Err(format!(
+            "transfer size mismatch: expected {} bytes, got {done} (offset {}, copied {copied})",
+            job.size, job.offset
+        ));
+    }
+    Ok(())
+}
+
+/// 覆盖授权判定：目标已存在且任务未获 Overwrite 授权时拒绝 finalize。
+/// Upload/Download 收尾共用（目标可以是远端路径或本地路径）。
+pub fn ensure_overwrite_authorized(
+    target: &str,
+    target_exists: bool,
+    overwrite_authorized: bool,
+) -> Result<(), String> {
+    if target_exists && !overwrite_authorized {
+        return Err(format!(
+            "target already exists and overwrite was not authorized: {target}"
+        ));
+    }
+    Ok(())
 }
 
 /// 装配生产传输钩子：事件转发、SFTP/本地字节搬运、收尾（30s 超时）、
@@ -1088,7 +1128,7 @@ fn transfer_hooks(
         Box::pin(async move {
             let work = async {
                 let sftp = open_sftp_for(&service, job.session_id).await?;
-                match job.direction {
+                let copied = match job.direction {
                     Direction::Upload => sftp
                         .upload_offset(
                             Path::new(&job.local_path),
@@ -1100,7 +1140,7 @@ fn transfer_hooks(
                             },
                         )
                         .await
-                        .map(|_| ()),
+                        .map_err(|e| e.to_string())?,
                     Direction::Download => sftp
                         .download_offset(
                             &job.remote_path,
@@ -1112,9 +1152,9 @@ fn transfer_hooks(
                             },
                         )
                         .await
-                        .map(|_| ()),
-                }
-                .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string())?,
+                };
+                verify_transfer_complete(&job, copied)
             };
             tokio::select! {
                 biased;
@@ -1132,10 +1172,21 @@ fn transfer_hooks(
                 match item.direction {
                     Direction::Upload => {
                         let sftp = open_sftp_for(&service, item.session_id).await?;
-                        finalize_remote(&sftp, &item.part_path, &item.remote_path).await
+                        finalize_remote(
+                            &sftp,
+                            &item.part_path,
+                            &item.remote_path,
+                            item.overwrite_authorized,
+                        )
+                        .await
                     }
                     Direction::Download => {
-                        finalize_local(Path::new(&item.part_path), Path::new(&item.local_path)).await
+                        finalize_local(
+                            Path::new(&item.part_path),
+                            Path::new(&item.local_path),
+                            item.overwrite_authorized,
+                        )
+                        .await
                     }
                 }
             };
@@ -1194,24 +1245,33 @@ async fn open_sftp_for(
     service.sftp(session_id).await.map_err(|e| e.to_string())
 }
 
-/// 远端收尾：rename `.part` → 目标名。若服务器不支持覆盖重命名（目标已存在，
-/// 例如 Windows OpenSSH），在确认源与目标均存在时先删目标再重试一次
-/// （Overwrite 为用户明确选择，非静默覆盖）。
-async fn finalize_remote(sftp: &SftpSession, part: &str, target: &str) -> Result<(), String> {
+/// 远端收尾：rename `.part` → 目标名。
+///
+/// 目标已存在时要求任务携带 Overwrite 授权（Rename 候选或入队时目标不存在的
+/// 任务未获授权）：目标在预判后被他人创建即拒绝收尾并保留 `.part`。获授权时
+/// 优先直接 rename（POSIX 原子替换）；服务器拒绝覆盖重命名（如 Windows
+/// OpenSSH）才先删目标再重试一次。
+async fn finalize_remote(
+    sftp: &SftpSession,
+    part: &str,
+    target: &str,
+    overwrite_authorized: bool,
+) -> Result<(), String> {
+    let target_exists = sftp
+        .stat(target)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some();
+    ensure_overwrite_authorized(target, target_exists, overwrite_authorized)?;
     match sftp.rename(part, target).await {
         Ok(()) => Ok(()),
-        Err(first) => {
+        Err(first) if target_exists => {
             let part_exists = sftp
                 .stat(part)
                 .await
                 .map_err(|e| e.to_string())?
                 .is_some();
-            let target_exists = sftp
-                .stat(target)
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some();
-            if !part_exists || !target_exists {
+            if !part_exists {
                 return Err(first.to_string());
             }
             sftp.remove_file(Path::new(target))
@@ -1221,16 +1281,28 @@ async fn finalize_remote(sftp: &SftpSession, part: &str, target: &str) -> Result
                 .await
                 .map_err(|e| e.to_string())
         }
+        Err(first) => Err(first.to_string()),
     }
 }
 
-/// 本地收尾：Windows 的 rename 不覆盖既有目标，先移除目标再把 `.part`
-/// 改名为目标名（传输已完整结束，`.part` 在失败时保留）。
-async fn finalize_local(part: &Path, target: &Path) -> Result<(), String> {
+/// 本地收尾：未授权且目标已存在时拒绝（保留 `.part` 与原目标）；获授权时
+/// Windows 的 rename 不覆盖既有目标，先移除目标再把 `.part` 改名为目标名
+/// （传输已完整结束，`.part` 在失败时保留）。
+pub async fn finalize_local(
+    part: &Path,
+    target: &Path,
+    overwrite_authorized: bool,
+) -> Result<(), String> {
     if !tokio::fs::try_exists(part).await.map_err(|e| e.to_string())? {
         return Err(format!(".part no longer exists: {}", part.display()));
     }
-    if tokio::fs::try_exists(target).await.map_err(|e| e.to_string())? {
+    let target_exists = tokio::fs::try_exists(target).await.map_err(|e| e.to_string())?;
+    ensure_overwrite_authorized(
+        &target.to_string_lossy(),
+        target_exists,
+        overwrite_authorized,
+    )?;
+    if target_exists {
         tokio::fs::remove_file(target)
             .await
             .map_err(|e| e.to_string())?;

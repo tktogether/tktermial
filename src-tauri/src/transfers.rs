@@ -72,6 +72,10 @@ pub struct TransferItem {
     pub offset: u64,
     pub state: TransferState,
     pub error: Option<String>,
+    /// 仅当用户明确选择 Overwrite 时为 true。收尾（rename part→目标）在
+    /// 目标已存在时据此决定是否允许替换；未授权任务发现目标被他人创建即
+    /// 拒绝收尾并保留 `.part`（内部字段，不进入 IPC）。
+    pub overwrite_authorized: bool,
 }
 
 /// 一次传输尝试的任务快照（服务已对齐 offset 后交给注入的执行器）。

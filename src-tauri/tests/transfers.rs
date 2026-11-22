@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tk_core::ssh::TransferFingerprint;
+use tktermial_lib::commands::verify_transfer_complete;
 use tktermial_lib::transfers::{
     CancellationToken, Direction, EventEmitter, FinalizeFn, FingerprintProbe, PartLenProbe,
     ProgressFn, RemovePartFn, TransferEvent, TransferFuture, TransferHooks, TransferItem,
@@ -38,6 +39,8 @@ enum FakeMode {
     Block,
     /// 从 job.offset 起按 chunk 推进至 size，每次 sleep delay 后回调进度。
     Stream { chunk: u64, delay: Duration },
+    /// 只交付 `copied` 字节即正常返回（模拟源被截断的短传输）。
+    Short { copied: u64 },
 }
 
 /// 注入假传输的共享记录。
@@ -152,6 +155,14 @@ impl Fake {
                     progress(n);
                 }
             }
+            FakeMode::Short { copied } => {
+                written = job.offset.saturating_add(copied);
+                self.written
+                    .lock()
+                    .expect("written lock")
+                    .insert(part.clone(), written);
+                progress(copied);
+            }
         }
 
         {
@@ -167,7 +178,10 @@ impl Fake {
         }
         self.active.fetch_sub(1, Ordering::SeqCst);
         let _ = self.stop_tx.send((job.id, written));
-        Ok(())
+        match self.mode {
+            FakeMode::Short { copied } => verify_transfer_complete(&job, copied),
+            _ => Ok(()),
+        }
     }
 
     /// 取消后模拟“在途块已落地 + 一次网络往返延迟”才退出。
@@ -391,6 +405,7 @@ fn item(session_id: u64, part_path: &str, size: u64) -> TransferItem {
         offset: 0,
         state: TransferState::Queued,
         error: None,
+        overwrite_authorized: false,
     }
 }
 
@@ -761,4 +776,40 @@ async fn resume_without_waiting_for_stop_does_not_overlap_writers() {
     let done = find(&service, id);
     assert_eq!(done.offset, 200_000);
     assert_eq!(fake.finalized.lock().expect("finalized lock").len(), 1);
+}
+
+/// 12. 短传输（源被截断）→ 完成大小校验拒绝收尾：Failed、目标未产生、
+///     `.part` 保留（生产 runner 的校验由 [`verify_transfer_complete`] 覆盖）。
+#[tokio::test]
+async fn short_transfer_fails_without_finalize_and_keeps_part() {
+    let (fake, _stops, _gate) = make_fake(FakeMode::Short { copied: 50_000 }, 200_000);
+    let service = make_service(&fake);
+    let part = "short-transfer.part";
+    let remote = format!("/remote/{part}");
+    let id = service.add(item(1, part, 200_000));
+
+    eventually(|| find(&service, id).state == TransferState::Failed).await;
+    let failed = find(&service, id);
+    let error = failed.error.expect("short transfer explained");
+    assert!(error.contains("size mismatch"), "reason: {error}");
+    assert_eq!(failed.offset, 50_000, "authoritative short part length retained");
+    assert_eq!(
+        fake.finalize_calls.load(Ordering::SeqCst),
+        0,
+        "no finalize on incomplete transfer"
+    );
+    assert!(
+        fake.targets.lock().expect("targets lock").get(&remote).is_none(),
+        "target must not be produced from a short .part"
+    );
+    assert!(
+        fake.written.lock().expect("written lock").contains_key(part),
+        ".part retained"
+    );
+    assert!(
+        fake.events_for(id)
+            .iter()
+            .any(|event| matches!(event, TransferEvent::Done { ok: false, .. })),
+        "failure reported via done event"
+    );
 }

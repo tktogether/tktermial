@@ -11,12 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tktermial_lib::commands::{
-    item_to_dto, job_to_item, part_path_for, resolve_conflict, ConflictDecision, ConflictStrategy,
-    ExistsFuture, TargetProbe, TransferJob,
+    ensure_overwrite_authorized, finalize_local, item_to_dto, job_to_item, part_path_for,
+    resolve_conflict, verify_transfer_complete, ConflictDecision, ConflictStrategy, ExistsFuture,
+    TargetProbe, TransferJob,
 };
 use tktermial_lib::local_fs::list_dir;
 use tktermial_lib::transfers::{
-    done_event_name, progress_event_name, Direction, TransferItem, TransferState,
+    done_event_name, progress_event_name, Direction, TransferItem, TransferJob as ServiceTransferJob,
+    TransferState,
 };
 
 /// 注入存在性探针：按预置路径集合回答 true/false。
@@ -266,6 +268,7 @@ fn transfer_item_to_dto_maps_offset_and_state() {
         offset: 512,
         state: TransferState::Paused,
         error: Some(String::from("paused")),
+        overwrite_authorized: false,
     };
     let dto = item_to_dto(&item);
     assert_eq!(dto.id, 5, "id mapped");
@@ -290,6 +293,106 @@ fn ipc_enums_use_lowercase_wire_names() {
     assert_eq!(
         serde_json::to_string(&ConflictStrategy::Rename).unwrap(),
         "\"rename\""
+    );
+}
+
+/// 完成大小校验：本次复制字节数必须恰好补齐 offset→size（短/超长都拒绝）。
+#[test]
+fn verify_transfer_complete_requires_exact_size() {
+    let job = ServiceTransferJob {
+        id: 1,
+        session_id: 1,
+        direction: Direction::Upload,
+        local_path: String::from("/local/src.bin"),
+        remote_path: String::from("/remote/dst.bin"),
+        part_path: String::from("/remote/dst.bin.1.part"),
+        offset: 0,
+        size: 100,
+    };
+    assert!(verify_transfer_complete(&job, 100).is_ok(), "exact size accepted");
+    for copied in [0u64, 40, 99, 101] {
+        assert!(
+            verify_transfer_complete(&job, copied).is_err(),
+            "copied {copied} must be rejected for expected size 100"
+        );
+    }
+
+    let resumed = ServiceTransferJob { offset: 60, ..job };
+    assert!(verify_transfer_complete(&resumed, 40).is_ok(), "resume completes remaining bytes");
+    assert!(verify_transfer_complete(&resumed, 39).is_err(), "short resume rejected");
+}
+
+/// 收尾覆盖授权：未授权且目标已存在 → 拒绝、原目标与 `.part` 均保留；
+/// 授权后才替换目标（I2 越权删除的覆盖测试）。
+#[tokio::test]
+async fn finalize_local_requires_authorization_before_replacing_target() {
+    let dir = temp_dir("finalize-auth");
+    let part = dir.join("new.bin.1.part");
+    let target = dir.join("new.bin");
+    std::fs::write(&part, b"new-content").expect("write part");
+    std::fs::write(&target, b"old-content").expect("write target");
+
+    let err = finalize_local(&part, &target, false)
+        .await
+        .expect_err("unauthorized overwrite must fail");
+    assert!(err.contains("not authorized"), "reason: {err}");
+    assert_eq!(
+        std::fs::read(&target).expect("read target"),
+        b"old-content",
+        "existing target preserved"
+    );
+    assert_eq!(
+        std::fs::read(&part).expect("read part"),
+        b"new-content",
+        ".part preserved for retry/inspection"
+    );
+
+    finalize_local(&part, &target, true)
+        .await
+        .expect("authorized overwrite replaces target");
+    assert_eq!(
+        std::fs::read(&target).expect("read replaced target"),
+        b"new-content",
+        "authorized overwrite applied"
+    );
+    assert!(!part.exists(), ".part renamed away");
+
+    // 目标不存在时无需覆盖授权即可收尾。
+    let free_part = dir.join("free.bin.2.part");
+    let free_target = dir.join("free.bin");
+    std::fs::write(&free_part, b"free-content").expect("write free part");
+    finalize_local(&free_part, &free_target, false)
+        .await
+        .expect("new target needs no authorization");
+    assert!(free_target.exists(), "free target produced");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 队列条目携带覆盖授权：仅 Overwrite 策略为 true（Rename/无策略默认拒绝替换）。
+#[test]
+fn job_to_item_carries_overwrite_authorization_only_for_overwrite() {
+    for (conflict, expected) in [
+        (None, false),
+        (Some(ConflictStrategy::Skip), false),
+        (Some(ConflictStrategy::Rename), false),
+        (Some(ConflictStrategy::Overwrite), true),
+    ] {
+        let mut job = upload_job();
+        job.conflict = conflict;
+        let item = job_to_item(&job, String::from("/remote/target.bin"), 1);
+        assert_eq!(
+            item.overwrite_authorized, expected,
+            "conflict {conflict:?} authorization"
+        );
+    }
+    assert!(
+        ensure_overwrite_authorized("/remote/target.bin", false, false).is_ok(),
+        "absent target needs no authorization"
+    );
+    assert!(
+        ensure_overwrite_authorized("/remote/target.bin", true, false).is_err(),
+        "existing target without authorization rejected"
     );
 }
 
