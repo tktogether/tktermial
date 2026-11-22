@@ -20,7 +20,19 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { KeyRound, Moon, PanelLeft, Plus, Settings, Sun, Trash2 } from 'lucide-react'
+import {
+  KeyRound,
+  Maximize2,
+  Minus,
+  Minimize2,
+  Moon,
+  PanelLeft,
+  Plus,
+  Settings,
+  Sun,
+  Trash2,
+  X,
+} from 'lucide-react'
 import BookmarkTree from './features/connections/BookmarkTree'
 import ConnectionForm, { type BookmarkFormInput } from './features/connections/ConnectionForm'
 import CredentialForm from './features/connections/CredentialForm'
@@ -67,6 +79,13 @@ import {
 import { ThemeProvider } from './theme/ThemeProvider'
 import { useTheme } from './theme/theme-utils'
 import { useRestoreRepaint } from './platform/terminalRestore'
+import {
+  closeWindow,
+  minimizeWindow,
+  resyncWebviewBounds,
+  toggleMaximizeWindow,
+  useWindowMaximized,
+} from './platform/windowControls'
 
 /** 覆盖层路由。 */
 type Overlay =
@@ -97,6 +116,14 @@ function AppShell() {
   // 窗口恢复重绘（Round 6）：visibilitychange + Tauri onFocusChanged 双保险。
   useRestoreRepaint()
   const { theme, setTheme } = useTheme()
+  // 自定义标题栏（Round 7）：最大化状态供图标切换。
+  const maximized = useWindowMaximized()
+  // 启动 bounds 重同步（Round 7 P1）：undecorated 启动竞态导致的 WebView
+  // 内容偏移防御（1px 尺寸校正强制 wry 重算子窗口 bounds）。
+  useEffect(() => {
+    const timer = setTimeout(() => resyncWebviewBounds(), 150)
+    return () => clearTimeout(timer)
+  }, [])
   const [vaultStatus, setVaultStatus] = useState<'loading' | VaultStatus>('loading')
   const [groups, setGroups] = useState<Group[]>([])
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([])
@@ -703,7 +730,7 @@ function AppShell() {
 
   return (
     <div className="app-root">
-      <header className="app-header">
+      <header className="app-header" data-tauri-drag-region>
         {/* 侧栏收起开关（Round 5）：文件头左端，收起后台账占满；状态持久化。 */}
         <button
           type="button"
@@ -715,9 +742,17 @@ function AppShell() {
         >
           <PanelLeft size={16} strokeWidth={1.5} />
         </button>
-        <span className="product">{t('app.product')}</span>
-        <span className="meta">{t('app.workspace')}</span>
-        <span className="meta">{headerDate}</span>
+        <span className="product" data-tauri-drag-region>
+          {t('app.product')}
+        </span>
+        <span className="meta" data-tauri-drag-region>
+          {t('app.workspace')}
+        </span>
+        <span className="meta" data-tauri-drag-region>
+          {headerDate}
+        </span>
+        {/* 可拖拽填充区（空白处双击=最大化/还原，由 Tauri drag region 行为承载）。 */}
+        <span className="titlebar-drag" data-tauri-drag-region />
         {/* 文件头右端图标按钮（polish #5，§3 降级规则）：凭证库=KeyRound、
          * 主题=Sun/Moon 按当前主题、设置=Settings（M1 未开放，禁用态）。
          * 44px 触控目标，aria-label + title 承载动作文案——"主题 · 浅"类
@@ -744,6 +779,37 @@ function AppShell() {
           <button type="button" className="icon-btn" aria-label={t('app.settings')} title={t('app.settings')} disabled>
             <Settings size={16} strokeWidth={1.5} />
           </button>
+          {/* 窗口控制组（Round 7 自定义标题栏）：最小化 / 最大化↔还原 / 关闭；
+           * 直角语法、44px 方形、1px 分割竖线；关闭 hover danger 底 on-danger 文字。 */}
+          <div className="window-controls">
+            <button
+              type="button"
+              className="win-btn"
+              aria-label={t('app.windowMinimize')}
+              title={t('app.windowMinimize')}
+              onClick={() => void minimizeWindow()}
+            >
+              <Minus size={16} strokeWidth={1.5} />
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              aria-label={maximized ? t('app.windowRestore') : t('app.windowMaximize')}
+              title={maximized ? t('app.windowRestore') : t('app.windowMaximize')}
+              onClick={() => void toggleMaximizeWindow()}
+            >
+              {maximized ? <Minimize2 size={16} strokeWidth={1.5} /> : <Maximize2 size={16} strokeWidth={1.5} />}
+            </button>
+            <button
+              type="button"
+              className="win-btn win-btn-close"
+              aria-label={t('app.windowClose')}
+              title={t('app.windowClose')}
+              onClick={() => void closeWindow()}
+            >
+              <X size={16} strokeWidth={1.5} />
+            </button>
+          </div>
         </div>
       </header>
       <div className="app-main">

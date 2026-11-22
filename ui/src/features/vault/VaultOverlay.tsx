@@ -47,9 +47,26 @@ export default function VaultOverlay({ mode, onSubmit }: VaultOverlayProps) {
       })
   }
 
+  const today = new Date().toLocaleDateString('zh-CN')
   return (
     <div className="vault-overlay">
+      {/* 品牌区（Round 8）：等宽字标 + 副行，与文件头语法呼应。 */}
+      <div className="vault-brand" aria-hidden="true">
+        <span className="vault-brand-mark">TKTERMINAL</span>
+        <span className="vault-brand-meta">
+          {t('app.workspace')} · {today}
+        </span>
+      </div>
       <form className="vault-card" role="form" aria-label={t(mode === 'create' ? 'vault.createTitle' : 'vault.unlockTitle')} onSubmit={handleSubmit}>
+        {/* 图签角标记（Round 8）：四角 8px tick 线 + 顶部标注行。 */}
+        <span className="vault-tick tl" aria-hidden="true" />
+        <span className="vault-tick tr" aria-hidden="true" />
+        <span className="vault-tick bl" aria-hidden="true" />
+        <span className="vault-tick br" aria-hidden="true" />
+        <div className="vault-annot" aria-hidden="true">
+          <span>{t('app.product')}</span>
+          <span>{today}</span>
+        </div>
         <h1 className="overlay-title">{t(mode === 'create' ? 'vault.createTitle' : 'vault.unlockTitle')}</h1>
         <p className="overlay-hint">{t(mode === 'create' ? 'vault.createHint' : 'vault.unlockHint')}</p>
         <div className="field">

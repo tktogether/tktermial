@@ -5,6 +5,22 @@
  * 布局骨架（§3）：文件头 52px / 编号目录 200px / 会话页签 32px / 图签 88px。
  */
 
+/* ===== 滚动条（Round 8：全局自定义，禁止原生灰条） =====
+ * WebView2（Chromium）::-webkit-scrollbar：宽 8px、无箭头按钮、thumb --line、
+ * hover --dim、track 透明；scrollbar-width: thin 兜底。终端区隐藏浏览器
+ * 滚动条（滚轮仍经 xterm 回看区可用）。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+*::-webkit-scrollbar-thumb { background: var(--line); border: 0; }
+*::-webkit-scrollbar-thumb:hover { background: var(--dim); }
+*::-webkit-scrollbar-track { background: transparent; }
+.terminal-host .xterm-viewport::-webkit-scrollbar { display: none; }
+.terminal-host .xterm-viewport { scrollbar-width: none; }
+
 /* ===== 基础控件（§6） ===== */
 
 .btn {
@@ -76,6 +92,36 @@
 .icon-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .icon-btn:disabled { color: var(--disabled); background: transparent; cursor: default; }
 .header-actions { margin-left: auto; display: flex; align-items: center; gap: 2px; }
+/* 标题栏可拖拽填充区（Round 7 自定义标题栏）：双击=最大化/还原由 Tauri
+ * drag region 行为承载（data-tauri-drag-region）。 */
+.titlebar-drag { flex: 1; align-self: stretch; }
+/* 窗口控制组：1px 分割竖线 + 三枚 44px 方形图标按钮；关闭 hover danger 底
+ * + on-danger 文字（tokens 配对 ≥4.5:1）；直角语法与文件头同高。 */
+.window-controls {
+  display: flex;
+  align-items: stretch;
+  align-self: stretch;
+  margin-left: 6px;
+  border-left: 1px solid var(--line);
+}
+.win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  align-self: stretch;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  cursor: pointer;
+}
+.win-btn:hover { background: var(--cell); color: var(--text); }
+.win-btn:active { background: var(--active-step); }
+.win-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.win-btn-close:hover { background: var(--danger); color: var(--on-danger); }
+.win-btn-close:active { background: var(--danger-active); color: var(--on-danger); }
 
 .input {
   min-height: 44px;
@@ -650,19 +696,74 @@ tr:hover .host-cell .copy-btn,
   inset: 0;
   z-index: 50;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: var(--bg);
+  gap: 18px;
+  /* 极淡工程网格纹理（Round 8）：1px 细线、24px 网格、alpha 保持 ≤2%
+   * 观感（双主题各吃 --line 混合值），无渐变/光晕。 */
+  background:
+    repeating-linear-gradient(
+      0deg,
+      color-mix(in srgb, var(--line) 22%, transparent) 0 1px,
+      transparent 1px 24px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--line) 22%, transparent) 0 1px,
+      transparent 1px 24px
+    ),
+    var(--bg);
 }
+/* 品牌区（等宽字标 + 副行，与文件头呼应；字距 0.08em）。 */
+.vault-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.vault-brand-mark {
+  font: 500 15px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  color: var(--text);
+}
+.vault-brand-meta {
+  font: 12px/1.4 var(--font-mono);
+  color: var(--dim);
+}
+/* 图签卡片：--cell 底 + 1px --line 描边 + 四角 8px tick + 顶部标注行；
+ * 直角语法、浮层 1 级投影（§6）。 */
 .vault-card {
+  position: relative;
   width: 360px;
-  padding: 24px;
+  padding: 18px 24px 24px;
   background: var(--cell);
   border: 1px solid var(--line);
+  box-shadow: 0 6px 16px var(--shadow-color);
   display: flex;
   flex-direction: column;
   gap: 14px;
   animation: overlay-in 160ms ease-out;
+}
+.vault-tick {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border: 0 solid var(--dim);
+}
+.vault-tick.tl { top: -5px; left: -5px; border-top-width: 1px; border-left-width: 1px; }
+.vault-tick.tr { top: -5px; right: -5px; border-top-width: 1px; border-right-width: 1px; }
+.vault-tick.bl { bottom: -5px; left: -5px; border-bottom-width: 1px; border-left-width: 1px; }
+.vault-tick.br { bottom: -5px; right: -5px; border-bottom-width: 1px; border-right-width: 1px; }
+.vault-annot {
+  display: flex;
+  justify-content: space-between;
+  font: 11px/1.4 var(--font-mono);
+  letter-spacing: 0.06em;
+  color: var(--dim-strong);
+  padding-bottom: 10px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--line);
 }
 .vault-card .overlay-title { margin: 0; font-size: 15px; }
 

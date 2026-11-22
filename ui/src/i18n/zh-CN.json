@@ -8,7 +8,11 @@
     "settings": "设置",
     "sidebarCollapse": "收起目录",
     "sidebarExpand": "展开目录",
-    "sidebarResize": "拖拽调节目录宽度（双击复位）"
+    "sidebarResize": "拖拽调节目录宽度（双击复位）",
+    "windowMinimize": "最小化",
+    "windowMaximize": "最大化",
+    "windowRestore": "还原",
+    "windowClose": "关闭窗口"
   },
   "confirm": {
     "deleteTitle": "删除确认",
