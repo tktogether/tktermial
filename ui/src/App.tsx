@@ -66,6 +66,7 @@ import {
 } from './features/connections/workspace-prefs'
 import { ThemeProvider } from './theme/ThemeProvider'
 import { useTheme } from './theme/theme-utils'
+import { useRestoreRepaint } from './platform/terminalRestore'
 
 /** 覆盖层路由。 */
 type Overlay =
@@ -93,6 +94,8 @@ function App() {
 
 function AppShell() {
   const { t } = useTranslation()
+  // 窗口恢复重绘（Round 6）：visibilitychange + Tauri onFocusChanged 双保险。
+  useRestoreRepaint()
   const { theme, setTheme } = useTheme()
   const [vaultStatus, setVaultStatus] = useState<'loading' | VaultStatus>('loading')
   const [groups, setGroups] = useState<Group[]>([])

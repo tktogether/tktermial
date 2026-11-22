@@ -209,3 +209,4 @@ T14 击键实测的后续压力项：向真实窗口会话持续写入 100 MiB �
 3. **SSH keepalive 已加（fix wave A1）**：russh 客户端配置 30s 间隔 × 3 次上限（约 90 秒静默判死转 Closed 事件）；真实断网场景的端到端时序待真实主机环境复测。
 4. **Ctrl+W / Ctrl+\ 终端聚焦双动作（T12 ㉞，保留观察）**：终端聚焦时两组快捷键同时作用于 pty 字符与页签动作；本次 smoke 分屏功能与画面未见异常，继续观察。
 5. **release 复测待办**：击键回显/空载内存/本节输出压力观察均为 debug 构建实测；release 构建（NSIS 打包首跑，T2 ④）预期不劣，未单独实测。
+6. **最小化→还原首帧滞留（Round 6 已防御修复）**：复现路径=窗口最小化后还原，**第一次还原**内容滞留/黑屏（WebView2 挂起渲染后首帧未失效重绘），再次还原即正常。修复：`ui/src/platform/terminalRestore.ts` 双保险监听（document.visibilitychange visible + Tauri getCurrentWindow().onFocusChanged）→ rAF 内全部存活终端 fit+term.refresh 重绘、根容器强制 reflow + 一帧 translateZ(0) 提交合成器；CDP 最小化/还原连续两轮（`polish/r6-restore-1/2.png`）内容完整。若仍出现滞留，请提供窗口操作序列（最小化方式/还原时机）以便进一步定位。

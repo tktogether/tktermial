@@ -45,6 +45,7 @@ import {
   writeClipboardText,
 } from './clipboard'
 import { terminalTheme, useTheme } from '../../theme/theme-utils'
+import { registerTerminalRepaint } from '../../platform/terminalRestore'
 
 // 终端主题（T13 接管）：xterm theme 不支持 var()，运行时经 getComputedStyle
 // 读取 tokens.css 变量（--bg/--text），主题切换时热更新（见下方跟随 effect）；
@@ -251,6 +252,7 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
     // fit 消除 canvas 与容器的余隙黑条）。
     const onWindowResize = (): void => fit()
     window.addEventListener('resize', onWindowResize)
+    // （终端重绘登记见上方 unregisterRepaint）
 
     // 渲染回退：WebGL2 可用挂 webgl 渲染器；加载失败或上下文丢失回落
     // xterm 默认 DOM 渲染器（Review Focus 4）。
@@ -277,6 +279,16 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
         // 容器尚不可量测（0 尺寸）时跳过本轮 fit。
       }
     }
+    // 窗口恢复重绘（Round 6）：最小化→还原首帧滞留防御——登记 fit 重算 +
+    // term.refresh 整屏重绘；卸载注销。
+    const unregisterRepaint = registerTerminalRepaint(() => {
+      fit()
+      try {
+        term.refresh(0, term.rows - 1)
+      } catch {
+        // 落点 xterm 桩/未就绪环境：refresh 不可用时仅保留 fit。
+      }
+    })
 
     void bindSession(activeId, {
       onOutput: (data) => {
@@ -320,6 +332,7 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
       host.removeEventListener('contextmenu', onContextMenu)
       host.removeEventListener('auxclick', onAuxClick)
       window.removeEventListener('resize', onWindowResize)
+      unregisterRepaint()
       writeToSessionRef.current = () => {}
       termRef.current = null
       term.dispose()
