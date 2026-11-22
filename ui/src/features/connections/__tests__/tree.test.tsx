@@ -415,12 +415,15 @@ describe('Round 5：置顶节点 / 计数徽章 / 纯名称行 / 编号保障', 
     expect(icon.getAttribute('style')).toContain('var(--accent)')
   })
 
-  it('分组计数徽章：行尾缀 (n)=子树内主机数（含后代）', () => {
+  it('分组计数徽章：行尾缀 (n)=子树内主机数（含后代）；空分组显示 (0)（复审 R5-closing 5 统一规则）', () => {
     renderTree()
     const g1 = screen.getByTestId('group-g1')
     expect(g1.querySelector('.tree-count')!.textContent).toBe('(2)') // b1 + g2 的 b2
     const g2 = screen.getByTestId('group-g2')
     expect(g2.querySelector('.tree-count')!.textContent).toBe('(1)')
+    // 空分组 (0)：可发现性优先。
+    const g3 = screen.getByTestId('group-g3')
+    expect(g3.querySelector('.tree-count')!.textContent).toBe('(0)')
   })
 
   it('Round 5 方案 A 纯名称行：无主机地址段；title=名称 · 主机:端口；未校验无状态点', () => {

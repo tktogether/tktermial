@@ -529,8 +529,19 @@ tr:hover .host-cell .copy-btn,
  * （验收截图 04 问题）。fit addon 的行数 = 容器 computed height − .xterm
  * 自身 padding——底部对称 8px 留白抵消 Chromium 对 border-box 容器高度
  * 的口径差，保证 padding 不挤掉末行。 */
-.terminal-host { padding-top: 8px; }
-.terminal-host .xterm { padding-bottom: 8px; }
+.terminal-host {
+  padding-top: 8px;
+  /* 复审 R5-closing 1：fit 取整/合成器余隙露出的缝隙以主题底色填充——
+   * 浅色主题下终端区四缘不再有暗色渗出（取色 (0,0,0) 黑条根因：缝隙
+   * 透出 xterm canvas 的暗色清屏底）。 */
+  background: var(--bg);
+}
+.terminal-host .xterm {
+  padding-bottom: 8px;
+  background: var(--bg);
+}
+.terminal-host .xterm .xterm-viewport,
+.terminal-host .xterm .xterm-screen { background: var(--bg); }
 .split-divider {
   background: var(--line);
   cursor: col-resize;

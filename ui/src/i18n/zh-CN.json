@@ -44,7 +44,7 @@
     "unlock": "解锁"
   },
   "tree": {
-    "title": "编号目录",
+    "title": "主机目录",
     "newBookmark": "新建主机",
     "newGroup": "新建分组",
     "toggleGroup": "展开或折叠分组",

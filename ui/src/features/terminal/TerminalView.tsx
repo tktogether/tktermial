@@ -231,7 +231,9 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
     // pasteToSession 单一路径）。
     const onContextMenu = (e: MouseEvent): void => {
       e.preventDefault()
-      setCtxMenu({ x: e.clientX, y: e.clientY })
+      // 复审 R5-closing 3：弹层近右窗沿时向左翻转（菜单宽约 132px + 8px 边距）。
+      const flip = e.clientX + 140 > window.innerWidth
+      setCtxMenu({ x: flip ? window.innerWidth - 148 : e.clientX, y: e.clientY })
       setCtxSelection(termRef.current?.hasSelection() ? (termRef.current.getSelection() ?? null) : null)
       void readClipboardText().then((text) => setPasteAvailable(text !== null && text.length > 0))
     }
@@ -244,6 +246,11 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
     }
     host.addEventListener('contextmenu', onContextMenu)
     host.addEventListener('auxclick', onAuxClick)
+    // 复审 R5-closing 1：OS 窗口级 resize 后强制一次 fit（ResizeObserver 对
+    // 容器级变化可靠，但窗口尺寸变化与组合器提交存在时序差——补一次显式
+    // fit 消除 canvas 与容器的余隙黑条）。
+    const onWindowResize = (): void => fit()
+    window.addEventListener('resize', onWindowResize)
 
     // 渲染回退：WebGL2 可用挂 webgl 渲染器；加载失败或上下文丢失回落
     // xterm 默认 DOM 渲染器（Review Focus 4）。
@@ -312,6 +319,7 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
       binding = null
       host.removeEventListener('contextmenu', onContextMenu)
       host.removeEventListener('auxclick', onAuxClick)
+      window.removeEventListener('resize', onWindowResize)
       writeToSessionRef.current = () => {}
       termRef.current = null
       term.dispose()

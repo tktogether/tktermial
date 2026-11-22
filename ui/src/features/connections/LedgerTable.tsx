@@ -335,8 +335,11 @@ export default function LedgerTable(props: LedgerTableProps) {
                           title={t('ledger.rowMore')}
                           onClick={(e) => {
                             e.stopPropagation()
+                            // 复审 R5-closing 3：近右窗沿时向左翻转弹出。
+                            const flip = e.clientX + 140 > window.innerWidth
+                            const x = flip ? window.innerWidth - 148 : e.clientX
                             setMoreMenu((prev) =>
-                              prev?.id === b.id ? null : { id: b.id, x: e.clientX, y: e.clientY },
+                              prev?.id === b.id ? null : { id: b.id, x, y: e.clientY },
                             )
                           }}
                         >

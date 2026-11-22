@@ -284,7 +284,8 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
           <span className="tree-name" title={group.name}>
             {group.name}
           </span>
-          {count > 0 && <span className="tree-count">({count})</span>}
+          {/* 空分组显示 (0)——可发现性优先（复审 R5-closing 5，design-spec §3）。 */}
+          <span className="tree-count">({count})</span>
           <span className="row-actions">
             <button
               type="button"
@@ -404,7 +405,7 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         {props_.icon}
       </span>
       <span className="tree-name">{props_.label}</span>
-      {props_.count > 0 && <span className="tree-count">({props_.count})</span>}
+      <span className="tree-count">({props_.count})</span>
     </div>
   )
 
