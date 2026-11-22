@@ -1,11 +1,12 @@
 //! Task 11 书签树测试：分组嵌套渲染、右键菜单（新建/删除）、底部动作行、
 //! 附录区（本机/凭证库）、选中态；全部文案走 i18n key。
 //!
-//! 删除操作经 window.confirm 确认（App 层统一拦截），测试桩为直接放行。
+//! 删除操作经 ConfirmDialog 确认（polish #3，替代 window.confirm）：
+//! 测试断言对话框交互（取消不回传 / 确认回传原回调）。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useState } from 'react'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import BookmarkTree from '../BookmarkTree'
 import { reparentChildrenOnDelete, type Bookmark, type Group } from '../store'
 import '../../../i18n'
@@ -70,29 +71,93 @@ describe('BookmarkTree 编号目录', () => {
     renderTree({ onNewBookmark })
 
     fireEvent.contextMenu(screen.getByTestId('group-g1').querySelector('.tree-row')!)
-    expect(screen.getByText('新建书签')).toBeTruthy()
-    expect(screen.getByText('新建分组')).toBeTruthy()
-    expect(screen.getByText('删除分组')).toBeTruthy()
+    // jsdom 不加载组件 CSS（display:none 不生效），footer/行内按钮的文案
+    // 会出现在全文里——菜单内断言一律 within(.ctx-menu) 收窄作用域。
+    const menu = document.querySelector('.ctx-menu') as HTMLElement
+    expect(within(menu).getByText('新建书签')).toBeTruthy()
+    expect(within(menu).getByText('新建分组')).toBeTruthy()
+    expect(within(menu).getByText('删除分组')).toBeTruthy()
 
-    fireEvent.click(screen.getByText('新建书签'))
+    fireEvent.click(within(menu).getByText('新建书签'))
     expect(onNewBookmark).toHaveBeenCalledWith('g1')
     // 菜单随动作关闭。
-    expect(screen.queryByText('删除分组')).toBeNull()
+    expect(document.querySelector('.ctx-menu')).toBeNull()
   })
 
-  it('右键书签：菜单含编辑/删除；点击删除（确认后）回传该书签', () => {
+  it('右键书签：菜单含编辑/删除；删除经确认对话框——确认回传该书签', () => {
     const onDeleteBookmark = vi.fn()
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTree({ onDeleteBookmark })
 
     fireEvent.contextMenu(screen.getByTestId('bookmark-b1'))
-    expect(screen.getByText('编辑')).toBeTruthy()
-    expect(screen.getByText('删除')).toBeTruthy()
+    const menu = document.querySelector('.ctx-menu') as HTMLElement
+    expect(within(menu).getByText('编辑')).toBeTruthy()
+    expect(within(menu).getByText('删除')).toBeTruthy()
 
-    fireEvent.click(screen.getByText('删除'))
+    fireEvent.click(within(menu).getByText('删除'))
+    // ConfirmDialog 出现（标题 + 含书签名的正文），确认前不回传。
+    const dialog = screen.getByRole('alertdialog')
+    expect(within(dialog).getByText('删除书签「web-01」？')).toBeTruthy()
+    expect(onDeleteBookmark).not.toHaveBeenCalled()
+
+    // 确认 → 回传原书签（回调语义与原 window.confirm true 分支一致）。
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除' }))
     expect(onDeleteBookmark).toHaveBeenCalledTimes(1)
     expect(onDeleteBookmark.mock.calls[0][0].id).toBe('b1')
-    expect(confirm).toHaveBeenCalled()
+    // 确认后对话框关闭。
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('删除确认对话框取消：不回传删除回调（polish #3 破坏性动作默认安全侧）', () => {
+    const onDeleteBookmark = vi.fn()
+    renderTree({ onDeleteBookmark })
+
+    fireEvent.contextMenu(screen.getByTestId('bookmark-b1'))
+    fireEvent.click(within(document.querySelector('.ctx-menu') as HTMLElement).getByText('删除'))
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消' }))
+    expect(onDeleteBookmark).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('polish #4 单行树形布局：书签行 = 编号+Terminal 图标+名称(title)+主机行内+状态点；分组行 = 编号+折叠钮+Folder 图标', () => {
+    renderTree()
+    const row = screen.getByTestId('bookmark-b1')
+    // 单行布局（two-line 大块行废除）：名称/主机/图标/状态点同在行内。
+    expect(row.className).not.toContain('two-line')
+    const name = row.querySelector('.tree-name')!
+    expect(name.textContent).toBe('web-01')
+    expect(name.getAttribute('title')).toBe('web-01')
+    expect(row.querySelector('.tree-host')!.textContent).toBe('10.0.0.1:22')
+    expect(row.querySelector('.tree-host')!.getAttribute('title')).toBe('10.0.0.1:22')
+    // Terminal 图标与状态点（SVG class 经 getAttribute 读取：jsdom 下
+    // SVGElement.className 是 SVGAnimatedString 对象）。
+    expect(row.querySelector('.tree-icon')!.getAttribute('class')).toContain('lucide-terminal')
+    expect(row.querySelector('.ledger-status-dot')).toBeTruthy()
+    // 分组行：折叠钮（aria-expanded）+ Folder 图标；无两行布局。
+    const groupRow = screen.getByTestId('group-g1').querySelector('.tree-row') as HTMLElement
+    expect(groupRow.className).not.toContain('two-line')
+    const chevron = groupRow.querySelector('.tree-chevron') as HTMLElement
+    expect(chevron.getAttribute('aria-expanded')).toBe('true')
+    expect(groupRow.querySelector('.tree-icon')!.getAttribute('class')).toContain('lucide-folder')
+    // 层级辅助线容器：子级包裹于 .tree-children。
+    expect(screen.getByTestId('group-g1').querySelector('.tree-children')).toBeTruthy()
+  })
+
+  it('polish #4 分组折叠：ChevronRight 切换，折叠后子级不渲染，展开恢复', () => {
+    renderTree()
+    const branch = screen.getByTestId('group-g1')
+    const chevron = branch.querySelector('.tree-chevron')!
+
+    fireEvent.click(chevron)
+    expect(chevron.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByTestId('group-g2')).toBeNull()
+    expect(screen.queryByTestId('bookmark-b1')).toBeNull()
+    // 分组行本身仍在。
+    expect(screen.getByTestId('group-g1')).toBeTruthy()
+
+    fireEvent.click(chevron)
+    expect(chevron.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByTestId('group-g2')).toBeTruthy()
+    expect(screen.getByTestId('bookmark-b1')).toBeTruthy()
   })
 
   it('选中态：选中行渲染（树内选中样式由 CSS 类承载），点击书签回传 onSelectBookmark', () => {
@@ -107,16 +172,18 @@ describe('BookmarkTree 编号目录', () => {
     expect(onSelectBookmark.mock.calls[0][0].id).toBe('b2')
   })
 
-  it('底部动作行：新建书签/新建分组常驻；附录区含本机与凭证库入口', () => {
+  it('底部动作行：新建书签/新建分组常驻（单行紧凑，图标+短文案）；附录区含本机与凭证库入口', () => {
     const onNewBookmark = vi.fn()
     const onNewGroup = vi.fn()
     const onOpenLocal = vi.fn()
     const onOpenCredentials = vi.fn()
     renderTree({ onNewBookmark, onNewGroup, onOpenLocal, onOpenCredentials })
 
-    fireEvent.click(screen.getByRole('button', { name: '＋ 新建书签' }))
+    // 底部动作钮 within(.tree-footer) 收窄（行内按钮 aria-label 同名，见上）。
+    const footer = document.querySelector('.tree-footer') as HTMLElement
+    fireEvent.click(within(footer).getByRole('button', { name: '新建书签' }))
     expect(onNewBookmark).toHaveBeenCalledWith(null)
-    fireEvent.click(screen.getByRole('button', { name: '＋ 新建分组' }))
+    fireEvent.click(within(footer).getByRole('button', { name: '新建分组' }))
     expect(onNewGroup).toHaveBeenCalledWith(null)
 
     fireEvent.click(screen.getByText('本机'))
@@ -130,23 +197,7 @@ describe('BookmarkTree 编号目录', () => {
     expect(document.body.textContent).not.toContain('tree.')
   })
 
-  it('B1 书签叶子两行布局：第一行"编号 名称"，第二行主机地址（不再三段同行省略截断）', () => {
-    renderTree()
-    const row = screen.getByTestId('bookmark-b1')
-    // 两行布局类与结构：编号 + 主行（名称行 / 主机行）。
-    expect(row.className).toContain('two-line')
-    const main = row.querySelector('.tree-main')!
-    expect(main.querySelector('.tree-name')!.textContent).toBe('web-01')
-    expect(main.querySelector('.tree-host')!.textContent).toBe('10.0.0.1:22')
-    // 编号仍在行首（第一行前缀），主机地址不再是与名称争宽的行尾段。
-    expect(row.querySelector('.tree-number')).toBeTruthy()
-    expect(main.contains(row.querySelector('.tree-host')!)).toBe(true)
-    // 分组行保持单行（不受书签两行布局影响）。
-    const groupRow = screen.getByTestId('group-g1').querySelector('.tree-row') as HTMLElement
-    expect(groupRow.className).not.toContain('two-line')
-  })
-
-  it('B1 长主机地址不截断：完整 host:port 原样渲染在主机行', () => {
+  it('polish #4 长主机地址完整渲染：host:port 原样输出（ellipsis + title 承载超宽）', () => {
     const long: Bookmark[] = [
       { id: 'bl', name: 'web-01', group_id: null, host: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff', port: 22022, username: 'ops', credential_id: null, color: null },
     ]
@@ -167,6 +218,7 @@ describe('BookmarkTree 编号目录', () => {
     )
     const row = screen.getByTestId('bookmark-bl')
     expect(row.querySelector('.tree-host')!.textContent).toBe('2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff:22022')
+    expect(row.querySelector('.tree-host')!.getAttribute('title')).toBe('2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff:22022')
   })
 
   it('评审修复 #1：删除含子分组的分组——子分组升级为根分组，其书签保持渲染可达', () => {
@@ -213,12 +265,13 @@ describe('BookmarkTree 编号目录', () => {
       )
     }
 
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     render(<Harness />)
 
-    // 右键组 A → 删除分组。
+    // 右键组 A → 删除分组 → 确认对话框确认（polish #3）。
     fireEvent.contextMenu(screen.getByTestId('group-gA').querySelector('.tree-row')!)
-    fireEvent.click(screen.getByText('删除分组'))
+    fireEvent.click(within(document.querySelector('.ctx-menu') as HTMLElement).getByText('删除分组'))
+    const dialog = screen.getByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除' }))
 
     // 子组 B 仍渲染（已是根分组），其书签 bB 仍在 B 内可达；A 消失。
     expect(screen.queryByTestId('group-gA')).toBeNull()

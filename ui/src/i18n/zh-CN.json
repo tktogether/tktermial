@@ -3,9 +3,14 @@
     "product": "TKTERMINAL",
     "workspace": "工作区",
     "credentials": "凭证库",
-    "theme": "主题",
-    "themeDark": "暗",
-    "themeLight": "浅"
+    "themeToLight": "切换到浅色",
+    "themeToDark": "切换到暗色",
+    "settings": "设置"
+  },
+  "confirm": {
+    "deleteTitle": "删除确认",
+    "cancel": "取消",
+    "confirmDelete": "删除"
   },
   "terminal": {
     "disconnect": {
@@ -33,8 +38,9 @@
   },
   "tree": {
     "title": "编号目录",
-    "newBookmark": "＋ 新建书签",
-    "newGroup": "＋ 新建分组",
+    "newBookmark": "新建书签",
+    "newGroup": "新建分组",
+    "toggleGroup": "展开或折叠分组",
     "ctxNewBookmark": "新建书签",
     "ctxNewGroup": "新建分组",
     "ctxEdit": "编辑",
@@ -98,7 +104,7 @@
   },
   "credentials": {
     "title": "凭证库",
-    "add": "＋ 新建凭证",
+    "add": "新建凭证",
     "empty": "尚无凭证",
     "nameCol": "名称",
     "kindCol": "类型",

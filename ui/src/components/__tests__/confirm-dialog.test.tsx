@@ -1,0 +1,66 @@
+//! ConfirmDialog 测试（polish #3）：替代浏览器原生 window.confirm 的确认
+//! 对话框（design-spec §6 控件语法 + §8 覆盖层动效）。
+//! - open 时渲染 alertdialog（aria-modal，标题+正文+取消/删除），初始焦点
+//!   落取消按钮（破坏性动作默认安全侧）；
+//! - 确认/取消各回传一次 onConfirm/onCancel（受控 open，关闭归调用方）；
+//! - Esc = 取消；
+//! - danger 态主按钮挂 btn-danger 类（--danger 底 + --on-danger 文字）。
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import ConfirmDialog from '../ConfirmDialog'
+import '../../i18n'
+
+function renderDialog(overrides: Partial<Parameters<typeof ConfirmDialog>[0]> = {}) {
+  return render(
+    <ConfirmDialog
+      open
+      title="删除确认"
+      message="删除书签「web-01」？"
+      onConfirm={vi.fn()}
+      onCancel={vi.fn()}
+      {...overrides}
+    />,
+  )
+}
+
+afterEach(() => {
+  cleanup()
+})
+
+describe('ConfirmDialog 确认对话框', () => {
+  it('open 渲染 alertdialog：aria-modal、标题/正文、取消/删除按钮；初始焦点在取消', () => {
+    renderDialog()
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog.getAttribute('aria-modal')).toBe('true')
+    expect(screen.getByText('删除书签「web-01」？')).toBeTruthy()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '取消' }))
+  })
+
+  it('open=false 不渲染', () => {
+    renderDialog({ open: false })
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('确认/取消各回传一次回调；按钮互不串扰', () => {
+    const onConfirm = vi.fn()
+    const onCancel = vi.fn()
+    renderDialog({ onConfirm, onCancel })
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    expect(onConfirm).toHaveBeenCalledTimes(1)
+    expect(onCancel).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(onConfirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('Esc = 取消（window 级监听）；danger 主按钮挂 btn-danger 类', () => {
+    const onConfirm = vi.fn()
+    const onCancel = vi.fn()
+    renderDialog({ onConfirm, onCancel, danger: true })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(onConfirm).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '删除' }).className).toContain('btn-danger')
+  })
+})

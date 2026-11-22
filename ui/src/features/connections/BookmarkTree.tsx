@@ -1,15 +1,32 @@
 //! 编号目录（design-spec §3/§9）：分组嵌套层级 + 书签叶子 + 右键菜单
 //! （新建/删除）+ 底部常驻动作行 + 附录区（本机 / 凭证库）。
 //!
-//! 书签叶子为两行布局（fix wave B1）：第一行"编号 名称"、第二行主机地址，
-//! 超宽换行生长、不省略号截断。编辑/删除收进行悬停与右键（§2 降级规则）；
-//! 选中行 = --sel 底 + 左缘 3px accent 竖条（§6）+ 编号转 accent 色
-//! （fix wave C4）。删除操作经确认后上抛，数据操作归上层（App）。
+//! 单行树形布局（polish #4，替代书签两行大块行）：每级缩进 16px +
+//! 1px 层级辅助线（.tree-children margin/左缘承载）；行内 = 编号 + 图标
+//! （分组 Folder + ChevronRight 旋转折叠 / 书签 Terminal）+ 名称
+//! （ellipsis + title）+ 主机地址（行内次要信息，mono dim，悬停让位
+//! 操作钮）+ 状态点（与台账状态列同源，上层经 statusByBookmark 下发）。
+//! 分组行 Medium、书签行 Regular（§5 层级）。分组折叠为纯视图状态
+//! （本地 useState，不影响编号推导）。编辑/删除收进行悬停与右键（§2
+//! 降级规则）；选中行 = --sel 底 + 左缘 3px accent 竖条（§6）+ 编号转
+//! accent 色（fix wave C4）。删除操作经 ConfirmDialog 确认后上抛
+//! （polish #3，替代 window.confirm），数据操作归上层（App）。
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { KeyRound, Monitor, Pencil, Plus, Trash2 } from 'lucide-react'
+import { ChevronRight, Folder, KeyRound, Monitor, Pencil, Plus, Terminal, Trash2 } from 'lucide-react'
+import ConfirmDialog from '../../components/ConfirmDialog'
 import { computeNumbers, type Bookmark, type Group } from './store'
+import type { LedgerStatus } from './LedgerTable'
+
+/** 行状态 → 状态点配色类（与台账状态列同一映射语义，spec §6 状态点）。 */
+const TREE_DOT_CLASS: Record<LedgerStatus, string> = {
+  unverified: 'status-line',
+  negotiating: 'status-warn',
+  established: 'status-green',
+  failed: 'status-danger',
+  disconnected: 'status-danger',
+}
 
 /** 右键菜单条目。 */
 interface CtxEntry {
@@ -25,10 +42,19 @@ interface CtxMenu {
   entries: CtxEntry[]
 }
 
+/** 待确认的删除动作（UI 层状态）：标题/正文 + 确认后执行的原回调。 */
+interface PendingConfirm {
+  title: string
+  message: string
+  action: () => void
+}
+
 export interface BookmarkTreeProps {
   groups: Group[]
   bookmarks: Bookmark[]
   selectedId: string | null
+  /** 书签 id → 行状态（与台账状态列同源；缺省按未校验熄灭点处理）。 */
+  statusByBookmark?: Map<string, LedgerStatus>
   onSelectBookmark: (bookmark: Bookmark) => void
   onOpenLocal: () => void
   onOpenCredentials: () => void
@@ -45,6 +71,9 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   const numbers = computeNumbers(groups, bookmarks)
   const [menu, setMenu] = useState<CtxMenu | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  // 分组折叠（纯视图状态）与待确认删除（polish #3）。
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
+  const [pending, setPending] = useState<PendingConfirm | null>(null)
 
   // 菜单打开期间：点击任意处 / Esc 关闭。
   useEffect(() => {
@@ -63,6 +92,36 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
     }
   }, [menu])
 
+  const toggleGroup = (groupId: string): void => {
+    setCollapsed((prev) => {
+      const next = new Set(prev)
+      if (next.has(groupId)) {
+        next.delete(groupId)
+      } else {
+        next.add(groupId)
+      }
+      return next
+    })
+  }
+
+  /** 删除确认（polish #3）：原生 window.confirm 的 UI 层替代，回调语义
+   * 不变——确认后仍上抛同一 onDeleteGroup/onDeleteBookmark。 */
+  const confirmDeleteGroup = (group: Group): void => {
+    setPending({
+      title: t('confirm.deleteTitle'),
+      message: t('tree.confirmDeleteGroup', { name: group.name }),
+      action: () => props.onDeleteGroup(group),
+    })
+  }
+
+  const confirmDeleteBookmark = (bookmark: Bookmark): void => {
+    setPending({
+      title: t('confirm.deleteTitle'),
+      message: t('tree.confirmDeleteBookmark', { name: bookmark.name }),
+      action: () => props.onDeleteBookmark(bookmark),
+    })
+  }
+
   const groupMenu = (group: Group, e: React.MouseEvent): void => {
     e.preventDefault()
     e.stopPropagation()
@@ -75,11 +134,7 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         {
           label: t('tree.ctxDeleteGroup'),
           danger: true,
-          action: () => {
-            if (window.confirm(t('tree.confirmDeleteGroup', { name: group.name }))) {
-              props.onDeleteGroup(group)
-            }
-          },
+          action: () => confirmDeleteGroup(group),
         },
       ],
     })
@@ -96,11 +151,7 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         {
           label: t('tree.ctxDelete'),
           danger: true,
-          action: () => {
-            if (window.confirm(t('tree.confirmDeleteBookmark', { name: bookmark.name }))) {
-              props.onDeleteBookmark(bookmark)
-            }
-          },
+          action: () => confirmDeleteBookmark(bookmark),
         },
       ],
     })
@@ -111,91 +162,112 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   const bookmarksOf = (groupId: string | null): Bookmark[] =>
     bookmarks.filter((b) => b.group_id === groupId)
 
-  /** 书签叶子（fix wave B1 两行布局）：第一行"编号 名称"（加重），第二行
-   * 主机地址（等宽、dim）。200px 列内不再与操作按钮争宽——名称/地址超宽
-   * 时换行生长，消除 "…" 截断（验收截图 03 问题）。 */
-  const renderBookmark = (bookmark: Bookmark): React.ReactNode => (
-    <div
-      key={bookmark.id}
-      data-testid={`bookmark-${bookmark.id}`}
-      className={`tree-row two-line${selectedId === bookmark.id ? ' selected' : ''}`}
-      onClick={() => props.onSelectBookmark(bookmark)}
-      onContextMenu={(e) => bookmarkMenu(bookmark, e)}
-    >
-      <span className="tree-number">{numbers.get(bookmark.id)}</span>
-      <span className="tree-main">
-        <span className="tree-name">{bookmark.name}</span>
-        <span className="tree-host">
+  /** 书签叶子（polish #4 单行）：编号 + Terminal 小图标 + 名称（ellipsis +
+   * title）+ 主机地址（行内次要信息，悬停让位操作钮）+ 状态点。 */
+  const renderBookmark = (bookmark: Bookmark): React.ReactNode => {
+    const status: LedgerStatus = props.statusByBookmark?.get(bookmark.id) ?? 'unverified'
+    return (
+      <div
+        key={bookmark.id}
+        data-testid={`bookmark-${bookmark.id}`}
+        className={`tree-row tree-bookmark${selectedId === bookmark.id ? ' selected' : ''}`}
+        onClick={() => props.onSelectBookmark(bookmark)}
+        onContextMenu={(e) => bookmarkMenu(bookmark, e)}
+      >
+        <span className="tree-number">{numbers.get(bookmark.id)}</span>
+        <Terminal size={14} strokeWidth={1.5} aria-hidden="true" className="tree-icon" />
+        <span className="tree-name" title={bookmark.name}>
+          {bookmark.name}
+        </span>
+        <span className="tree-host" title={`${bookmark.host}:${bookmark.port}`}>
           {bookmark.host}:{bookmark.port}
         </span>
-      </span>
-      <span className="row-actions">
-        <button
-          type="button"
-          className="row-btn"
-          aria-label={t('tree.ctxEdit')}
-          onClick={(e) => {
-            e.stopPropagation()
-            props.onEditBookmark(bookmark)
-          }}
-        >
-          <Pencil size={14} strokeWidth={1.5} />
-        </button>
-        <button
-          type="button"
-          className="row-btn"
-          aria-label={t('tree.ctxDelete')}
-          onClick={(e) => {
-            e.stopPropagation()
-            if (window.confirm(t('tree.confirmDeleteBookmark', { name: bookmark.name }))) {
-              props.onDeleteBookmark(bookmark)
-            }
-          }}
-        >
-          <Trash2 size={14} strokeWidth={1.5} />
-        </button>
-      </span>
-    </div>
-  )
-
-  const renderGroup = (group: Group): React.ReactNode => (
-    <div key={group.id} data-testid={`group-${group.id}`} className="tree-branch">
-      <div className="tree-row" onContextMenu={(e) => groupMenu(group, e)}>
-        <span className="tree-number">{numbers.get(group.id)}</span>
-        <span className="tree-name">{group.name}</span>
+        <span className={`ledger-status-dot ${TREE_DOT_CLASS[status]}`} aria-hidden="true" />
         <span className="row-actions">
           <button
             type="button"
             className="row-btn"
-            aria-label={t('tree.ctxNewBookmark')}
+            aria-label={t('tree.ctxEdit')}
             onClick={(e) => {
               e.stopPropagation()
-              props.onNewBookmark(group.id)
+              props.onEditBookmark(bookmark)
             }}
           >
-            <Plus size={14} strokeWidth={1.5} />
+            <Pencil size={14} strokeWidth={1.5} />
           </button>
           <button
             type="button"
             className="row-btn"
-            aria-label={t('tree.ctxDeleteGroup')}
+            aria-label={t('tree.ctxDelete')}
             onClick={(e) => {
               e.stopPropagation()
-              if (window.confirm(t('tree.confirmDeleteGroup', { name: group.name }))) {
-                props.onDeleteGroup(group)
-              }
+              confirmDeleteBookmark(bookmark)
             }}
           >
             <Trash2 size={14} strokeWidth={1.5} />
           </button>
         </span>
       </div>
-      <div style={{ paddingLeft: 14 }}>
-        {childrenOf(group.id).map(renderGroup)}
-        {bookmarksOf(group.id).map(renderBookmark)}
+    )
+  }
+
+  const renderGroup = (group: Group): React.ReactNode => {
+    const expanded = !collapsed.has(group.id)
+    return (
+      <div key={group.id} data-testid={`group-${group.id}`} className="tree-branch tree-group">
+        <div className="tree-row" onContextMenu={(e) => groupMenu(group, e)}>
+          <span className="tree-number">{numbers.get(group.id)}</span>
+          <button
+            type="button"
+            className="tree-chevron"
+            aria-expanded={expanded}
+            aria-label={t('tree.toggleGroup')}
+            title={t('tree.toggleGroup')}
+            onClick={(e) => {
+              e.stopPropagation()
+              toggleGroup(group.id)
+            }}
+          >
+            <ChevronRight size={14} strokeWidth={1.5} />
+          </button>
+          <Folder size={14} strokeWidth={1.5} aria-hidden="true" className="tree-icon" />
+          <span className="tree-name" title={group.name}>
+            {group.name}
+          </span>
+          <span className="row-actions">
+            <button
+              type="button"
+              className="row-btn"
+              aria-label={t('tree.ctxNewBookmark')}
+              onClick={(e) => {
+                e.stopPropagation()
+                props.onNewBookmark(group.id)
+              }}
+            >
+              <Plus size={14} strokeWidth={1.5} />
+            </button>
+            <button
+              type="button"
+              className="row-btn"
+              aria-label={t('tree.ctxDeleteGroup')}
+              onClick={(e) => {
+                e.stopPropagation()
+                confirmDeleteGroup(group)
+              }}
+            >
+              <Trash2 size={14} strokeWidth={1.5} />
+            </button>
+          </span>
+        </div>
+        {expanded && (
+          <div className="tree-children">
+            {childrenOf(group.id).map(renderGroup)}
+            {bookmarksOf(group.id).map(renderBookmark)}
+          </div>
+        )}
       </div>
-    </div>
-  )
+    )
+  }
 
   return (
     <aside className="tree-panel">
@@ -257,6 +329,18 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
           ))}
         </div>
       )}
+      <ConfirmDialog
+        open={pending !== null}
+        title={pending?.title ?? ''}
+        message={pending?.message ?? ''}
+        danger
+        onConfirm={() => {
+          const action = pending?.action
+          setPending(null)
+          action?.()
+        }}
+        onCancel={() => setPending(null)}
+      />
     </aside>
   )
 }

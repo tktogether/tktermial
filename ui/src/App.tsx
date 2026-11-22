@@ -20,12 +20,14 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Plus, Trash2 } from 'lucide-react'
+import { KeyRound, Moon, Plus, Settings, Sun, Trash2 } from 'lucide-react'
 import BookmarkTree from './features/connections/BookmarkTree'
 import ConnectionForm, { type BookmarkFormInput } from './features/connections/ConnectionForm'
 import CredentialForm from './features/connections/CredentialForm'
 import type { CredentialFormInput } from './features/connections/ConnectionForm'
 import LedgerTable, { type LedgerStatus } from './features/connections/LedgerTable'
+import ConfirmDialog from './components/ConfirmDialog'
+import OverlayBackdrop from './components/OverlayBackdrop'
 import {
   addCredential,
   computeNumbers,
@@ -84,6 +86,8 @@ function AppShell() {
   const [credentials, setCredentials] = useState<CredentialSummary[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
+  // 待确认删除的凭证（polish #3，UI 层状态）：确认后执行 removeCredential。
+  const [pendingCredential, setPendingCredential] = useState<CredentialSummary | null>(null)
   // workspace 页签状态（store 记账，App 簿记会话生命周期）。
   const tabs = useWorkspace((s) => s.tabs)
   const activeTabId = useWorkspace((s) => s.activeTabId)
@@ -455,6 +459,10 @@ function AppShell() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (vaultStatus !== 'unlocked') return
+      // 确认对话框打开时不接管全局键位（对话框内 Enter/Esc 归对话框；
+      // 焦点意外落在层外时本守卫兜底）。焦点在对话框内时对话框已阻断
+      // 冒泡，本守卫主要覆盖焦点逃逸的边缘情况。
+      if (document.querySelector('[role="alertdialog"]') !== null) return
       const ctrl = e.ctrlKey || e.metaKey
       if (ctrl && e.key.toLowerCase() === 'n') {
         // 覆盖层打开时不接管 Ctrl+N（避免冲掉在编辑的表单）。
@@ -527,13 +535,33 @@ function AppShell() {
         <span className="product">{t('app.product')}</span>
         <span className="meta">{t('app.workspace')}</span>
         <span className="meta">{headerDate}</span>
-        <button type="button" className="btn" style={{ marginLeft: 'auto' }} onClick={() => setOverlay({ type: 'credentials' })}>
-          {t('app.credentials')}
-        </button>
-        {/* 主题入口（§3 文件头右端）：M1 两主题往返切换，文案显示当前主题。 */}
-        <button type="button" className="btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
-          {`${t('app.theme')} · ${theme === 'dark' ? t('app.themeDark') : t('app.themeLight')}`}
-        </button>
+        {/* 文件头右端图标按钮（polish #5，§3 降级规则）：凭证库=KeyRound、
+         * 主题=Sun/Moon 按当前主题、设置=Settings（M1 未开放，禁用态）。
+         * 44px 触控目标，aria-label + title 承载动作文案——"主题 · 浅"类
+         * 文字按钮废除。 */}
+        <div className="header-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('app.credentials')}
+            title={t('app.credentials')}
+            onClick={() => setOverlay({ type: 'credentials' })}
+          >
+            <KeyRound size={16} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={theme === 'dark' ? t('app.themeToLight') : t('app.themeToDark')}
+            title={theme === 'dark' ? t('app.themeToLight') : t('app.themeToDark')}
+            onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+          >
+            {theme === 'dark' ? <Moon size={16} strokeWidth={1.5} /> : <Sun size={16} strokeWidth={1.5} />}
+          </button>
+          <button type="button" className="icon-btn" aria-label={t('app.settings')} title={t('app.settings')} disabled>
+            <Settings size={16} strokeWidth={1.5} />
+          </button>
+        </div>
       </header>
       <div className="app-main">
         <BookmarkTree
@@ -619,8 +647,8 @@ function AppShell() {
         <GroupForm groups={groups} onSave={(name) => void saveGroup(name, overlay.parentId)} onCancel={() => setOverlay(null)} />
       )}
       {overlay?.type === 'credentials' && (
-        <div className="overlay-backdrop" onClick={() => setOverlay(null)}>
-          <div className="overlay-panel" style={{ minWidth: 480 }} onClick={(e) => e.stopPropagation()}>
+        <OverlayBackdrop onCancel={() => setOverlay(null)}>
+          <div className="overlay-panel" style={{ minWidth: 480 }}>
             <h2 className="overlay-title">{t('credentials.title')}</h2>
             <div className="cred-list">
               {credentials.length === 0 && <div className="cred-empty">{t('credentials.empty')}</div>}
@@ -633,11 +661,7 @@ function AppShell() {
                       type="button"
                       className="row-btn"
                       aria-label={t('credentials.delete')}
-                      onClick={() => {
-                        if (window.confirm(t('credentials.confirmDelete', { name: c.name }))) {
-                          void removeCredential(c)
-                        }
-                      }}
+                      onClick={() => setPendingCredential(c)}
                     >
                       <Trash2 size={14} strokeWidth={1.5} />
                     </button>
@@ -655,11 +679,25 @@ function AppShell() {
               </button>
             </div>
           </div>
-        </div>
+        </OverlayBackdrop>
       )}
       {overlay?.type === 'newCredential' && (
         <CredentialForm onSave={(input) => void saveCredential(input)} onCancel={() => setOverlay({ type: 'credentials' })} />
       )}
+      {/* 凭证删除确认（polish #3）：ConfirmDialog 替代 window.confirm，
+       * 确认后执行原 removeCredential（回调语义不变）。 */}
+      <ConfirmDialog
+        open={pendingCredential !== null}
+        title={t('confirm.deleteTitle')}
+        message={pendingCredential !== null ? t('credentials.confirmDelete', { name: pendingCredential.name }) : ''}
+        danger
+        onConfirm={() => {
+          const target = pendingCredential
+          setPendingCredential(null)
+          if (target !== null) void removeCredential(target)
+        }}
+        onCancel={() => setPendingCredential(null)}
+      />
     </div>
   )
 }
@@ -676,7 +714,7 @@ function GroupForm(props: {
   const [error, setError] = useState<string | null>(null)
 
   return (
-    <div className="overlay-backdrop" onClick={props.onCancel}>
+    <OverlayBackdrop onCancel={props.onCancel}>
       <form
         className="overlay-panel"
         role="form"
@@ -690,7 +728,6 @@ function GroupForm(props: {
           }
           props.onSave(name.trim())
         }}
-        onClick={(e) => e.stopPropagation()}
       >
         <h2 className="overlay-title">{t('group.newTitle')}</h2>
         <div className="field">
@@ -722,7 +759,7 @@ function GroupForm(props: {
           </button>
         </div>
       </form>
-    </div>
+    </OverlayBackdrop>
   )
 }
 

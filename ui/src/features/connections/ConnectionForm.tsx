@@ -6,6 +6,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { z } from 'zod'
+import OverlayBackdrop from '../../components/OverlayBackdrop'
 import type { Bookmark, CredentialInputKind, CredentialSummary, Group } from './store'
 
 /** 表单上行载荷：认证段由 App 层展开为凭证创建 + 书签 upsert。 */
@@ -137,9 +138,11 @@ export default function ConnectionForm({
   )
 
   return (
-    <div className="overlay-backdrop" onClick={onCancel}>
+    // 背板经 OverlayBackdrop（polish #6）：mousedown 与 mouseup 均落在层外
+    // 才关闭——框内全选/文本选择拖拽划出面板外不再误关。
+    <OverlayBackdrop onCancel={onCancel}>
       {/* noValidate：校验统一由 zod 承载（min/max 仅作输入辅助），避免原生校验拦截 submit */}
-      <form noValidate className="overlay-panel" role="form" aria-label={t(bookmark === null ? 'form.newTitle' : 'form.editTitle')} onSubmit={handleSubmit} onClick={(e) => e.stopPropagation()}>
+      <form noValidate className="overlay-panel" role="form" aria-label={t(bookmark === null ? 'form.newTitle' : 'form.editTitle')} onSubmit={handleSubmit}>
         <h2 className="overlay-title">{t(bookmark === null ? 'form.newTitle' : 'form.editTitle')}</h2>
 
         {renderField(
@@ -291,6 +294,6 @@ export default function ConnectionForm({
           </button>
         </div>
       </form>
-    </div>
+    </OverlayBackdrop>
   )
 }

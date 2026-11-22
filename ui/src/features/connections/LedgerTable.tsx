@@ -3,15 +3,21 @@
 //! 行悬停浮现编辑/删除操作，选中行 = --sel 底 + 左缘 3px accent 竖条。
 //! 状态列与图签状态格共享同一状态源（上层经 statusByBookmark 下发）。
 //!
+//! 列宽（polish：失衡修正）：table-layout fixed（CSS 承载）+ 名称列取剩余
+//! 宽度、主机:端口列定宽——长名称/长主机不再把主机列值推到远端；名称/
+//! 主机单元格 ellipsis + title（长名如粘贴的 ssh 命令串不再撑爆列）。
+//!
 //! 键盘动线（spec §7.1/§11，fix wave A4）：筛选框聚焦时 ↑/↓ 在筛选结果中
 //! 移动选中行（选中即图签填充），Enter 接通选中行，Esc 清除筛选（§7.1）；
 //! 台账行可聚焦（roving tabindex：选中行 tabIndex=0，其余 -1），行内
 //! ↑/↓/Enter 同效——Tab 即可进入表格，键盘路径闭环。
 //! 失败行（fix wave A5）：行首 2px danger 细线（tr.row-failed，CSS 承载）。
+//! 删除确认（polish #3）：ConfirmDialog 替代 window.confirm，回调语义不变。
 
 import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Pencil, Trash2 } from 'lucide-react'
+import ConfirmDialog from '../../components/ConfirmDialog'
 import type { Bookmark, Group } from './store'
 
 /** 行状态（与图签状态格同源）。 */
@@ -47,6 +53,8 @@ export default function LedgerTable(props: LedgerTableProps) {
   const [filter, setFilter] = useState('')
   // 行元素引用表：键盘移动选中行后按 roving tabindex 跟随焦点。
   const rowRefs = useRef(new Map<string, HTMLTableRowElement>())
+  // 待确认删除（polish #3，UI 层状态）：确认后执行原 onDelete 回调。
+  const [pendingDelete, setPendingDelete] = useState<Bookmark | null>(null)
 
   const rows = useMemo(() => {
     const needle = filter.trim().toLowerCase()
@@ -135,8 +143,9 @@ export default function LedgerTable(props: LedgerTableProps) {
             <thead>
               <tr>
                 <th style={{ width: 56 }}>{t('ledger.colNo')}</th>
+                {/* 名称列无定宽：fixed 布局下取剩余宽度（列宽失衡修正）。 */}
                 <th>{t('ledger.colName')}</th>
-                <th>{t('ledger.colHost')}</th>
+                <th style={{ width: 180 }}>{t('ledger.colHost')}</th>
                 <th style={{ width: 72 }}>{t('ledger.colAuth')}</th>
                 <th style={{ width: 96 }}>{t('ledger.colLast')}</th>
                 <th style={{ width: 64 }}>{t('ledger.colStatus')}</th>
@@ -167,8 +176,8 @@ export default function LedgerTable(props: LedgerTableProps) {
                     onKeyDown={(e) => onRowKeyDown(e, b)}
                   >
                     <td className="mono">{numbers.get(b.id)}</td>
-                    <td>{b.name}</td>
-                    <td className="mono">
+                    <td title={b.name}>{b.name}</td>
+                    <td className="mono" title={`${b.host}:${b.port}`}>
                       {b.host}:{b.port}
                     </td>
                     <td className="mono">{b.credential_id !== null ? (authLabels.get(b.credential_id) ?? t('ledger.authNone')) : t('ledger.authNone')}</td>
@@ -200,9 +209,7 @@ export default function LedgerTable(props: LedgerTableProps) {
                           aria-label={t('tree.ctxDelete')}
                           onClick={(e) => {
                             e.stopPropagation()
-                            if (window.confirm(t('tree.confirmDeleteBookmark', { name: b.name }))) {
-                              props.onDelete(b)
-                            }
+                            setPendingDelete(b)
                           }}
                         >
                           <Trash2 size={14} strokeWidth={1.5} />
@@ -216,6 +223,18 @@ export default function LedgerTable(props: LedgerTableProps) {
           </table>
         )}
       </div>
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={t('confirm.deleteTitle')}
+        message={pendingDelete !== null ? t('tree.confirmDeleteBookmark', { name: pendingDelete.name }) : ''}
+        danger
+        onConfirm={() => {
+          const target = pendingDelete
+          setPendingDelete(null)
+          if (target !== null) props.onDelete(target)
+        }}
+        onCancel={() => setPendingDelete(null)}
+      />
     </div>
   )
 }

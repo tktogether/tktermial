@@ -29,6 +29,11 @@
   --green-text: #63B57F;
   --warn: #B98A3C;
   --danger: #B03A4A;
+  /* 危险主按钮（确认对话框删除键）配对：on-danger 对 danger 及其 hover/
+   * active 档 ≥4.5:1（暗 5.3 / 6.3 / 7.5，机验）。 */
+  --on-danger: #F2F4F1;
+  --danger-hover: #9C3342;
+  --danger-active: #862C39;
   --text: #CBD3CB;
   --dim: #8A948B;
   --dim-strong: #97A29A;
@@ -74,6 +79,11 @@
   --green-text: #1F6B44;
   --warn: #7A5A1A;
   --danger: #9C3342;
+  /* 危险主按钮配对（浅色）：--on-accent 深字对 danger 面仅 2.1:1 不达
+   * §11，故 on-danger 取浅字（对 danger 6.3:1，hover/active 更深档更高）。 */
+  --on-danger: #F2F4F1;
+  --danger-hover: #8A2C3A;
+  --danger-active: #74242E;
   --text: #1F2924;
   --dim: #55604F;
   --dim-strong: #46513F;

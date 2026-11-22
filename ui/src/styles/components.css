@@ -42,6 +42,38 @@
 .btn-primary:active { background: var(--accent-strong-active); border-color: var(--accent-strong-active); }
 .btn-primary:disabled { background: var(--disabled); border-color: var(--disabled); }
 
+/* 危险主按钮（确认对话框删除键，polish #3）：--danger 底 + --on-danger 文字
+ * （tokens.css 配对：暗 5.3:1 / 浅 6.3:1，均 ≥4.5），悬停/按下同语法加深。 */
+.btn-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-danger);
+}
+.btn-danger:hover { background: var(--danger-hover); border-color: var(--danger-hover); }
+.btn-danger:active { background: var(--danger-active); border-color: var(--danger-active); }
+.btn-danger:disabled { background: var(--disabled); border-color: var(--disabled); }
+
+/* 图标按钮（polish #5：文件头凭证库/主题/设置）：44px 触控目标、幽灵底
+ * （沿用 .row-btn 无描边语言），悬停 cell 一档、聚焦 accent 描边。 */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  cursor: pointer;
+}
+.icon-btn:hover { background: var(--cell); color: var(--text); }
+.icon-btn:active { background: var(--active-step); }
+.icon-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.icon-btn:disabled { color: var(--disabled); background: transparent; cursor: default; }
+.header-actions { margin-left: auto; display: flex; align-items: center; gap: 2px; }
+
 .input {
   min-height: 44px;
   padding: 0 10px;
@@ -91,6 +123,10 @@
 .overlay-hint { font: 12px/1.6 var(--font-note); color: var(--dim-strong); margin: 0; }
 .overlay-actions { display: flex; justify-content: flex-end; gap: 10px; }
 .overlay-error { font: 12px/1.5 var(--font-note); color: var(--danger); margin: 0; }
+
+/* 确认对话框（polish #3）：窄面板 + §6 语法（继承 .overlay-panel 直角/描边/
+ * cell 底），挂载动效沿用 overlay-in 160ms（§8 ③）。 */
+.confirm-dialog { min-width: 360px; max-width: 440px; }
 
 /* ===== 应用骨架（§3 布局） ===== */
 
@@ -157,38 +193,40 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.tree-row .row-actions { visibility: hidden; display: inline-flex; gap: 2px; margin-left: auto; }
-.tree-row:hover .row-actions { visibility: visible; }
-.tree-row:hover:not(.two-line) .tree-host { display: none; }
+.tree-row .row-actions { display: none; gap: 2px; margin-left: auto; }
+.tree-row:hover .row-actions,
+.tree-row:focus-within .row-actions { display: inline-flex; }
+.tree-row:hover .tree-host,
+.tree-row:focus-within .tree-host { display: none; }
 
-/* 书签叶子两行布局（fix wave B1）：第一行"编号 名称"（加重），第二行主机
- * 地址（等宽、dim）。200px 列内三段同行是验收截图 03 的 "w…" 截断来源；
- * 两行各自占满行宽，超宽换行生长（不用省略号），行高随内容扩展。 */
-.tree-row.two-line {
-  height: auto;
-  min-height: 28px;
-  padding: 3px 10px;
+/* 树形单行布局（polish #4，替代书签两行大块行）：每级缩进 16px
+ * （.tree-children margin 累进）+ 1px 层级辅助线（children 左缘 --line）；
+ * 行内 = 编号 + 图标（分组 Folder + ChevronRight 旋转折叠，书签 Terminal）
+ * + 名称（ellipsis + title）+ 主机地址（行内次要信息，mono dim，悬停让位
+ * 操作钮）+ 状态点（与台账/图签状态点同源）。分组行 Medium、书签行
+ * Regular（§5 层级）。 */
+.tree-children { margin-left: 16px; border-left: 1px solid var(--line); }
+.tree-row .tree-icon { flex-shrink: 0; color: var(--dim-strong); }
+.tree-group > .tree-row .tree-name { font-weight: 500; }
+.tree-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  cursor: pointer;
 }
-.tree-row.two-line .tree-main {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.tree-row.two-line .tree-name {
-  font: 600 13px/1.25 var(--font-ui);
-  color: var(--text);
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-.tree-row.two-line .tree-host {
-  margin-left: 0;
-  font: 12px/1.25 var(--font-mono);
-  color: var(--dim);
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
+.tree-chevron:hover { color: var(--text); }
+.tree-chevron:focus-visible { outline: 1px solid var(--accent); }
+/* 折叠旋转（§8 上限 200ms；仅切换时触发，切主题零动效不受影响）。 */
+.tree-chevron svg { transition: transform 160ms ease-out; }
+.tree-chevron[aria-expanded='true'] svg { transform: rotate(90deg); }
 .row-btn {
   display: inline-flex;
   align-items: center;
@@ -207,11 +245,20 @@
 .tree-footer {
   flex-shrink: 0;
   display: flex;
-  gap: 8px;
+  gap: 6px;
   padding: 8px 10px;
   border-top: 1px solid var(--line);
 }
-.tree-footer .btn { flex: 1; padding: 0 8px; }
+/* 紧凑单行动作钮（polish #2）：图标 + 短文案，200px 面板内两钮不换行。 */
+.tree-footer .btn {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 6px;
+  gap: 4px;
+  font: 500 12px/1 var(--font-ui);
+  white-space: nowrap;
+}
 .tree-appendix { flex-shrink: 0; border-top: 1px solid var(--line); padding-bottom: 6px; }
 .tree-appendix .tree-row { color: var(--dim-strong); }
 
@@ -250,7 +297,15 @@
 .ledger-filter { flex-shrink: 0; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 .ledger-filter .input { width: 100%; min-height: 32px; }
 .ledger-scroll { flex: 1; overflow: auto; }
-.ledger-table { width: 100%; border-collapse: collapse; }
+/* 台账列宽（polish：列宽失衡修正）：table-layout fixed + 各数据列定宽，
+ * 名称列取剩余宽度——长名称/长主机不再把"主机:端口"列值推到远端，
+ * 整体布局稳定；min-width 兜底窄窗口（横向滚动而非挤压）。 */
+.ledger-table {
+  width: 100%;
+  min-width: 640px;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
 .ledger-table th {
   position: sticky;
   top: 0;

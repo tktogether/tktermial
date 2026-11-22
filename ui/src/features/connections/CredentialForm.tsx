@@ -5,6 +5,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { z } from 'zod'
+import OverlayBackdrop from '../../components/OverlayBackdrop'
 import type { CredentialFormInput } from './ConnectionForm'
 
 export type { CredentialFormInput }
@@ -67,7 +68,9 @@ export default function CredentialForm({ onSave, onCancel }: CredentialFormProps
   )
 
   return (
-    <div className="overlay-backdrop" onClick={onCancel}>
+    // 背板经 OverlayBackdrop（polish #6）：mousedown 与 mouseup 均落在层外
+    // 才关闭——框内文本选择/拖拽划出面板外不再误关。
+    <OverlayBackdrop onCancel={onCancel}>
       {/* noValidate：校验统一由 zod 承载，避免原生校验拦截 submit */}
       <form
         noValidate
@@ -75,7 +78,6 @@ export default function CredentialForm({ onSave, onCancel }: CredentialFormProps
         role="form"
         aria-label={t('credentials.title')}
         onSubmit={handleSubmit}
-        onClick={(e) => e.stopPropagation()}
       >
         <h2 className="overlay-title">{t('credentials.title')}</h2>
 
@@ -154,7 +156,7 @@ export default function CredentialForm({ onSave, onCancel }: CredentialFormProps
           </button>
         </div>
       </form>
-    </div>
+    </OverlayBackdrop>
   )
 }
 
