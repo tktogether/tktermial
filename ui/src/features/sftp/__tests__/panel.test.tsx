@@ -1,13 +1,15 @@
-//! SftpPanel 外壳测试（M2a Task 6，TDD Step 1）：
+//! SftpPanel 外壳测试（M2a Task 6/7，TDD）：
 //!
 //! - 页签级单实例：SplitPane 挂载，活动 pane 切换 → 面板远端上下文
 //!   （数字 sessionId / 书签 hostId）跟随；本机 pane → 禁用提示、不渲染
 //!   文件 UI；Number 解析失败的 sessionId 视为无效会话；
+//! - 会话断开（pane.status）→ 远端文件 UI 不渲染，显示断开态与可执行关闭
+//!   入口；重连落位新 sessionId 后重新拉取文件列表；
 //! - Ctrl+Shift+F 全局开关：默认收起仅右侧窄条按钮，输入框聚焦时仍生效；
 //! - 宽度 280-520px 夹取（拖拽超界）、localStorage `tk-sftppanel-width`
 //!   记忆（默认 320）与重挂载 roundtrip。
 
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -85,8 +87,12 @@ function renderSplit(tabId: string) {
 }
 
 /** 直接渲染面板（页签封闭环境；不涉及终端挂载）。 */
-function renderPanel(tabId: string, paneId: string) {
-  return render(<SftpPanel tabId={tabId} activePaneId={paneId} />)
+function renderPanel(
+  tabId: string,
+  paneId: string,
+  onClosePane?: (tabId: string, paneId: string) => void,
+) {
+  return render(<SftpPanel tabId={tabId} activePaneId={paneId} onClosePane={onClosePane} />)
 }
 
 /** Ctrl+Shift+F 全局开关（按键经 window 冒泡，与 App 键盘层一致）。 */
@@ -195,6 +201,36 @@ describe('SftpPanel 外壳（页签级、焦点跟随）', () => {
     expect(screen.getByTestId('remote-browser').getAttribute('data-session-id')).toBe('101')
     expect(screen.getByTestId('remote-browser').getAttribute('data-host-id')).toBe('bm-1')
     expect(screen.queryByText('文件浏览与传输队列')).toBeNull()
+  })
+
+  it('会话断开 → 远端文件 UI 不渲染并给出可执行关闭入口；重连落位新会话后重拉', async () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
+    act(() => {
+      useWorkspace.getState().setPaneDisconnected(tabId, paneId, 'remote channel closed')
+    })
+    const onClosePane = vi.fn()
+    renderPanel(tabId, paneId, onClosePane)
+    pressPanelShortcut()
+
+    // 断开态：陈旧列表不得继续显示为可用；提示原因 + 关闭分屏入口。
+    expect(screen.getByTestId('sftp-panel-disconnected')).toBeTruthy()
+    expect(screen.getByText('会话已断开，远端文件列表不可用。关闭此分屏后可重新连接主机。')).toBeTruthy()
+    expect(screen.queryByTestId('remote-browser')).toBeNull()
+    expect(screen.getByTestId('sftp-panel-disconnected').getAttribute('title')).toBe(
+      'remote channel closed',
+    )
+    fireEvent.click(screen.getByRole('button', { name: '关闭分屏' }))
+    expect(onClosePane).toHaveBeenCalledWith(tabId, paneId)
+
+    // 终端重连成功 → setPaneSession 回写新 sessionId → 文件栏重挂载并重拉。
+    act(() => {
+      useWorkspace.getState().setPaneSession(tabId, paneId, '202')
+    })
+    expect(screen.queryByTestId('sftp-panel-disconnected')).toBeNull()
+    expect(screen.getByTestId('remote-browser').getAttribute('data-session-id')).toBe('202')
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('remote_list', { sessionId: 202, path: '/' })
+    })
   })
 })
 

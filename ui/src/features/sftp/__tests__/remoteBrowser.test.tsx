@@ -1,13 +1,15 @@
-//! 远端浏览器测试（M2a Task 7，TDD Step 1）：
+//! 远端浏览器测试（M2a Task 7）：
 //!
 //! - 列表：`remote_list` 拉取当前路径；行 = 图标 + 名称（单行 ellipsis +
-//!   title 全名）+ 大小（等宽 dim，右对齐）+ 修改时间（dim）；目录优先顺序
-//!   由后端给出，前端原序渲染不重排；
+//!   title 全名）+ 大小（等宽 dim，右对齐）+ 修改时间（完整日期，dim）；
+//!   目录优先顺序由后端给出，前端原序渲染不重排；
 //! - 懒加载：进入目录才拉取子内容，无预取；
 //! - 面包屑：`/` 根、路径段逐级、`..` 上级按钮；当前路径由组件维护；
-//! - 管理动作：新建目录/重命名走应用内输入对话框（非空/不含 `/` 校验），
-//!   删除走 ConfirmDialog（文件/目录分别措辞）；全部经 task 1 后端命令；
-//! - 状态：loading 骨架、empty、error（i18n 原因 + 原始错误 title + 重试）；
+//! - 管理动作：新建目录/重命名走应用内输入对话框（非空/不含 `/` 校验）；
+//!   重命名目标存在时先预检并二次确认；删除走 ConfirmDialog（完整路径、
+//!   文件/目录分别措辞）；目录删除前复核父目录条目类型；
+//! - 状态：loading 骨架、empty、error（分类 i18n 原因 + 原始错误 title +
+//!   重试 + 工具栏跳转路径）；动作失败可经工具栏刷新对账；
 //! - 拖拽源：文件行 draggable 且 `application/x-tk-remote` 携带
 //!   `{path,name,is_dir}`；目录行 v1 禁止拖拽并以 title 提示。
 
@@ -19,11 +21,11 @@ import RemoteBrowser from '../RemoteBrowser'
 import {
   listRemoteDirectory,
   mkdirRemote,
+  remotePathExists,
   removeRemote,
   renameRemote,
   type RemoteEntry,
 } from '../transferApi'
-import { formatLastConnected } from '../../connections/time-format'
 import '../../../i18n'
 
 vi.mock('../transferApi', () => ({
@@ -31,10 +33,12 @@ vi.mock('../transferApi', () => ({
   mkdirRemote: vi.fn(),
   renameRemote: vi.fn(),
   removeRemote: vi.fn(),
+  remotePathExists: vi.fn(),
 }))
 
 const listMock = vi.mocked(listRemoteDirectory)
 const mkdirMock = vi.mocked(mkdirRemote)
+const existsMock = vi.mocked(remotePathExists)
 const renameMock = vi.mocked(renameRemote)
 const removeMock = vi.mocked(removeRemote)
 
@@ -79,6 +83,8 @@ beforeEach(() => {
   listMock.mockResolvedValue([])
   mkdirMock.mockReset()
   mkdirMock.mockResolvedValue(undefined)
+  existsMock.mockReset()
+  existsMock.mockResolvedValue(false)
   renameMock.mockReset()
   renameMock.mockResolvedValue(undefined)
   removeMock.mockReset()
@@ -116,10 +122,11 @@ describe('远端列表渲染（后端顺序透传，前端不重排）', () => {
 
     // 名称单行 ellipsis 由名称元素承载 title 全名。
     expect(rows[1].querySelector('.sftp-name')?.getAttribute('title')).toBe('zeta.txt')
-    // 大小：文件格式化为字节文本，目录以占位符呈现；修改时间按本地时区。
+    // 大小：文件格式化为字节文本，目录以占位符呈现；修改时间显示完整日期
+    // （同日 MM-DD HH:mm，跨年 YYYY-MM-DD HH:mm），不再显示裸时刻。
     expect(rows[1].querySelector('.sftp-size')?.textContent).toBe('1.5 KB')
     expect(rows[0].querySelector('.sftp-size')?.textContent).toBe('—')
-    expect(rows[1].querySelector('.sftp-mtime')?.textContent).toBe(formatLastConnected(mtime))
+    expect(rows[1].querySelector('.sftp-mtime')?.textContent).toBe('11-22 09:05')
     expect(rows[2].querySelector('.sftp-mtime')?.textContent).toBe('—')
   })
 
@@ -150,14 +157,14 @@ describe('加载 / 空 / 错误状态', () => {
   })
 
   it('error 显示 i18n 失败原因 + 原始错误 title；重试重新拉取并恢复列表', async () => {
-    listMock.mockRejectedValueOnce(new Error('permission denied'))
+    listMock.mockRejectedValueOnce(new Error('connection reset'))
     listMock.mockResolvedValueOnce([dirEntry('docs')])
     renderBrowser()
 
     const errorBox = await screen.findByTestId('remote-error')
-    expect(within(errorBox).getByText('目录读取失败：permission denied')).toBeTruthy()
+    expect(within(errorBox).getByText('目录读取失败：connection reset')).toBeTruthy()
     expect(errorBox.querySelector('.sftp-error-text')?.getAttribute('title')).toBe(
-      'permission denied',
+      'connection reset',
     )
 
     fireEvent.click(within(errorBox).getByRole('button', { name: '重试' }))
@@ -167,6 +174,34 @@ describe('加载 / 空 / 错误状态', () => {
     expect(listMock.mock.calls).toEqual([
       [SESSION_ID, '/'],
       [SESSION_ID, '/'],
+    ])
+  })
+
+  it('初始路径权限拒绝：显示非重试文案；经工具栏跳转路径仍可进入可读目录', async () => {
+    listMock.mockRejectedValueOnce('Permission denied')
+    listMock.mockResolvedValueOnce([dirEntry('home', '/home')])
+    renderBrowser()
+
+    const errorBox = await screen.findByTestId('remote-error')
+    expect(errorBox.textContent).toContain('无权读取此目录')
+    expect(errorBox.textContent).not.toBe('目录读取失败：Permission denied')
+    expect(errorBox.querySelector('.sftp-error-text')?.getAttribute('title')).toBe(
+      'Permission denied',
+    )
+
+    // 工具栏可编辑路径入口（应用内对话框，预填当前路径）。
+    fireEvent.click(screen.getByRole('button', { name: '跳转路径' }))
+    const dialog = screen.getByRole('dialog')
+    const input = within(dialog).getByRole('textbox') as HTMLInputElement
+    expect(input.value).toBe('/')
+    fireEvent.change(input, { target: { value: '/home' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: '确定' }))
+
+    expect(await screen.findByTestId('remote-entry-home')).toBeTruthy()
+    expect(screen.queryByTestId('remote-error')).toBeNull()
+    expect(listMock.mock.calls).toEqual([
+      [SESSION_ID, '/'],
+      [SESSION_ID, '/home'],
     ])
   })
 })
@@ -258,7 +293,7 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
     expect(nativePrompt).not.toHaveBeenCalled()
   })
 
-  it('重命名：对话框预填当前名；提交调用 remote_rename（当前目录拼接）并刷新', async () => {
+  it('重命名：对话框预填当前名；目标不存在预检通过后调用 remote_rename 并刷新', async () => {
     listMock.mockResolvedValue([dirEntry('docs', '/docs'), fileEntry('a.txt', 10)])
     renderBrowser()
 
@@ -271,12 +306,68 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
     fireEvent.change(input, { target: { value: 'manual' } })
     fireEvent.click(within(dialog).getByRole('button', { name: '确定' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(existsMock).toHaveBeenCalledWith(SESSION_ID, '/manual'))
     expect(renameMock).toHaveBeenCalledTimes(1)
     expect(renameMock.mock.calls[0]).toEqual([SESSION_ID, '/docs', '/manual'])
     await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2))
   })
 
-  it('删除：文件/目录分别措辞；ConfirmDialog 确认后调用 remote_remove，取消不调用', async () => {
+  it('重命名目标已存在：仅弹覆盖确认（显示源/目标完整路径），未确认不调用 rename', async () => {
+    listMock.mockResolvedValue([fileEntry('a.txt', 10)])
+    existsMock.mockResolvedValueOnce(true)
+    renderBrowser()
+
+    await screen.findByTestId('remote-entry-a.txt')
+    fireEvent.click(within(rowOf('a.txt')).getByRole('button', { name: '重命名' }))
+    const prompt = screen.getByRole('dialog')
+    fireEvent.change(within(prompt).getByRole('textbox'), { target: { value: 'b.txt' } })
+    fireEvent.click(within(prompt).getByRole('button', { name: '确定' }))
+
+    await waitFor(() => expect(existsMock).toHaveBeenCalledWith(SESSION_ID, '/b.txt'))
+    expect(renameMock).not.toHaveBeenCalled()
+    const overwrite = screen.getByRole('alertdialog')
+    expect(overwrite.textContent).toContain('目标「/b.txt」已存在')
+    expect(overwrite.textContent).toContain('/a.txt')
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('覆盖确认 → 以源/目标精确路径调用 remote_rename', async () => {
+    listMock.mockResolvedValue([fileEntry('a.txt', 10)])
+    existsMock.mockResolvedValueOnce(true)
+    renderBrowser()
+
+    await screen.findByTestId('remote-entry-a.txt')
+    fireEvent.click(within(rowOf('a.txt')).getByRole('button', { name: '重命名' }))
+    const prompt = screen.getByRole('dialog')
+    fireEvent.change(within(prompt).getByRole('textbox'), { target: { value: 'b.txt' } })
+    fireEvent.click(within(prompt).getByRole('button', { name: '确定' }))
+    const overwrite = await screen.findByRole('alertdialog')
+    fireEvent.click(within(overwrite).getByRole('button', { name: '覆盖' }))
+
+    await waitFor(() => expect(renameMock).toHaveBeenCalledTimes(1))
+    expect(renameMock.mock.calls[0]).toEqual([SESSION_ID, '/a.txt', '/b.txt'])
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2))
+    expect(existsMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('重命名目标预检失败：不发起重命名并显示错误条', async () => {
+    listMock.mockResolvedValue([fileEntry('a.txt', 10)])
+    existsMock.mockRejectedValueOnce('stat failed')
+    renderBrowser()
+
+    await screen.findByTestId('remote-entry-a.txt')
+    fireEvent.click(within(rowOf('a.txt')).getByRole('button', { name: '重命名' }))
+    const prompt = screen.getByRole('dialog')
+    fireEvent.change(within(prompt).getByRole('textbox'), { target: { value: 'b.txt' } })
+    fireEvent.click(within(prompt).getByRole('button', { name: '确定' }))
+
+    const bar = await screen.findByTestId('remote-action-error')
+    expect(bar.textContent).toContain('操作失败：stat failed')
+    expect(renameMock).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('删除：文件/目录分别措辞（含完整路径）；确认后调用 remote_remove，取消不调用', async () => {
     const nativeConfirm = vi.spyOn(window, 'confirm')
     listMock.mockResolvedValue([dirEntry('docs', '/docs'), fileEntry('a.txt', 10)])
     renderBrowser()
@@ -284,7 +375,7 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
     await screen.findByTestId('remote-entry-a.txt')
     fireEvent.click(within(rowOf('a.txt')).getByRole('button', { name: '删除' }))
     const fileDialog = screen.getByRole('alertdialog')
-    expect(within(fileDialog).getByText('删除文件「a.txt」？')).toBeTruthy()
+    expect(within(fileDialog).getByText('删除文件「/a.txt」？')).toBeTruthy()
     fireEvent.click(within(fileDialog).getByRole('button', { name: '取消' }))
     expect(removeMock).not.toHaveBeenCalled()
     expect(screen.queryByRole('alertdialog')).toBeNull()
@@ -292,14 +383,59 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
     fireEvent.click(within(rowOf('docs')).getByRole('button', { name: '删除' }))
     const dirDialog = screen.getByRole('alertdialog')
     expect(
-      within(dirDialog).getByText('删除目录「docs」及其全部内容？此操作不可撤销。'),
+      within(dirDialog).getByText('删除目录「/docs」及其全部内容？此操作不可撤销。'),
     ).toBeTruthy()
     fireEvent.click(within(dirDialog).getByRole('button', { name: '删除' }))
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
-    expect(removeMock).toHaveBeenCalledTimes(1)
+    // 目录删除前复核父目录条目类型（remote_list('/')）。
+    await waitFor(() =>
+      expect(listMock.mock.calls.some(([, path]) => path === '/')).toBe(true),
+    )
+    await waitFor(() => expect(removeMock).toHaveBeenCalledTimes(1))
     expect(removeMock.mock.calls[0]).toEqual([SESSION_ID, '/docs', true])
-    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(3))
     expect(nativeConfirm).not.toHaveBeenCalled()
+  })
+
+  it('目录删除前复核类型：顶层已变为非目录（如 symlink 替换）→ 拒绝递归删除', async () => {
+    listMock
+      .mockResolvedValueOnce([dirEntry('docs', '/docs')])
+      .mockResolvedValueOnce([
+        { name: 'docs', path: '/docs', is_dir: false, size: 10 },
+      ])
+    renderBrowser()
+
+    await screen.findByTestId('remote-entry-docs')
+    fireEvent.click(within(rowOf('docs')).getByRole('button', { name: '删除' }))
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '删除' }))
+
+    const bar = await screen.findByTestId('remote-action-error')
+    expect(bar.textContent).toContain('目标类型已变化')
+    expect(bar.textContent).toContain('/docs')
+    expect(removeMock).not.toHaveBeenCalled()
+    expect(listMock.mock.calls).toHaveLength(2)
+  })
+
+  it('动作失败后工具栏刷新对账：列表反映真实状态且错误条保留', async () => {
+    listMock.mockResolvedValue([])
+    mkdirMock.mockRejectedValueOnce(new Error('mkdir denied'))
+    renderBrowser()
+    await screen.findByTestId('remote-empty')
+
+    fireEvent.click(screen.getByRole('button', { name: '新建目录' }))
+    const dialog = screen.getByRole('dialog')
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'x' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: '确定' }))
+    const bar = await screen.findByTestId('remote-action-error')
+
+    // 动作结果不确定（如目录实际已创建）：显式刷新后列表反映真实状态；
+    // 刷新不复位动作错误条（对账信息保留）。
+    listMock.mockResolvedValueOnce([dirEntry('created', '/created')])
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+
+    expect(await screen.findByTestId('remote-entry-created')).toBeTruthy()
+    expect(screen.getByTestId('remote-action-error')).toBeTruthy()
+    expect(bar.textContent).toContain('操作失败：mkdir denied')
   })
 
   it('右键菜单：行内提供重命名/删除；列表空白区提供新建目录；外部点击关闭', async () => {
@@ -360,6 +496,6 @@ describe('拖拽源（Task 9 交接）', () => {
 
     const dirRow = rowOf('docs')
     expect(dirRow.getAttribute('draggable')).toBe('false')
-    expect(dirRow.getAttribute('title')).toBe('目录传输 M2a 之后')
+    expect(dirRow.getAttribute('title')).toBe('目录传输暂不支持')
   })
 })

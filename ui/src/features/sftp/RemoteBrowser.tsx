@@ -3,30 +3,42 @@
 //!
 //! - 列表：`remote_list` 拉取当前路径；进入目录才拉取子内容（懒加载、无预取）；
 //!   行 = 图标（Folder/File）+ 名称（单行 ellipsis、title 全名）+ 大小
-//!   （等宽 dim、右对齐）+ 修改时间（dim）。目录优先排序由后端给出，前端
-//!   原序渲染不重排；
+//!   （等宽 dim、右对齐）+ 修改时间（完整日期，dim）。目录优先排序由后端
+//!   给出，前端原序渲染不重排；
 //! - 导航：组件内维护当前路径；面包屑根 `/` 与路径段逐级可点，`..` 上级
-//!   按钮（根处禁用）；
+//!   按钮（根处禁用）；工具栏提供可编辑路径入口（权限拒绝等起始路径不可
+//!   读取时的恢复路径）；
 //! - 管理动作（行悬停图标 + 应用内右键菜单，禁止原生 prompt/confirm）：
-//!   新建目录/重命名走 TextPromptDialog（非空/不含 `/`），删除走 ConfirmDialog
-//!   （danger 主按钮；文件/目录分别措辞，目录提示递归后果）；动作经
-//!   `remote_mkdir`/`remote_rename`/`remote_remove`（Task 7 补的薄封装）；
-//! - 状态：loading 骨架、empty（此目录为空）、error（i18n 原因 + 原始错误
-//!   title + 重试）；动作失败以错误条呈现（同样保留原始错误 title）；
+//!   新建目录/重命名走 TextPromptDialog（非空/不含 `/`）；重命名先用
+//!   `remote_stat_exists` 预检目标，已存在时经 danger ConfirmDialog 二次
+//!   确认（显示源/目标完整路径）后才覆盖；删除走 ConfirmDialog（完整路径、
+//!   文件/目录分别措辞），目录删除前重新读取父目录复核顶层条目类型，防止
+//!   symlink 替换导致递归删除越界；
+//! - 状态：loading 骨架、empty（此目录为空）、error（按权限/SFTP 不可用/
+//!   其他分类的 i18n 原因 + 原始错误 title + 重试）；工具栏显式刷新用于
+//!   动作结果不确定后的对账，刷新不复位动作错误条；
 //! - 拖拽源（Task 9 交接）：文件行 draggable，dataTransfer 的
 //!   `application/x-tk-remote` 携带 JSON `{path, name, is_dir}`；目录行
-//!   v1 不可拖拽（draggable=false，title 提示「目录传输 M2a 之后」）。
+//!   v1 不可拖拽（draggable=false，title 提示）。
 
 import { useEffect, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { File as FileIcon, Folder, FolderPlus, Pencil, Trash2 } from 'lucide-react'
+import {
+  File as FileIcon,
+  Folder,
+  FolderPlus,
+  FolderSearch,
+  Pencil,
+  RotateCw,
+  Trash2,
+} from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import TextPromptDialog from '../../components/TextPromptDialog'
-import { formatLastConnected } from '../connections/time-format'
-import { formatBytes } from './format'
+import { formatBytes, formatRemoteMtime } from './format'
 import {
   listRemoteDirectory,
   mkdirRemote,
+  remotePathExists,
   removeRemote,
   renameRemote,
   type RemoteEntry,
@@ -56,12 +68,30 @@ interface CtxMenu {
   entries: CtxEntry[]
 }
 
-/** 输入对话框上下文（新建目录无条目；重命名携带目标行）。 */
-type PromptState = { kind: 'mkdir' } | { kind: 'rename'; entry: RemoteEntry }
+/** 输入对话框上下文（新建目录/跳转路径无条目；重命名携带目标行）。 */
+type PromptState =
+  | { kind: 'mkdir' }
+  | { kind: 'rename'; entry: RemoteEntry }
+  | { kind: 'goto' }
+
+/** 重命名覆盖确认上下文：源条目 + 已存在的目标完整路径。 */
+interface PendingRename {
+  source: RemoteEntry
+  target: string
+}
+
+/** 列表错误分类：权限拒绝 / SFTP 不可用 / 其他（决定错误文案，避免只有重试）。 */
+type LoadFailureKind = 'permission' | 'unavailable' | 'generic'
 
 /** 远端 POSIX 路径拼接（根路径避免产生 `//name`）。 */
 function joinRemotePath(base: string, name: string): string {
   return base.endsWith('/') ? `${base}${name}` : `${base}/${name}`
+}
+
+/** 跳转路径归一化：去掉重复/末尾 `/`，保留绝对路径语义。 */
+function normalizeRemotePath(value: string): string {
+  const parts = value.split('/').filter((part) => part !== '')
+  return `/${parts.join('/')}`
 }
 
 /** 远端 POSIX 上级路径（根保持 `/`）。 */
@@ -87,6 +117,14 @@ function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
+/** 列表错误分类（后端 SshError Display 原文匹配；大小写不敏感）。 */
+function classifyLoadFailure(reason: string): LoadFailureKind {
+  const lower = reason.toLowerCase()
+  if (lower.includes('permission denied') || lower.includes('access denied')) return 'permission'
+  if (lower.includes('sftp')) return 'unavailable'
+  return 'generic'
+}
+
 export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps) {
   const { t } = useTranslation()
   const [path, setPath] = useState('/')
@@ -97,13 +135,14 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
   const [reloadToken, setReloadToken] = useState(0)
   const [prompt, setPrompt] = useState<PromptState | null>(null)
   const [pendingDelete, setPendingDelete] = useState<RemoteEntry | null>(null)
+  const [pendingRename, setPendingRename] = useState<PendingRename | null>(null)
   const [menu, setMenu] = useState<CtxMenu | null>(null)
 
-  /** 重新拉取当前路径（动作成功后 / error 重试）：立即回到 loading 态。 */
+  /** 重新拉取当前路径（动作成功后 / error 重试 / 工具栏刷新）：回到 loading
+   * 态；不重置动作错误条（显式刷新用于动作结果不确定后的对账）。 */
   const reload = (): void => {
     setLoading(true)
     setError(null)
-    setActionError(null)
     setReloadToken((token) => token + 1)
   }
 
@@ -124,8 +163,14 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
     let active = true
     listRemoteDirectory(sessionId, path)
       .then((list) => {
-        if (!Array.isArray(list)) throw new Error('invalid remote_list response')
         if (!active) return
+        // 线格式异常不把英文内部串暴露给用户（i18n 文案 + title 同文）。
+        if (!Array.isArray(list)) {
+          setEntries([])
+          setError(t('sftp.invalidResponse'))
+          setLoading(false)
+          return
+        }
         setEntries(list)
         setLoading(false)
       })
@@ -138,7 +183,7 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
     return () => {
       active = false
     }
-  }, [sessionId, path, reloadToken])
+  }, [sessionId, path, reloadToken, t])
 
   // 右键菜单打开期间：点击任意处 / Esc / 窗口尺寸变化关闭（同 BookmarkTree）。
   useEffect(() => {
@@ -159,34 +204,60 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
 
   const segments = remotePathSegments(path)
   const atRoot = path === '/'
+  const loadFailure: LoadFailureKind | null = error === null ? null : classifyLoadFailure(error)
 
-  /** 输入校验：非空（trim 后）/ 不含 `/`；文案由 i18n 提供。 */
+  /** 名称校验：非空（trim 后）/ 不含 `/`；文案由 i18n 提供。 */
   const validateName = (value: string): string | null => {
     if (value.trim() === '') return t('sftp.nameRequired')
     if (value.includes('/')) return t('sftp.nameNoSlash')
     return null
   }
 
+  /** 跳转路径校验：非空且为绝对路径（`/` 开头）。 */
+  const validateGoto = (value: string): string | null => {
+    const next = value.trim()
+    if (next === '') return t('sftp.pathRequired')
+    if (!next.startsWith('/')) return t('sftp.pathAbsolute')
+    return null
+  }
+
   const openMkdir = (): void => {
     setMenu(null)
+    setActionError(null)
     setPrompt({ kind: 'mkdir' })
+  }
+
+  const openGoto = (): void => {
+    setMenu(null)
+    setActionError(null)
+    setPrompt({ kind: 'goto' })
   }
 
   const openRename = (entry: RemoteEntry): void => {
     setMenu(null)
+    setActionError(null)
     setPrompt({ kind: 'rename', entry })
   }
 
   const requestDelete = (entry: RemoteEntry): void => {
     setMenu(null)
+    setActionError(null)
     setPendingDelete(entry)
   }
 
-  /** 输入对话框提交：新建/重命名均按当前所在目录拼接目标路径。 */
+  /** 输入对话框提交：跳转/新建/重命名共用；动作起点清空上一次错误条。 */
   const submitPrompt = (value: string): void => {
     if (prompt === null) return
     const name = value.trim()
     setPrompt(null)
+    setActionError(null)
+    if (prompt.kind === 'goto') {
+      const next = normalizeRemotePath(value)
+      // 同一路径跳转视为显式重试（例如根路径读取失败后再次进入）。
+      if (next === path) reload()
+      else navigate(next)
+      return
+    }
     if (prompt.kind === 'mkdir') {
       void mkdirRemote(sessionId, joinRemotePath(path, name)).then(reload, (reason: unknown) => {
         setActionError(errorText(reason))
@@ -195,20 +266,63 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
     }
     // 名称未变化：不发起无意义的重命名。
     if (name === prompt.entry.name) return
-    const target = joinRemotePath(parentRemotePath(prompt.entry.path), name)
-    void renameRemote(sessionId, prompt.entry.path, target).then(reload, (reason: unknown) => {
-      setActionError(errorText(reason))
-    })
+    const source = prompt.entry
+    const target = joinRemotePath(parentRemotePath(source.path), name)
+    // 覆盖防护：先预检目标是否存在；存在则交二次确认，预检失败不发起动作。
+    void remotePathExists(sessionId, target)
+      .then((exists) => {
+        if (exists) {
+          setPendingRename({ source, target })
+          return
+        }
+        void renameRemote(sessionId, source.path, target).then(reload, (reason: unknown) => {
+          setActionError(errorText(reason))
+        })
+      })
+      .catch((reason: unknown) => {
+        setActionError(errorText(reason))
+      })
   }
 
-  /** 删除确认：目录走后端递归删除（ConfirmDialog 已提示后果）。 */
+  /** 覆盖确认：用户显式确认后才以源/目标路径调用重命名。 */
+  const confirmRenameOverwrite = (): void => {
+    const pending = pendingRename
+    setPendingRename(null)
+    if (pending === null) return
+    void renameRemote(sessionId, pending.source.path, pending.target).then(
+      reload,
+      (reason: unknown) => {
+        setActionError(errorText(reason))
+      },
+    )
+  }
+
+  /** 删除确认：目录先重新读取父目录复核顶层条目类型，防止 symlink 替换后
+   * 递归删除越界；类型不一致即拒绝并提示（文件删除无递归风险，直接执行）。 */
   const confirmDelete = (): void => {
     const target = pendingDelete
     setPendingDelete(null)
     if (target === null) return
-    void removeRemote(sessionId, target.path, target.is_dir).then(reload, (reason: unknown) => {
+    setActionError(null)
+    const fail = (reason: unknown): void => {
       setActionError(errorText(reason))
-    })
+    }
+    if (!target.is_dir) {
+      void removeRemote(sessionId, target.path, false).then(reload, fail)
+      return
+    }
+    void listRemoteDirectory(sessionId, parentRemotePath(target.path))
+      .then((list) => {
+        const current = Array.isArray(list)
+          ? list.find((entry) => entry.path === target.path)
+          : undefined
+        if (current === undefined || !current.is_dir) {
+          setActionError(t('sftp.deleteTypeChanged', { path: target.path }))
+          return
+        }
+        void removeRemote(sessionId, current.path, true).then(reload, fail)
+      })
+      .catch(fail)
   }
 
   /** 文件行拖拽源：dataTransfer 携带远端路径/名称/类型（Task 9 消费）。 */
@@ -269,7 +383,7 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
           {entry.name}
         </span>
         <span className="sftp-size">{isDir ? t('sftp.noSize') : formatBytes(entry.size)}</span>
-        <span className="sftp-mtime">{formatLastConnected(entry.mtime ?? null)}</span>
+        <span className="sftp-mtime">{formatRemoteMtime(entry.mtime)}</span>
         <span className="row-actions sftp-row-actions" onClick={(e) => e.stopPropagation()}>
           <button
             type="button"
@@ -359,6 +473,24 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
         </nav>
         <button
           type="button"
+          className="row-btn"
+          aria-label={t('sftp.goto')}
+          title={t('sftp.goto')}
+          onClick={openGoto}
+        >
+          <FolderSearch size={14} strokeWidth={1.5} />
+        </button>
+        <button
+          type="button"
+          className="row-btn"
+          aria-label={t('sftp.refresh')}
+          title={t('sftp.refresh')}
+          onClick={reload}
+        >
+          <RotateCw size={14} strokeWidth={1.5} />
+        </button>
+        <button
+          type="button"
           className="row-btn sftp-new-folder"
           aria-label={t('sftp.newFolder')}
           title={t('sftp.newFolder')}
@@ -381,7 +513,11 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
       ) : error !== null ? (
         <div className="sftp-list-state" data-testid="remote-error">
           <span className="sftp-error-text" title={error}>
-            {t('sftp.loadError', { reason: error })}
+            {loadFailure === 'permission'
+              ? t('sftp.loadPermission', { reason: error })
+              : loadFailure === 'unavailable'
+                ? t('sftp.loadUnavailable', { reason: error })
+                : t('sftp.loadError', { reason: error })}
           </span>
           <button type="button" className="btn sftp-retry" onClick={reload}>
             {t('sftp.retry')}
@@ -399,10 +535,22 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
 
       <TextPromptDialog
         open={prompt !== null}
-        title={prompt?.kind === 'rename' ? t('sftp.renameTitle') : t('sftp.newFolderTitle')}
-        label={t('sftp.nameLabel')}
-        initialValue={prompt?.kind === 'rename' ? prompt.entry.name : ''}
-        validate={validateName}
+        title={
+          prompt?.kind === 'goto'
+            ? t('sftp.gotoTitle')
+            : prompt?.kind === 'rename'
+              ? t('sftp.renameTitle')
+              : t('sftp.newFolderTitle')
+        }
+        label={prompt?.kind === 'goto' ? t('sftp.pathLabel') : t('sftp.nameLabel')}
+        initialValue={
+          prompt?.kind === 'goto'
+            ? path
+            : prompt?.kind === 'rename'
+              ? prompt.entry.name
+              : ''
+        }
+        validate={prompt?.kind === 'goto' ? validateGoto : validateName}
         onSubmit={submitPrompt}
         onCancel={() => setPrompt(null)}
       />
@@ -414,11 +562,28 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
           pendingDelete === null
             ? ''
             : pendingDelete.is_dir
-              ? t('sftp.confirmDeleteDir', { name: pendingDelete.name })
-              : t('sftp.confirmDeleteFile', { name: pendingDelete.name })
+              ? t('sftp.confirmDeleteDir', { path: pendingDelete.path })
+              : t('sftp.confirmDeleteFile', { path: pendingDelete.path })
         }
         onConfirm={confirmDelete}
         onCancel={() => setPendingDelete(null)}
+      />
+
+      <ConfirmDialog
+        open={pendingRename !== null}
+        title={t('sftp.renameOverwriteTitle')}
+        message={
+          pendingRename === null
+            ? ''
+            : t('sftp.renameOverwriteMessage', {
+                source: pendingRename.source.path,
+                target: pendingRename.target,
+              })
+        }
+        confirmLabel={t('sftp.overwrite')}
+        danger
+        onConfirm={confirmRenameOverwrite}
+        onCancel={() => setPendingRename(null)}
       />
 
       {menu !== null && (

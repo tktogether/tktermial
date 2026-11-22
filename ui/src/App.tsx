@@ -417,6 +417,15 @@ function AppShell() {
     }
   }, [])
 
+  /** 终端内重连成功：新 sessionId 回写 pane（status → established），
+   * 文件栏按新 sessionId 重挂载并重新拉取目录。 */
+  const handleSessionReplaced = useCallback(
+    (tabId: string, paneId: string, sessionId: string): void => {
+      useWorkspace.getState().setPaneSession(tabId, paneId, sessionId)
+    },
+    [],
+  )
+
   // —— 图签两态推导（§3：无页签=选中行；有页签=活动 pane） ——
 
   const selected = useMemo(
@@ -912,6 +921,7 @@ function AppShell() {
               onClosePane={handleClosePane}
               onSessionClosed={handleSessionClosed}
               onRatioChange={(tabId, ratio) => useWorkspace.getState().setSplitRatio(tabId, ratio)}
+              onSessionReplaced={handleSessionReplaced}
             />
           ) : (
             <LedgerTable

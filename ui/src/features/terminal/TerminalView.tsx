@@ -66,9 +66,17 @@ export interface TerminalViewProps {
   kind?: SessionKind
   /** 会话退出（session://closed）回调；reason 为后端原因文本。 */
   onClose: (reason: string) => void
+  /** 终端内重连成功：上抛新 sessionId，供上层回写 pane.sessionId（文件栏
+   * 等外围视图随新会话重挂载）。缺省时仅组件内部换绑（既有行为）。 */
+  onSessionReplaced?: (sessionId: string) => void
 }
 
-export default function TerminalView({ sessionId, kind, onClose }: TerminalViewProps) {
+export default function TerminalView({
+  sessionId,
+  kind,
+  onClose,
+  onSessionReplaced,
+}: TerminalViewProps) {
   const { t } = useTranslation()
   // 主题（ThemeProvider 缺省回退暗色）：变化时热更新终端 theme 项（§8 即时生效）。
   const { theme } = useTheme()
@@ -296,6 +304,9 @@ export default function TerminalView({ sessionId, kind, onClose }: TerminalViewP
       .then((id) => {
         setDisconnect(null)
         setActiveId(id)
+        // 上层回写 pane.sessionId：文件栏等外围视图随新会话重挂载；
+        // 缺省回调时保持既有仅内部换绑行为。
+        onSessionReplaced?.(id)
       })
       .catch((error: unknown) => {
         // Tauri 命令错误为 AppError 序列化字符串；兜底兼容 Error/其他。

@@ -59,9 +59,11 @@ export interface SftpPanelProps {
   tabId: string
   /** 活动 pane id（焦点跟随：该 pane 决定远端会话与主机上下文）。 */
   activePaneId: string
+  /** 关闭活动 pane（断开态提供可执行关闭入口；缺省时只显示提示）。 */
+  onClosePane?: (tabId: string, paneId: string) => void
 }
 
-export default function SftpPanel({ tabId, activePaneId }: SftpPanelProps) {
+export default function SftpPanel({ tabId, activePaneId, onClosePane }: SftpPanelProps) {
   const { t } = useTranslation()
   // 面板上下文 = 活动 pane；store 后续落位（会话建立/断开）会触发重渲染。
   const pane = useWorkspace((state) => {
@@ -111,6 +113,9 @@ export default function SftpPanel({ tabId, activePaneId }: SftpPanelProps) {
   if (pane === null) return null
 
   const local = 'Local' in pane.kind
+  // 会话断开：陈旧远端文件列表不可继续显示为可用；给出关闭分屏这一可执行
+  // 退出路径（重开由用户在台账/图签重新发起连接）。
+  const disconnected = pane.status === 'disconnected'
   // pane.sessionId（string）→ 后端 u64；解析失败/非正安全整数 = 无效会话。
   const parsedSession = pane.sessionId === null ? NaN : Number(pane.sessionId)
   const sessionId = Number.isSafeInteger(parsedSession) && parsedSession > 0 ? parsedSession : null
@@ -159,6 +164,23 @@ export default function SftpPanel({ tabId, activePaneId }: SftpPanelProps) {
               {local ? (
                 <div className="sftp-panel-note" data-testid="sftp-panel-disabled">
                   {t('sftp.panelLocalDisabled')}
+                </div>
+              ) : disconnected ? (
+                <div
+                  className="sftp-panel-note sftp-panel-disconnected"
+                  data-testid="sftp-panel-disconnected"
+                  title={pane.reason ?? undefined}
+                >
+                  <span>{t('sftp.panelDisconnected')}</span>
+                  {onClosePane !== undefined && (
+                    <button
+                      type="button"
+                      className="btn sftp-close-pane"
+                      onClick={() => onClosePane(tabId, activePaneId)}
+                    >
+                      {t('session.closePane')}
+                    </button>
+                  )}
                 </div>
               ) : sessionId !== null ? (
                 <div className="sftp-panel-content" data-testid="sftp-panel-content">

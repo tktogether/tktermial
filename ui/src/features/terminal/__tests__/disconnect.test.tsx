@@ -152,6 +152,31 @@ describe('TerminalView 断线横幅', () => {
     expect(invokeMock).not.toHaveBeenCalledWith('session_close', { id: 7 })
   })
 
+  it('重连成功上抛新 sessionId（供上层回写 pane.sessionId，文件栏随新会话重拉）', async () => {
+    const onSessionReplaced = vi.fn()
+    render(
+      <TerminalView
+        sessionId="7"
+        kind={SSH_KIND}
+        onClose={vi.fn()}
+        onSessionReplaced={onSessionReplaced}
+      />,
+    )
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
+    })
+    act(() => {
+      emit('session://closed/7', 'remote channel closed')
+    })
+
+    invokeMock.mockResolvedValueOnce(9)
+    fireEvent.click(screen.getByRole('button', { name: '重连' }))
+    await waitFor(() => {
+      expect(onSessionReplaced).toHaveBeenCalledWith('9')
+    })
+    expect(onSessionReplaced).toHaveBeenCalledTimes(1)
+  })
+
   it('重连失败（session_open 拒绝）→ 横幅保留，按失败原因分类渲染', async () => {
     await renderAttachedSession()
     act(() => {

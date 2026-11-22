@@ -24,3 +24,30 @@ export function formatBytes(bytes: number): string {
 export function formatSpeed(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`
 }
+
+/**
+ * 远端修改时间（Unix 秒）→ 本地时区完整日期文本：
+ * - 同年 `MM-DD HH:mm`；跨年 `YYYY-MM-DD HH:mm`（跨年必含年份）；
+ * - 缺失/非法值 → "—"。
+ */
+export function formatRemoteMtime(
+  epochSecs: number | null | undefined,
+  now: number = Date.now(),
+): string {
+  if (
+    epochSecs === null ||
+    epochSecs === undefined ||
+    !Number.isFinite(epochSecs) ||
+    epochSecs <= 0
+  ) {
+    return '—'
+  }
+  const date = new Date(epochSecs * 1000)
+  const nowDate = new Date(now)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  const monthDay = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return date.getFullYear() === nowDate.getFullYear()
+    ? `${monthDay} ${clock}`
+    : `${date.getFullYear()}-${monthDay} ${clock}`
+}

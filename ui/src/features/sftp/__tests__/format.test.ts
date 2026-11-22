@@ -1,8 +1,9 @@
-//! 传输数值格式化纯函数测试（M2a Task 5）：字节与速率文本供队列抽屉
-//! （Task 10）消费；边界（0/负数/非数/进位/单位封顶）全部覆盖。
+//! 传输数值与远端时间格式化纯函数测试（M2a Task 5/7）：字节与速率文本供
+//! 队列抽屉（Task 10）消费；修改时间为完整日期（同日 MM-DD HH:mm，
+//! 跨年 YYYY-MM-DD HH:mm），边界（0/负数/非数/缺失）全部覆盖。
 
 import { describe, expect, it } from 'vitest'
-import { formatBytes, formatSpeed } from '../format'
+import { formatBytes, formatRemoteMtime, formatSpeed } from '../format'
 
 describe('formatBytes', () => {
   it('0 与非法值显示 0 B', () => {
@@ -45,5 +46,29 @@ describe('formatSpeed', () => {
   it('非法值回退 0 B/s', () => {
     expect(formatSpeed(Number.NaN)).toBe('0 B/s')
     expect(formatSpeed(-5)).toBe('0 B/s')
+  })
+})
+
+describe('formatRemoteMtime', () => {
+  const now = new Date(2026, 10, 22, 12, 0, 0).getTime() // 2026-11-22 12:00
+
+  it('同年显示完整月日与时刻（不依赖"今日"判断）', () => {
+    const today = new Date(2026, 10, 22, 9, 5, 0).getTime() / 1000
+    expect(formatRemoteMtime(today, now)).toBe('11-22 09:05')
+    const sameYear = new Date(2026, 0, 1, 0, 0, 0).getTime() / 1000
+    expect(formatRemoteMtime(sameYear, now)).toBe('01-01 00:00')
+  })
+
+  it('跨年补年份（YYYY-MM-DD HH:mm）', () => {
+    const lastYear = new Date(2025, 11, 31, 8, 7, 0).getTime() / 1000
+    expect(formatRemoteMtime(lastYear, now)).toBe('2025-12-31 08:07')
+  })
+
+  it('缺失 / 非法值 → "—"', () => {
+    expect(formatRemoteMtime(undefined, now)).toBe('—')
+    expect(formatRemoteMtime(null, now)).toBe('—')
+    expect(formatRemoteMtime(0, now)).toBe('—')
+    expect(formatRemoteMtime(Number.NaN, now)).toBe('—')
+    expect(formatRemoteMtime(-5, now)).toBe('—')
   })
 })

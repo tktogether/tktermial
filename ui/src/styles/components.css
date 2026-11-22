@@ -744,6 +744,9 @@ tr:hover .host-cell .copy-btn,
   font: 12px/1.6 var(--font-note);
   color: var(--dim-strong);
 }
+/* 会话断开态：提示 + 可执行关闭入口（纵向排布）。 */
+.sftp-panel-disconnected { flex-direction: column; gap: 12px; }
+.sftp-panel-disconnected .sftp-close-pane { min-height: 32px; padding: 0 14px; }
 .sftp-panel-rail {
   display: flex;
   align-items: center;
@@ -820,7 +823,7 @@ tr:hover .host-cell .copy-btn,
 .sftp-row {
   position: relative;
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) 64px 84px;
+  grid-template-columns: 16px minmax(0, 1fr) 64px auto;
   align-items: center;
   gap: 8px;
   height: 36px;
@@ -834,7 +837,12 @@ tr:hover .host-cell .copy-btn,
 .sftp-icon { color: var(--dim-strong); }
 .sftp-name { overflow: hidden; text-overflow: ellipsis; }
 .sftp-size { text-align: right; font: 12px/1.4 var(--font-mono); color: var(--dim); }
-.sftp-mtime { text-align: right; font: 12px/1.4 var(--font-ui); color: var(--dim); }
+.sftp-mtime {
+  white-space: nowrap;
+  text-align: right;
+  font: 12px/1.4 var(--font-ui);
+  color: var(--dim);
+}
 /* 悬停动作区覆盖右侧元数据列（36px 行内固定 24px 图标按钮）。 */
 .sftp-row-actions {
   display: none;

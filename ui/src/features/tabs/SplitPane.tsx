@@ -30,6 +30,9 @@ export interface SplitPaneProps {
   onSessionClosed: (tabId: string, paneId: string, reason: string) => void
   /** 分隔条拖动回传的新比例（0–1 原值，夹紧在 store）。 */
   onRatioChange: (tabId: string, ratio: number) => void
+  /** 终端内重连成功（新 sessionId）：上层回写 pane.sessionId（文件栏随
+   * 新会话重挂载重拉）。缺省时保持既有仅 TerminalView 内部换绑行为。 */
+  onSessionReplaced?: (tabId: string, paneId: string, sessionId: string) => void
 }
 
 export default function SplitPane({
@@ -39,6 +42,7 @@ export default function SplitPane({
   onClosePane,
   onSessionClosed,
   onRatioChange,
+  onSessionReplaced,
 }: SplitPaneProps) {
   const { t } = useTranslation()
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
@@ -129,7 +133,13 @@ export default function SplitPane({
                     <div className="pane-terminal" data-testid={`pane-terminal-${pane.id}`}>
                       <TerminalView
                         sessionId={pane.sessionId}
+                        kind={pane.kind}
                         onClose={(reason) => onSessionClosed(tab.id, pane.id, reason)}
+                        onSessionReplaced={
+                          onSessionReplaced === undefined
+                            ? undefined
+                            : (sessionId) => onSessionReplaced(tab.id, pane.id, sessionId)
+                        }
                       />
                     </div>
                   ) : (
@@ -151,7 +161,11 @@ export default function SplitPane({
         )
       })}
       {activeTab !== null && (
-        <SftpPanel tabId={activeTab.id} activePaneId={activeTab.activePaneId} />
+        <SftpPanel
+          tabId={activeTab.id}
+          activePaneId={activeTab.activePaneId}
+          onClosePane={onClosePane}
+        />
       )}
     </div>
   )
