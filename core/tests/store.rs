@@ -188,6 +188,37 @@ fn clear_credential_write_failure_rolls_back_memory() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// S2 R1 C1：会话戳记只更新 `last_connected_at`，不得把已解除的
+/// `credential_id` 写回（时间戳更新与引用清理不能互相覆盖）。
+#[test]
+fn touch_last_connected_never_restores_cleared_credential() {
+    let dir = temp_dir("touch-last-connected");
+    let path = dir.join("store.json");
+    let target = Uuid::new_v4();
+    let mut b1 = sample_bookmark(Uuid::new_v4(), None);
+    b1.credential_id = Some(target);
+    let store = BookmarkStore::load(&path).expect("load bookmarks");
+    store.upsert(b1.clone()).expect("upsert");
+
+    assert_eq!(store.clear_credential(target).expect("clear refs"), 1);
+    assert!(store.touch_last_connected(b1.id, 42).expect("touch"));
+
+    let after = store.list();
+    let bookmark = after.iter().find(|b| b.id == b1.id).expect("bookmark");
+    assert_eq!(bookmark.credential_id, None, "cleared reference stays cleared");
+    assert_eq!(bookmark.last_connected_at, Some(42), "timestamp updated");
+
+    // 未知 id：不写盘、返回 false。
+    assert!(!store.touch_last_connected(Uuid::new_v4(), 1).expect("touch unknown"));
+
+    let reloaded = BookmarkStore::load(&path).expect("reload");
+    let persisted = reloaded.list();
+    assert_eq!(persisted[0].credential_id, None, "credential_id not restored on disk");
+    assert_eq!(persisted[0].last_connected_at, Some(42));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn corrupt_json_reports_corrupt() {
     let dir = temp_dir("corrupt");

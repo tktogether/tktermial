@@ -28,3 +28,24 @@ export function assertConnectable(
   }
   return { ok: true }
 }
+
+/**
+ * 会话建立失败原因 → 凭证预检原因（R1 I5）。
+ *
+ * 预检通过后凭证仍可能被并发删除，`session_open` 此时以
+ * `bookmark <id> has no credential`（AppError::NoCredential）或
+ * `credential not found: <id>`（AppError::Store）拒绝。调用方据此刷新
+ * 快照并转入"编辑主机"预检，而不是停留在通用失败 pane 上循环重试。
+ * 其他错误（网络/认证/PTY）返回 null，不误判为凭证问题。
+ */
+export function classifyCredentialFailure(error: unknown): ConnectBlockReason | null {
+  const text =
+    typeof error === 'string'
+      ? error
+      : error instanceof Error
+        ? error.message
+        : String(error)
+  if (text.includes('has no credential')) return 'missingCredential'
+  if (text.includes('credential not found')) return 'danglingCredential'
+  return null
+}

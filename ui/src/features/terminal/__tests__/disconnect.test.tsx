@@ -12,7 +12,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import TerminalView from '../TerminalView'
 import '../../../i18n'
 
@@ -237,5 +237,59 @@ describe('TerminalView 断线横幅', () => {
     expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe('remote channel closed')
     expect(screen.queryByRole('button', { name: '重连' })).toBeNull()
     expect(onClose).toHaveBeenCalledWith('remote channel closed')
+  })
+
+  // R1 C3：终端内重连接口由上层注入（App 预检/统一重连流），不得绕过
+  // 凭证预检直接调用 session_open。
+  it('onReconnect 提供时：横幅重连按钮走上层回调，不直接 session_open', async () => {
+    const onReconnect = vi.fn()
+    render(
+      <TerminalView
+        sessionId="7"
+        kind={SSH_KIND}
+        onClose={vi.fn()}
+        onReconnect={onReconnect}
+      />,
+    )
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
+    })
+    act(() => {
+      emit('session://closed/7', 'remote channel closed')
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '重连' }))
+    expect(onReconnect).toHaveBeenCalledTimes(1)
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'session_open'),
+    ).toBe(false)
+  })
+
+  it('onReconnect 提供时：右键菜单重连同样走上层回调，不直接 session_open', async () => {
+    const onReconnect = vi.fn()
+    render(
+      <TerminalView
+        sessionId="7"
+        kind={SSH_KIND}
+        onClose={vi.fn()}
+        onReconnect={onReconnect}
+      />,
+    )
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
+    })
+    act(() => {
+      emit('session://closed/7', 'remote channel closed')
+    })
+
+    const host = document.querySelector('.terminal-host') as HTMLElement
+    fireEvent.contextMenu(host)
+    const menu = document.querySelector('.ctx-menu') as HTMLElement
+    expect(menu).toBeTruthy()
+    fireEvent.click(within(menu).getByRole('button', { name: '重连' }))
+    expect(onReconnect).toHaveBeenCalledTimes(1)
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'session_open'),
+    ).toBe(false)
   })
 })

@@ -12,23 +12,60 @@
 //! 隔离，避免 jsdom 触碰 canvas/WebGL）。
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import App from '../../../App'
-import { assertConnectable } from '../../connections/connect-precheck'
+import {
+  assertConnectable,
+  classifyCredentialFailure,
+} from '../../connections/connect-precheck'
 import type { Bookmark, CredentialSummary } from '../../connections/store'
-import { useWorkspace } from '../../../stores/workspace'
+import { useWorkspace, type Pane, type Tab } from '../../../stores/workspace'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
-vi.mock('@xterm/xterm', () => ({ Terminal: class {} }))
-vi.mock('@xterm/addon-fit', () => ({ FitAddon: class {} }))
-vi.mock('@xterm/addon-webgl', () => ({ WebglAddon: class {} }))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown> = {}
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class {
+    onContextLoss = vi.fn()
+    dispose = vi.fn()
+  },
+}))
 
 const invokeMock = vi.mocked(invoke)
 const listenMock = vi.mocked(listen)
+
+type TestEvent = { event: string; id: number; payload: unknown }
+/** 按事件名登记的监听回调（模拟 Tauri 事件总线）。 */
+const listeners = new Map<string, (event: TestEvent) => void>()
+
+function emitEvent(name: string, payload: unknown): void {
+  const handler = listeners.get(name)
+  if (handler === undefined) throw new Error(`no listener for ${name}`)
+  handler({ event: name, id: 0, payload })
+}
 
 interface BackendState {
   bookmarks: Bookmark[]
@@ -40,6 +77,12 @@ interface BackendState {
     status: 'deleted' | 'references_cleared_delete_failed' | 'references_not_cleared'
     error: string | null
   }
+  /** bookmarks_list / credentials_list 的注入失败（刷新失败演练）。 */
+  listFailure?: string | null
+  /** credentials_delete_with_cleanup 成功后设置 listFailure（删除后刷新失败）。 */
+  failListAfterDelete?: string | null
+  /** session_open 注入拒绝原因（TOCTOU 演练）；null=成功返回 7。 */
+  sessionOpenFailure?: string | null
 }
 
 function bookmark(overrides: Partial<Bookmark>): Bookmark {
@@ -69,13 +112,21 @@ function installBackend(state: BackendState): void {
       case 'vault_status':
         return Promise.resolve({ status: 'unlocked' })
       case 'bookmarks_list':
-        return Promise.resolve(state.bookmarks)
+        return state.listFailure != null
+          ? Promise.reject(state.listFailure)
+          : Promise.resolve(state.bookmarks)
       case 'groups_list':
         return Promise.resolve([])
       case 'credentials_list':
-        return Promise.resolve(state.credentials)
+        return state.listFailure != null
+          ? Promise.reject(state.listFailure)
+          : Promise.resolve(state.credentials)
       case 'shell_probe':
         return Promise.resolve('pwsh')
+      case 'session_open':
+        return state.sessionOpenFailure != null
+          ? Promise.reject(state.sessionOpenFailure)
+          : Promise.resolve(7)
       case 'credentials_delete_with_cleanup': {
         const result = state.deleteResult ?? {
           removed: true,
@@ -95,6 +146,9 @@ function installBackend(state: BackendState): void {
           // 清引用成功、删凭证失败：书签引用已清，凭证仍在库中。
           state.bookmarks = state.bookmarks.map((b) => ({ ...b, credential_id: null }))
         }
+        if (state.failListAfterDelete != null) {
+          state.listFailure = state.failListAfterDelete
+        }
         return Promise.resolve(result)
       }
       default:
@@ -102,6 +156,33 @@ function installBackend(state: BackendState): void {
     }
   })
 }
+
+/** 预置一个已断线的活动页签（TerminalView 挂载并注册 session://closed）。 */
+function presetDisconnectedPane(bookmarkId: string, sessionId = '7'): void {
+  const pane: Pane = {
+    id: 'p1',
+    sessionId,
+    bookmarkId,
+    kind: { Ssh: { bookmark_id: bookmarkId } },
+    title: 'db-01',
+    hostPort: '10.0.0.9:22',
+    authLabel: '口令',
+    status: 'disconnected',
+    reason: 'remote channel closed',
+    startedAt: null,
+    fingerprint: null,
+    progress: [],
+  }
+  const tab: Tab = {
+    id: 't1',
+    panes: [pane],
+    activePaneId: 'p1',
+    splitDir: null,
+    splitRatio: 0.5,
+  }
+  useWorkspace.setState({ tabs: [tab], activeTabId: 't1' })
+}
+
 
 /** 台账行认证列（第 3 列：名称/主机:端口/认证）文本。 */
 function authCell(row: HTMLElement): string {
@@ -125,9 +206,17 @@ beforeAll(() => {
 beforeEach(() => {
   vi.clearAllMocks()
   useWorkspace.setState({ tabs: [], activeTabId: null })
+  listeners.clear()
   window.localStorage.clear()
   invokeMock.mockResolvedValue(undefined)
-  listenMock.mockResolvedValue(() => {})
+  listenMock.mockImplementation(
+    async (event: string, handler: (event: TestEvent) => void) => {
+      listeners.set(event, handler)
+      return () => {
+        listeners.delete(event)
+      }
+    },
+  )
 })
 
 afterEach(() => {
@@ -152,6 +241,19 @@ describe('assertConnectable 接通前预检', () => {
     expect(assertConnectable(bookmark({ credential_id: 'c1' }), credentials)).toEqual({
       ok: true,
     })
+  })
+
+  it('后端会话错误识别：NoCredential/凭证不存在 → 对应预检原因；其他错误不误判', () => {
+    expect(
+      classifyCredentialFailure('bookmark 3f9d1c7e has no credential'),
+    ).toBe('missingCredential')
+    expect(
+      classifyCredentialFailure(
+        'store error: credential vault io error: credential not found: c1',
+      ),
+    ).toBe('danglingCredential')
+    expect(classifyCredentialFailure('ssh error: ssh connect failed: timeout')).toBeNull()
+    expect(classifyCredentialFailure('pty error: spawn failed')).toBeNull()
   })
 })
 
@@ -344,5 +446,182 @@ describe('App 凭证删除（引用计数确认 + 先清引用后删）', () => 
     ).toBeTruthy()
     expect(screen.getByText('1 台主机')).toBeTruthy()
     expect(within(screen.getByTestId('ledger-b1')).getByText('口令')).toBeTruthy()
+  })
+})
+
+describe('App 断线终端重连（C3 / I5）', () => {
+  it('悬空凭证：横幅重连走上层预检，不调 session_open，弹[编辑主机]', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark({ id: 'b2', name: 'db-01', credential_id: 'gone' })],
+      credentials: [],
+    }
+    installBackend(state)
+    presetDisconnectedPane('b2')
+    render(<App />)
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
+    })
+    act(() => emitEvent('session://closed/7', 'remote channel closed'))
+
+    fireEvent.click(screen.getByRole('button', { name: '重连' }))
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('引用的凭证已删除')
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'session_open'),
+    ).toBe(false)
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '编辑主机' }))
+    expect(await screen.findByRole('form', { name: '编辑主机' })).toBeTruthy()
+    expect(screen.getByText('原凭证已删除，请重新配置')).toBeTruthy()
+  })
+
+  it('预检通过后凭证被删（TOCTOU）：session_open 拒绝 → 刷新并弹编辑主机；失败 pane 重试再进入编辑', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark({ id: 'b1', name: 'web-01', credential_id: 'c1' })],
+      credentials: [sampleCredential({ id: 'c1', name: '共用凭证' })],
+      sessionOpenFailure: 'store error: credential vault io error: credential not found: c1',
+    }
+    installBackend(state)
+    render(<App />)
+
+    const row = await screen.findByTestId('ledger-b1')
+    const initialCredentialsCalls = invokeMock.mock.calls.filter(
+      ([command]) => command === 'credentials_list',
+    ).length
+    fireEvent.click(within(row).getByRole('button', { name: '连接' }))
+    // 预检通过后、会话建立前凭证被删除：App 快照陈旧，后端以 not found 拒绝。
+    state.credentials = []
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('引用的凭证已删除')
+    // 失败后 App 追加了一次刷新（credentials_list），用于后续预检。
+    await waitFor(() => {
+      expect(
+        invokeMock.mock.calls.filter(([command]) => command === 'credentials_list').length,
+      ).toBeGreaterThan(initialCredentialsCalls)
+    })
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'session_open'),
+    ).toHaveLength(1)
+
+    // 取消后，失败 pane 动作位[重试↵]必须再次进入编辑预检，而非直接重连。
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    fireEvent.click(screen.getByRole('button', { name: '重试↵' }))
+    const retryDialog = await screen.findByRole('alertdialog')
+    expect(retryDialog.textContent).toContain('引用的凭证已删除')
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'session_open'),
+    ).toHaveLength(1)
+    fireEvent.click(within(retryDialog).getByRole('button', { name: '编辑主机' }))
+    expect(await screen.findByRole('form', { name: '编辑主机' })).toBeTruthy()
+  })
+})
+
+describe('App 凭证库刷新与恢复入口（C4）', () => {
+  it('打开凭证库即真实刷新；刷新失败显示错误与[重试刷新]，重试后恢复', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark({ id: 'b1', name: 'web-01', credential_id: null })],
+      credentials: [sampleCredential({ id: 'c1', name: '孤立凭证' })],
+    }
+    installBackend(state)
+    render(<App />)
+    await screen.findByTestId('ledger-b1')
+    const initialListCalls = invokeMock.mock.calls.filter(
+      ([command]) => command === 'bookmarks_list',
+    ).length
+
+    state.listFailure = 'io error: refresh failed'
+    const header = document.querySelector('.header-actions') as HTMLElement
+    fireEvent.click(within(header).getByRole('button', { name: '凭证库' }))
+
+    expect(
+      await screen.findByText('刷新凭证与主机数据失败：io error: refresh failed'),
+    ).toBeTruthy()
+    expect(screen.getByRole('button', { name: '重试刷新' })).toBeTruthy()
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'bookmarks_list').length,
+    ).toBeGreaterThan(initialListCalls)
+
+    state.listFailure = null
+    fireEvent.click(screen.getByRole('button', { name: '重试刷新' }))
+    await waitFor(() => {
+      expect(
+        screen.queryByText('刷新凭证与主机数据失败：io error: refresh failed'),
+      ).toBeNull()
+    })
+    expect(screen.getByText('孤立凭证')).toBeTruthy()
+  })
+
+  it('删除两阶段失败与刷新失败同时可见；重试刷新清除刷新错误但保留删除状态', async () => {
+    const state: BackendState = {
+      bookmarks: [
+        bookmark({ id: 'b1', name: 'web-01', credential_id: 'c1' }),
+        bookmark({ id: 'b2', name: 'web-02', credential_id: 'c1' }),
+      ],
+      credentials: [sampleCredential({ id: 'c1', name: '共用凭证' })],
+      deleteResult: {
+        removed: false,
+        cleared_bookmarks: 2,
+        status: 'references_cleared_delete_failed',
+        error: 'io error: rename failed',
+      },
+      failListAfterDelete: 'io error: refresh failed',
+    }
+    installBackend(state)
+    render(<App />)
+
+    await screen.findByTestId('ledger-b1')
+    const header = document.querySelector('.header-actions') as HTMLElement
+    fireEvent.click(within(header).getByRole('button', { name: '凭证库' }))
+    const row = screen.getByText('共用凭证').closest('.cred-row') as HTMLElement
+    fireEvent.click(within(row).getByRole('button', { name: '删除' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '解除引用并删除' }))
+
+    expect(
+      await screen.findByText('引用已解除（2 台主机），凭证删除失败：io error: rename failed'),
+    ).toBeTruthy()
+    expect(
+      await screen.findByText('刷新凭证与主机数据失败：io error: refresh failed'),
+    ).toBeTruthy()
+
+    state.listFailure = null
+    fireEvent.click(screen.getByRole('button', { name: '重试刷新' }))
+    await waitFor(() => {
+      expect(
+        screen.queryByText('刷新凭证与主机数据失败：io error: refresh failed'),
+      ).toBeNull()
+    })
+    expect(
+      screen.getByText('引用已解除（2 台主机），凭证删除失败：io error: rename failed'),
+    ).toBeTruthy()
+    expect(screen.getByText('未使用')).toBeTruthy()
+  })
+
+  it('删除确认的引用数按当前书签即时刷新（不取已加载陈旧快照）', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark({ id: 'b1', name: 'web-01', credential_id: 'c1' })],
+      credentials: [sampleCredential({ id: 'c1', name: '共用凭证' })],
+    }
+    installBackend(state)
+    render(<App />)
+
+    await screen.findByTestId('ledger-b1')
+    const header = document.querySelector('.header-actions') as HTMLElement
+    fireEvent.click(within(header).getByRole('button', { name: '凭证库' }))
+    expect(await screen.findByText('1 台主机')).toBeTruthy()
+
+    // 确认框打开前新增引用：点删除时必须按最新书签重新计算 N。
+    state.bookmarks = [
+      ...state.bookmarks,
+      bookmark({ id: 'b2', name: 'web-02', credential_id: 'c1' }),
+    ]
+    const row = screen.getByText('共用凭证').closest('.cred-row') as HTMLElement
+    fireEvent.click(within(row).getByRole('button', { name: '删除' }))
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('该凭证被 2 台主机引用')
+    expect(within(dialog).getByRole('button', { name: '解除引用并删除' })).toBeTruthy()
   })
 })

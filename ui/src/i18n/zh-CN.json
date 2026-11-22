@@ -214,7 +214,8 @@
     "deleteAndUnreference": "解除引用并删除",
     "deleteRefsClearedFailed": "引用已解除（{{count}} 台主机），凭证删除失败：{{reason}}",
     "deleteFailed": "删除凭证失败：{{reason}}",
-    "refreshFailed": "操作已执行，但界面刷新失败：{{reason}}；请重新打开凭证库确认结果",
+    "refreshFailed": "刷新凭证与主机数据失败：{{reason}}",
+    "retryRefresh": "重试刷新",
     "autoSuffix": "凭证",
     "save": "保存",
     "cancel": "取消"

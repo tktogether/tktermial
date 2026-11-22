@@ -266,8 +266,14 @@ export default function ConnectionForm({
     if (savingRef.current || testState.status === 'running') return
     const parsed = schema.safeParse({ name, host, port, username })
     const nextErrors: Record<string, string> = parsed.success ? {} : collectErrors(parsed.error)
-    if (authMode === 'existing' && credentialId.length === 0) {
-      nextErrors.credential = 'credentialRequired'
+    if (authMode === 'existing') {
+      if (credentialId.length === 0) {
+        nextErrors.credential = 'credentialRequired'
+      } else if (!credentials.some((credential) => credential.id === credentialId)) {
+        // R1 C2：表单打开期间凭证被删除（运行期悬空）——提交必须重新选择，
+        // 不得沿用旧 id。
+        nextErrors.credential = 'credentialDeleted'
+      }
     }
     if (authMode === 'password' || authMode === 'key') {
       if (credentialName.trim().length === 0) nextErrors.credentialName = 'credentialNameRequired'

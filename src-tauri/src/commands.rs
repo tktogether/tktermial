@@ -43,6 +43,7 @@ use tk_core::ssh::{
     HostKeyConfirm, KnownHosts, RemoteEntry, SftpSession, SshAuth, SshConfig, SshError, SshSession,
     TransferFingerprint,
 };
+use tk_core::model::Bookmark;
 use tk_core::store::{BookmarkStore, GroupStore};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -120,6 +121,11 @@ pub struct AppState {
     pub groups: Arc<GroupStore>,
     /// 凭证库槽位（Mutex 串行化 unlock/create 竞态）。
     pub vault: Mutex<VaultSlot>,
+    /// 凭证引用完整性的域级读写锁（R1 C1）：凭证删除/清理取写锁贯穿
+    /// “清引用→删凭证”，书签 upsert 取读锁并校验 `credential_id` 存在。
+    /// 由此删除成功返回后不存在“并发 upsert 写回旧 id”的窗口；书签写入
+    /// 也读取凭证索引时统一按 gate → vault → bookmarks 文档锁的顺序。
+    credential_reference_gate: Arc<RwLock<()>>,
     /// 会话服务：凭证库就绪后装配；`session_open` 前置条件。
     /// `Arc` 使传输服务钩子能读取同一槽位（解锁后自动可见）。
     service: Arc<RwLock<Option<Arc<SessionService>>>>,
@@ -169,6 +175,7 @@ impl AppState {
             bookmarks,
             groups,
             vault: Mutex::new(vault),
+            credential_reference_gate: Arc::new(RwLock::new(())),
             service: Arc::new(RwLock::new(None)),
             transfers: RwLock::new(None),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
@@ -370,12 +377,54 @@ impl AppState {
 
     /// 按 id 删除凭证并落盘；id 不存在为无操作。返回是否实际删除。
     /// 落盘失败时回滚内存。
+    ///
+    /// 仅供“新建凭证失败回滚”等零引用场景（R1 minor 加固）：持凭证生命周期
+    /// 写锁并先核对引用数，被任一主机引用时拒绝（必须走
+    /// [`Self::vault_delete_with_cleanup`]）。写锁同时阻止并发书签 upsert
+    /// 在校验后写回旧 id。
     pub fn vault_delete(&self, id: uuid::Uuid) -> Result<bool, AppError> {
+        let _gate = self
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
+        let referenced = self
+            .bookmarks
+            .list()
+            .iter()
+            .filter(|b| b.credential_id == Some(id))
+            .count();
+        if referenced > 0 {
+            return Err(AppError::Store(format!(
+                "credential {id} is referenced by {referenced} bookmark(s); use delete_with_cleanup"
+            )));
+        }
         let mut slot = self.vault.lock().expect("vault slot poisoned");
         let VaultSlot::Unlocked { store, index } = &mut *slot else {
             return Err(vault_locked_error());
         };
         Self::delete_credential_locked(store, index, id)
+    }
+
+    /// 书签写入的凭证引用校验（R1 C1/C2 后端最终防线）：取凭证生命周期
+    /// 读锁（与删除写锁互斥），`credential_id` 非空时必须在已解锁凭证索引
+    /// 中存在，否则拒绝写入。未配置凭证（`None`）不受影响。
+    pub fn upsert_bookmark_validated(&self, bookmark: Bookmark) -> Result<(), AppError> {
+        let _gate = self
+            .credential_reference_gate
+            .read()
+            .expect("credential gate poisoned");
+        if let Some(credential_id) = bookmark.credential_id {
+            let slot = self.vault.lock().expect("vault slot poisoned");
+            let VaultSlot::Unlocked { index, .. } = &*slot else {
+                return Err(vault_locked_error());
+            };
+            if !index.iter().any(|c| c.id == credential_id) {
+                return Err(AppError::Store(format!(
+                    "credential not found: {credential_id}"
+                )));
+            }
+        }
+        self.bookmarks.upsert(bookmark).map_err(store_error)
     }
 
     /// 持凭证库锁的删除实现（[`Self::vault_delete`] 与
@@ -413,6 +462,12 @@ impl AppState {
         &self,
         id: uuid::Uuid,
     ) -> Result<CredentialDeleteResult, AppError> {
+        // 写锁贯穿两阶段：书签 upsert（读锁 + 存在性校验）与普通删除均无法
+        // 在“清引用→删凭证”之间插入写回旧 id。
+        let _gate = self
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
         let mut slot = self.vault.lock().expect("vault slot poisoned");
         let VaultSlot::Unlocked { store, index } = &mut *slot else {
             return Err(vault_locked_error());
@@ -2377,6 +2432,182 @@ mod unlock_tests {
             "no dangling references after concurrent deletes"
         );
         assert!(state.vault_list().expect("vault list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R1 C1：书签 upsert 必须校验 credential_id 存在；删除后旧 id 立即拒绝，
+    /// 不得写回悬空引用。
+    #[test]
+    fn upsert_bookmark_rejects_unknown_and_deleted_credential() {
+        let dir = temp_dir("upsert-credential-validate");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let target = state.vault_add(sample()).expect("add credential");
+
+        let valid = bookmark_with(Some(target), "web-01");
+        state
+            .upsert_bookmark_validated(valid.clone())
+            .expect("existing credential accepted");
+
+        let unknown = bookmark_with(Some(uuid::Uuid::new_v4()), "ghost");
+        let err = state
+            .upsert_bookmark_validated(unknown)
+            .expect_err("unknown credential must be rejected");
+        assert!(
+            err.to_string().contains("credential not found"),
+            "rejection must explain missing credential, got {err}"
+        );
+        assert_eq!(state.bookmarks.list().len(), 1, "rejected upsert not written");
+
+        let cleanup = state
+            .vault_delete_with_cleanup(target)
+            .expect("cleanup succeeds");
+        assert_eq!(cleanup.cleared_bookmarks, 1);
+
+        let stale = bookmark_with(Some(target), "stale-host");
+        let err = state
+            .upsert_bookmark_validated(stale)
+            .expect_err("deleted credential must be rejected");
+        assert!(
+            err.to_string().contains("credential not found"),
+            "got {err}"
+        );
+        assert_eq!(
+            state.bookmarks.list().len(),
+            1,
+            "stale reference not written after delete"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R1 C1：凭证生命周期域锁（写）持有期间，书签 upsert（读）必须等待，
+    /// 不能在“清引用→删凭证”窗口内写回旧 id。
+    #[test]
+    fn bookmark_upsert_waits_for_credential_lifecycle_gate() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = temp_dir("upsert-gate-block");
+        let state = Arc::new(AppState::init(&dir).expect("init"));
+        state.vault_create(MASTER).expect("create vault");
+        let target = state.vault_add(sample()).expect("add credential");
+
+        let gate = state
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
+        let (tx, rx) = mpsc::channel::<bool>();
+        let state_for_thread = Arc::clone(&state);
+        let bookmark = bookmark_with(Some(target), "web-01");
+        let worker = std::thread::spawn(move || {
+            let result = state_for_thread.upsert_bookmark_validated(bookmark);
+            let _ = tx.send(result.is_ok());
+        });
+
+        // 写锁未释放：upsert 不得完成（无域锁时此处会立即成功）。
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            rx.try_recv().is_err(),
+            "bookmark upsert must wait while credential lifecycle gate is held"
+        );
+        drop(gate);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("upsert finishes after gate release"),
+            "upsert succeeds once gate is released"
+        );
+        worker.join().expect("worker thread");
+        assert_eq!(state.bookmarks.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R1 C1：并发 upsert×删除故障注入——删除成功响应后不得存在指向该凭证
+    /// 的书签引用（写入线程在删除全程持续重写同一书签）。
+    #[test]
+    fn concurrent_upsert_and_cleanup_leave_no_dangling_reference() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::time::Duration;
+
+        let dir = temp_dir("upsert-cleanup-race");
+        let state = Arc::new(AppState::init(&dir).expect("init"));
+        state.vault_create(MASTER).expect("create vault");
+        let target = state.vault_add(sample()).expect("add credential");
+        let bookmark = bookmark_with(Some(target), "web-01");
+        state
+            .upsert_bookmark_validated(bookmark.clone())
+            .expect("seed bookmark");
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writer = {
+            let state = Arc::clone(&state);
+            let writes = Arc::clone(&writes);
+            let bookmark = bookmark.clone();
+            std::thread::spawn(move || {
+                // 固定次数：删除等待期间持续读写；删除完成后同一 upsert 必须
+                // 被存在性校验拒绝（结果本身不参与断言）。
+                for _ in 0..300 {
+                    let _ = state.upsert_bookmark_validated(bookmark.clone());
+                    writes.fetch_add(1, AtomicOrdering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        // 至少观察到一次并发写入后再发起删除。
+        while writes.load(AtomicOrdering::Relaxed) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let result = state
+            .vault_delete_with_cleanup(target)
+            .expect("cleanup succeeds");
+        assert_eq!(result.status, CredentialDeleteStatus::Deleted);
+        assert!(result.removed);
+        assert_eq!(result.cleared_bookmarks, 1);
+
+        writer.join().expect("writer thread");
+
+        assert!(
+            state
+                .bookmarks
+                .list()
+                .iter()
+                .all(|b| b.credential_id != Some(target)),
+            "successful delete must leave no dangling reference"
+        );
+        assert!(state.vault_list().expect("vault list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R1 minor 加分：无清理的删除命令拒绝被引用凭证，防止旁路产生悬空。
+    #[test]
+    fn plain_delete_rejects_referenced_credential() {
+        let dir = temp_dir("plain-delete-ref-guard");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let target = state.vault_add(sample()).expect("add credential");
+        state
+            .upsert_bookmark_validated(bookmark_with(Some(target), "web-01"))
+            .expect("bind bookmark");
+
+        let err = state
+            .vault_delete(target)
+            .expect_err("referenced credential must not be plain-deleted");
+        assert!(
+            err.to_string().contains("referenced by 1 bookmark"),
+            "got {err}"
+        );
+        assert_eq!(
+            state.bookmarks.list()[0].credential_id,
+            Some(target),
+            "reference untouched"
+        );
+        assert_eq!(state.vault_list().expect("vault list").len(), 1);
+
+        let cleanup = state
+            .vault_delete_with_cleanup(target)
+            .expect("cleanup route succeeds");
+        assert!(cleanup.removed);
+        assert_eq!(cleanup.cleared_bookmarks, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

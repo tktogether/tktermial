@@ -550,6 +550,38 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
     expect(input.id).toBe('b1')
   })
 
+  it('运行期凭证被删：existing 选择重新校验，禁止按旧 id 提交（onSave 不调用）', () => {
+    const onSave = vi.fn()
+    const view = render(
+      <ConnectionForm
+        bookmark={BOUND_BOOKMARK}
+        groups={GROUPS}
+        credentials={CREDENTIALS}
+        credentialUsage={{ c1: 1 }}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+    expect((screen.getByRole('radio', { name: '选择已有凭证' }) as HTMLInputElement).checked).toBe(true)
+
+    // 表单打开期间凭证被删除（刷新后 credentials 不再含 c1）：组件仍停留在
+    // existing 模式并保留旧 credentialId。
+    view.rerender(
+      <ConnectionForm
+        bookmark={BOUND_BOOKMARK}
+        groups={GROUPS}
+        credentials={[]}
+        credentialUsage={{}}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+    expect(screen.getByText('原凭证已删除，请重新配置')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
   it('保存失败：表单内错误行可见且覆盖层不关闭（onSave reject）', async () => {
     const onSave = vi.fn(() => Promise.reject(new Error('vault write failed')))
     render(

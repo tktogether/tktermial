@@ -33,6 +33,9 @@ export interface SplitPaneProps {
   /** 终端内重连成功（新 sessionId）：上层回写 pane.sessionId（文件栏随
    * 新会话重挂载重拉）。缺省时保持既有仅 TerminalView 内部换绑行为。 */
   onSessionReplaced?: (tabId: string, paneId: string, sessionId: string) => void
+  /** 终端内"重连"统一入口（R1 C3）：由上层做凭证预检并重开，禁止终端
+   * 组件绕过预检直接 session_open。 */
+  onReconnectPane?: (tabId: string, paneId: string) => void
 }
 
 export default function SplitPane({
@@ -43,6 +46,7 @@ export default function SplitPane({
   onSessionClosed,
   onRatioChange,
   onSessionReplaced,
+  onReconnectPane,
 }: SplitPaneProps) {
   const { t } = useTranslation()
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
@@ -139,6 +143,11 @@ export default function SplitPane({
                           onSessionReplaced === undefined
                             ? undefined
                             : (sessionId) => onSessionReplaced(tab.id, pane.id, sessionId)
+                        }
+                        onReconnect={
+                          onReconnectPane === undefined
+                            ? undefined
+                            : () => onReconnectPane(tab.id, pane.id)
                         }
                       />
                     </div>

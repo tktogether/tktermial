@@ -63,6 +63,7 @@ import {
 } from './features/connections/store'
 import {
   assertConnectable,
+  classifyCredentialFailure,
   type ConnectBlockReason,
 } from './features/connections/connect-precheck'
 import TitleBlock, { type TitlePhase } from './features/titleblock/TitleBlock'
@@ -152,11 +153,18 @@ function AppShell() {
   }, [bookmarks])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
-  // 待确认删除的凭证（polish #3，UI 层状态）：确认后执行 removeCredential。
-  const [pendingCredential, setPendingCredential] = useState<CredentialSummary | null>(null)
+  // 待确认删除的凭证（R1 C1/C4：打开确认前按最新书签重新计数；usage 为
+  // 即时权威引用数，0=普通确认，N>0=danger 确认）。
+  const [pendingCredential, setPendingCredential] = useState<{
+    credential: CredentialSummary
+    usage: number
+  } | null>(null)
   // 凭证删除的两阶段失败状态（S2）：引用已解除但删凭证失败 / 清引用失败；
   // 在凭证库覆盖层内显示（删除确认关闭后仍可见）。
   const [credentialDeleteError, setCredentialDeleteError] = useState<string | null>(null)
+  // 凭证/书签数据刷新失败（R1 C4）：独立于删除状态显示，提供[重试刷新]，
+  // 两阶段失败与刷新失败可同时可见。
+  const [credentialRefreshError, setCredentialRefreshError] = useState<string | null>(null)
   // 接通前预检拦截（S2）：未配置/悬空凭证 → 确认对话框 → 打开主机编辑表单，
   // 不创建页签。
   const [pendingConnectBlock, setPendingConnectBlock] = useState<{
@@ -300,12 +308,25 @@ function AppShell() {
           // session_write 失败被捕获为无操作。
           schedulePredictionInjection(id, kind)
         })
-        .catch((error: unknown) => {
+        .catch(async (error: unknown) => {
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) return
-          useWorkspace.getState().setPaneFailed(tabId, paneId, describeError(error))
+          const reason = describeError(error)
+          useWorkspace.getState().setPaneFailed(tabId, paneId, reason)
+          // R1 I5：预检通过后凭证被并发删除（TOCTOU）→ 会话以 NoCredential/
+          // credential not found 拒绝。刷新书签与凭证快照后转入"编辑主机"
+          // 预检；失败 pane 的重试动作同样经 guardCredential 进入该入口。
+          const credentialIssue = classifyCredentialFailure(error)
+          if (credentialIssue === null) return
+          await refresh().catch(() => {})
+          if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) return
+          if (!('Ssh' in kind)) return
+          const bookmark = bookmarks.find((b) => b.id === kind.Ssh.bookmark_id)
+          if (bookmark !== undefined) {
+            setPendingConnectBlock({ bookmark, reason: credentialIssue })
+          }
         })
     },
-    [paneExists, refresh, schedulePredictionInjection],
+    [bookmarks, paneExists, refresh, schedulePredictionInjection],
   )
 
   /** 接通/新开统一入口：新建页签（协商中）→ session_open → 落位。 */
@@ -637,9 +658,9 @@ function AppShell() {
     activePane !== null && activePane.status === 'established' && activePane.startedAt !== null
       ? `${t('titleblock.statusEstablished')} + ${new Date(activePane.startedAt).toLocaleTimeString('zh-CN', { hour12: false })}`
       : undefined
-  // 待删凭证的权威引用计数（当前书签计算）：0=未引用普通确认；N>0=danger。
-  const pendingCredentialUsage =
-    pendingCredential === null ? 0 : (credentialUsage[pendingCredential.id] ?? 0)
+  // 待删凭证的权威引用计数：打开确认框前按最新书签重新计算（R1 C1），
+  // 不取已加载陈旧快照。0=未引用普通确认；N>0=danger。
+  const pendingCredentialUsage = pendingCredential?.usage ?? 0
 
   /** 图签动作位（§7.3）与 Enter 同效的唯一实现：
    * 未连接=[接通选中行] 协商中=禁用 已建立=[新开] 失败/断开=[重连/重试原 pane]。 */
@@ -722,14 +743,43 @@ function AppShell() {
     [groups, refresh],
   )
 
-  /** 打开凭证库覆盖层：清空上次删除的恢复状态提示。 */
-  const openCredentials = useCallback((): void => {
-    setCredentialDeleteError(null)
-    setOverlay({ type: 'credentials' })
-  }, [])
+  /** 刷新书签与凭证两处（R1 C4）：失败保留为独立错误（含[重试刷新]），
+   * 不覆盖删除两阶段状态。 */
+  const reloadCredentialData = useCallback(async (): Promise<void> => {
+    try {
+      await refresh()
+      setCredentialRefreshError(null)
+    } catch (error) {
+      setCredentialRefreshError(describeError(error))
+    }
+  }, [refresh])
 
-  /** 删除凭证（S2）：后端先清引用后删凭证；按两阶段结果刷新书签与凭证
-   * 两处，并在凭证库覆盖层内显示失败恢复状态（引用已解除/删除失败）。 */
+  /** 打开凭证库覆盖层：真实刷新两处数据（打开即确认当前引用计数），
+   * 失败保留错误并提供[重试刷新]，不静默丢弃。 */
+  const openCredentials = useCallback((): void => {
+    setOverlay({ type: 'credentials' })
+    void reloadCredentialData()
+  }, [reloadCredentialData])
+
+  /** 删除入口（R1 C1）：先重新读取最新书签计算引用数，再弹确认框；
+   * 读取失败不弹框，改为显示刷新错误与重试入口。 */
+  const requestCredentialDelete = useCallback(
+    async (credential: CredentialSummary): Promise<void> => {
+      try {
+        const latest = await listBookmarks()
+        setBookmarks(latest)
+        const usage = latest.filter((b) => b.credential_id === credential.id).length
+        setCredentialRefreshError(null)
+        setPendingCredential({ credential, usage })
+      } catch (error) {
+        setCredentialRefreshError(describeError(error))
+      }
+    },
+    [],
+  )
+
+  /** 删除凭证（S2/R1 C4）：后端先清引用后删凭证；按两阶段结果刷新书签与
+   * 凭证两处，并在凭证库覆盖层内显示失败恢复状态（引用已解除/删除失败）。 */
   const removeCredential = useCallback(
     async (credential: CredentialSummary): Promise<void> => {
       setCredentialDeleteError(null)
@@ -752,19 +802,12 @@ function AppShell() {
           t('credentials.deleteFailed', { reason: describeError(error) }),
         )
       } finally {
-        // 失败时引用可能已解除（先清引用后删），两处都必须刷新。
-        // 刷新失败不得静默：保留首个失败状态，或在成功路径标注视图待刷新。
-        try {
-          await refresh()
-        } catch (error) {
-          setCredentialDeleteError((prev) =>
-            prev ??
-            t('credentials.refreshFailed', { reason: describeError(error) }),
-          )
-        }
+        // 失败时引用可能已解除（先清引用后删），两处都必须刷新；刷新失败
+        // 进入独立错误状态，与两阶段失败状态同时可见。
+        await reloadCredentialData()
       }
     },
-    [refresh, t],
+    [reloadCredentialData, t],
   )
 
   const saveCredential = useCallback(
@@ -782,6 +825,7 @@ function AppShell() {
         await addCredential({ name: input.name, kind: input.kind })
       }
       setCredentialDeleteError(null)
+      setCredentialRefreshError(null)
       setOverlay({ type: 'credentials' })
       await refresh()
     },
@@ -1004,6 +1048,7 @@ function AppShell() {
               onSessionClosed={handleSessionClosed}
               onRatioChange={(tabId, ratio) => useWorkspace.getState().setSplitRatio(tabId, ratio)}
               onSessionReplaced={handleSessionReplaced}
+              onReconnectPane={reconnectPane}
             />
           ) : (
             <LedgerTable
@@ -1086,6 +1131,24 @@ function AppShell() {
                 {credentialDeleteError}
               </p>
             )}
+            {credentialRefreshError !== null && (
+              <div
+                className="overlay-error"
+                role="alert"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
+              >
+                <span>
+                  {t('credentials.refreshFailed', { reason: credentialRefreshError })}
+                </span>
+                <button
+                  type="button"
+                  className="row-btn"
+                  onClick={() => void reloadCredentialData()}
+                >
+                  {t('credentials.retryRefresh')}
+                </button>
+              </div>
+            )}
             <div className="cred-list">
               {credentials.length === 0 && <div className="cred-empty">{t('credentials.empty')}</div>}
               {credentials.map((c) => (
@@ -1110,7 +1173,7 @@ function AppShell() {
                       type="button"
                       className="row-btn"
                       aria-label={t('credentials.delete')}
-                      onClick={() => setPendingCredential(c)}
+                      onClick={() => void requestCredentialDelete(c)}
                     >
                       <Trash2 size={14} strokeWidth={1.5} />
                     </button>
@@ -1176,7 +1239,9 @@ function AppShell() {
               ? t('credentials.confirmDeleteReferenced', {
                   count: pendingCredentialUsage,
                 })
-              : t('credentials.confirmDelete', { name: pendingCredential.name })
+              : t('credentials.confirmDelete', {
+                  name: pendingCredential.credential.name,
+                })
         }
         danger={pendingCredentialUsage > 0}
         confirmLabel={
@@ -1185,7 +1250,7 @@ function AppShell() {
             : t('confirm.confirmDelete')
         }
         onConfirm={() => {
-          const target = pendingCredential
+          const target = pendingCredential?.credential ?? null
           setPendingCredential(null)
           if (target !== null) void removeCredential(target)
         }}

@@ -82,6 +82,25 @@ impl BookmarkStore {
         Ok(cleared)
     }
 
+    /// 仅更新指定书签的 `last_connected_at`，返回书签是否存在（不存在不写盘）。
+    ///
+    /// 与 `upsert` 相比只改时间戳字段：读取/写入在同一文档锁内完成，
+    /// 不会把别处已解除的 `credential_id`（或已变更的分组/名称）写回。
+    /// 写盘失败时恢复调用前内存并返回 `Err`。
+    pub fn touch_last_connected(&self, id: Uuid, at: u64) -> Result<bool, StoreError> {
+        let mut doc = self.doc.lock().expect("store lock poisoned");
+        let Some(position) = doc.bookmarks.items_mut().iter().position(|b| b.id == id) else {
+            return Ok(false);
+        };
+        let previous = doc.bookmarks.clone();
+        doc.bookmarks.items_mut()[position].last_connected_at = Some(at);
+        if let Err(e) = write_doc_atomic(&self.path, &doc) {
+            doc.bookmarks = previous;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
     /// 将当前共享内存文档整体原子落盘。
     pub fn save(&self) -> Result<(), StoreError> {
         let doc = self.doc.lock().expect("store lock poisoned");

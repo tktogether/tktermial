@@ -13,7 +13,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import TabBar from '../TabBar'
 import SplitPane from '../SplitPane'
 import { useWorkspace, type Pane, type Tab } from '../../../stores/workspace'
@@ -319,6 +319,41 @@ describe('SplitPane 主区（全页签常驻挂载）', () => {
     const attaches = invokeMock.mock.calls.filter((c) => c[0] === 'session_attach')
     expect(attaches.length).toBe(2)
     expect(attaches.map((c) => (c[1] as { id: number }).id).sort()).toEqual([101, 202])
+  })
+
+  it('分屏 pane 的终端重连转发到上层统一入口（预检由 App 执行，不直接 session_open）', async () => {
+    const { tabId } = openEstablishedTab('web-01', '101', 'bm-1')
+    const ws = useWorkspace.getState()
+    const second = ws.split(tabId, 'vertical') as string
+    ws.setPaneSession(tabId, second, '202')
+    const onReconnectPane = vi.fn()
+    render(
+      <SplitPane
+        tabs={useWorkspace.getState().tabs}
+        activeTabId={tabId}
+        onActivatePane={vi.fn()}
+        onClosePane={vi.fn()}
+        onSessionClosed={vi.fn()}
+        onRatioChange={vi.fn()}
+        onReconnectPane={onReconnectPane}
+      />,
+    )
+    await waitFor(() => {
+      const attaches = invokeMock.mock.calls.filter((c) => c[0] === 'session_attach')
+      expect(attaches.length).toBe(2)
+    })
+
+    const handler = listeners.get('session://closed/202')
+    expect(handler).toBeTruthy()
+    act(() => {
+      handler!({ event: 'session://closed/202', id: 0, payload: 'remote channel closed' })
+    })
+    fireEvent.click(screen.getByRole('button', { name: '重连' }))
+
+    expect(onReconnectPane).toHaveBeenCalledWith(tabId, second)
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'session_open'),
+    ).toBe(false)
   })
 
   it('分屏：两半区各带迷你图签行；grid 模板按方向与 splitRatio 生成', () => {

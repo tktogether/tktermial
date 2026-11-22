@@ -42,9 +42,13 @@ pub fn bookmarks_list(state: State<'_, AppState>) -> Vec<Bookmark> {
 }
 
 /// 新增或按 id 覆盖书签，并立即原子落盘。
+///
+/// R1 C1/C2：经 [`AppState::upsert_bookmark_validated`] 校验 `credential_id`
+/// 必须指向已解锁凭证库中存在的凭证；已删除/未知 id 拒绝写入（与凭证删除
+/// 共享生命周期域锁，防止删除窗口内写回旧引用）。
 #[tauri::command]
 pub fn bookmarks_upsert(bookmark: Bookmark, state: State<'_, AppState>) -> Result<(), AppError> {
-    state.bookmarks.upsert(bookmark).map_err(store_error)
+    state.upsert_bookmark_validated(bookmark)
 }
 
 /// 按 id 删除书签（幂等）。

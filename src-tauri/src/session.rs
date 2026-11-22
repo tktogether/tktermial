@@ -536,19 +536,20 @@ impl SessionService {
 
 /// 会话进入已建立态时戳记书签"上次连接"（Round 9：记录时刻 = 进入已建立态；
 /// 失败不写；同时为 M2"最近"虚拟组的依赖字段）。落盘失败上抛由调用方降级。
+///
+/// R1 C1：只更新时间戳（`BookmarkStore::touch_last_connected`），不重写整条
+/// 书签——并发凭证删除正在解除引用时，戳记不会把旧 `credential_id` 写回。
 pub(crate) fn mark_bookmark_connected(
     bookmarks: &BookmarkStore,
     bookmark_id: Uuid,
 ) -> Result<(), AppError> {
-    let mut bookmark = bookmarks
-        .list()
-        .into_iter()
-        .find(|b| b.id == bookmark_id)
-        .ok_or(AppError::BookmarkNotFound(bookmark_id))?;
-    bookmark.last_connected_at = Some(now_epoch_secs());
-    bookmarks
-        .upsert(bookmark)
-        .map_err(|e| AppError::Store(e.to_string()))
+    let updated = bookmarks
+        .touch_last_connected(bookmark_id, now_epoch_secs())
+        .map_err(|e| AppError::Store(e.to_string()))?;
+    if !updated {
+        return Err(AppError::BookmarkNotFound(bookmark_id));
+    }
+    Ok(())
 }
 
 /// 当前 epoch 秒（时钟回拨等异常回退 0）。

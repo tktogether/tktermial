@@ -18,8 +18,9 @@
 //! 断线处理（Task 10，依据 T9 移交要点）：
 //! - 横幅以"收到 closed 事件"为准（open→attach 窗口的盲区场景由 T14
 //!   真实环境验证）；文案 = 分类标签（i18n）+ 后端原因原文；
-//! - 重连 = 以相同 kind（bookmark）参数再次 `session_open`，新 sessionId
-//!   经 [activeId] 依赖复用组件重绑；旧会话不重复 close（后端幂等且已
+//! - 重连：上层提供 `onReconnect` 时只上抛请求（由 App 凭证预检/统一连接流
+//!   执行，R1 C3）；缺省时以相同 kind 参数再次 `session_open`，新 sessionId
+//!   经 [activeId] 依赖复用组件重绑，旧会话不重复 close（后端幂等且已
 //!   结束）。上层未传 `kind` 时只展示横幅，不提供重连。
 
 import { useEffect, useRef, useState } from 'react'
@@ -69,6 +70,10 @@ export interface TerminalViewProps {
   /** 终端内重连成功：上抛新 sessionId，供上层回写 pane.sessionId（文件栏
    * 等外围视图随新会话重挂载）。缺省时仅组件内部换绑（既有行为）。 */
   onSessionReplaced?: (sessionId: string) => void
+  /** 重连统一入口（R1 C3）：提供时横幅/右键菜单的"重连"只上抛请求，由
+   * 上层执行凭证预检与统一连接流（不在本组件直接 session_open）；缺省时
+   * 保持组件内重连（既有行为，供独立冒烟）。 */
+  onReconnect?: () => void
 }
 
 export default function TerminalView({
@@ -76,6 +81,7 @@ export default function TerminalView({
   kind,
   onClose,
   onSessionReplaced,
+  onReconnect,
 }: TerminalViewProps) {
   const { t } = useTranslation()
   // 主题（ThemeProvider 缺省回退暗色）：变化时热更新终端 theme 项（§8 即时生效）。
@@ -295,10 +301,15 @@ export default function TerminalView({
     }
   }, [theme])
 
-  /** 重连：以相同 kind 参数再次 session_open；成功则换绑新会话并清横幅，
-   * 失败则横幅保留、原因按本次失败更新（旧会话不重复 close）。 */
+  /** 重连：优先走上层统一入口（凭证预检/连接流，R1 C3）；未提供时以相同
+   * kind 参数再次 session_open，成功换绑并清横幅，失败按本次原因更新
+   *（旧会话不重复 close）。 */
   const handleReconnect = () => {
     if (!kind || reconnecting) return
+    if (onReconnect !== undefined) {
+      onReconnect()
+      return
+    }
     setReconnecting(true)
     void openSession(kind)
       .then((id) => {
