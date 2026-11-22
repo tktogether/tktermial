@@ -30,16 +30,18 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tk_core::credentials::{CredError, Credential, CredentialKind, CredentialStore};
+use tk_core::ssh::{HostKeyConfirm, SshAuth, SshConfig, SshSession};
 use tk_core::store::{BookmarkStore, GroupStore};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::session::{AppError, SessionEvent, SessionId, SessionKind, SessionService};
+use crate::session::{AppError, ConnectProgressMark, SessionEvent, SessionId, SessionKind, SessionService};
 
 /// 凭证库槽位：启动时探测落盘状态，解锁/创建后持有内存 store 与凭证索引。
 pub enum VaultSlot {
@@ -126,6 +128,14 @@ impl AppState {
     }
 
     /// 解锁既有凭证库（用户口令一次性上行）。
+    ///
+    /// Round 4 解锁性能（用户实测"主口令验证时间太长"，基线 6.4s）：解锁路径
+    /// 原 scrypt 推导 3-4 次——迁移预检先解密 1-2 次 + `open` 1 次 + 索引文件级
+    /// 再解密 1 次。重构后**只推导一次**：
+    /// - `CredentialStore::open` 一把过（唯一合法推导）；
+    /// - 迁移预检去解密化：仅当 open 报口令错误时才尝试 M0 空口令遗留迁移
+    ///   （遗留判定不再"先试解密"——正常库解锁不再白付推导）；
+    /// - 凭证索引直接取 store 内存集合（`CredentialStore::all`），不重读盘。
     pub fn vault_unlock(&self, password: &str) -> Result<(), AppError> {
         let mut slot = self.vault.lock().expect("vault slot poisoned");
         match &*slot {
@@ -136,11 +146,23 @@ impl AppState {
             VaultSlot::Locked => {}
         }
         let path = self.data_dir.join("vault.json");
-        // M0 空口令遗留库的一次性迁移（详见模块注释；正常库为无操作）。
-        migrate_legacy_empty_password_vault(&path, password).map_err(cred_error)?;
-        let store = Arc::new(CredentialStore::open(&path, password).map_err(cred_error)?);
-        // 凭证索引：解锁期按同一口令做文件级解密（core 无枚举 API）。
-        let index = read_vault_index(&path, password).map_err(cred_error)?;
+        let store = match CredentialStore::open(&path, password) {
+            Ok(store) => store,
+            Err(CredError::BadPassword) => {
+                // 口令错误 → 尝试 M0 空口令遗留库一次性迁移（非遗留库原样
+                // 返回口令错误，不改变 UX 语义）。
+                let migrated =
+                    migrate_legacy_empty_password_vault(&path, password).map_err(cred_error)?;
+                if !migrated {
+                    return Err(AppError::Store(cred_error(CredError::BadPassword).to_string()));
+                }
+                CredentialStore::open(&path, password).map_err(cred_error)?
+            }
+            Err(e) => return Err(cred_error(e)),
+        };
+        // 凭证索引：直接复用 store 内存集合（不重读盘/重解密——第二次 KDF 消除）。
+        let index = store.all();
+        let store = Arc::new(store);
         *self
             .service
             .write()
@@ -308,17 +330,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// M0 空口令遗留库的一次性迁移：用户口令可解 → 正常库，无操作；用户口令
-/// 解包失败而空口令可解、且载荷为本库 JSON 文档 → 以原明文按新主口令重新
-/// 加密原子落盘。空口令也解不开 → 非遗留库，按口令错误呈现（文件损坏由
-/// 后续 open 以 Corrupt 呈现，不在此扩大判定）。
-fn migrate_legacy_empty_password_vault(path: &Path, new_password: &str) -> Result<(), CredError> {
+/// M0 空口令遗留库的一次性迁移（Round 4 解锁性能：去预检解密化——仅在
+/// 用户口令 `open` 失败后才进入本函数）。空口令可解且载荷确为本库 JSON 文档
+/// → 以原明文按新主口令重新加密原子落盘，返回 true；空口令也解不开 →
+/// 非遗留库，返回 false（调用方原样呈现口令错误，不扩大判定）。
+fn migrate_legacy_empty_password_vault(path: &Path, new_password: &str) -> Result<bool, CredError> {
     let ciphertext = std::fs::read(path)?;
-    if age::decrypt(&scrypt_identity(new_password), &ciphertext).is_ok() {
-        return Ok(()); // 正常库：迁移为无操作
-    }
-    let plaintext = age::decrypt(&scrypt_identity(""), &ciphertext)
-        .map_err(|_| CredError::BadPassword)?;
+    let plaintext = match age::decrypt(&scrypt_identity(""), &ciphertext) {
+        Ok(plaintext) => plaintext,
+        // 空口令解不开：非遗留库（正常库口令错误 / 其他库），不迁移。
+        Err(_) => return Ok(false),
+    };
     let plaintext = Zeroizing::new(plaintext);
     // 载荷校验：确为本库文档形态才重包（防把任意空口令 age 文件误判为遗留库）。
     let doc: VaultFileDoc = serde_json::from_slice(&plaintext)?;
@@ -330,26 +352,7 @@ fn migrate_legacy_empty_password_vault(path: &Path, new_password: &str) -> Resul
     writer.write_all(&json)?;
     writer.finish()?;
     write_atomic(path, &repacked)?;
-    Ok(())
-}
-
-/// age 解密错误 → 凭证库错误（与 core credentials.rs 同一判定语义）。
-fn map_decrypt_error(e: age::DecryptError) -> CredError {
-    match e {
-        age::DecryptError::DecryptionFailed => CredError::BadPassword,
-        age::DecryptError::Io(e) => CredError::Corrupt(format!("payload decrypt failed: {e}")),
-        other => CredError::Corrupt(other.to_string()),
-    }
-}
-
-/// 以主口令做文件级解密，取回凭证索引（明文缓冲 Zeroizing）。
-fn read_vault_index(path: &Path, password: &str) -> Result<Vec<Credential>, CredError> {
-    let ciphertext = std::fs::read(path)?;
-    let plaintext = Zeroizing::new(
-        age::decrypt(&scrypt_identity(password), &ciphertext).map_err(map_decrypt_error)?,
-    );
-    let doc: VaultFileDoc = serde_json::from_slice(&plaintext)?;
-    Ok(doc.credentials)
+    Ok(true)
 }
 
 /// 把会话事件通道转发为 Tauri 事件；`Closed` 事件后停止。
@@ -371,14 +374,30 @@ fn spawn_emitter(app: AppHandle, id: SessionId, mut rx: mpsc::Receiver<SessionEv
 
 /// 打开会话（Local 或 Ssh），返回会话 id；输出经事件流转发。
 /// 凭证库未解锁（服务未装配）时以错误拒绝。
+///
+/// Round 4 连接过程：SSH 连接各阶段标记在连接推进期间产生（成功与失败路径
+/// 均然）；命令返回前统一冲刷为 `session://progress/{token}` 事件（token 为
+/// 前端生成并随 `progress_token` 上行的关联 id——后端会话 id 在连接完成后才
+/// 存在，无法承载连接期事件；契约裁定同 session_attach 先例）。前端在调用
+/// session_open 前注册监听、返回后延迟注销，保证事件全部送达。
 #[tauri::command]
 pub async fn session_open(
     app: AppHandle,
     kind: SessionKind,
+    progress_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SessionId, AppError> {
     let service = state.service().ok_or_else(vault_locked_error)?;
-    let (id, rx) = service.open(kind).await?;
+    // 进度通道：capacity 8 > 阶段数 5，全程 try_send 不阻塞连接路径。
+    let (progress_tx, mut progress_rx) = mpsc::channel::<ConnectProgressMark>(8);
+    let result = service.open_with_progress(kind, Some(progress_tx)).await;
+    // 成败都冲刷已产生的阶段标记（失败时前端过程条保留各阶段状态与错误落点）。
+    if let Some(token) = progress_token {
+        while let Ok(mark) = progress_rx.try_recv() {
+            let _ = app.emit(&format!("session://progress/{token}"), mark);
+        }
+    }
+    let (id, rx) = result?;
     spawn_emitter(app, id, rx);
     Ok(id)
 }
@@ -421,4 +440,215 @@ pub async fn session_resize(
 pub async fn session_close(id: SessionId, state: State<'_, AppState>) -> Result<(), AppError> {
     let service = state.service().ok_or_else(vault_locked_error)?;
     service.close(id).await
+}
+
+// —— 测试连接（Round 4：表单内联连通性验证，材料不落库） ——
+
+/// "测试连接"超时（秒）：覆盖慢链路 dial+handshake+auth+shell 全流程。
+const CONNECTION_TEST_TIMEOUT_SECS: u64 = 30;
+
+/// "测试连接"认证材料：来自表单当前输入，一次性上行，不落库。
+/// `Credential` 为已有凭证 id——服务端从已解锁凭证库解出秘密（秘密永不回传前端）。
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ConnectionTestAuth {
+    /// 不使用凭证：仅探测主机可达 + SSH 握手应答（不认证）。
+    None,
+    /// 表单明文口令。
+    Password { secret: String },
+    /// 表单粘贴的 OpenSSH PEM 私钥（可带密钥口令）。
+    Key { pem: String, passphrase: Option<String> },
+    /// 已有凭证：按 id 从凭证库解出认证材料。
+    Credential { id: uuid::Uuid },
+}
+
+/// "测试连接"结果：成功带总耗时；失败带后端原因原文（前端按既有错误文案
+/// 分类渲染红色结果行）。
+#[derive(Debug, Serialize)]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+/// 测试连接：表单当前 host/username/认证材料发起一次性 SSH 连接
+/// （core `SshSession`：connect → shell_channel → disconnect），30s 超时。
+/// 材料不落库、不进凭证库；凭证 id 路径在服务端解密，秘密不出后端。
+#[tauri::command]
+pub async fn connection_test(
+    host: String,
+    port: u16,
+    username: String,
+    auth: ConnectionTestAuth,
+    state: State<'_, AppState>,
+) -> Result<ConnectionTestResult, AppError> {
+    // 认证材料装配（同步段：凭证库锁不跨 await）。
+    let ssh_auth: Option<SshAuth> = match &auth {
+        ConnectionTestAuth::None => None,
+        ConnectionTestAuth::Password { secret } => {
+            Some(SshAuth::Password(Zeroizing::new(secret.clone())))
+        }
+        ConnectionTestAuth::Key { pem, passphrase } => Some(SshAuth::Key {
+            pem: Zeroizing::new(pem.clone().into_bytes()),
+            passphrase: passphrase.clone().map(Zeroizing::new),
+        }),
+        ConnectionTestAuth::Credential { id } => {
+            let slot = state.vault.lock().expect("vault slot poisoned");
+            let VaultSlot::Unlocked { index, .. } = &*slot else {
+                return Err(vault_locked_error());
+            };
+            let credential = index
+                .iter()
+                .find(|c| c.id == *id)
+                .ok_or_else(|| AppError::Store(format!("credential {id} not found")))?;
+            Some(SshAuth::try_from(&credential.kind).map_err(|e| AppError::Ssh(e.to_string()))?)
+        }
+    };
+
+    let confirm = HostKeyConfirm::auto(state.data_dir.join("known_hosts"));
+    let started = std::time::Instant::now();
+    // 占位认证字段仅用于 None 路径的 SshConfig 完整性（connect_no_auth 不读它）。
+    let placeholder_auth = SshAuth::Password(Zeroizing::new(String::new()));
+    let cfg = SshConfig {
+        host: host.clone(),
+        port,
+        username: username.clone(),
+        auth: ssh_auth.clone().unwrap_or(placeholder_auth),
+    };
+    let has_auth = ssh_auth.is_some();
+
+    let attempt = tokio::time::timeout(Duration::from_secs(CONNECTION_TEST_TIMEOUT_SECS), async move {
+        let mut session = if has_auth {
+            SshSession::connect(cfg, confirm)
+                .await
+                .map_err(|e| AppError::Ssh(e.to_string()))?
+        } else {
+            SshSession::connect_no_auth(cfg, confirm)
+                .await
+                .map_err(|e| AppError::Ssh(e.to_string()))?
+        };
+        // 有认证材料时连 shell 通道（完整链路）；仅探测时握手成功即视为可达。
+        if has_auth {
+            session
+                .shell_channel()
+                .await
+                .map_err(|e| AppError::Ssh(e.to_string()))?;
+        }
+        session.disconnect().await.map_err(|e| AppError::Ssh(e.to_string()))?;
+        Ok::<(), AppError>(())
+    })
+    .await;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match attempt {
+        Ok(Ok(())) => Ok(ConnectionTestResult { ok: true, elapsed_ms, error: None }),
+        Ok(Err(e)) => Ok(ConnectionTestResult { ok: false, elapsed_ms, error: Some(e.to_string()) }),
+        Err(_) => Ok(ConnectionTestResult {
+            ok: false,
+            elapsed_ms,
+            error: Some(format!("connection test timed out ({CONNECTION_TEST_TIMEOUT_SECS}s)")),
+        }),
+    }
+}
+
+// —— 解锁路径测试（Round 4 解锁性能） ——
+
+#[cfg(test)]
+mod unlock_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const MASTER: &str = "cmd-test-master-pass";
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-cmd-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn sample() -> Credential {
+        Credential {
+            id: uuid::Uuid::new_v4(),
+            name: String::from("dev-server"),
+            kind: CredentialKind::Password {
+                secret: zeroize::Zeroizing::new(b"S3cret!".to_vec()),
+            },
+        }
+    }
+
+    /// 单次推导锁定：unlock 后索引取内存集合——盘上文件损坏，vault_list
+    /// 仍完整返回（索引不重读盘/第二次 KDF 已消除）。
+    #[test]
+    fn unlock_index_served_from_memory() {
+        let dir = temp_dir("unlock-memory");
+        {
+            let state = AppState::init(&dir).expect("init");
+            state.vault_create(MASTER).expect("create vault");
+            state.vault_add(sample()).expect("add credential");
+            // drop 释放 Unlocked 槽位 → 重建后为 Locked（走 unlock 路径）。
+        }
+        let state = AppState::init(&dir).expect("reinit");
+        state.vault_unlock(MASTER).expect("unlock with master");
+
+        // 解锁后破坏盘上文件：vault_list 仍返回内存索引。
+        std::fs::write(dir.join("vault.json"), b"corrupted-after-unlock").expect("corrupt file");
+        let list = state.vault_list().expect("vault_list from memory index");
+        assert_eq!(list.len(), 1, "index served from memory after unlock");
+        assert_eq!(list[0].name, "dev-server");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 错误口令仍按口令错误呈现（非遗留库不迁移），UX 语义不变。
+    #[test]
+    fn wrong_password_still_reports_bad_password() {
+        let dir = temp_dir("wrong-pass");
+        {
+            let state = AppState::init(&dir).expect("init");
+            state.vault_create(MASTER).expect("create vault");
+        }
+        let state = AppState::init(&dir).expect("reinit");
+        let err = state.vault_unlock("totally-wrong").expect_err("must fail");
+        assert!(
+            err.to_string().contains("bad passphrase"),
+            "wrong password must surface as bad passphrase, got {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M0 空口令遗留库：open 失败后进入迁移（去预检解密化路径），迁移后
+    /// 新口令直接可用。
+    #[test]
+    fn legacy_empty_password_vault_migrates_on_unlock() {
+        let dir = temp_dir("legacy-migrate");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        // 构造 M0 遗留库：空口令 age 加密的本库文档形态。
+        let doc = serde_json::json!({ "credentials": [] });
+        let plaintext = serde_json::to_vec(&doc).expect("serialize legacy doc");
+        let encryptor = age::Encryptor::with_user_passphrase(SecretString::from(String::new()));
+        let mut out = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut out).expect("wrap output");
+        std::io::Write::write_all(&mut writer, &plaintext).expect("write plaintext");
+        writer.finish().expect("finish encrypt");
+        std::fs::write(dir.join("vault.json"), &out).expect("write legacy vault");
+
+        let state = AppState::init(&dir).expect("init");
+        state.vault_unlock("new-master").expect("unlock migrates legacy vault");
+
+        // 迁移落盘后：新口令再次解锁（重建 Locked 槽位）直接成功。
+        drop(state);
+        let state = AppState::init(&dir).expect("reinit");
+        state
+            .vault_unlock("new-master")
+            .expect("migrated vault opens with new password");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -191,3 +191,30 @@ fn truncated_file_reports_corrupt() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Round 4 解锁性能：索引（`all`）取内存集合——解锁后即使盘上文件损坏，
+/// 全量枚举仍完整返回（证明不再重读盘/二次解密推导）。
+#[test]
+fn all_serves_memory_set_without_rereading_disk() {
+    let dir = temp_dir("all-memory");
+    let path = dir.join("vault.age");
+
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    let password_id = store.add(sample_password(Uuid::new_v4())).expect("add");
+    let key_id = store.add(sample_key(Uuid::new_v4())).expect("add");
+    store.save().expect("save");
+
+    let reopened = CredentialStore::open(&path, MASTER).expect("open vault");
+    // 模拟解锁后时刻：破坏盘上文件。
+    fs::write(&path, b"corrupted-after-unlock").expect("corrupt vault file");
+
+    let all = reopened.all();
+    assert_eq!(all.len(), 2, "in-memory set must survive disk corruption");
+    assert!(all.iter().any(|c| c.id == password_id));
+    assert!(all.iter().any(|c| c.id == key_id));
+    // 秘密仍可取（T6 契约不受影响）。
+    assert!(reopened.secret(password_id).is_ok());
+    assert!(reopened.secret(key_id).is_ok());
+
+    let _ = fs::remove_dir_all(&dir);
+}

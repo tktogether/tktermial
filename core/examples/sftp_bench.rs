@@ -157,7 +157,7 @@ async fn run() -> Result<Outcome, String> {
     }
 
     // ---- OpenSSH CLI 基线 --------------------------------------------------
-    let key_based = matches!(std::env::var("TKTERMIAL_SSH_TEST_PATH"), Err(_));
+    let key_based = std::env::var("TKTERMIAL_SSH_TEST_PATH").is_err();
     if !key_based {
         print_manual_baseline(&host, port, &user, &local_src, &remote);
         println!("判定: 待补基线（Rust 线已实测；基线命令需人工执行后回填报告）");

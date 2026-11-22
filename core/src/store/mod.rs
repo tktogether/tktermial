@@ -148,10 +148,10 @@ static SHARED_DOCS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<StoreDoc>>>>> = O
 fn shared_doc(path: &Path) -> Result<SharedDoc, StoreError> {
     let registry = SHARED_DOCS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut registry = registry.lock().expect("doc registry poisoned");
-    if let Some(weak) = registry.get(path) {
-        if let Some(doc) = weak.upgrade() {
-            return Ok(doc);
-        }
+    if let Some(weak) = registry.get(path)
+        && let Some(doc) = weak.upgrade()
+    {
+        return Ok(doc);
     }
     let doc: SharedDoc = Arc::new(Mutex::new(read_doc(path)?));
     registry.insert(path.to_path_buf(), Arc::downgrade(&doc));

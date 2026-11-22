@@ -23,6 +23,9 @@ serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.12.7", features = [] }
 tauri-plugin-log = "2"
+# Round 4：终端右键/Ctrl+V 粘贴——WebView2 的 navigator.clipboard.readText
+# 权限策略不可靠，走官方 clipboard-manager 插件（前端 API 见 ui 侧封装）。
+tauri-plugin-clipboard-manager = "2"
 # Task 8：会话服务。russh 经 tk_core 依赖（core 包名重命名沿用 T4/T8 既定方案）。
 tk_core = { package = "core", path = "../core" }
 portable-pty = "0.9"

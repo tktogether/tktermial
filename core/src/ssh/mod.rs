@@ -119,6 +119,38 @@ impl client::Handler for SessionHandler {
     }
 }
 
+/// SSH 连接阶段（Round 4 连接过程展示）：拨号 → 握手 → 认证 → 终端请求 → shell 请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectStage {
+    /// TCP 拨号。
+    Dial,
+    /// SSH 版本交换与密钥协商（含主机指纹校验）。
+    Handshake,
+    /// 用户认证。
+    Auth,
+    /// pty 请求（含服务器确认）。
+    Pty,
+    /// shell 请求（含服务器确认）。
+    Shell,
+}
+
+impl ConnectStage {
+    /// 事件载荷用的阶段名（snake_case，与前端 i18n key 尾段一致）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConnectStage::Dial => "dial",
+            ConnectStage::Handshake => "handshake",
+            ConnectStage::Auth => "auth",
+            ConnectStage::Pty => "pty",
+            ConnectStage::Shell => "shell",
+        }
+    }
+}
+
+/// 连接阶段回调：收到 `(阶段, 该阶段耗时毫秒)`。回调在连接推进路径上同步
+/// 调用，实现体必须轻量（只做转发/记录，不做阻塞工作）。
+pub type ConnectProgress = Arc<dyn Fn(ConnectStage, u64) + Send + Sync>;
+
 /// 一条已认证的 SSH 会话。
 ///
 /// 由 [`SshSession::connect`] 建立；句柄持有连接的通道，丢弃前应显式
@@ -143,18 +175,69 @@ impl SshSession {
     /// - 已存指纹不匹配：直接返回 [`SshError::HostKeyChanged`]；
     /// - 认证被拒：返回 [`SshError::Auth`]。
     pub async fn connect(cfg: SshConfig, host_key_confirm: HostKeyConfirm) -> Result<Self, SshError> {
+        Self::connect_with_progress(cfg, host_key_confirm, None).await
+    }
+
+    /// [`SshSession::connect`] 的分阶段版本（签名兼容：新增方法而非改参）。
+    /// 经 russh 公开的 `client::connect_stream` 把 TCP 拨号与 SSH 握手拆开
+    /// 计时，逐阶段回调 `(阶段, 该阶段耗时毫秒)`；`progress: None` 时行为与
+    /// [`SshSession::connect`] 完全一致（dial 与 handshake 顺序、nodelay 语义
+    /// 与 russh `client::connect` 内部实现相同）。
+    pub async fn connect_with_progress(
+        cfg: SshConfig,
+        host_key_confirm: HostKeyConfirm,
+        progress: Option<&ConnectProgress>,
+    ) -> Result<Self, SshError> {
+        // 拨号：TCP 连接（与 russh connect 内部等价，nodelay 同语义）。
+        let start = std::time::Instant::now();
+        let stream = tokio::net::TcpStream::connect((cfg.host.as_str(), cfg.port))
+            .await
+            .map_err(|e| {
+                SshError::Connect(format!("dial {}:{} failed: {e}", cfg.host, cfg.port))
+            })?;
+        let _ = stream.set_nodelay(true);
+        if let Some(progress) = progress {
+            progress(ConnectStage::Dial, start.elapsed().as_millis() as u64);
+        }
+
+        // 握手：SSH 版本交换 + KEX + 主机指纹校验（SessionHandler 内）。
+        let start = std::time::Instant::now();
         let handler = SessionHandler {
             host: cfg.host.clone(),
             port: cfg.port,
             confirm: host_key_confirm,
         };
-        let mut handle = client::connect(
-            Arc::new(client_config()),
-            (cfg.host.as_str(), cfg.port),
-            handler,
-        )
-        .await?;
+        let mut handle = client::connect_stream(Arc::new(client_config()), stream, handler).await?;
+        if let Some(progress) = progress {
+            progress(ConnectStage::Handshake, start.elapsed().as_millis() as u64);
+        }
+
+        // 认证。
+        let start = std::time::Instant::now();
         auth::authenticate(&mut handle, &cfg.username, &cfg.auth).await?;
+        if let Some(progress) = progress {
+            progress(ConnectStage::Auth, start.elapsed().as_millis() as u64);
+        }
+        Ok(Self { handle })
+    }
+
+    /// 连接并完成握手与主机指纹校验，**不认证**（"测试连接"的可达性探测用：
+    /// 认证材料尚未确定时先验证主机可达且 SSH 服务应答）。`cfg.auth` 不参与
+    /// 本流程（占位值即可）。
+    pub async fn connect_no_auth(cfg: SshConfig, host_key_confirm: HostKeyConfirm) -> Result<Self, SshError> {
+        // 与 connect_with_progress 相同的 dial+handshake 顺序，跳过认证步。
+        let stream = tokio::net::TcpStream::connect((cfg.host.as_str(), cfg.port))
+            .await
+            .map_err(|e| {
+                SshError::Connect(format!("dial {}:{} failed: {e}", cfg.host, cfg.port))
+            })?;
+        let _ = stream.set_nodelay(true);
+        let handler = SessionHandler {
+            host: cfg.host.clone(),
+            port: cfg.port,
+            confirm: host_key_confirm,
+        };
+        let handle = client::connect_stream(Arc::new(client_config()), stream, handler).await?;
         Ok(Self { handle })
     }
 
@@ -169,15 +252,34 @@ impl SshSession {
     /// 其余非预期消息（Data/Eof 等）视为异常报错，保证 T8 数据泵的字节流
     /// 不被本方法截流。
     pub async fn shell_channel(&mut self) -> Result<russh::Channel<russh::client::Msg>, SshError> {
+        self.shell_channel_with_progress(None).await
+    }
+
+    /// [`SshSession::shell_channel`] 的分阶段版本：pty 与 shell 两个请求各自
+    /// 完成确认后回调耗时（`progress: None` 时与 [`SshSession::shell_channel`]
+    /// 行为一致）。
+    pub async fn shell_channel_with_progress(
+        &mut self,
+        progress: Option<&ConnectProgress>,
+    ) -> Result<russh::Channel<russh::client::Msg>, SshError> {
         let mut channel = self.handle.channel_open_session().await?;
+        let mut pty_start = std::time::Instant::now();
         channel
             .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
             .await?;
         channel.request_shell(true).await?;
         for what in ["pty", "shell"] {
+            let stage = if what == "pty" { ConnectStage::Pty } else { ConnectStage::Shell };
             loop {
                 match channel.wait().await {
-                    Some(russh::ChannelMsg::Success) => break,
+                    Some(russh::ChannelMsg::Success) => {
+                        if let Some(progress) = progress {
+                            progress(stage, pty_start.elapsed().as_millis() as u64);
+                        }
+                        // shell 阶段计时从 pty 确认后起算。
+                        pty_start = std::time::Instant::now();
+                        break;
+                    }
                     Some(russh::ChannelMsg::Failure) => {
                         return Err(SshError::Connect(format!(
                             "server rejected {what} request"
@@ -244,6 +346,8 @@ impl TryFrom<&CredentialKind> for SshAuth {
 #[cfg(test)]
 mod tests {
     use super::client_config;
+    use super::{ConnectStage, ConnectProgress};
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// keepalive 配置（A1 修复）：30 秒间隔 × 3 次上限，静默断网约 90 秒内
@@ -259,5 +363,29 @@ mod tests {
         assert_eq!(cfg.maximum_packet_size, default.maximum_packet_size);
         assert_eq!(cfg.anonymous, default.anonymous);
         assert_eq!(cfg.nodelay, default.nodelay);
+    }
+
+    /// Round 4 连接阶段名：snake_case 且覆盖五阶段（事件载荷契约）。
+    #[test]
+    fn connect_stage_names_cover_five_stages() {
+        let names: Vec<&'static str> = [
+            ConnectStage::Dial,
+            ConnectStage::Handshake,
+            ConnectStage::Auth,
+            ConnectStage::Pty,
+            ConnectStage::Shell,
+        ]
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+        assert_eq!(names, ["dial", "handshake", "auth", "pty", "shell"]);
+    }
+
+    /// 阶段回调类型可跨线程共享（SessionService 在异步任务里调用）。
+    #[test]
+    fn connect_progress_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ConnectProgress>();
+        let _ = Arc::new(|_stage: ConnectStage, _ms: u64| {}) as ConnectProgress;
     }
 }

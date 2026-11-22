@@ -220,6 +220,13 @@ impl CredentialStore {
         })
     }
 
+    /// 全量凭证（含秘密）克隆——命令层凭证索引（credentials_list）数据源。
+    /// Round 4 解锁性能：解锁路径只在 `open` 做一次 scrypt 推导，内存集合
+    /// 由此取得，**不再整库重读盘/重解密**（T6 只消费 `secret`，不受影响）。
+    pub fn all(&self) -> Vec<Credential> {
+        self.vault.lock().expect("credential vault poisoned").clone()
+    }
+
     /// 按 id 删除凭证；id 不存在时为无操作（与 store 层语义一致）。
     pub fn delete(&self, id: uuid::Uuid) -> Result<(), CredError> {
         self.vault

@@ -23,7 +23,8 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use tk_core::credentials::CredentialStore;
 use tk_core::ssh::{
-    ChannelMsg, HostKeyConfirm, SshAuth, SshChannelReadHalf, SshChannelWriteHalf, SshConfig, SshSession,
+    ChannelMsg, ConnectProgress, ConnectStage, HostKeyConfirm, SshAuth, SshChannelReadHalf,
+    SshChannelWriteHalf, SshConfig, SshSession,
 };
 use tk_core::store::BookmarkStore;
 use tokio::sync::mpsc;
@@ -55,6 +56,16 @@ pub enum SessionEvent {
     Output(Vec<u8>),
     /// 会话退出；恰好发送一次，之后通道关闭。
     Closed(String),
+}
+
+/// 连接进度标记（Round 4 连接过程展示）：阶段名 + 该阶段耗时毫秒。
+/// 随连接推进逐个产生（`session://progress` 事件载荷）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectProgressMark {
+    /// 阶段名（core `ConnectStage::as_str`：dial/handshake/auth/pty/shell）。
+    pub stage: String,
+    /// 该阶段耗时（毫秒）。
+    pub ms: u64,
 }
 
 /// 会话服务错误；Tauri 命令层原样透出（序列化为错误文案）。
@@ -158,9 +169,21 @@ impl SessionService {
         &self,
         kind: SessionKind,
     ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
+        self.open_with_progress(kind, None).await
+    }
+
+    /// [`SessionService::open`] 的带进度版本：SSH 连接各阶段（dial/handshake/
+    /// auth/pty/shell）完成时经 `progress` 通道发出 [`ConnectProgressMark`]；
+    /// `progress: None` 或接收端被丢弃时进度就地丢弃，连接行为不变。
+    /// Local（ConPTY）会话无阶段可报，不发任何进度。
+    pub async fn open_with_progress(
+        &self,
+        kind: SessionKind,
+        progress: Option<mpsc::Sender<ConnectProgressMark>>,
+    ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
         match kind {
             SessionKind::Local { shell } => self.open_local(shell).await,
-            SessionKind::Ssh { bookmark_id } => self.open_ssh(bookmark_id).await,
+            SessionKind::Ssh { bookmark_id } => self.open_ssh(bookmark_id, progress).await,
         }
     }
 
@@ -347,10 +370,12 @@ impl SessionService {
         Ok((id, rx_out))
     }
 
-    /// 打开 SSH 会话：书签 → 凭证 → 连接 → shell 通道，汇入同一事件管线。
+    /// 打开 SSH 会话：书签 → 凭证 → 连接（分阶段上报）→ shell 通道，汇入同一
+    /// 事件管线。
     async fn open_ssh(
         &self,
         bookmark_id: Uuid,
+        progress: Option<mpsc::Sender<ConnectProgressMark>>,
     ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
         let bookmark = self
             .bookmarks
@@ -372,11 +397,21 @@ impl SessionService {
         };
         // M0 阶段首连自动信任（TOFU 记录指纹）；首连确认交互随连接管理 UI 引入。
         let confirm = HostKeyConfirm::auto(&self.known_hosts);
-        let mut session = SshSession::connect(cfg, confirm)
+        // 阶段回调：core 连接推进时逐阶段发出 (阶段名, 毫秒)。接收端被丢弃
+        // （调用方未取进度）时发送失败，就地忽略——连接行为不受影响。
+        let on_stage: ConnectProgress = Arc::new(move |stage: ConnectStage, ms: u64| {
+            if let Some(progress) = &progress {
+                let _ = progress.try_send(ConnectProgressMark {
+                    stage: stage.as_str().to_owned(),
+                    ms,
+                });
+            }
+        });
+        let mut session = SshSession::connect_with_progress(cfg, confirm, Some(&on_stage))
             .await
             .map_err(|e| AppError::Ssh(e.to_string()))?;
         let channel = session
-            .shell_channel()
+            .shell_channel_with_progress(Some(&on_stage))
             .await
             .map_err(|e| AppError::Ssh(e.to_string()))?;
         let (read_half, write_half) = channel.split();

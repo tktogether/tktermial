@@ -8,6 +8,7 @@ pub mod store_commands;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
+    .plugin(tauri_plugin_clipboard_manager::init())
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
@@ -33,6 +34,8 @@ pub fn run() {
       commands::vault_status,
       commands::vault_unlock,
       commands::vault_create,
+      // 测试连接（Round 4：表单内联连通性验证）
+      commands::connection_test,
       // 台账/目录/凭证库（Task 11）
       store_commands::bookmarks_list,
       store_commands::bookmarks_upsert,
