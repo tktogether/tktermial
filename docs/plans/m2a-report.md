@@ -2,6 +2,7 @@
 
 - 日期：2026-11-23
 - 被验收产品代码：`7621462`（T13/T14 修复后；当前分支另有 docs 提交 `fc9c523`，不含产品代码变更）
+- 定向复测：2026-11-24，产品 HEAD `596765d`（T16 修复后）；原 BLOCKED 记录与证据保留，复测章节见 §2.9，结论更新见 §5。
 - 环境：真实 Windows + WebView2 实机（CDP `127.0.0.1:9577`）；隔离实例通过 Tauri `app.appDirectoriesOverride` 指向 `D:\dev-env\tmp\tk-m2a-t12\isolated`，WebView2 数据目录同为该目录下 `EBWebView`。
 - 测试主机：**测试主机 A（21001 端口，弱链路）**与**测试主机 B（局域网，22 端口）**。本报告不包含任何真实主机地址、用户名、口令或凭证；截图仅以文件名引用（截图内可能出现现场地址）。
 - 方法：CDP 驱动真实 WebView2；内部拖拽用真实鼠标事件；远端命令经应用内终端会话执行；截图存 `.oil-ui/m2a/`（git 忽略）。
@@ -86,23 +87,65 @@
 - 本轮未删除、未重命名；清理需用户确认并评估内容、备份后处理。
 - 截图：`t12-env-legacy-users-mojibake.png`。
 
+### 2.9 T16 修复后定向复测（HEAD 596765d，2026-11-24）
+
+- 隔离：dev 栈以 `--config D:/dev-env/tmp/tk-m2a-t12/tauri-isolated.json` 启动；WebView2 进程命令行含 `--user-data-dir="D:\dev-env\tmp\tk-m2a-t12\isolated\EBWebView"`，启动时隔离书签 4 条、无测试主机 B 条目。运行期间隔离 `bookmarks.json`/`vault.json` 写入时间为 2026-11-24 00:40；用户真实 `%APPDATA%\com.tktermial.app` 的 bookmarks/known_hosts mtime 仍为 2026-11-23 18:23/14:51，`%LOCALAPPDATA%\com.tktermial.app\EBWebView` mtime 仍为 18:24，均未被写入。全程仅使用测试主机 B 页签，未调用打开测试主机 A 的辅助函数。
+- 大文件夹具位于应用 homeDir 下 `%USERPROFILE%\tk-m2a-t12-test`，1 GiB 逻辑大小，`fs.statSync().blocks=0`（NTFS sparse，物理分配 0 字节，未占用 C 盘空间）；本地浏览器无跨盘/盘符切换，D 盘 junction 在 `DirEntry::metadata` 下 `is_dir=false`、无法进入（非阻塞产品观察，见 §3 第 5 项）。
+
+#### A. T7 重命名覆盖（PASS）
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 目标文件已存在 → 覆盖确认 → 实际覆盖 | PASS | 确认框原文含 `重命名覆盖确认`、完整源/目标路径；点击“覆盖”后无 `remote-action-error`，目标 SHA256 `9625699e30a4bc06133e02b81b6419488d9e9c0baeca387d36502f4579f76ccb` = 源内容，源消失，目录无 `.tktermial-*`/rename-tmp/rename-bak 残留。截图 `t12r-a1-overwrite-confirm.png`、`t12r-a1-overwrite-done.png`。 |
+| 普通重命名到不存在目标 | PASS | 直接成功，无覆盖确认（点击后 1.2 s 内未出现 alertdialog）；目标哈希 `0231cf4ceeee81c692d615e9bf3c6bc0dba2e0dc298365b92bb12f0ce71c90b7` = 源内容，源消失。截图 `t12r-a2-normal-rename.png`。 |
+| 目标为目录 | PASS | 确认框显示完整目标路径；点击“覆盖”后提示 `操作失败：ssh error: ssh io error: refusing to overwrite directory target "/tmp/tk-m2a-t12-retest/dir-target": remove it first or choose another name`；`dir-target` 仍为目录、`keep.txt` 哈希不变、`file-src.txt` 保持、无递归删除、无工件。截图 `t12r-a3-dir-target-rejected.png`、`t12r-a3-dir-target-kept.png`。 |
+
+#### B. T13 源指纹变化即时反馈（PASS）
+
+- 失败注入：从本地 1 GiB 稀疏文件上传到远端不存在目标；运行到 57,671,680 B 时将源截断为 314,572,800 B，job `id=2` 失败：`transfer size mismatch: expected 1073741824 bytes, got 314572800 (offset 0, copied 314572800)`；size=1,073,741,824。截图 `t12r-b1-job-failed.png`。
+- 第一次 retry（不收起/刷新抽屉，直接点该行“重试”）：行状态全程 `failed`（每 50 ms 采样，点击后首个样本 52 ms 即 failed），无 `queued`/`running` 回退；行内错误含 `source changed since first attempt (fingerprint mismatch: recorded size=1073741824 ...); resume refused`（采样日志截断 80 字符，完整原文格式见 B5 错误条）；后端无新 job id。队列错误条为空，原因由行内 `transfer-error` 即时呈现。截图 `t12r-b2-retry-immediate-failed.png`。
+- 第二次 retry（同源变化、同文案）：58 ms 内仍为 `failed`，指纹原因保留、未被 `queued` 覆盖；无新后端 job id。截图 `t12r-b3-retry-same-text.png`。
+- 正常重试：恢复源为 1 GiB 并还原原始 mtime（`mtime_secs` 一致），删除远端目标与 `.part` 后点“重试”；job 2 状态 `queued`（7 ms）→ `running`（323 ms，35,651,584 B）→ `done`（10.347 s，1,073,741,824 B），SHA256 `49bc20df15e412a64472421e13fe86ff1c5165e18b2afccf160d4dc19fe68a14` 与本地一致；无重复 job、无 `.tktermial-*` 残留。截图 `t12r-b4-normal-retry-done.png`。
+- resume 路径：另一 1 GiB 稀疏文件上传，job `id=3` 在 59,768,832 B 暂停；将源截断为 536,870,912 B 后点“恢复”；58 ms 内行 `failed`，无 `queued`/`running`，无新 job；队列错误条原文：`操作失败：transfer error: source changed since first attempt (fingerprint mismatch: recorded size=1073741824 mtime=Some(1795451693), current size=536870912 mtime=Some(1795451696)); resume refused`。截图 `t12r-b5-resume-fingerprint-failed.png`。
+
+#### C. 小范围回归与自动化门禁
+
+- 小文件上传：job 4 `done`，32 B，SHA256 `dc5b32282f825b44728ec13b9adff8ca227a666f51b80bc0f49e81d802206e0d` 本地/远端一致；小文件下载：job 5 `done`，34 B，SHA256 `f2cf9f50ccf52b358bb4303c2dc5946211efda233afbf981b8c4b10591080f1a` 本地/远端一致；两侧刷新后文件均可见。截图 `t12r-c1-small-upload-done.png`、`t12r-c2-small-download-done.png`、`t12r-c3-refresh.png`。
+- 观察（非阻塞）：极快下载完成后 job 5 的 UI 行仍停留 `running 0%`，收起/展开队列抽屉触发对账后转 `done`；文件与哈希正确。属完成事件监听注册与极快任务完成的竞态，见 §3 第 4 项。
+
+| 门禁 | 命令 | 实际结果 |
+|---|---|---|
+| Rust workspace 测试 | `cargo test --workspace` | **184 passed / 0 failed / 12 ignored**，exit 0；core 单测 52、transfers 16/16、transfer_commands 22/22、session 9/9。首次在 dev 栈运行中执行因 `tktermial.exe` 被占用无法替换（exit 101，非测试失败）；停止 dev 栈后重跑通过。 |
+| UI 单测 | `pnpm --filter ui test` | 33 个测试文件、**507 passed / 0 failed**（11.38 s），exit 0。 |
+| UI 构建 | `pnpm --filter ui build` | 成功，exit 0；仅既有 chunk >500 kB 与动态导入提示。 |
+| UI lint | `pnpm --filter ui lint` | **0 errors / 3 warnings**（既有 React effect 提示），exit 0。 |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | exit 0，**0 warning**；仅第三方 `proc-macro-error2` future-incompat 提示。 |
+| 真实 SFTP 集成 | `cargo test -p core --test sftp_dir -- --ignored`（测试主机 B，远端家目录根） | **1 passed / 0 failed**，覆盖文件覆盖替换、无 `.tktermial-` 残留、目录目标拒绝与递归删除。显式传入 POSIX 远端目录时首跑报 `No such file`（目录实际存在，疑为 Git Bash/MSYS 路径转换）；改用默认家目录后通过（环境问题，非产品）。 |
+
+复测截图（`.oil-ui/m2a/`，git 忽略）：`t12r-env-b-connected.png`、`t12r-a1-overwrite-confirm.png`、`t12r-a1-overwrite-done.png`、`t12r-a2-normal-rename.png`、`t12r-a3-dir-target-rejected.png`、`t12r-a3-dir-target-kept.png`、`t12r-b1-job-failed.png`、`t12r-b2-retry-immediate-failed.png`、`t12r-b3-retry-same-text.png`、`t12r-b4-normal-retry-done.png`、`t12r-b5-resume-fingerprint-failed.png`、`t12r-c1-small-upload-done.png`、`t12r-c2-small-download-done.png`、`t12r-c3-refresh.png`。
+
 ## 3. 发现的产品缺陷
 
-1. **重命名覆盖动作失败（阻塞）**：远端重命名目标已存在时，确认覆盖后 `remote_rename` 返回 `sftp: Failure: Failure`（标准 OpenSSH SFTP 的 rename 在目标存在时失败），源与目标均未变化。需要后端在授权覆盖时改用 POSIX rename 扩展或在确认后先删除目标；否则 T7“覆盖确认”只有确认、没有实际覆盖。
-2. **源指纹变化重试的即时反馈缺失（重要）**：旧会话仍活跃时对失败行点“重试”，前端先把行置 `queued`；后端以指纹不匹配拒绝后，界面不显示错误，直到重新打开队列抽屉触发 reconcile 才回到 `failed` 并显示原因。应把后端拒绝即时呈现为失败态与提示。
+1. **重命名覆盖动作失败（阻塞）**：远端重命名目标已存在时，确认覆盖后 `remote_rename` 返回 `sftp: Failure: Failure`（标准 OpenSSH SFTP 的 rename 在目标存在时失败），源与目标均未变化。需要后端在授权覆盖时改用 POSIX rename 扩展或在确认后先删除目标；否则 T7“覆盖确认”只有确认、没有实际覆盖。**状态更新（2026-11-24，HEAD `596765d`）：已修复；§2.9 A1/A2 实机复测 PASS，目标目录拒绝 A3 PASS。**
+2. **源指纹变化重试的即时反馈缺失（重要）**：旧会话仍活跃时对失败行点“重试”，前端先把行置 `queued`；后端以指纹不匹配拒绝后，界面不显示错误，直到重新打开队列抽屉触发 reconcile 才回到 `failed` 并显示原因。应把后端拒绝即时呈现为失败态与提示。**状态更新（2026-11-24，HEAD `596765d`）：已修复；§2.9 B2/B3 retry 与 B5 resume 实机复测 PASS，均在 ≤58 ms 内即时 failed 且无新 job。**
 3. **取消清理异步（观察，非阻塞）**：取消后 UI 行立即消失，后端队列行与当前 `.part` 在数秒后才清理（本次约 4 s 后复查已清除）；失败任务遗留的 `.part` 按设计保留。与 Task 4“cancel 提前返回、以事件/对账收敛”一致，记录供产品知悉。
+4. **极快下载完成事件竞态（观察，非阻塞，复测新增）**：34 B 下载 job 5 后端已 `done`，UI 队列行仍停留 `running 0%`；收起/展开队列抽屉触发 reconcile 后转为 `done`，文件与 SHA256 正确。属 `useTransferEvents` 监听注册与极快任务完成的竞态；建议后续在入队后补一次短延迟对账或事件重放，不阻塞本次 T7/T13 结论。
+5. **本地浏览器无跨盘/盘符切换（观察，非阻塞，复测新增）**：本地浏览器起始路径由系统 homeDir 固定，界面无盘符切换；C 侧 junction 指向 D 目录时 Rust `DirEntry::metadata` 返回 `is_dir=false`，无法进入。本次大文件夹具改用 homeDir 下 1 GiB sparse 文件（物理分配 0）完成，不建议在本次为跨盘改动产品。
 
 ## 4. 遗留与未完成
 
 - 因缺陷 1，T7“重命名覆盖”动作未通过；修复后需复测该路径。
 - 因缺陷 2，恢复路径“拒绝并提示”的即时性需修复后复测。
+- 复测更新（2026-11-24，HEAD `596765d`）：上述两项阻塞已由 T16 修复并在 §2.9 实机复测通过，原阻塞项关闭。新增非阻塞观察：极快下载队列行对账延迟、本地浏览器无跨盘切换（见 §3 第 4、5 项）。
 - A 主机高负载（load average 15–17）导致 100 MB 上传无法在 A 上完成；100 MB 完成/哈希在 B 上验证，A 用于弱链路断线与自动重连观察。
 - 既有 deferred：T11 M3/M4/M5（reconcile 回退、事件 id 竞态、TerminalView 主动断开通知）、T10 M2–M5、T9 residual/Windows 保留名等、字体子集化/code-split 等发布工程项。
 - 交互设计 S0–S8 与文件管理 backlog（HEAD `fc9c523` docs）不在本轮 M2a 验收范围。
 
 ## 5. 结论
 
-M2a 的核心文件闭环（浏览、真实拖拽互传、冲突三策略、100 MB 队列、暂停/恢复/取消、跨会话重试/恢复、重启恢复与哈希校验、自动重连）在实机上均已走通；但**重命名覆盖确认后的实际覆盖失败**是 T7 明确定义的失败路径，且**源指纹变化重试的即时提示**未满足“拒绝并提示”的要求。因此 **M2a 暂不可收口，状态 BLOCKED**。建议修复上述两项产品缺陷后，复跑 T7 重命名覆盖与 T13 指纹变化重试，再做一次小范围回归即可收口。
+**原结论（修复前，2026-11-23，保留）**：M2a 的核心文件闭环（浏览、真实拖拽互传、冲突三策略、100 MB 队列、暂停/恢复/取消、跨会话重试/恢复、重启恢复与哈希校验、自动重连）在实机上均已走通；但**重命名覆盖确认后的实际覆盖失败**是 T7 明确定义的失败路径，且**源指纹变化重试的即时提示**未满足“拒绝并提示”的要求。因此 **M2a 暂不可收口，状态 BLOCKED**。建议修复上述两项产品缺陷后，复跑 T7 重命名覆盖与 T13 指纹变化重试，再做一次小范围回归即可收口。
+
+**复测结论（2026-11-24，HEAD `596765d`）**：T7 重命名覆盖、普通重命名、目录目标拒绝，T13 retry/resume 源指纹变化即时失败，小文件上传/下载与哈希、两侧刷新，以及 Rust/UI 自动化门禁均通过；两项阻塞缺陷已修复并在真实 Windows + WebView2 + 测试主机 B 上复测 PASS。**M2a 可收口，状态 PASS**。极快下载队列行对账延迟与本地浏览器跨盘限制为非阻塞观察，建议纳入后续 backlog。
 
 ## 6. 清理
 
@@ -112,6 +155,10 @@ M2a 的核心文件闭环（浏览、真实拖拽互传、冲突三策略、100 
 - 隔离 dev 栈已按 PID 停止；5173/9577 端口无监听；测试栈未留下孤儿 conhost。
 - 保留：`.oil-ui/m2a/` 截图（git 忽略）、`.smoke` 测试脚本（git 忽略）、隔离数据目录 `D:\dev-env\tmp\tk-m2a-t12\isolated`（供复测）。
 - 用户真实 `%APPDATA%\com.tktermial.app` 在隔离修复后未被写入：bookmarks 最后修改 18:23、known_hosts 14:51，均早于隔离实例启动（20:16）。
+- 复测清理（2026-11-24）：隔离 vault 中测试主机 B 书签与口令凭证已删除（书签 4 条、凭证 4 条，均为备份项）；隔离 known_hosts 中测试主机 B 记录已删除；测试队列 localStorage 已清空。
+- 复测远端：`/tmp/tk-m2a-t12-retest` 与 `/tmp/tk-m2a-t12` 已删除；`find /tmp -maxdepth 1 -name 'tk-m2a-t12*'` 与远端家目录 `tktermial-sftp-*` 检查均无残留，无 `.part`。真实 SFTP 集成用例自行删除其临时目录。
+- 复测本地：`%USERPROFILE%\tk-m2a-t12-test` 中 1 GiB sparse 文件、32 B/34 B 小文件已删除，目录已移除；`D:\dev-env\tmp\tk-m2a-t12\local` 目录已移除。
+- 复测 dev 栈已按 PID 树停止（`taskkill /T`）；5173/9577 无监听，无 `tktermial/cargo/vite/pnpm` 残留进程；conhost 检查未见测试栈孤儿（现存 conhost 均由其他应用或本次 shell 持有）。隔离数据目录 `D:\dev-env\tmp\tk-m2a-t12\isolated` 保留；真实 `%APPDATA%`/`%LOCALAPPDATA%` mtime 与复测前一致（18:23/18:24）。
 
 ## 7. 截图清单（`.oil-ui/m2a/`，git 忽略）
 
@@ -123,3 +170,4 @@ M2a 的核心文件闭环（浏览、真实拖拽互传、冲突三策略、100 
 - 连接/T14：`t12-s5-t14-auto-reconnect-1.png`、`t12-s5-t14-auto-reconnect-2.png`、`t12-s5-t14-auto-limit.png`、`t12-s5-t14-hostkey-prompt-auto.png`、`t12-s5-a-natural-drop.png`、`t12-s5-a-after-drop.png`
 - T7：`t12-s5-rename-overwrite-confirm.png`、`t12-s5-delete-mid-failure.png`、`t12-s5-delete-repair-done.png`、`t12-s5-symlink-delete-rejected.png`
 - 性能：`t12-s6-100mb-running.png`、`t12-s6-100mb-done.png`
+- T16 复测（t12r）：`t12r-env-b-connected.png`、`t12r-a1-overwrite-confirm.png`、`t12r-a1-overwrite-done.png`、`t12r-a2-normal-rename.png`、`t12r-a3-dir-target-rejected.png`、`t12r-a3-dir-target-kept.png`、`t12r-b1-job-failed.png`、`t12r-b2-retry-immediate-failed.png`、`t12r-b3-retry-same-text.png`、`t12r-b4-normal-retry-done.png`、`t12r-b5-resume-fingerprint-failed.png`、`t12r-c1-small-upload-done.png`、`t12r-c2-small-download-done.png`、`t12r-c3-refresh.png`
