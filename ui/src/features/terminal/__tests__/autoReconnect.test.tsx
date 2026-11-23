@@ -115,8 +115,8 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-/** 种一个已建立 SSH pane（sessionId=101，书签不在列表 → 预检直接放行）。 */
-function seedEstablishedPane(): { tabId: string; paneId: string } {
+/** 种一个已建立 SSH pane（缺省 sessionId=101，书签不在列表 → 预检直接放行）。 */
+function seedEstablishedPane(sessionId = '101'): { tabId: string; paneId: string } {
   const ws = useWorkspace.getState()
   const { tabId, paneId } = ws.openTab({
     title: '21001',
@@ -125,7 +125,7 @@ function seedEstablishedPane(): { tabId: string; paneId: string } {
     bookmarkId: BOOKMARK_ID,
     kind: SSH_KIND,
   })
-  ws.setPaneSession(tabId, paneId, '101')
+  ws.setPaneSession(tabId, paneId, sessionId)
   return { tabId, paneId }
 }
 
@@ -402,6 +402,234 @@ describe('自动重连（App 级）', () => {
     expect(sessionOpenCount()).toBe(2)
     expect(paneState(tabId, paneId).status).toBe('established')
     expect(paneState(tabId, paneId).sessionId).toBe('202')
+  })
+
+  // F-1（评审轮 1）：稳定窗口定时器必须在再次断线时失效并保留计数；
+  // 否则“59s 断线 → 窗口到期清零 → 1.5s 后重连计数从 0 起算”可周期突破上限。
+  it('周期 flap：59s 断线时旧稳定窗口不得清零计数（第三次断线停在上限）', async () => {
+    const { tabId, paneId } = seedEstablishedPane()
+    await renderApp()
+    vi.useFakeTimers()
+
+    // 第 1 次自动重连（真实尝试 1）→ 201。
+    act(() => {
+      emitClosed('101', failureForCode('remote_channel_closed', 'remote channel closed'))
+    })
+    await advance(1700)
+    await settleMicrotasks()
+    expect(paneState(tabId, paneId).sessionId).toBe('201')
+    expect(sessionOpenCount()).toBe(1)
+
+    // 稳定窗口未满（59s < 60s）时再次断线：计数应保留为 1。
+    await advance(59_000)
+    expect(listeners.has('session://closed/201')).toBe(true)
+    act(() => {
+      emitClosed('201', failureForCode('remote_channel_closed', 'remote channel closed'))
+    })
+    await advance(1700)
+    await settleMicrotasks()
+    expect(paneState(tabId, paneId).status).toBe('established')
+    expect(paneState(tabId, paneId).sessionId).toBe('202')
+    expect(sessionOpenCount()).toBe(2)
+
+    // 第三次断线：连续自动尝试已达 2 次——旧 60s 窗口不得再清零计数。
+    expect(listeners.has('session://closed/202')).toBe(true)
+    act(() => {
+      emitClosed('202', failureForCode('remote_channel_closed', 'remote channel closed'))
+    })
+    await advance(3000)
+    expect(sessionOpenCount()).toBe(2)
+    expect(paneState(tabId, paneId).status).toBe('disconnected')
+  })
+
+  // F-4（评审轮 1）：自动尝试进行中（negotiating）收到同 pane 的 closed
+  // 属于旧会话迟到事件，不得再安排一次自动重连或回退新流程。
+  it('自动尝试 negotiating 期间再次收到 closed：忽略，不重复发起', async () => {
+    const { tabId, paneId } = seedEstablishedPane()
+    await renderApp()
+    vi.useFakeTimers()
+
+    const staleClosed = listeners.get('session://closed/101')
+    expect(staleClosed).toBeDefined()
+
+    act(() => {
+      emitClosed('101', failureForCode('remote_channel_closed', 'remote channel closed'))
+    })
+    await advance(1500)
+    expect(paneState(tabId, paneId).status).toBe('negotiating')
+    expect(sessionOpenCount()).toBe(1)
+
+    // 旧绑定已解除，但迟到的处理器仍可能被事件通道调用。
+    act(() => {
+      staleClosed!({
+        event: 'session://closed/101',
+        id: 0,
+        payload: failureForCode('remote_channel_closed', 'late duplicate'),
+      })
+    })
+    expect(sessionOpenCount()).toBe(1)
+    expect(paneState(tabId, paneId).status).toBe('negotiating')
+
+    await advance(200)
+    await settleMicrotasks()
+    expect(paneState(tabId, paneId).status).toBe('established')
+    expect(paneState(tabId, paneId).sessionId).toBe('201')
+  })
+
+  // F-4（评审轮 1）：两台主机各自独立——仅被用户主动断开的一台抑制自动
+  // 重连，另一台的意外断线照常自动重连。
+  it('两 pane：仅主动断开的一台不自动，另一台仍自动重连', async () => {
+    const a = seedEstablishedPane('101')
+    const b = seedEstablishedPane('102')
+    await renderApp()
+    await settleMicrotasks()
+    expect(listeners.has('session://closed/102')).toBe(true)
+
+    // 激活页签 A（非活动页签 body 为 display:none，右键菜单须在可见页签
+    // 上操作才能被可访问性查询命中）。
+    act(() => {
+      useWorkspace.getState().activateTab(a.tabId)
+    })
+    const host = document.querySelector('.terminal-host') as HTMLElement
+    fireEvent.contextMenu(host)
+    const menu = document.querySelector('.ctx-menu') as HTMLElement
+    expect(menu).toBeTruthy()
+    fireEvent.click(within(menu).getByRole('button', { name: '断开连接' }))
+    expect(invokeMock).toHaveBeenCalledWith('session_close', { id: 101 })
+
+    vi.useFakeTimers()
+    act(() => {
+      emitClosed('101', failureForCode('remote_channel_closed', 'remote channel closed'))
+      emitClosed('102', failureForCode('remote_channel_closed', 'remote channel closed'))
+    })
+    expect(paneState(a.tabId, a.paneId).status).toBe('disconnected')
+    expect(paneState(b.tabId, b.paneId).status).toBe('disconnected')
+
+    await advance(1700)
+    await settleMicrotasks()
+    expect(sessionOpenCount()).toBe(1)
+    expect(paneState(a.tabId, a.paneId).status).toBe('disconnected')
+    expect(paneState(a.tabId, a.paneId).sessionId).toBe('101')
+    expect(paneState(b.tabId, b.paneId).status).toBe('established')
+    expect(paneState(b.tabId, b.paneId).sessionId).toBe('201')
+  })
+
+  // F-4（评审轮 1）：自动重连触发 hostkey 首连确认时必须挂起等待队列，
+  // 不得自动接受；用户答复后才继续建立。
+  it('自动重连触发 hostkey 首连确认：等待队列，不自动接受', async () => {
+    const { tabId, paneId } = seedEstablishedPane()
+    await renderApp()
+    vi.useFakeTimers()
+
+    let resolveOpen: ((value: number) => void) | undefined
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'vault_status') return Promise.resolve({ status: 'unlocked' })
+      if (command === 'session_open') {
+        return new Promise<number>((resolve) => {
+          resolveOpen = resolve
+        })
+      }
+      if (
+        command === 'bookmarks_list' ||
+        command === 'groups_list' ||
+        command === 'credentials_list' ||
+        command === 'known_hosts_list'
+      ) {
+        return Promise.resolve([])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    act(() => {
+      emitClosed('101', failureForCode('remote_channel_closed', 'remote channel closed'))
+    })
+    await advance(1500)
+    await settleMicrotasks()
+    expect(paneState(tabId, paneId).status).toBe('negotiating')
+
+    const hostkeyEvent = [...listeners.keys()].find((event) =>
+      event.startsWith('session://hostkey/'),
+    )
+    expect(hostkeyEvent).toBeDefined()
+    const token = hostkeyEvent!.slice('session://hostkey/'.length)
+    act(() => {
+      listeners.get(hostkeyEvent!)!({
+        event: hostkeyEvent!,
+        id: 0,
+        payload: {
+          host: '210.0.0.1',
+          port: 22,
+          fingerprint: 'SHA256:first-connect',
+          needs_confirm: true,
+          kind: 'first',
+          stored_fingerprint: null,
+        },
+      })
+    })
+
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog.textContent).toContain('首次连接')
+    expect(paneState(tabId, paneId).status).toBe('negotiating')
+    // 未自动接受：答复命令在用户操作前不得发出。
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'session_hostkey_respond'),
+    ).toBe(false)
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '信任并连接' }))
+    await settleMicrotasks()
+    expect(invokeMock).toHaveBeenCalledWith('session_hostkey_respond', {
+      token,
+      accept: true,
+    })
+
+    act(() => {
+      resolveOpen?.(201)
+    })
+    await advance(200)
+    await settleMicrotasks()
+    expect(paneState(tabId, paneId).status).toBe('established')
+    expect(paneState(tabId, paneId).sessionId).toBe('201')
+  })
+
+  // F-3（评审轮 1）：手动重连必须清理主动断开标记（含旧 sessionId），
+  // 即使后端复用同一 sessionId，新会话的意外断线也不得被误抑制。
+  it('手动重连清理主动断开标记：sessionId 复用后新会话仍可自动重连', async () => {
+    const { tabId, paneId } = seedEstablishedPane()
+    await renderApp()
+
+    // 用户主动断开（不发 closed 事件，模拟标记滞留）。
+    const host = document.querySelector('.terminal-host') as HTMLElement
+    fireEvent.contextMenu(host)
+    const menu = document.querySelector('.ctx-menu') as HTMLElement
+    fireEvent.click(within(menu).getByRole('button', { name: '断开连接' }))
+
+    // 模拟 pane 已进入断开态（closed 事件未到达）：图签动作位显示[重连]。
+    act(() => {
+      useWorkspace
+        .getState()
+        .setPaneDisconnected(tabId, paneId, failureForCode('remote_channel_closed'))
+    })
+    vi.useFakeTimers()
+
+    // 后端复用同一 sessionId：手动重连得到 101。
+    nextSessionId = 101
+    fireEvent.click(screen.getByRole('button', { name: '重连↵' }))
+    await settleMicrotasks()
+    await advance(200)
+    await settleMicrotasks()
+    expect(paneState(tabId, paneId).status).toBe('established')
+    expect(paneState(tabId, paneId).sessionId).toBe('101')
+
+    // 新会话意外断线：若旧 101 标记滞留会被误判主动断开而抑制自动重连。
+    expect(listeners.has('session://closed/101')).toBe(true)
+    act(() => {
+      emitClosed('101', failureForCode('remote_channel_closed', 'remote channel closed'))
+    })
+    await advance(1700)
+    await settleMicrotasks()
+    expect(sessionOpenCount()).toBe(2)
+    expect(paneState(tabId, paneId).status).toBe('established')
+    expect(paneState(tabId, paneId).sessionId).toBe('102')
   })
 
   it('手动重连取消 pending 自动重连（不会产生两次连接）', async () => {

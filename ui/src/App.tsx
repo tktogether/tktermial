@@ -85,6 +85,10 @@ import {
   type SessionHostKeyInfo,
   type SessionKind,
 } from './features/terminal/session'
+import {
+  AUTO_RECONNECT_MAX_ATTEMPTS,
+  rollbackAutoReconnectAttempt,
+} from './features/terminal/autoReconnect'
 import { useWorkspace, type Pane, type PaneInit } from './stores/workspace'
 import {
   notifyTransferSessionClosed,
@@ -197,8 +201,6 @@ interface HostKeyPromptEntry extends SessionHostKeyInfo {
 
 /** 意外断线自动重连（Task 14）：延迟窗口（先留出断线横幅的可见时间）。 */
 const AUTO_RECONNECT_DELAY_MS = 1_500
-/** 每 pane 连续自动重连上限（成功后 60s 稳定窗口重置计数）。 */
-const AUTO_RECONNECT_MAX_ATTEMPTS = 2
 /** 自动重连成功后的稳定窗口：窗口内无再次断线才清零连续计数。 */
 const AUTO_RECONNECT_STABLE_WINDOW_MS = 60_000
 /** 可触发自动重连的失败码（仅传输类意外通道关闭；hostkey/凭证/认证类
@@ -299,8 +301,10 @@ function AppShell() {
   const autoReconnectStableTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
   const autoReconnectCountsRef = useRef(new Map<string, number>())
   const autoReconnectAttemptRef = useRef(new Set<string>())
-  // 用户主动"断开连接"的 sessionId：closed 事件到达时识别并抑制自动重连。
-  const deliberateDisconnectRef = useRef(new Set<string>())
+  // 用户主动"断开连接"标记：sessionId → 所属 paneId。closed 事件到达时
+  // 按 sessionId 识别并抑制自动重连；手动重连/关闭时按 paneId 清理，
+  // 避免旧 sessionId 长期滞留（含 sessionId 复用的理论场景）。
+  const deliberateDisconnectRef = useRef(new Map<string, string>())
   // 启动恢复只执行一次（StrictMode 双 effect 下由 ref 挡住；store 自身也
   // 只在本进程队列为空时载入，不覆盖已在跑任务）。
   const transferRestoreStartedRef = useRef(false)
@@ -521,35 +525,61 @@ function AppShell() {
       .catch(() => {})
   }, [vaultStatus])
 
-  /** 取消某 pane 的 pending 自动重连与全部自动重连记账（定时器/连续计数/
-   * 进行中标记/稳定窗口）。用于 pane/页签关闭、手动重连、卸载——保证不会
-   * 对已关闭 pane 发起迟到连接，也保证手动重连从零计数。 */
-  const cancelAutoReconnect = useCallback((paneId: string): void => {
-    const timer = autoReconnectTimersRef.current.get(paneId)
-    if (timer !== undefined) {
-      clearTimeout(timer)
-      autoReconnectTimersRef.current.delete(paneId)
-    }
+  /** 清除某 pane 的稳定窗口定时器但保留连续计数：意外 established closed /
+   * 重新安排自动重连时必须调用——窗口内再次断线累计计数，旧窗口不得在断线
+   * 或慢重连期间无条件清零（否则周期 flap 可突破每 pane 上限）。 */
+  const clearAutoReconnectStableTimer = useCallback((paneId: string): void => {
     const stableTimer = autoReconnectStableTimersRef.current.get(paneId)
     if (stableTimer !== undefined) {
       clearTimeout(stableTimer)
       autoReconnectStableTimersRef.current.delete(paneId)
     }
-    autoReconnectCountsRef.current.delete(paneId)
-    autoReconnectAttemptRef.current.delete(paneId)
   }, [])
 
-  /** 自动重连成功：启动 60s 稳定窗口；窗口届满且无再次断线才清零连续计数
-   *（窗口内再次断线累计计数，受每 pane 上限约束）。 */
+  /** 取消某 pane 的 pending 自动重连与全部自动重连记账（定时器/连续计数/
+   * 进行中标记/稳定窗口）。用于 pane/页签关闭、手动重连、卸载——保证不会
+   * 对已关闭 pane 发起迟到连接，也保证手动重连从零计数。 */
+  const cancelAutoReconnect = useCallback(
+    (paneId: string): void => {
+      const timer = autoReconnectTimersRef.current.get(paneId)
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        autoReconnectTimersRef.current.delete(paneId)
+      }
+      clearAutoReconnectStableTimer(paneId)
+      autoReconnectCountsRef.current.delete(paneId)
+      autoReconnectAttemptRef.current.delete(paneId)
+    },
+    [clearAutoReconnectStableTimer],
+  )
+
+  /** 清除某 pane 的全部主动断开标记（按 paneId 归属清理，含已不在 pane 上
+   * 的旧 sessionId）：用于手动重连、页签/pane 关闭与卸载，防止 sessionId
+   * 复用时残留标记误抑制自动重连。 */
+  const clearDeliberateDisconnect = useCallback((paneId: string): void => {
+    for (const [sessionId, owner] of deliberateDisconnectRef.current) {
+      if (owner === paneId) deliberateDisconnectRef.current.delete(sessionId)
+    }
+  }, [])
+
+  /** 自动重连成功：启动 60s 稳定窗口；只有窗口内无再次断线且无 pending/进行中
+   * 自动尝试时才清零连续计数（窗口内再次断线累计计数，受每 pane 上限约束）。 */
   const startAutoReconnectStableWindow = useCallback((paneId: string): void => {
-    const existing = autoReconnectStableTimersRef.current.get(paneId)
-    if (existing !== undefined) clearTimeout(existing)
+    clearAutoReconnectStableTimer(paneId)
     const timer = setTimeout(() => {
       autoReconnectStableTimersRef.current.delete(paneId)
+      // 防御竞态：若窗口期间已发生断线（正常路径已清除本定时器），或仍有
+      // pending/进行中的自动尝试（慢重连跨越窗口），旧窗口不得清零计数。
+      if (
+        autoReconnectTimersRef.current.has(paneId) ||
+        autoReconnectAttemptRef.current.has(paneId)
+      ) {
+        return
+      }
       autoReconnectCountsRef.current.delete(paneId)
     }, AUTO_RECONNECT_STABLE_WINDOW_MS)
     autoReconnectStableTimersRef.current.set(paneId, timer)
-  }, [])
+  }, [clearAutoReconnectStableTimer])
 
   /** 为 pane 发起 session_open：代际守卫丢弃晚到 resolve（T10 minor③/T11
    * 模式）——pane 已被关闭时晚到的 sessionId 立即 close 回收。
@@ -768,10 +798,13 @@ function AppShell() {
    * 重连并重置连续计数，再走上层统一连接流。 */
   const reconnectPane = useCallback(
     (tabId: string, paneId: string): void => {
+      // 手动重连重置自动重连计数，并清除该 pane 的主动断开标记（含旧
+      // sessionId 滞留项），确保新会话不会再被误判为用户主动断开。
+      clearDeliberateDisconnect(paneId)
       cancelAutoReconnect(paneId)
       startPaneReconnect(tabId, paneId)
     },
-    [cancelAutoReconnect, startPaneReconnect],
+    [cancelAutoReconnect, clearDeliberateDisconnect, startPaneReconnect],
   )
 
   /** 安排一次延迟自动重连（仅由 handleSessionClosed 的传输类断线调用）：
@@ -781,6 +814,8 @@ function AppShell() {
    *   回调自然无操作。 */
   const scheduleAutoReconnect = useCallback(
     (tabId: string, paneId: string): void => {
+      // 再次断线：旧稳定窗口立即失效（保留连续计数，由本次断线累计）。
+      clearAutoReconnectStableTimer(paneId)
       if (
         autoReconnectTimersRef.current.has(paneId) ||
         autoReconnectAttemptRef.current.has(paneId)
@@ -800,13 +835,15 @@ function AppShell() {
         autoReconnectCountsRef.current.set(paneId, next)
         autoReconnectAttemptRef.current.add(paneId)
         if (!startPaneReconnectRef.current(tabId, paneId)) {
-          // 凭证预检拦截（不绕过 S2）：本次尝试未发起，清除进行中标记。
+          // 凭证预检拦截（不绕过 S2）：本次尝试未发起，回滚计数并清除
+          // 进行中标记——未真正发起的连接不消耗自动重连配额。
           autoReconnectAttemptRef.current.delete(paneId)
+          rollbackAutoReconnectAttempt(autoReconnectCountsRef.current, paneId)
         }
       }, AUTO_RECONNECT_DELAY_MS)
       autoReconnectTimersRef.current.set(paneId, timer)
     },
-    [paneExists],
+    [clearAutoReconnectStableTimer, paneExists],
   )
 
   /** 修复动作成功后恢复当前活动失败 pane（I1）：匹配 predicate 才清除失败
@@ -820,12 +857,14 @@ function AppShell() {
       const pane = tab.panes.find((p) => p.id === tab.activePaneId)
       if (pane === undefined || pane.status !== 'failed' || pane.failure === null) return
       if (!matches(pane, pane.failure)) return
-      // Task 14：修复后的重新接通等价手动重连——取消自动重连残留并重置计数。
+      // Task 14：修复后的重新接通等价手动重连——取消自动重连残留并重置计数，
+      // 同时清理主动断开标记，避免旧 sessionId 残留。
+      clearDeliberateDisconnect(pane.id)
       cancelAutoReconnect(pane.id)
       state.setPaneNegotiating(tab.id, pane.id)
       beginOpen(tab.id, pane.id, pane.kind)
     },
-    [beginOpen, cancelAutoReconnect],
+    [beginOpen, cancelAutoReconnect, clearDeliberateDisconnect],
   )
 
   /** 分屏（§3 主区纵向二分）：新 pane 继承活动 pane 元数据并独立开会话。
@@ -893,7 +932,7 @@ function AppShell() {
         openGenRef.current.delete(pane.id)
         // Task 14：关闭页签清理该 pane 的自动重连定时器与主动断开标记。
         cancelAutoReconnect(pane.id)
-        if (pane.sessionId !== null) deliberateDisconnectRef.current.delete(pane.sessionId)
+        clearDeliberateDisconnect(pane.id)
         // 关闭页签统一清空该页签 pane 的指纹备注：提示虽已解决，但
         // session_open 的拒绝可能尚未到达，避免迟到的备注残留（S4 评审 Minor①）。
         hostkeyNoteRef.current.delete(pane.id)
@@ -906,7 +945,7 @@ function AppShell() {
       notifyTransferSessionClosed(id)
       void closeSession(id).catch(() => {})
     }
-  }, [cancelAutoReconnect, removeHostkeyPrompts])
+  }, [cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts])
 
   /** 关闭分屏 pane：另一 pane 的会话不受影响。S4：该 pane 的全部指纹确认
    * 逐条答复拒绝并移除（队列中其它 pane 的提示继续显示）。 */
@@ -915,7 +954,7 @@ function AppShell() {
     openGenRef.current.delete(paneId)
     // Task 14：关闭 pane 清理自动重连定时器与主动断开标记。
     cancelAutoReconnect(paneId)
-    if (sessionId !== null) deliberateDisconnectRef.current.delete(sessionId)
+    clearDeliberateDisconnect(paneId)
     // 即便该 pane 的提示已解决（备注尚待 session_open 拒绝落位），关闭时
     // 一并清空，防止迟到备注残留（S4 评审 Minor①）。
     hostkeyNoteRef.current.delete(paneId)
@@ -925,7 +964,7 @@ function AppShell() {
       notifyTransferSessionClosed(sessionId)
       void closeSession(sessionId).catch(() => {})
     }
-  }, [cancelAutoReconnect, removeHostkeyPrompts])
+  }, [cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts])
 
   /** pane 会话退出（session://closed）：established → 断开（页签状态点熄灭）；
    * 其余状态忽略（重连窗口期旧会话的 closed 不回退新流程）。Task 11：无论
@@ -944,26 +983,30 @@ function AppShell() {
       // pane 已移除时 sessionId 由关闭页签/pane 的返回队列路径处理。
       notifyTransferSessionClosed(pane?.sessionId)
       if (pane === undefined || pane.status !== 'established') return
+      // 意外 established 断线：旧稳定窗口立即失效，连续计数保留并累计。
+      clearAutoReconnectStableTimer(paneId)
       useWorkspace.getState().setPaneDisconnected(tabId, paneId, failure)
       const sessionId = pane.sessionId
       const deliberate = sessionId !== null && deliberateDisconnectRef.current.has(sessionId)
-      // 本次会话已结束：主动断开标记用后即弃（防集合无限增长）。
+      // 本次会话已结束：主动断开标记用后即弃（防映射无限增长）。
       if (sessionId !== null) deliberateDisconnectRef.current.delete(sessionId)
       if (deliberate || !('Ssh' in pane.kind)) return
       if (!AUTO_RECONNECT_CODES.has(failure.code)) return
       scheduleAutoReconnect(tabId, paneId)
     },
-    [scheduleAutoReconnect],
+    [clearAutoReconnectStableTimer, scheduleAutoReconnect],
   )
 
   /** 用户主动断开（TerminalView 右键"断开连接"）：关闭前标记该 sessionId，
    * 并取消该 pane 可能残留的自动重连；其后的 closed 事件不再自动重连。 */
   const handleUserDisconnect = useCallback(
     (_tabId: string, paneId: string, sessionId: string): void => {
-      deliberateDisconnectRef.current.add(sessionId)
+      // 同一 pane 的旧标记先清理，再登记本次 sessionId。
+      clearDeliberateDisconnect(paneId)
+      deliberateDisconnectRef.current.set(sessionId, paneId)
       cancelAutoReconnect(paneId)
     },
-    [cancelAutoReconnect],
+    [cancelAutoReconnect, clearDeliberateDisconnect],
   )
 
   /** 终端内重连成功：新 sessionId 回写 pane（status → established），
