@@ -282,15 +282,17 @@ export default function TransferQueue({
 
   /**
    * 恢复动作：目标冲突时经 `onConflict`（SftpPanel 的 ConflictDialog 队列）
-   * 选择 overwrite/skip/rename；skip 保持 restore-pending 并提示，其余
-   * 不可恢复（null）显示可操作提示。
+   * 选择 overwrite/skip/rename；skip 保持 restore-pending 并提示；缺指纹
+   * 从头开始（restarted）给出提示；其余不可恢复（null）显示可操作提示。
    */
   const performRestore = (id: number): void => {
     setActionError(null)
     const pending =
       conflictHandler === undefined ? restore(id) : restore(id, conflictHandler)
     void Promise.resolve(pending).then((result) => {
-      if (result === 'skipped') {
+      if (result === 'restarted') {
+        setActionError({ message: t('transfer.rebindRestarted') })
+      } else if (result === 'skipped') {
         setActionError({ message: t('transfer.restoreSkipped') })
       } else if (result === null) {
         setActionError({ message: t('transfer.restoreConflict') })

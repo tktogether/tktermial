@@ -3,14 +3,15 @@
 //!
 //! 持久化（localStorage `tk-transfers`）纪律：
 //! - 只落盘未完成/可重试条目的无秘密元数据（方向/本地/远端路径/size/
-//!   sessionId/hostId/id/state/bytesDone/partPath）；凭证、口令等秘密从不
-//!   进入传输条目；
+//!   sessionId/hostId/id/state/bytesDone/partPath/fingerprint）；凭证、口令
+//!   等秘密从不进入传输条目；
 //! - 进度按设计规范只在暂停/失败点落盘（不随 100ms 进度事件逐条写）；
 //! - done 不落盘；failed 落盘（`.part` 保留，重启后可恢复/重试）；
 //! - 重启 `restoreFromStorage()` 把所有未完成条目置 `restore-pending`。
 //!   恢复按钮仅在条目所属 hostId（书签 uuid）存在活跃会话时可用；restore
-//!   以旧任务元数据（含后端分配的 `.part` 路径）+ 该主机的新 sessionId
-//!   重新 `transfer_add`；实际 offset 由后端按旧 `.part` 长度裁定。
+//!   以旧任务元数据 + 该主机的新 sessionId 重新 `transfer_add`；实际 offset
+//!   由后端按旧 `.part` 长度裁定。行有 fingerprint 时才复用旧
+//!   `.part`/offset 并随请求回传复核；旧记录缺指纹时丢弃旧进度、全新入队。
 //! - 恢复目标已存在时经注入的 `onConflict`（ConflictDialog 队列契约）选择
 //!   overwrite/skip/rename：skip 保持 restore-pending；overwrite 续用旧
 //!   `.part`/offset；rename 换目标后全新入队（旧 `.part` 不属于新目标）。
@@ -19,9 +20,10 @@
 //!
 //! 跨会话重绑（Task 13）：failed 行的 `retry` 与 paused 行的 `resume` 先看
 //! 原 sessionId：仍活跃则沿用后端 `transfer_retry`/`transfer_resume`；旧
-//! 会话已关闭但该 hostId 有活跃新会话时，以新 sessionId + 原路径 + 原
-//! `part_path`/offset 重新 `transfer_add`（与 restore 共用重绑 helper），
-//! 目标冲突同样经 `onConflict` 三策略；成功后旧行替换为后端新 id 行。
+//! 会话已关闭但该 hostId 有活跃新会话时，以新 sessionId + 原路径重新
+//! `transfer_add`（仅行有 fingerprint 时携带原 `part_path`/offset 与
+//! `source_fingerprint`；缺指纹则丢弃旧进度全新入队），目标冲突同样经
+//! `onConflict` 三策略；成功后旧行替换为后端新 id 行。
 //! 无活跃 host 会话返回 `session-closed`（UI 禁用并提示）；retry/resume/
 //! restore 共用单行 in-flight 闸门，禁止双入队。旧失败后端任务不会自行
 //! 出队，重绑成功后其 id 记入 `retiredIds`，`reconcile` 跳过以免重建孤儿行。
@@ -62,9 +64,10 @@ export const TRANSFER_STORAGE_KEY = 'tk-transfers'
 /** 视图状态：后端状态 + 仅前端存在的 restore-pending。 */
 export type TransferStateView = TransferState | 'restore-pending'
 
-/** 恢复结果：成功返回后端新 id；用户选择跳过为 `skipped`；不可恢复
+/** 恢复结果：成功返回后端新 id；`restarted` 表示行缺源指纹、已丢弃旧
+ * part/offset 从头入队（仍有新任务）；用户选择跳过为 `skipped`；不可恢复
  * （无活跃会话/状态变化/冲突未处理/响应无效）为 `null`。 */
-export type RestoreResult = number | 'skipped' | null
+export type RestoreResult = number | 'skipped' | 'restarted' | null
 
 /** 队列动作（retry/resume）明确结果：`queued` 成功重新入队；`restarted`
  * 跨会话续传凭据缺失，已丢弃旧 part/offset 从头入队；`skipped` 用户跳过
@@ -179,7 +182,8 @@ export interface TransferStoreState {
   /** 恢复 restore-pending 行：以新会话重新入队，返回后端新 id（不可恢复时 null）。
    * `onConflict` 提供时，目标已存在经该处理器选择 overwrite/skip/rename：
    * skip 保持 restore-pending 并返回 `skipped`；overwrite 续用旧 `.part`；
-   * rename 换目标后全新入队（旧 `.part` 不属于新目标，后端会拒绝）。 */
+   * rename 换目标后全新入队（旧 `.part` 不属于新目标，后端会拒绝）。
+   * 行缺源指纹时丢弃旧 part/offset 从头入队，成功返回 `restarted`。 */
   restore(id: number, onConflict?: ConflictHandler): Promise<RestoreResult>
   /** 启动时载入持久化未完成条目并置 restore-pending；返回恢复条数。 */
   restoreFromStorage(): number
@@ -404,10 +408,14 @@ function viewFromDto(dto: TransferItemDto): TransferItemView {
   }
 }
 
-/** 以后端快照合并既有视图行；store 已收到的终态（done/failed）不被旧快照降级。 */
+/** 以后端快照合并既有视图行；store 已收到的终态（done/failed）不被旧快照
+ * 降级；本地 paused 不被后端 queued/running 快照复活（后端会话关闭只暂停
+ * Running，排队任务可能仍是 Queued；落位 paused 也需保持到用户显式恢复）。 */
 function mergeDto(item: TransferItemView, dto: TransferItemDto): TransferItemView {
   const terminal = item.state === 'done' || item.state === 'failed'
-  const state = terminal ? item.state : dto.state
+  const keepPaused =
+    item.state === 'paused' && (dto.state === 'queued' || dto.state === 'running')
+  const state = terminal ? item.state : keepPaused ? 'paused' : dto.state
   // DTO 指纹缺省时保留行内既有凭据（避免入队后首次探测前 reconcile 清空）。
   const fingerprint =
     dto.fingerprint === undefined ? undefined : parseFingerprint(dto.fingerprint)
@@ -874,6 +882,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       const restored = await get().restore(id, onConflict)
       if (typeof restored === 'number') return 'queued'
       if (restored === 'skipped') return 'skipped'
+      if (restored === 'restarted') return 'restarted'
       // 无活跃会话/冲突未处理/响应无效：区别于“行状态不允许”的 invalid。
       return 'unavailable'
     }
@@ -961,22 +970,30 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       if (item === undefined || item.state !== 'restore-pending') return null
       const sessionId = sessionForHost(get().activeHostSessions, item.hostId)
       if (sessionId === null) return null
-      // 旧任务元数据 + 旧 `.part` 路径 + 旧 offset：后端按 `.part` 实际长度
-      // 校正恢复点，并校验 part 必须属于目标（不接受任意路径）。
+      // 续传凭据规则与跨会话重绑一致：仅当行有源指纹时才复用旧 `.part`/
+      // offset 并携带指纹复核；旧持久化记录缺指纹时丢弃 part/offset，按
+      // 全新任务入队（避免绕过源变化复核）。
+      const hasFingerprint = item.fingerprint !== undefined
+      const discardedProgress =
+        !hasFingerprint && (item.partPath !== undefined || item.bytesDone > 0)
+      const baseRestored: TransferItemView = hasFingerprint
+        ? item
+        : { ...item, bytesDone: 0, partPath: undefined }
       const job: TransferJob = {
         session_id: sessionId,
         direction: item.direction,
         local_path: item.localPath,
         remote_path: item.remotePath,
-        offset: item.bytesDone,
       }
-      if (item.partPath !== undefined) job.part_path = item.partPath
-      // 有指纹时随恢复请求回传，后端首次尝试即复核源是否变化。
-      if (item.fingerprint !== undefined) job.source_fingerprint = item.fingerprint
+      if (hasFingerprint) {
+        job.offset = item.bytesDone
+        if (item.partPath !== undefined) job.part_path = item.partPath
+        job.source_fingerprint = item.fingerprint
+      }
 
       const first = (await addTransfers([job]))[0]
       let newId: number | undefined
-      let restored = item
+      let restored = baseRestored
       if (first?.conflict === true) {
         // 目标已存在：由上层 ConflictDialog/onConflict 队列决定策略。
         // 无处理器时保持 restore-pending，等待用户下一次显式操作。
@@ -1002,7 +1019,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
         if (strategy === 'rename') {
           // 以后端最终结果为准：目标若在两次探测之间消失，后端会按原目标
           // 入队且不再返回候选名，此时行路径保持原目标。
-          restored = renamedRestoreItem(item, confirmed?.rename_candidate)
+          restored = renamedRestoreItem(baseRestored, confirmed?.rename_candidate)
         }
       } else {
         newId = first?.id
@@ -1027,7 +1044,8 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       })
       persist(consumed.items)
       await get().reconcile()
-      return newId
+      // 缺指纹丢弃了旧进度：以明确结果提示用户已从头开始。
+      return discardedProgress ? 'restarted' : newId
     } finally {
       endAction(get, set, id)
     }

@@ -499,6 +499,30 @@ describe('传输队列抽屉：按状态分派操作', () => {
     expect(error.textContent).toContain('恢复未完成')
     expect(error.textContent).toContain('取消该行后重新拖拽')
   })
+
+  it('restore 返回 restarted：提示续传凭据缺失、已从头开始', async () => {
+    const restore = vi.fn(async () => 'restarted' as const)
+    useTransferStore.setState({ restore })
+    seed(
+      [
+        viewItem({
+          id: -1,
+          hostId: 'host-a',
+          state: 'restore-pending',
+          bytesDone: 100,
+          size: 500,
+          partPath: 'C:/tmp/f.bin.3.part',
+        }),
+      ],
+      { 'host-a': [7] },
+    )
+    render(<TransferQueue />)
+    openDrawer()
+
+    fireEvent.click(within(rowEl(-1)).getByRole('button', { name: '恢复' }))
+    const error = await screen.findByTestId('transfer-queue-error')
+    expect(error.textContent).toBe('跨会话续传凭据缺失，已从头开始传输。')
+  })
 })
 
 describe('ConflictDialog：三种策略与安全取消', () => {

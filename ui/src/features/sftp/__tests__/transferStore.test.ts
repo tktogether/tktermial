@@ -13,6 +13,7 @@ import {
   type EnqueueRequest,
   type TransferItemView,
 } from '../transferStore'
+import type { ConflictHandler, TransferJob } from '../transferApi'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
@@ -58,12 +59,34 @@ function readStorage(): unknown {
   return raw === null ? null : JSON.parse(raw)
 }
 
+/** 收集 `transfer_add` 的逐项 job（用于断言恢复/重绑请求字段）。 */
+function addJobs(): TransferJob[] {
+  return invokeMock.mock.calls
+    .filter(([command]) => command === 'transfer_add')
+    .map(([, args]) => (args as { jobs: TransferJob[] }).jobs[0])
+}
+
 /** 写入一条持久化未完成条目（模拟上一进程遗留）。 */
 function writePersisted(records: unknown[]): void {
   window.localStorage.setItem(TRANSFER_STORAGE_KEY, JSON.stringify(records))
 }
 
 const RESTORE_RECORD = {
+  id: 3,
+  sessionId: 7,
+  hostId: 'host-a',
+  direction: 'download',
+  localPath: 'C:/tmp/x.bin',
+  remotePath: '/home/user/x.bin',
+  state: 'running',
+  bytesDone: 512,
+  size: 2048,
+  partPath: 'C:/tmp/x.bin.3.part',
+  fingerprint: TEST_FINGERPRINT,
+}
+
+/** 旧版本持久化记录：无源指纹，恢复时只能从头开始。 */
+const LEGACY_RESTORE_RECORD = {
   id: 3,
   sessionId: 7,
   hostId: 'host-a',
@@ -551,6 +574,87 @@ describe('reconcile 与迟到终态', () => {
     })
   })
 
+  it('本地 paused 不被后端 queued/running 快照复活；显式恢复后才接受 queued', async () => {
+    seed(
+      [
+        viewItem({
+          id: 7,
+          state: 'paused',
+          bytesDone: 53,
+          partPath: 'C:/tmp/f.bin.7.part',
+        }),
+      ],
+      // 旧会话仍活跃：显式 resume 走后端 transfer_resume。
+      { 'host-a': [7] },
+    )
+    let snapshotState: 'queued' | 'running' = 'queued'
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 7,
+            session_id: 7,
+            direction: 'upload',
+            local_path: 'C:/tmp/f.bin',
+            remote_path: '/home/user/f.bin',
+            size: 1000,
+            bytes_done: 53,
+            state: snapshotState,
+            part_path: 'C:/tmp/f.bin.7.part',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    // 后端会话关闭只暂停 Running；排队任务可能仍报 Queued——不得复活本地 paused。
+    await useTransferStore.getState().reconcile()
+    expect(useTransferStore.getState().items[0]?.state).toBe('paused')
+    snapshotState = 'running'
+    await useTransferStore.getState().reconcile()
+    expect(useTransferStore.getState().items[0]?.state).toBe('paused')
+    // 暂停点进度仍以后端快照更新，但状态保持 paused。
+    expect(useTransferStore.getState().items[0]?.bytesDone).toBe(53)
+
+    // 用户显式恢复后本地为 queued，随后后端 queued 快照可继续保持 queued。
+    snapshotState = 'queued'
+    expect(await useTransferStore.getState().resume(7)).toBe('queued')
+    expect(useTransferStore.getState().items[0]?.state).toBe('queued')
+    await useTransferStore.getState().reconcile()
+    expect(useTransferStore.getState().items[0]?.state).toBe('queued')
+  })
+
+  it('done/failed 终态仍可覆盖本地 paused', async () => {
+    seed([
+      viewItem({ id: 7, state: 'paused', bytesDone: 53, partPath: 'C:/tmp/f.bin.7.part' }),
+    ])
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 7,
+            session_id: 7,
+            direction: 'upload',
+            local_path: 'C:/tmp/f.bin',
+            remote_path: '/home/user/f.bin',
+            size: 1000,
+            bytes_done: 100,
+            state: 'failed',
+            part_path: 'C:/tmp/f.bin.7.part',
+            error: 'boom',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await useTransferStore.getState().reconcile()
+    expect(useTransferStore.getState().items[0]).toMatchObject({
+      state: 'failed',
+      error: 'boom',
+    })
+  })
+
   it('done 先于行到达：缓冲后 reconcile 补齐行且状态正确', async () => {
     // 事件先到（store 尚无该 id 的行）。
     useTransferStore.getState().applyDone(9, { ok: true })
@@ -676,16 +780,20 @@ describe('restore-pending 会话门控与恢复', () => {
     expect(useTransferStore.getState().canRestore(itemA.id)).toBe(false)
   })
 
-  it('restore 以旧任务元数据 + 新 sessionId 重新 transfer_add，成功后替换为新 id', async () => {
-    writePersisted([RESTORE_RECORD])
+  it('旧持久化记录缺指纹：restore 丢弃 part/offset 从头入队并返回 restarted', async () => {
+    writePersisted([LEGACY_RESTORE_RECORD])
     useTransferStore.getState().restoreFromStorage()
     useTransferStore.getState().registerHostSession('host-a', 22)
     const restoredId = useTransferStore.getState().items[0].id
-    invokeMock.mockResolvedValueOnce([{ id: 41 }])
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_add') return Promise.resolve([{ id: 41 }])
+      if (command === 'transfer_list') return Promise.resolve([])
+      return Promise.resolve(undefined)
+    })
 
-    const newId = await useTransferStore.getState().restore(restoredId)
+    const result = await useTransferStore.getState().restore(restoredId)
 
-    expect(newId).toBe(41)
+    expect(result).toBe('restarted')
     expect(invokeMock).toHaveBeenCalledWith('transfer_add', {
       jobs: [
         {
@@ -693,8 +801,6 @@ describe('restore-pending 会话门控与恢复', () => {
           direction: 'download',
           local_path: 'C:/tmp/x.bin',
           remote_path: '/home/user/x.bin',
-          part_path: 'C:/tmp/x.bin.3.part',
-          offset: 512,
         },
       ],
     })
@@ -708,32 +814,83 @@ describe('restore-pending 会话门控与恢复', () => {
       localPath: 'C:/tmp/x.bin',
       remotePath: '/home/user/x.bin',
       size: 2048,
-      bytesDone: 512,
+      bytesDone: 0,
       speedBps: 0,
-      partPath: 'C:/tmp/x.bin.3.part',
     })
+    expect(item.partPath).toBeUndefined()
     expect(readStorage()).toEqual([
       expect.objectContaining({
         id: 41,
         sessionId: 22,
         state: 'queued',
-        partPath: 'C:/tmp/x.bin.3.part',
       }),
     ])
   })
 
-  it('restore-pending 行 resume 复用恢复流（Task 10/11 单一按钮入口）', async () => {
-    writePersisted([RESTORE_RECORD])
+  it('旧持久化记录无指纹仍可加载为 restore-pending（part/offset 暂存供门控）', () => {
+    writePersisted([LEGACY_RESTORE_RECORD])
+    expect(useTransferStore.getState().restoreFromStorage()).toBe(1)
+    const item = useTransferStore.getState().items[0]
+    expect(item).toMatchObject({
+      state: 'restore-pending',
+      bytesDone: 512,
+      partPath: 'C:/tmp/x.bin.3.part',
+    })
+    expect(item.fingerprint).toBeUndefined()
+  })
+
+  it('旧记录缺指纹 + 目标冲突 overwrite：仍从头入队且不携带 part/offset', async () => {
+    writePersisted([LEGACY_RESTORE_RECORD])
+    useTransferStore.getState().restoreFromStorage()
+    useTransferStore.getState().registerHostSession('host-a', 22)
+    const restoredId = useTransferStore.getState().items[0].id
+    let addCalls = 0
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_add') {
+        addCalls += 1
+        return Promise.resolve(
+          addCalls === 1
+            ? [{ conflict: true, rename_candidate: 'x (1).bin' }]
+            : [{ id: 41 }],
+        )
+      }
+      if (command === 'transfer_list') return Promise.resolve([])
+      return Promise.resolve(undefined)
+    })
+    const handler: ConflictHandler = async () => 'overwrite'
+
+    expect(await useTransferStore.getState().restore(restoredId, handler)).toBe('restarted')
+    expect(addJobs()[1]).toEqual({
+      session_id: 22,
+      direction: 'download',
+      local_path: 'C:/tmp/x.bin',
+      remote_path: '/home/user/x.bin',
+      conflict: 'overwrite',
+    })
+    expect(addJobs()[1]).not.toHaveProperty('part_path')
+    expect(addJobs()[1]).not.toHaveProperty('offset')
+    expect(addJobs()[1]).not.toHaveProperty('source_fingerprint')
+    expect(useTransferStore.getState().items[0]).toMatchObject({
+      id: 41,
+      state: 'queued',
+      bytesDone: 0,
+    })
+    expect(useTransferStore.getState().items[0]?.partPath).toBeUndefined()
+  })
+
+  it('restore-pending 行 resume 复用恢复流；旧记录缺指纹返回 restarted', async () => {
+    writePersisted([LEGACY_RESTORE_RECORD])
     useTransferStore.getState().restoreFromStorage()
     useTransferStore.getState().registerHostSession('host-a', 22)
     const restoredId = useTransferStore.getState().items[0].id
     invokeMock.mockResolvedValueOnce([{ id: 41 }])
 
-    expect(await useTransferStore.getState().resume(restoredId)).toBe('queued')
+    expect(await useTransferStore.getState().resume(restoredId)).toBe('restarted')
     expect(useTransferStore.getState().items[0]).toMatchObject({
       id: 41,
       sessionId: 22,
       state: 'queued',
+      bytesDone: 0,
     })
   })
 

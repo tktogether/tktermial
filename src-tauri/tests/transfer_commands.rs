@@ -13,8 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tk_core::ssh::TransferFingerprint;
 use tktermial_lib::commands::{
     ensure_overwrite_authorized, finalize_local, item_to_dto, job_to_item,
-    part_path_belongs_to_target, part_path_for, resolve_conflict, verify_transfer_complete,
-    ConflictDecision, ConflictStrategy, ExistsFuture, TargetProbe, TransferJob,
+    part_path_belongs_to_target, part_path_for, resolve_conflict, validate_resume_request,
+    verify_transfer_complete, ConflictDecision, ConflictStrategy, ExistsFuture, TargetProbe,
+    TransferJob,
 };
 use tktermial_lib::local_fs::list_dir;
 use tktermial_lib::transfers::{
@@ -174,6 +175,27 @@ fn transfer_job_carries_source_fingerprint_into_item() {
             mtime_secs: None,
         })
     );
+}
+
+/// 恢复续传防御：part_path 必须有 source_fingerprint；普通新入队不受影响。
+#[test]
+fn fingerprintless_part_reuse_is_rejected() {
+    let mut job = upload_job();
+    job.part_path = Some(String::from("/remote/target.bin.42.part"));
+    let error = validate_resume_request(&job).expect_err("fingerprintless resume rejected");
+    assert!(
+        error.contains("source_fingerprint"),
+        "error explains the missing credential: {error}"
+    );
+
+    job.source_fingerprint = Some(TransferFingerprint {
+        size: 1000,
+        mtime_secs: None,
+    });
+    validate_resume_request(&job).expect("fingerprint carries resume accepted");
+
+    let fresh = upload_job();
+    validate_resume_request(&fresh).expect("fresh enqueue has no part to validate");
 }
 
 /// 恢复 part 路径必须形如 `{target}.{旧id}.part`，拒绝任意文件复用。

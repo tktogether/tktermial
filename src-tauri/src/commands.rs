@@ -1497,6 +1497,18 @@ pub fn part_path_belongs_to_target(target: &str, part_path: &str) -> bool {
         && id_text.parse::<u64>().is_ok_and(|id| id > 0)
 }
 
+/// 恢复续传请求校验：`.part` 复用必须带源指纹，否则拒绝（防止旧客户端/
+/// 缺指纹持久化记录绕过首次尝试的源变化复核）。
+pub fn validate_resume_request(job: &TransferJob) -> Result<(), String> {
+    if job.part_path.is_some() && job.source_fingerprint.is_none() {
+        return Err(
+            "restore part path requires source_fingerprint; refusing fingerprintless resume"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// 请求 DTO → 队列条目：方向决定“解析后的目标路径”（冲突重命名后）落在
 /// 远端（Upload）还是本地（Download）；`size` 来自源指纹/远端 stat。
 /// 恢复请求携带的旧 `part_path`/`offset` 原样落位：`.part` 实际长度由服务
@@ -1927,6 +1939,9 @@ pub async fn transfer_add(
     let mut prepared = Vec::with_capacity(jobs.len());
 
     for job in &jobs {
+        // 恢复续传必须同时携带源指纹：只有 part_path 的旧请求会绕过源变化
+        // 复核（服务会按当前源捕获指纹并直接复用旧 part），命令层拒绝。
+        validate_resume_request(job).map_err(AppError::Transfer)?;
         // 源校验 + 尺寸/指纹准备。
         let size = match job.direction {
             Direction::Upload => {

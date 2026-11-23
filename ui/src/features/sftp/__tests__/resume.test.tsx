@@ -220,6 +220,8 @@ function viewItem(patch: Partial<TransferItemView> = {}): TransferItemView {
   }
 }
 
+const RESTORE_FINGERPRINT = { size: 2048, mtime_secs: 1_700_000_000 }
+
 const RESTORE_RECORD = {
   id: 3,
   sessionId: 7,
@@ -231,6 +233,7 @@ const RESTORE_RECORD = {
   bytesDone: 512,
   size: 2048,
   partPath: 'C:/tmp/x.bin.3.part',
+  fingerprint: RESTORE_FINGERPRINT,
 }
 
 function writePersisted(records: unknown[]): void {
@@ -644,6 +647,7 @@ describe('restore 恢复流', () => {
       remote_path: '/home/user/x.bin',
       part_path: 'C:/tmp/x.bin.3.part',
       offset: 512,
+      source_fingerprint: RESTORE_FINGERPRINT,
     })
     expect(useTransferStore.getState().items[0]).toMatchObject({
       id: 41,
@@ -1058,6 +1062,7 @@ describe('SftpPanel 恢复冲突：复用 ConflictDialog 队列', () => {
           bytesDone: 512,
           size: 2048,
           partPath: 'C:/tmp/x.bin.3.part',
+          fingerprint: RESTORE_FINGERPRINT,
         }),
       ],
       activeHostSessions: { [BOOKMARK_ID]: [22] },
@@ -1118,6 +1123,7 @@ describe('SftpPanel 恢复冲突：复用 ConflictDialog 队列', () => {
           bytesDone: 512,
           size: 2048,
           partPath: 'C:/tmp/x.bin.3.part',
+          fingerprint: RESTORE_FINGERPRINT,
         }),
       ],
       activeHostSessions: { [BOOKMARK_ID]: [22] },
@@ -1559,6 +1565,52 @@ describe.each([
         bytesDone: 512,
         partPath: 'C:/tmp/f.bin.5.part',
       })
+    })
+
+    it('落位 paused 后后续 reconcile 返回 queued DTO：行保持 paused', async () => {
+      seedRebind(state, { 'host-a': [22] })
+      let dtoState: 'queued' | 'running' | null = null
+      let resolveAdd: ((results: TransferAddResult[]) => void) | undefined
+      invokeMock.mockImplementation((command: string) => {
+        if (command === 'transfer_add') {
+          return new Promise<TransferAddResult[]>((resolve) => {
+            resolveAdd = resolve
+          })
+        }
+        if (command === 'transfer_list') {
+          if (dtoState === null) return Promise.resolve([])
+          return Promise.resolve([
+            {
+              id: 41,
+              session_id: 22,
+              direction: 'download',
+              local_path: 'C:/tmp/f.bin',
+              remote_path: '/home/user/f.bin',
+              size: 2048,
+              bytes_done: 512,
+              state: dtoState,
+              part_path: 'C:/tmp/f.bin.5.part',
+              fingerprint: REBIND_FINGERPRINT,
+            },
+          ])
+        }
+        return Promise.resolve(undefined)
+      })
+
+      const pending = run()
+      useTransferStore.getState().onSessionClosed(22)
+      resolveAdd?.([{ id: 41 }])
+      expect(await pending).toBe('queued')
+      expect(useTransferStore.getState().items[0]?.state).toBe('paused')
+
+      // 后端排队任务在会话关闭后仍可能报 Queued/Running：后续抽屉 reconcile
+      // 不得把本地 paused 复活。
+      dtoState = 'queued'
+      await useTransferStore.getState().reconcile()
+      expect(useTransferStore.getState().items[0]?.state).toBe('paused')
+      dtoState = 'running'
+      await useTransferStore.getState().reconcile()
+      expect(useTransferStore.getState().items[0]?.state).toBe('paused')
     })
 
     it('缺少指纹：不复用 part/offset，从头入队并返回 restarted', async () => {
