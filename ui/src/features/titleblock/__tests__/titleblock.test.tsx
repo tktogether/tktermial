@@ -1,7 +1,7 @@
 //! 图签栏测试（fix wave 补充；micro-fix 补 CSS 内容断言）：
 //! - A5 状态格翻转：phase 变化挂 `flash` 类 200ms 后移除（首挂不闪）；
 //!   keyframes 首帧 accent 底、to 帧回落透明（micro-fix，spec §7.2/§8）；
-//! - B3 失败态落位：状态格只放短词"失败"，完整原因在备注格；
+//! - B3 失败态落位：状态格只放短词"失败"；本地化摘要入备注格，原文进 title；
 //! - C1 新开按钮：已建立态动作位为描边普通按钮（.btn），状态恢复类动作
 //!   （接通/重试/重连）保持主按钮（.btn.btn-primary）；
 //! - C3 动作位文案带 ↵（接通↵/新开↵/重试↵/重连↵；协商中禁用无 ↵）。
@@ -64,15 +64,19 @@ describe('TitleBlock 图签栏', () => {
     expect(cell().className).not.toContain('flash')
   })
 
-  it('B3 失败态落位：状态格只有短词"失败"，完整原因写备注格', () => {
-    renderBlock('failed', { note: 'ssh error: ssh connect failed: 由于目标计算机积极拒绝，无法连接。(os error 10061)' })
+  it('B3 失败态落位：状态格只有短词"失败"，摘要入备注格、原文入 title', () => {
+    renderBlock('failed', {
+      note: '网络不可达',
+      noteTitle: 'ssh error: ssh connect failed: 由于目标计算机积极拒绝，无法连接。(os error 10061)',
+    })
 
     const statusValue = document.querySelector('.tb-cell.status .tb-value')!
     expect(statusValue.textContent).toBe('失败')
     // 原因不再挤进状态格（旧形态"失败 · ssh error: …"截断）。
     expect(statusValue.textContent).not.toContain('ssh error')
     const noteValue = document.querySelectorAll('.tb-cell')[6].querySelector('.tb-value')!
-    expect(noteValue.textContent).toContain('os error 10061')
+    expect(noteValue.textContent).toBe('网络不可达')
+    expect(noteValue.getAttribute('title')).toContain('os error 10061')
     // 动作位转重试。
     expect(screen.getByRole('button', { name: '重试↵' })).toBeTruthy()
   })

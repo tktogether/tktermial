@@ -13,6 +13,7 @@ import App from '../../../App'
 import TerminalView from '../TerminalView'
 import {
   failureAction,
+  failureFromCommandError,
   failureSummary,
   type FailureCode,
   type SessionFailure,
@@ -67,7 +68,9 @@ function emitEvent(name: string, payload: unknown): void {
 interface BackendState {
   bookmarks: Bookmark[]
   credentials: CredentialSummary[]
-  sessionOpenFailure: string
+  sessionOpenFailure: string | null
+  /** 非空时 known_hosts_list 以读取错误拒绝（损坏文件恢复入口）。 */
+  knownHostsFailure?: string | null
 }
 
 function bookmark(overrides: Partial<Bookmark> = {}): Bookmark {
@@ -102,11 +105,19 @@ function installBackend(state: BackendState): void {
       case 'credentials_list':
         return Promise.resolve(state.credentials)
       case 'known_hosts_list':
-        return Promise.resolve([])
+        return state.knownHostsFailure != null
+          ? Promise.reject(state.knownHostsFailure)
+          : Promise.resolve([])
+      case 'known_hosts_reset':
+        // 重建成功：损坏状态清除，后续读取返回空缓存。
+        state.knownHostsFailure = null
+        return Promise.resolve(undefined)
       case 'shell_probe':
         return Promise.resolve('pwsh')
       case 'session_open':
-        return Promise.reject(state.sessionOpenFailure)
+        return state.sessionOpenFailure !== null
+          ? Promise.reject(state.sessionOpenFailure)
+          : Promise.resolve(7)
       default:
         return Promise.resolve(undefined)
     }
@@ -115,6 +126,10 @@ function installBackend(state: BackendState): void {
 
 function pane(): Pane {
   return useWorkspace.getState().tabs[0].panes[0]
+}
+
+function sessionOpenCount(): number {
+  return invokeMock.mock.calls.filter(([command]) => command === 'session_open').length
 }
 
 const failure = (code: FailureCode): SessionFailure => ({
@@ -179,6 +194,19 @@ describe('spec §2.9 失败码 → 本地化摘要与动作位', () => {
       expect(failureAction(code)).toBe(action)
     }
   })
+
+  it('M1：pre-session 映射覆盖指纹变更与裸超时文案', () => {
+    const cases: Array<[string, FailureCode]> = [
+      ['ssh error: ssh host key fingerprint changed', 'hostkey_changed_rejected'],
+      ['ssh error: ssh connect failed: timed out', 'timeout'],
+      ['timeout', 'timeout'],
+      ['connection timeout (30s)', 'timeout'],
+      ['ssh error: ssh host key prompt timed out', 'hostkey_prompt_timeout'],
+    ]
+    for (const [error, code] of cases) {
+      expect(failureFromCommandError(error).code).toBe(code)
+    }
+  })
 })
 
 describe('session://closed 结构化载荷', () => {
@@ -225,9 +253,10 @@ describe('pre-session 失败（session_open 拒绝）', () => {
     expect(pane().failure?.code).toBe('unreachable')
     expect((await screen.findAllByText('网络不可达')).length).toBeGreaterThanOrEqual(2) // 占位 + 图签备注/过程条
     expect(document.body.textContent).not.toContain('连接已断开')
-    expect(
-      screen.getAllByTitle('ssh error: ssh connect failed: network unreachable').length,
-    ).toBeGreaterThan(0)
+    // 备注格直接断言：摘要入值、原文入 title（不依赖其他占位元素）。
+    const note = document.querySelector('.titleblock .tb-cell.note .tb-value') as HTMLElement
+    expect(note.textContent).toBe('网络不可达')
+    expect(note.getAttribute('title')).toBe('ssh error: ssh connect failed: network unreachable')
     expect(screen.getByRole('button', { name: '重试↵' })).toBeTruthy()
   })
 
@@ -257,11 +286,12 @@ describe('pre-session 失败（session_open 拒绝）', () => {
     expect(await screen.findByRole('form', { name: '编辑主机' })).toBeTruthy()
   })
 
-  it('known_hosts_corrupt：动作位打开主机指纹恢复入口', async () => {
+  it('M5/I1：known_hosts_corrupt → 重建记录文件成功后清除失败态并重新接通', async () => {
     const state: BackendState = {
       bookmarks: [bookmark()],
       credentials: [credential()],
       sessionOpenFailure: 'ssh error: ssh io error: malformed known_hosts line: broken',
+      knownHostsFailure: 'io error: malformed known_hosts line: broken',
     }
     installBackend(state)
     render(<App />)
@@ -272,13 +302,117 @@ describe('pre-session 失败（session_open 拒绝）', () => {
       expect(pane().status).toBe('failed')
     })
     expect(pane().failure?.code).toBe('known_hosts_corrupt')
-    expect(screen.getAllByText('主机指纹记录文件损坏，无法校验').length).toBeGreaterThan(0)
+    expect(sessionOpenCount()).toBe(1)
 
+    // 动作位打开主机指纹恢复入口：读取错误 + 重建记录文件入口。
     fireEvent.click(
       within(document.querySelector('.titleblock') as HTMLElement).getByRole('button', {
         name: '主机指纹',
       }),
     )
-    expect(await screen.findByRole('dialog', { name: '主机指纹' })).toBeTruthy()
+    const overlay = await screen.findByRole('dialog', { name: '主机指纹' })
+    expect(
+      within(overlay).getByText('读取主机指纹记录失败', { exact: false }),
+    ).toBeTruthy()
+    fireEvent.click(
+      within(overlay).getByRole('button', {
+        name: '重建记录文件（清空全部指纹记录）',
+      }),
+    )
+    const resetDialog = await screen.findByRole('alertdialog')
+    expect(resetDialog.textContent).toContain('重建主机指纹记录文件')
+
+    // 重建成功后连接应可恢复：放行后续 session_open。
+    state.sessionOpenFailure = null
+    fireEvent.click(within(resetDialog).getByRole('button', { name: '重建记录文件' }))
+    await waitFor(() => {
+      expect(sessionOpenCount()).toBe(2)
+    })
+    await waitFor(() => {
+      expect(pane().status).toBe('established')
+    })
+    expect(pane().failure).toBeNull()
+    expect(within(overlay).queryByText('读取主机指纹记录失败', { exact: false })).toBeNull()
+  })
+
+  it('I1：凭证编辑保存成功 → 匹配的失败 pane 退出失败态并重新接通', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark()],
+      credentials: [credential()],
+      sessionOpenFailure: 'bookmark b1 has no credential',
+    }
+    installBackend(state)
+    render(<App />)
+
+    const row = await screen.findByTestId('ledger-b1')
+    fireEvent.click(within(row).getByRole('button', { name: '连接' }))
+    await waitFor(() => {
+      expect(pane().status).toBe('failed')
+    })
+    expect(pane().failure?.code).toBe('credential_missing')
+    expect(sessionOpenCount()).toBe(1)
+
+    // 取消预检确认框，点失败动作位进入编辑表单。
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    fireEvent.click(
+      within(document.querySelector('.titleblock') as HTMLElement).getByRole('button', {
+        name: '编辑主机',
+      }),
+    )
+    const form = await screen.findByRole('form', { name: '编辑主机' })
+
+    // 保存成功后后端已恢复可接通；修复成功即清失败态并重连。
+    state.sessionOpenFailure = null
+    fireEvent.click(within(form).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(sessionOpenCount()).toBe(2)
+    })
+    await waitFor(() => {
+      expect(pane().status).toBe('established')
+    })
+    expect(pane().failure).toBeNull()
+  })
+
+  it('I1：不相关书签保存成功不清理/不重连其他失败 pane', async () => {
+    const state: BackendState = {
+      bookmarks: [
+        bookmark({ id: 'b1', name: 'web-01', credential_id: 'c1' }),
+        bookmark({ id: 'b2', name: 'web-02', host: '10.0.0.9', credential_id: 'c2' }),
+      ],
+      credentials: [credential(), { id: 'c2', name: '主机凭证 2', kind: 'password' }],
+      sessionOpenFailure: 'bookmark b2 has no credential',
+    }
+    installBackend(state)
+    render(<App />)
+
+    // 先让 b2 进入 credential_missing 失败态（主动活动 pane = b2）。
+    const b2Row = await screen.findByTestId('ledger-b2')
+    fireEvent.click(within(b2Row).getByRole('button', { name: '连接' }))
+    await waitFor(() => {
+      expect(pane().status).toBe('failed')
+    })
+    expect(pane().bookmarkId).toBe('b2')
+    expect(pane().failure?.code).toBe('credential_missing')
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+
+    // 编辑并保存不相关的 b1：不得清除 b2 的失败态，也不得发起重连。
+    const b1TreeRow = await screen.findByTestId('bookmark-b1')
+    fireEvent.click(within(b1TreeRow).getByRole('button', { name: '编辑' }))
+    const form = await screen.findByRole('form', { name: '编辑主机' })
+    fireEvent.click(within(form).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(screen.queryByRole('form', { name: '编辑主机' })).toBeNull()
+    })
+
+    expect(sessionOpenCount()).toBe(1)
+    expect(pane().status).toBe('failed')
+    expect(pane().failure?.code).toBe('credential_missing')
+    expect(
+      within(document.querySelector('.titleblock') as HTMLElement).getByRole('button', {
+        name: '编辑主机',
+      }),
+    ).toBeTruthy()
   })
 })

@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use tk_core::credentials::CredentialStore;
 use tk_core::store::BookmarkStore;
 use tktermial_lib::session::{
-    AppError, CHANNEL_BLOCKS, OUTPUT_CHUNK_MAX, SessionEvent, SessionFailure, SessionKind,
-    SessionService,
+    AppError, CHANNEL_BLOCKS, FailureCode, OUTPUT_CHUNK_MAX, SessionEvent, SessionFailure,
+    SessionKind, SessionService,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -252,6 +252,11 @@ async fn local_echo_output_and_closed_event_path() {
     // 触发进程退出 → closed 事件带原因。
     service.write(id, b"exit\r".to_vec()).await.expect("write exit command");
     let (_, reason) = collect_until_closed(&service, id, &mut rx).await;
+    assert_eq!(
+        reason.code,
+        FailureCode::ProcessExited,
+        "local session pump must report process_exited"
+    );
     assert!(
         reason.detail.contains("exited"),
         "closed reason should mention exit: {} ({:?})",
@@ -348,6 +353,11 @@ out.flush()
     service.write(id, b"exit\r".to_vec()).await.expect("write exit command");
     let (tail, reason) = collect_until_closed(&service, id, &mut rx).await;
     stream.extend(tail.into_iter().flatten());
+    assert_eq!(
+        reason.code,
+        FailureCode::ProcessExited,
+        "local session pump must report process_exited"
+    );
     assert!(
         reason.detail.contains("exited"),
         "closed reason should mention exit: {} ({:?})",
@@ -455,6 +465,11 @@ out.flush()
     tokio::time::sleep(Duration::from_millis(500)).await;
     service.write(id, b"exit\r".to_vec()).await.expect("write exit command");
     let (_, reason) = collect_until_closed(&service, id, &mut rx).await;
+    assert_eq!(
+        reason.code,
+        FailureCode::ProcessExited,
+        "local session pump must report process_exited"
+    );
     assert!(
         reason.detail.contains("exited"),
         "closed reason should mention exit: {} ({:?})",
@@ -540,6 +555,11 @@ async fn close_on_live_session_emits_closed_once() {
 
     service.close(id).await.expect("close live session");
     let (_, reason) = collect_until_closed(&service, id, &mut rx).await;
+    assert_eq!(
+        reason.code,
+        FailureCode::ProcessExited,
+        "closed live local session must report process_exited"
+    );
     assert!(!reason.detail.is_empty(), "closed event must carry an original detail");
 
     // 幂等：重复 close 无操作。

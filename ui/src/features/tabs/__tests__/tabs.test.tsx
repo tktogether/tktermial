@@ -355,8 +355,18 @@ describe('SplitPane 主区（全页签常驻挂载）', () => {
     const handler = listeners.get('session://closed/202')
     expect(handler).toBeTruthy()
     act(() => {
-      handler!({ event: 'session://closed/202', id: 0, payload: 'remote channel closed' })
+      handler!({
+        event: 'session://closed/202',
+        id: 0,
+        payload: failureForCode('remote_channel_closed', 'remote channel closed'),
+      })
     })
+    // 结构化载荷驱动横幅摘要与原文 title，不依赖 undefined 分类。
+    const banner = screen.getByRole('alert')
+    expect(banner.textContent).toContain('连接已断开 · 远端通道已关闭')
+    expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe(
+      'remote channel closed',
+    )
     fireEvent.click(screen.getByRole('button', { name: '重连' }))
 
     expect(onReconnectPane).toHaveBeenCalledWith(tabId, second)

@@ -161,6 +161,11 @@ export function failureFromCommandError(error: unknown): SessionFailure {
     code = 'hostkey_record_conflict'
   } else if (lower.includes('host key prompt timed out')) {
     code = 'hostkey_prompt_timeout'
+  } else if (
+    lower.includes('host key fingerprint changed') ||
+    lower.includes('host key changed')
+  ) {
+    code = 'hostkey_changed_rejected'
   } else if (lower.includes('host key rejected') || lower.includes('user rejected host key')) {
     code = 'hostkey_first_rejected'
   } else if (lower.includes('malformed known_hosts') || lower.includes('known_hosts corrupt')) {
@@ -173,7 +178,11 @@ export function failureFromCommandError(error: unknown): SessionFailure {
     code = 'auth_failed'
   } else if (lower.includes('invalid ssh credential')) {
     code = 'credential_invalid'
-  } else if (lower.includes('connection timeout') || lower.includes('connect timeout')) {
+  } else if (
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('connect timeout')
+  ) {
     code = 'timeout'
   } else if (lower.includes('refused') || lower.includes('os error 10061')) {
     code = 'refused'

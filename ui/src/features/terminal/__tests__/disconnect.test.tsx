@@ -110,7 +110,7 @@ async function renderAttachedSession(sessionId = '7') {
 }
 
 describe('TerminalView 断线横幅', () => {
-  it('session://closed → 终端上方断线横幅（分类文案 + 原因原文）与重连按钮；onClose 仍上抛原因', async () => {
+  it('session://closed → 终端上方断线横幅（本地化摘要 + 原文 title）与重连按钮；onClose 仍上抛原因', async () => {
     const { onClose } = await renderAttachedSession()
 
     act(() => {
@@ -182,7 +182,7 @@ describe('TerminalView 断线横幅', () => {
     expect(onSessionReplaced).toHaveBeenCalledTimes(1)
   })
 
-  it('重连失败（session_open 拒绝）→ 横幅保留，按失败原因分类渲染', async () => {
+  it('重连失败（session_open 拒绝）→ 横幅保留，按失败码本地化摘要渲染', async () => {
     await renderAttachedSession()
     act(() => {
       emit('session://closed/7', failureForCode('remote_channel_closed', 'remote channel closed'))

@@ -6,12 +6,12 @@
 //!   （SplitPane 常驻挂载全部页签），图签=活动 pane 字段。
 //! - 台账键盘动线（§7.1/§11）：筛选框 ↑/↓ 在筛选结果中移动选中行（图签
 //!   随选中填充）、Enter 接通选中行、Esc 清除筛选。
-//! - 图签失败态落位（§7.4）：状态格只放短词，完整原因写备注格（与断线态
-//!   同构）。
+//! - 图签失败态落位（§7.4）：状态格只放短词；本地化摘要入备注格，原文
+//!   detail 进备注 title（与断线态同构）。
 //! - 连接流：目录/台账选中 → 接通（Enter 同效）→ workspace.openTab +
 //!   session_open → setPaneSession 落位；新开 = 同书签另开页签；重连/重试 =
-//!   原 pane 原位换绑。断线横幅展示原因；TerminalView 不传 kind（横幅不内置
-//!   重连，避免上层会话 id 失同步），重连经图签动作位。
+//!   原 pane 原位换绑。断线横幅展示本地化摘要（原文入 title）；TerminalView
+//!   不传 kind（横幅不内置重连，避免上层会话 id 失同步），重连经图签动作位。
 //! - 竞态守卫（T10 minor③/T11 模式）：App 层按 pane 自增代际丢弃在途 open
 //!   的晚到 resolve——pane 已关闭/被取代时，晚到的 sessionId 立即 close 回收。
 //! - 快捷键（T12）：Ctrl/Cmd+T 新建页签（本机 shell）、Ctrl+W 关闭页签、
@@ -85,7 +85,7 @@ import {
   type SessionHostKeyInfo,
   type SessionKind,
 } from './features/terminal/session'
-import { useWorkspace, type PaneInit } from './stores/workspace'
+import { useWorkspace, type Pane, type PaneInit } from './stores/workspace'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
 import { writeClipboardText } from './features/terminal/clipboard'
@@ -308,7 +308,10 @@ function AppShell() {
 
   // —— 数据装载（解锁后） ——
 
-  const refresh = useCallback(async (): Promise<void> => {
+  const refresh = useCallback(async (): Promise<{
+    bookmarks: Bookmark[]
+    credentials: CredentialSummary[]
+  }> => {
     const [nextBookmarks, nextGroups, nextCredentials] = await Promise.all([
       listBookmarks(),
       listGroups(),
@@ -317,6 +320,7 @@ function AppShell() {
     setBookmarks(nextBookmarks)
     setGroups(nextGroups)
     setCredentials(nextCredentials)
+    return { bookmarks: nextBookmarks, credentials: nextCredentials }
   }, [])
 
   /** 主机指纹缓存（S5）：读取失败不抛出（书签/凭证加载不受影响），错误
@@ -659,6 +663,23 @@ function AppShell() {
     [beginOpen, bookmarks, guardCredential],
   )
 
+  /** 修复动作成功后恢复当前活动失败 pane（I1）：匹配 predicate 才清除失败
+   * 态并重新接通（setPaneNegotiating + beginOpen，等价 reconnectPane）；其他
+   * 书签/pane 保持原状。修复来源可以是凭证编辑或 known_hosts 重建。 */
+  const resumeFailedPaneAfterRepair = useCallback(
+    (matches: (pane: Pane, failure: SessionFailure) => boolean): void => {
+      const state = useWorkspace.getState()
+      const tab = state.tabs.find((t) => t.id === state.activeTabId)
+      if (tab === undefined) return
+      const pane = tab.panes.find((p) => p.id === tab.activePaneId)
+      if (pane === undefined || pane.status !== 'failed' || pane.failure === null) return
+      if (!matches(pane, pane.failure)) return
+      state.setPaneNegotiating(tab.id, pane.id)
+      beginOpen(tab.id, pane.id, pane.kind)
+    },
+    [beginOpen],
+  )
+
   /** 分屏（§3 主区纵向二分）：新 pane 继承活动 pane 元数据并独立开会话。
    * 继承的 SSH 书签同样先过凭证预检（悬空时不开分屏会话）。 */
   const splitActive = useCallback((): void => {
@@ -980,7 +1001,8 @@ function AppShell() {
     [refreshKnownHosts, t],
   )
 
-  /** 重建记录文件（损坏文件恢复入口）：清空全部记录并刷新缓存。 */
+  /** 重建记录文件（损坏文件恢复入口）：清空全部记录并刷新缓存；若当前活动
+   * 失败 pane 因 known_hosts 损坏而失败，重建成功后清除失败态并重新接通。 */
   const performKnownHostsReset = useCallback(async (): Promise<void> => {
     setKnownHostsActionError(null)
     try {
@@ -988,12 +1010,13 @@ function AppShell() {
       await refreshKnownHosts()
       // 全部记录已清空：详情快照不再对应任何记录，关闭避免误读。
       setFingerprintDetail(null)
+      resumeFailedPaneAfterRepair((_pane, failure) => failure.code === 'known_hosts_corrupt')
     } catch (error) {
       setKnownHostsActionError(
         t('knownHosts.resetFailed', { reason: describeError(error) }),
       )
     }
-  }, [refreshKnownHosts, t])
+  }, [refreshKnownHosts, resumeFailedPaneAfterRepair, t])
 
   // 图签字段填充（§3 两态；S6）：失败/断线状态格只放短词（"失败"/"断开"），
   // 备注格=按失败码本地化的摘要，原文 detail 进 note 的 title。
@@ -1133,9 +1156,19 @@ function AppShell() {
           t('form.rollbackKept', { name: credentialName }),
       })
       setOverlay(null)
-      await refresh()
+      const fresh = await refresh()
+      // I1：本次编辑的主机若正处于凭证类失败态且已恢复可接通，清除失败态
+      // 并直接重新接通；新快照用于预检，避免闭包内旧 bookmarks/credentials。
+      const repaired = fresh.bookmarks.find((b) => b.id === input.id)
+      if (repaired !== undefined && assertConnectable(repaired, fresh.credentials).ok) {
+        resumeFailedPaneAfterRepair(
+          (pane, failure) =>
+            pane.bookmarkId === input.id &&
+            (failure.code === 'credential_missing' || failure.code === 'credential_deleted'),
+        )
+      }
     },
-    [bookmarks, refresh, t],
+    [bookmarks, refresh, resumeFailedPaneAfterRepair, t],
   )
 
   /** 新建/编辑分组（Round 4 分组编辑）：existing 提供时按同 id upsert 更新

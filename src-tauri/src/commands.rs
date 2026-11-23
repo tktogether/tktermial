@@ -3,7 +3,7 @@
 //!
 //! 事件面（前端唯一入口，Task 9 消费）：
 //! - `session://output/{id}`，payload `Vec<u8>`（固定 256 KiB 分块）；
-//! - `session://closed/{id}`，payload `String`（退出原因）。
+//! - `session://closed/{id}`，payload 结构化 `{code,summary,detail}`（S6）。
 //!
 //! 启动握手：ConPTY 在 `session_open` 返回后数毫秒即发 DSR 探测，早于前端
 //! 监听注册——前端须在注册完事件监听后调用 [`session_attach`] 放行输出闸门，
