@@ -11,6 +11,7 @@ import { useTranslation } from 'react-i18next'
 import { z } from 'zod'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
+import { useFormKeyboard } from './useFormKeyboard'
 import type { CredentialSummary } from './store'
 import type { CredentialFormInput } from './ConnectionForm'
 
@@ -35,13 +36,6 @@ function describeError(error: unknown): string {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
 }
 
-/** 单行文本类输入（Enter = 提交表单）；textarea 不在其列，保持换行。 */
-const TEXT_INPUT_TYPES = new Set(['text', 'search', 'email', 'url', 'tel', 'password', 'number'])
-
-function isTextInput(element: EventTarget | null): element is HTMLInputElement {
-  return element instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(element.type)
-}
-
 export default function CredentialForm({
   credential = null,
   usageCount = 0,
@@ -62,6 +56,13 @@ export default function CredentialForm({
   const savingRef = useRef(false)
   // 共享凭证（N>1）整体更新前必须经 danger 确认；确认前暂存已校验载荷。
   const [pendingSharedSave, setPendingSharedSave] = useState<CredentialFormInput | null>(null)
+  // S7（评审轮次 1）：窗口级 Esc（保存中/共享确认未决不关闭、不外传）+
+  // 单行 Enter 提交 + 卸载恢复打开前焦点。
+  const { formRef, onKeyDown: handleFormKeyDown } = useFormKeyboard({
+    savingRef,
+    blocked: () => pendingSharedSave !== null,
+    onCancel,
+  })
 
   /** 同类型编辑时秘密留空=保留；类型切换或新建必须新材料。 */
   const sameKind = editing && credential.kind === mode
@@ -73,36 +74,6 @@ export default function CredentialForm({
   const fieldError = (field: string): string | null => {
     const key = errors[field]
     return key === undefined ? null : t(`credentials.${key}`)
-  }
-
-  /** 表单层键盘（S7）：Esc 关闭当前层；单行输入 Enter 走既有提交路径。 */
-  const handleFormKeyDown = (e: React.KeyboardEvent<HTMLFormElement>): void => {
-    if (e.key === 'Escape') {
-      // 共享凭证确认等顶层 alertdialog 打开时 Esc 归对话框（本层不关闭）。
-      if (document.querySelector('[role="alertdialog"]') !== null) return
-      // 保存中 Esc 不关闭、不提交，也不外传给全局键位。
-      if (savingRef.current) {
-        e.stopPropagation()
-        return
-      }
-      if (e.repeat) return
-      e.preventDefault()
-      e.stopPropagation()
-      onCancel()
-      return
-    }
-    if (
-      e.key === 'Enter' &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey &&
-      !e.nativeEvent.isComposing &&
-      isTextInput(e.target)
-    ) {
-      // 显式提交（部分环境不派发隐式提交）；textarea 保持默认换行。
-      e.preventDefault()
-      e.currentTarget.requestSubmit()
-    }
   }
 
   /** 执行实际保存（共享确认通过后复用）；防重入与错误行集中在此。 */
@@ -198,6 +169,7 @@ export default function CredentialForm({
       <OverlayBackdrop onCancel={onCancel}>
       {/* noValidate：校验统一由 zod 承载，避免原生校验拦截 submit */}
       <form
+        ref={formRef}
         noValidate
         className="overlay-panel"
         role="form"

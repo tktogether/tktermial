@@ -7,6 +7,7 @@
 //! App 级渲染以 invoke/listen 桩取代 IPC；xterm 以类桩隔离（jsdom 无 canvas）。
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { StrictMode, useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { invoke } from '@tauri-apps/api/core'
 import App from '../../../App'
@@ -71,6 +72,42 @@ function fillConnectionBasics(): void {
   fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'web-01' } })
   fireEvent.change(screen.getByLabelText('主机'), { target: { value: '10.0.0.8' } })
   fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'ops' } })
+}
+
+/** 打开前先聚焦的元素（断言卸载后的焦点恢复目标）。 */
+function focusedTrigger(): HTMLButtonElement {
+  const trigger = document.createElement('button')
+  trigger.textContent = '打开表单'
+  document.body.appendChild(trigger)
+  trigger.focus()
+  return trigger
+}
+
+/** 受控开关：Esc 关闭即卸载 ConnectionForm（焦点恢复的真实路径）。 */
+function CloseOnEscConnectionForm() {
+  const [open, setOpen] = useState(true)
+  return open ? (
+    <ConnectionForm
+      bookmark={null}
+      groups={GROUPS}
+      credentials={CREDENTIALS}
+      onSave={vi.fn()}
+      onCancel={() => setOpen(false)}
+    />
+  ) : null
+}
+
+/** 受控开关：保存成功即卸载 CredentialForm（焦点恢复的真实路径）。 */
+function CloseOnSaveCredentialForm() {
+  const [open, setOpen] = useState(true)
+  return open ? (
+    <CredentialForm
+      onSave={async () => {
+        setOpen(false)
+      }}
+      onCancel={() => setOpen(false)}
+    />
+  ) : null
 }
 
 beforeEach(() => {
@@ -156,6 +193,47 @@ describe('S7 ConnectionForm 焦点与键盘', () => {
     expect(windowKey).not.toHaveBeenCalled()
   })
 
+  it('焦点在 body 时 Esc 仍关闭（新建路径）', () => {
+    const onCancel = vi.fn()
+    render(
+      <ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={onCancel} />,
+    )
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('编辑态焦点在 body 时 Esc 关闭', () => {
+    const onCancel = vi.fn()
+    render(
+      <ConnectionForm
+        bookmark={BOUND_BOOKMARK}
+        groups={GROUPS}
+        credentials={CREDENTIALS}
+        onSave={vi.fn()}
+        onCancel={onCancel}
+      />,
+    )
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('Esc 自动重复只处理首击', () => {
+    const onCancel = vi.fn()
+    render(
+      <ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={onCancel} />,
+    )
+    fireEvent.keyDown(document.body, { key: 'Escape', repeat: true })
+    expect(onCancel).not.toHaveBeenCalled()
+
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
   it('存在 alertdialog 时 Esc 不关闭表单（交给对话框层）', () => {
     const onCancel = vi.fn()
     render(
@@ -185,9 +263,11 @@ describe('S7 ConnectionForm 焦点与键盘', () => {
     fireEvent.keyDown(screen.getByLabelText('名称'), { key: 'Enter' })
     await screen.findByRole('button', { name: '保存中…' })
 
+    // 焦点移出表单（body）后 Esc 仍不得关闭，且提交次数不变。
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     const windowKey = vi.fn()
     window.addEventListener('keydown', windowKey)
-    fireEvent.keyDown(screen.getByLabelText('主机'), { key: 'Escape' })
+    fireEvent.keyDown(document.body, { key: 'Escape' })
     window.removeEventListener('keydown', windowKey)
 
     expect(onCancel).not.toHaveBeenCalled()
@@ -204,6 +284,19 @@ describe('S7 ConnectionForm 焦点与键盘', () => {
     fireEvent.keyDown(screen.getByLabelText('名称'), { key: 'Enter' })
 
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+  })
+
+  it('输入法组合期间的 Enter 不提交', async () => {
+    const onSave = vi.fn()
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={onSave} onCancel={() => {}} />)
+
+    fillConnectionBasics()
+    fireEvent(
+      screen.getByLabelText('名称'),
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }),
+    )
+
+    expect(onSave).not.toHaveBeenCalled()
   })
 
   it('保存中 Enter 不重复提交', async () => {
@@ -258,6 +351,34 @@ describe('S7 ConnectionForm 焦点与键盘', () => {
     expect(onSave).not.toHaveBeenCalled()
     await act(async () => resolveTest({ ok: true, elapsed_ms: 100, error: null }))
   })
+
+  it('Esc 关闭后焦点回到打开表单前的元素', async () => {
+    const trigger = focusedTrigger()
+    render(<CloseOnEscConnectionForm />)
+    expect(document.activeElement).toBe(screen.getByLabelText('名称'))
+
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
+    trigger.remove()
+  })
+
+  it('StrictMode 双挂载时不误恢复焦点（焦点留在首字段）', () => {
+    const trigger = focusedTrigger()
+    render(
+      <StrictMode>
+        <ConnectionForm
+          bookmark={null}
+          groups={GROUPS}
+          credentials={CREDENTIALS}
+          onSave={vi.fn()}
+          onCancel={() => {}}
+        />
+      </StrictMode>,
+    )
+
+    expect(document.activeElement).toBe(screen.getByLabelText('名称'))
+    trigger.remove()
+  })
 })
 
 describe('S7 CredentialForm 焦点与键盘', () => {
@@ -288,6 +409,30 @@ describe('S7 CredentialForm 焦点与键盘', () => {
     expect(windowKey).not.toHaveBeenCalled()
   })
 
+  it('焦点在 body 时 Esc 关闭表单（新建路径）', () => {
+    const onCancel = vi.fn()
+    render(<CredentialForm onSave={vi.fn()} onCancel={onCancel} />)
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('编辑态焦点在 body 时 Esc 关闭', () => {
+    const onCancel = vi.fn()
+    render(
+      <CredentialForm
+        credential={{ id: 'c1', name: '跳板机口令', kind: 'password' }}
+        onSave={vi.fn()}
+        onCancel={onCancel}
+      />,
+    )
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
   it('保存中 Esc 不关闭、不外传', async () => {
     let resolveSave!: () => void
     const onSave = vi.fn(
@@ -304,12 +449,15 @@ describe('S7 CredentialForm 焦点与键盘', () => {
     fireEvent.keyDown(screen.getByLabelText('凭证名称'), { key: 'Enter' })
     await screen.findByRole('button', { name: '保存中…' })
 
+    // 焦点移出表单（body）后 Esc 仍不得关闭，且提交次数不变。
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     const windowKey = vi.fn()
     window.addEventListener('keydown', windowKey)
-    fireEvent.keyDown(screen.getByLabelText('凭证名称'), { key: 'Escape' })
+    fireEvent.keyDown(document.body, { key: 'Escape' })
     window.removeEventListener('keydown', windowKey)
 
     expect(onCancel).not.toHaveBeenCalled()
+    expect(onSave).toHaveBeenCalledTimes(1)
     expect(windowKey).not.toHaveBeenCalled()
     await act(async () => resolveSave())
   })
@@ -370,8 +518,22 @@ describe('S7 CredentialForm 焦点与键盘', () => {
     expect(onCancel).not.toHaveBeenCalled()
     expect(onSave).not.toHaveBeenCalled()
 
-    fireEvent.keyDown(screen.getByLabelText('凭证名称'), { key: 'Escape' })
+    // 对话框已关闭、焦点落回 body：下一次 Esc 由表单窗口监听关闭覆盖层。
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
     expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('保存关闭后焦点回到打开表单前的元素', async () => {
+    const trigger = focusedTrigger()
+    render(<CloseOnSaveCredentialForm />)
+
+    fireEvent.change(screen.getByLabelText('凭证名称'), { target: { value: '备份机口令' } })
+    fireEvent.change(screen.getByLabelText('口令'), { target: { value: 'p@ss' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
+    trigger.remove()
   })
 })
 
