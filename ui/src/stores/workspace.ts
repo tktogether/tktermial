@@ -56,6 +56,10 @@ export interface Pane {
   /** 主机指纹（Round 10：已建立后由 hostkey 事件回传；未连接/本地会话
    * 为 null——图签"指纹"格显示"—"）。 */
   fingerprint: string | null
+  /** 本次会话/尝试的主机地址（S5 E3：来自 hostkey 事件 host/port，而非
+   * 可能已被编辑的书签；详情/清除只用该快照）。本地会话为 null。 */
+  targetHost?: string | null
+  targetPort?: number | null
   /** 连接过程标记（SSH 会话逐阶段；本机会话为空数组——过程条不展示）。 */
   progress: PaneProgressMark[]
 }
@@ -90,6 +94,9 @@ export interface WorkspaceState {
   appendPaneProgress(tabId: string, paneId: string, mark: PaneProgressMark): void
   /** 记录主机指纹（Round 10 hostkey 回报；目标 pane 不存在时无操作）。 */
   setPaneFingerprint(tabId: string, paneId: string, fingerprint: string): void
+  /** 记录本次会话/尝试的地址快照（S5 E3：hostkey 事件 host/port；目标 pane
+   * 不存在时无操作）。 */
+  setPaneHostKeyTarget(tabId: string, paneId: string, host: string, port: number): void
   /** 回到协商中（重连/重试起跑），清空旧会话 id。 */
   setPaneNegotiating(tabId: string, paneId: string): void
   setPaneFailed(tabId: string, paneId: string, reason: string): void
@@ -131,6 +138,8 @@ function makePane(init: PaneInit): Pane {
     reason: null,
     startedAt: null,
     fingerprint: null,
+    targetHost: null,
+    targetPort: null,
     progress: [],
   }
 }
@@ -195,6 +204,8 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
       reason: null,
       startedAt: null,
       fingerprint: null,
+      targetHost: null,
+      targetPort: null,
       progress: [],
     }
     set((state) => ({
@@ -274,6 +285,16 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
     }))
   },
 
+  setPaneHostKeyTarget(tabId, paneId, host, port) {
+    set((state) => ({
+      tabs: mapPane(state.tabs, tabId, paneId, (p) => ({
+        ...p,
+        targetHost: host,
+        targetPort: port,
+      })),
+    }))
+  },
+
   setPaneNegotiating(tabId, paneId) {
     set((state) => ({
       tabs: mapPane(state.tabs, tabId, paneId, (p) => ({
@@ -283,6 +304,8 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
         reason: null,
         startedAt: null,
         fingerprint: null,
+        targetHost: null,
+        targetPort: null,
         progress: [], // 重连起跑：过程条清空重记（新一轮连接）
       })),
     }))

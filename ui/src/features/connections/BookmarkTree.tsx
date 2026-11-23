@@ -471,7 +471,12 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
           tabIndex={0}
           onClick={() => props.onOpenKnownHosts()}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') props.onOpenKnownHosts()
+            if (e.key === 'Enter') {
+              // Enter 激活本行即打开列表；阻断冒泡避免 App 全局 Enter
+              // 同时执行图签动作位（E1 双触发）。
+              e.stopPropagation()
+              props.onOpenKnownHosts()
+            }
           }}
         >
           <Fingerprint size={14} strokeWidth={1.5} />

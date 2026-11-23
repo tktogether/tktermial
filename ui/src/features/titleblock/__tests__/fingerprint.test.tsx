@@ -8,17 +8,47 @@
 //! - 目录附录"主机指纹"入口：记录列表覆盖层，空态/读取错误摘要/重建记录
 //!   文件（known_hosts_reset，danger 确认）恢复为空缓存。
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import App from '../../../App'
 import type { Bookmark, CredentialSummary, KnownHostRecord } from '../../connections/store'
 import { useWorkspace } from '../../../stores/workspace'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown> = {}
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class {
+    onContextLoss = vi.fn()
+    dispose = vi.fn()
+  },
+}))
 
 const invokeMock = vi.mocked(invoke)
+const listenMock = vi.mocked(listen)
 
 type KnownHostsSource = KnownHostRecord[] | { error: string }
 
@@ -28,6 +58,45 @@ interface BackendState {
   knownHosts: KnownHostsSource
   forgetError?: string
   resetError?: string
+  /** session_open 等待句柄（按调用顺序；E2 接受后认证失败场景用）。 */
+  sessionOpens?: Deferred<number>[]
+  /** session_hostkey_respond 被调用时通知（测试模拟 core 已写盘）。 */
+  onHostkeyRespond?: (accept: boolean) => void
+}
+
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason: unknown) => void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+type TestEvent = { event: string; id: number; payload: unknown }
+const listeners = new Map<string, (event: TestEvent) => void>()
+
+function emitEvent(name: string, payload: unknown): void {
+  const handler = listeners.get(name)
+  if (handler === undefined) throw new Error(`no listener for ${name}`)
+  handler({ event: name, id: 0, payload })
+}
+
+/** 当前注册的 hostkey 事件名（openSession 以随机 token 命名）。 */
+async function waitForHostkeyEvents(count: number): Promise<string[]> {
+  let names: string[] = []
+  await waitFor(() => {
+    names = [...listeners.keys()].filter((event) => event.startsWith('session://hostkey/'))
+    expect(names.length).toBeGreaterThanOrEqual(count)
+  })
+  return names
 }
 
 function bookmark(overrides: Partial<Bookmark> = {}): Bookmark {
@@ -93,6 +162,15 @@ function installBackend(state: BackendState): void {
         if (state.resetError !== undefined) return Promise.reject(state.resetError)
         state.knownHosts = []
         return Promise.resolve(undefined)
+      case 'session_open': {
+        const pending = deferred<number>()
+        state.sessionOpens ??= []
+        state.sessionOpens.push(pending)
+        return pending.promise
+      }
+      case 'session_hostkey_respond':
+        state.onHostkeyRespond?.(Boolean(params.accept))
+        return Promise.resolve(undefined)
       default:
         return Promise.resolve(undefined)
     }
@@ -111,6 +189,25 @@ function resetCalls(): unknown[][] {
     .map(([, args]) => args as unknown[])
 }
 
+/** session_open 调用（E1 断言：指纹格/入口 Enter 不得顺带接通/新开）。 */
+function sessionOpenCalls(): unknown[][] {
+  return invokeMock.mock.calls
+    .filter(([command]) => command === 'session_open')
+    .map(([, args]) => args as unknown[])
+}
+
+/** 指纹变更确认载荷（stored 非空 → changed 门控）。 */
+function changedPayload(presented: string, stored: string): unknown {
+  return {
+    host: '10.0.0.8',
+    port: 22,
+    fingerprint: presented,
+    needs_confirm: true,
+    kind: 'changed',
+    stored_fingerprint: stored,
+  }
+}
+
 function fingerprintValue(): string {
   const cell = document.querySelectorAll('.titleblock .tb-cell')[3]
   return cell?.querySelector('.tb-value')?.textContent ?? ''
@@ -127,11 +224,32 @@ async function selectBookmark(): Promise<void> {
   fireEvent.click(row)
 }
 
+beforeAll(() => {
+  if (typeof globalThis.ResizeObserver === 'undefined') {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe(): void {}
+        unobserve(): void {}
+        disconnect(): void {}
+      },
+    )
+  }
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+})
+
 beforeEach(() => {
   vi.clearAllMocks()
   useWorkspace.setState({ tabs: [], activeTabId: null })
+  listeners.clear()
   window.localStorage.clear()
   invokeMock.mockResolvedValue(undefined)
+  listenMock.mockImplementation(async (event: string, handler: (event: TestEvent) => void) => {
+    listeners.set(event, handler)
+    return () => {
+      listeners.delete(event)
+    }
+  })
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
     value: { writeText: vi.fn().mockResolvedValue(undefined) },
@@ -140,6 +258,10 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+})
+
+afterAll(() => {
+  vi.restoreAllMocks()
 })
 
 describe('S5 图签指纹格三态', () => {
@@ -253,6 +375,203 @@ describe('S5 指纹详情与清除', () => {
     )
     expect(screen.getByRole('dialog', { name: '主机指纹详情' })).toBeTruthy()
     expect(fingerprintValue()).toBe(SHORT)
+  })
+})
+
+describe('E1 键盘 Enter 不重复触发图签动作', () => {
+  it('指纹格 Enter 只打开详情：不调用 session_open', async () => {
+    installBackend({ bookmarks: [bookmark()], credentials: [credential()], knownHosts: [RECORD] })
+    render(<App />)
+    await selectBookmark()
+    await waitFor(() => expect(fingerprintValue()).toBe(SHORT))
+
+    const button = screen.getByRole('button', { name: '查看指纹详情' })
+    button.focus()
+    expect(document.activeElement).toBe(button)
+    // 浏览器 Enter 默认激活：keydown 冒泡 + click 同帧到达。
+    fireEvent.keyDown(button, { key: 'Enter' })
+    fireEvent.click(button)
+
+    await screen.findByRole('dialog', { name: '主机指纹详情' })
+    expect(sessionOpenCalls()).toEqual([])
+  })
+
+  it('目录"主机指纹"行 Enter 只打开列表：不调用 session_open', async () => {
+    installBackend({ bookmarks: [bookmark()], credentials: [credential()], knownHosts: [RECORD] })
+    render(<App />)
+    await selectBookmark()
+
+    const entry = screen.getByRole('button', { name: '主机指纹' })
+    entry.focus()
+    fireEvent.keyDown(entry, { key: 'Enter' })
+
+    await screen.findByRole('dialog', { name: '主机指纹' })
+    expect(sessionOpenCalls()).toEqual([])
+  })
+})
+
+describe('E2 接受后连接失败刷新缓存', () => {
+  it('变更接受写盘后认证失败：失败 pane 按磁盘新指纹显示（非"未记录/旧指纹"）', async () => {
+    const NEW_FP = 'SHA256:NewFingerprint0123456789+/='
+    const state: BackendState = {
+      bookmarks: [bookmark()],
+      credentials: [credential()],
+      knownHosts: [RECORD],
+      sessionOpens: [],
+    }
+    state.onHostkeyRespond = (accept) => {
+      if (accept) state.knownHosts = [{ ...RECORD, fingerprint: NEW_FP }]
+    }
+    installBackend(state)
+    render(<App />)
+
+    const row = await screen.findByTestId('ledger-b1')
+    fireEvent.click(within(row).getByRole('button', { name: '连接' }))
+    await waitFor(() => expect(state.sessionOpens).toHaveLength(1))
+    const events = await waitForHostkeyEvents(1)
+
+    act(() => emitEvent(events[0], changedPayload(NEW_FP, RECORD.fingerprint)))
+    await screen.findByRole('alertdialog')
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(screen.getByRole('button', { name: '更新记录并连接' }))
+    // core 在握手阶段已 CAS 写盘；测试后端镜像该事实。
+    await waitFor(() => expect(state.knownHosts).toEqual([{ ...RECORD, fingerprint: NEW_FP }]))
+
+    // 认证失败：会话不建立，但信任记录已更新——失败 pane 必须回读缓存。
+    act(() => state.sessionOpens![0].reject('ssh error: ssh authentication failed'))
+    await waitFor(() => expect(useWorkspace.getState().tabs[0].panes[0].status).toBe('failed'))
+    await waitFor(() =>
+      expect(fingerprintValue()).toBe(`SHA256:…${NEW_FP.slice(-10)}`),
+    )
+  })
+})
+
+describe('E3 详情/清除使用会话地址快照', () => {
+  it('会话期间编辑书签地址：清除仍只指向本次连接地址', async () => {
+    // 会话以旧地址建立；书签随后被编辑为新地址（App 已刷新书签快照）。
+    const edited = bookmark({ host: '10.0.0.99', port: 2222 })
+    installBackend({ bookmarks: [edited], credentials: [credential()], knownHosts: [RECORD] })
+    useWorkspace.setState({
+      tabs: [
+        {
+          id: 't1',
+          panes: [
+            {
+              id: 'p1',
+              sessionId: '1',
+              bookmarkId: 'b1',
+              kind: { Ssh: { bookmark_id: 'b1' } },
+              title: 'web-01',
+              hostPort: '10.0.0.8:22',
+              authLabel: '口令',
+              status: 'established',
+              reason: null,
+              startedAt: 1000,
+              fingerprint: RECORD.fingerprint,
+              targetHost: '10.0.0.8',
+              targetPort: 22,
+              progress: [],
+            },
+          ],
+          activePaneId: 'p1',
+          splitDir: null,
+          splitRatio: 0.5,
+        },
+      ],
+      activeTabId: 't1',
+    })
+
+    render(<App />)
+    await waitFor(() => expect(fingerprintValue()).toBe(SHORT))
+    fireEvent.click(screen.getByRole('button', { name: '查看指纹详情' }))
+    const panel = screen.getByRole('dialog', { name: '主机指纹详情' })
+    expect(within(panel).getByText('10.0.0.8:22')).toBeTruthy()
+    expect(within(panel).queryByText('10.0.0.99:2222')).toBeNull()
+
+    fireEvent.click(within(panel).getByRole('button', { name: '清除记录' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '清除记录' }))
+    await waitFor(() => expect(forgetCalls()).toEqual([{ host: '10.0.0.8', port: 22 }]))
+    // 活动会话指纹不受记录清除影响。
+    await waitFor(() => expect(fingerprintValue()).toBe(SHORT))
+  })
+})
+
+describe('E4 损坏文件清除失败的现场恢复', () => {
+  it('损坏后清除失败：详情直接显示重建入口；重建后缓存为空', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark()],
+      credentials: [credential()],
+      knownHosts: [RECORD],
+      forgetError: 'io error: malformed known_hosts line: "broken"',
+    }
+    installBackend(state)
+    render(<App />)
+    await selectBookmark()
+    await waitFor(() => expect(fingerprintValue()).toBe(SHORT))
+    fireEvent.click(screen.getByRole('button', { name: '查看指纹详情' }))
+    const panel = screen.getByRole('dialog', { name: '主机指纹详情' })
+
+    // 详情打开后文件损坏（清除读到损坏文件失败）。
+    state.knownHosts = { error: 'io error: malformed known_hosts line: "broken"' }
+    fireEvent.click(within(panel).getByRole('button', { name: '清除记录' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '清除记录' }))
+
+    await waitFor(() =>
+      expect(
+        within(panel).getByText('清除主机指纹记录失败：io error: malformed known_hosts line: "broken"'),
+      ).toBeTruthy(),
+    )
+    // 修复：失败现场直接提供重建动作（不需要关闭重开列表）。
+    await waitFor(() =>
+      expect(
+        within(panel).getByRole('button', { name: '重建记录文件（清空全部指纹记录）' }),
+      ).toBeTruthy(),
+    )
+
+    fireEvent.click(
+      within(panel).getByRole('button', { name: '重建记录文件（清空全部指纹记录）' }),
+    )
+    const resetDialog = await screen.findByRole('alertdialog')
+    expect(document.activeElement).toBe(within(resetDialog).getByRole('button', { name: '取消' }))
+    fireEvent.click(within(resetDialog).getByRole('button', { name: '重建记录文件' }))
+
+    await waitFor(() => expect(resetCalls()).toHaveLength(1))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '主机指纹详情' })).toBeNull())
+    await waitFor(() => expect(fingerprintValue()).toBe('未记录'))
+  })
+
+  it('列表清除遇到损坏文件：错误分支直接显示重建入口', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark()],
+      credentials: [credential()],
+      knownHosts: [RECORD],
+      forgetError: 'io error: malformed known_hosts line: "broken"',
+    }
+    installBackend(state)
+    render(<App />)
+    await screen.findByTestId('ledger-b1')
+    fireEvent.click(screen.getByText('主机指纹'))
+    const panel = await screen.findByRole('dialog', { name: '主机指纹' })
+
+    // 列表打开后文件损坏：单条清除失败 → 回读置位读取错误 → 直接显示重置。
+    state.knownHosts = { error: 'io error: malformed known_hosts line: "broken"' }
+    const row = within(panel).getByText('10.0.0.8:22').closest('.knownhost-row') as HTMLElement
+    fireEvent.click(within(row).getByRole('button', { name: '清除' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '清除记录' }))
+
+    await waitFor(() =>
+      expect(
+        within(panel).getByRole('button', { name: '重建记录文件（清空全部指纹记录）' }),
+      ).toBeTruthy(),
+    )
+    expect(
+      within(panel).getByText(
+        '读取主机指纹记录失败：io error: malformed known_hosts line: "broken"',
+      ),
+    ).toBeTruthy()
   })
 })
 

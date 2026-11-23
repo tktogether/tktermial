@@ -32,7 +32,7 @@ pub type SshChannelReadHalf = russh::ChannelReadHalf;
 pub type SshChannelWriteHalf = russh::ChannelWriteHalf<russh::client::Msg>;
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use russh::client::{self, Handle};
 use russh::keys::PublicKeyOrCertificate;
@@ -122,6 +122,9 @@ struct SessionHandler {
     host: String,
     port: u16,
     confirm: HostKeyConfirm,
+    /// 握手校验通过时记录服务器出示指纹（供已建立态图签显示；E2 顺手①
+    /// 避免会话建立后二次读盘导致清除/重建窗口下显示"—"）。
+    verified_fingerprint: Arc<Mutex<Option<String>>>,
 }
 
 impl client::Handler for SessionHandler {
@@ -131,7 +134,17 @@ impl client::Handler for SessionHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, SshError> {
-        hostkeys::verify_host_key(&mut self.confirm, &self.host, self.port, server_public_key).await
+        let accepted =
+            hostkeys::verify_host_key(&mut self.confirm, &self.host, self.port, server_public_key)
+                .await?;
+        if accepted {
+            *self
+                .verified_fingerprint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some(hostkeys::fingerprint_of(server_public_key));
+        }
+        Ok(accepted)
     }
 }
 
@@ -173,6 +186,8 @@ pub type ConnectProgress = Arc<dyn Fn(ConnectStage, u64) + Send + Sync>;
 /// [`SshSession::disconnect`]（丢弃句柄也会令底层会话任务退出并关闭连接）。
 pub struct SshSession {
     handle: Handle<SessionHandler>,
+    /// 握手校验通过时服务器出示的指纹（已建立态图签显示用，不二次读盘）。
+    verified_fingerprint: Option<String>,
 }
 
 impl fmt::Debug for SshSession {
@@ -185,6 +200,12 @@ impl fmt::Debug for SshSession {
 }
 
 impl SshSession {
+    /// 握手校验通过时服务器出示的指纹（`SHA256:` 形态；未完成校验为 None）。
+    /// 供上层"已建立"态图签直接展示，不依赖 known_hosts 二次读盘。
+    pub fn verified_fingerprint(&self) -> Option<&str> {
+        self.verified_fingerprint.as_deref()
+    }
+
     /// 连接服务器并完成主机指纹校验与认证。
     ///
     /// - 首连（known_hosts 无记录）：按 [`HostKeyConfirm`] 策略确认后记录指纹；
@@ -218,10 +239,12 @@ impl SshSession {
 
         // 握手：SSH 版本交换 + KEX + 主机指纹校验（SessionHandler 内）。
         let start = std::time::Instant::now();
+        let verified_fingerprint = Arc::new(Mutex::new(None));
         let handler = SessionHandler {
             host: cfg.host.clone(),
             port: cfg.port,
             confirm: host_key_confirm,
+            verified_fingerprint: Arc::clone(&verified_fingerprint),
         };
         let mut handle = client::connect_stream(Arc::new(client_config()), stream, handler).await?;
         if let Some(progress) = progress {
@@ -234,7 +257,13 @@ impl SshSession {
         if let Some(progress) = progress {
             progress(ConnectStage::Auth, start.elapsed().as_millis() as u64);
         }
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            verified_fingerprint: verified_fingerprint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        })
     }
 
     /// 连接并完成握手与主机指纹校验，**不认证**（"测试连接"的可达性探测用：
@@ -248,13 +277,21 @@ impl SshSession {
                 SshError::Connect(format!("dial {}:{} failed: {e}", cfg.host, cfg.port))
             })?;
         let _ = stream.set_nodelay(true);
+        let verified_fingerprint = Arc::new(Mutex::new(None));
         let handler = SessionHandler {
             host: cfg.host.clone(),
             port: cfg.port,
             confirm: host_key_confirm,
+            verified_fingerprint: Arc::clone(&verified_fingerprint),
         };
         let handle = client::connect_stream(Arc::new(client_config()), stream, handler).await?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            verified_fingerprint: verified_fingerprint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        })
     }
 
     /// 申请会话通道并请求 pty + shell；返回的通道可立即读写。

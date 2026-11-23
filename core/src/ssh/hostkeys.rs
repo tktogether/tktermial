@@ -346,7 +346,7 @@ fn fingerprint(key: &PublicKey) -> String {
 
 /// 从 russh 握手回调提取主机公钥并计算指纹；证书取其内层主机公钥
 /// （TOFU 锚定内层键：同一主机键重签证书指纹不变，主机键更换才告警）。
-fn fingerprint_of(presented: &PublicKeyOrCertificate) -> String {
+pub(super) fn fingerprint_of(presented: &PublicKeyOrCertificate) -> String {
     match presented {
         PublicKeyOrCertificate::PublicKey { key, .. } => fingerprint(key),
         PublicKeyOrCertificate::Certificate(cert) => {

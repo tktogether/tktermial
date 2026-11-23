@@ -269,6 +269,9 @@ function AppShell() {
   const activeTabId = useWorkspace((s) => s.activeTabId)
   // 在途 open 的代际守卫（按 pane 计）：pane 已关闭/被取代时晚到 resolve 回收。
   const openGenRef = useRef(new Map<string, number>())
+  // 指纹缓存刷新代际（E2 顺手②）：并发刷新只采用最后一次请求结果，防止
+  // 先发后到的旧快照覆盖新记录。
+  const knownHostsRequestGenRef = useRef(0)
   // PSReadLine 历史预测注入定时器（Round 4-8）：卸载时全部清除。
   const injectionTimersRef = useRef(new Set<ReturnType<typeof setTimeout>>())
   // 侧栏宽度 ref（拖拽结束持久化用——state 闭包在拖拽会话中不刷新）。
@@ -315,11 +318,15 @@ function AppShell() {
   /** 主机指纹缓存（S5）：读取失败不抛出（书签/凭证加载不受影响），错误
    * 保留供指纹格与列表显示"读取失败"。 */
   const refreshKnownHosts = useCallback(async (): Promise<void> => {
+    const gen = knownHostsRequestGenRef.current + 1
+    knownHostsRequestGenRef.current = gen
     try {
       const records = await listKnownHosts()
+      if (gen !== knownHostsRequestGenRef.current) return
       setKnownHosts(Array.isArray(records) ? records : [])
       setKnownHostsError(null)
     } catch (error) {
+      if (gen !== knownHostsRequestGenRef.current) return
       setKnownHosts([])
       setKnownHostsError(describeError(error))
     }
@@ -481,7 +488,12 @@ function AppShell() {
           // 已确认的指纹才写入图签（确认前不得提前显示服务器出示值，
           // design-spec §2.2：首连/变更确认期间指纹格保持"—"）。
           if (!info.needs_confirm) {
-            useWorkspace.getState().setPaneFingerprint(tabId, paneId, info.fingerprint)
+            // S5 E3：hostkey 事件携带本次实际 host/port，作为会话地址快照
+            // （书签后续编辑不影响详情/清除目标）。
+            if (openGenRef.current.get(paneId) === gen && paneExists(paneId)) {
+              useWorkspace.getState().setPaneHostKeyTarget(tabId, paneId, info.host, info.port)
+              useWorkspace.getState().setPaneFingerprint(tabId, paneId, info.fingerprint)
+            }
             return
           }
           // 过期代际（pane 已重连/关闭）或 pane 已不存在的迟到提示：答复
@@ -490,6 +502,9 @@ function AppShell() {
             respond(false)
             return
           }
+          // 确认提示同样钉住本次尝试地址（首连/变更确认期间详情不可用，
+          // 但接受后失败路径的缓存查对应按该地址）。
+          useWorkspace.getState().setPaneHostKeyTarget(tabId, paneId, info.host, info.port)
           // 首连/指纹变更：入队（同一时间只显示队首一条；后端握手挂起）。
           enqueueHostkeyPrompt({ ...info, respond, token, tabId, paneId })
         },
@@ -512,6 +527,10 @@ function AppShell() {
           schedulePredictionInjection(id, kind)
         })
         .catch(async (error: unknown) => {
+          // E2：首连/变更接受写盘发生在握手阶段，认证/通道失败仍可能留下
+          // 新记录——无条件回读缓存（pane 已关闭/过期时也保持全局一致），
+          // 保证失败 pane 的指纹格与磁盘信任状态一致。
+          void refreshKnownHosts()
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) return
           // 连接已结束：撤销该 pane 仍在队列/显示的确认提示（后端待答复项
           // 已随连接结束清理，答复不再有效；失败路径不逐条答复）。
@@ -864,14 +883,14 @@ function AppShell() {
         target: { host: record.host, port: record.port, fingerprint: record.fingerprint },
       }
     }
-    /** pane 对应的 SSH 地址：优先书签原值，书签已删除时按 hostPort 文本兜底。 */
+    /** 会话/尝试地址快照（E3）：优先 hostkey 事件回报的 host/port，其次
+     * pane 打开时的 hostPort 文本；均不随书签后续编辑变化——详情/清除
+     * 必须指向本次连接实际使用的主机地址。 */
     const paneTarget = (): { host: string; port: number } | null => {
       if (activePane === null || 'Local' in activePane.kind) return null
-      const bookmark =
-        activePane.bookmarkId !== null
-          ? bookmarks.find((b) => b.id === activePane.bookmarkId)
-          : undefined
-      if (bookmark !== undefined) return { host: bookmark.host, port: bookmark.port }
+      if (activePane.targetHost != null && activePane.targetPort != null) {
+        return { host: activePane.targetHost, port: activePane.targetPort }
+      }
       return parseHostPortValue(activePane.hostPort)
     }
 
@@ -901,7 +920,6 @@ function AppShell() {
     return { value: '—', target: null }
   }, [
     activePane,
-    bookmarks,
     knownHostsByHostPort,
     knownHostsError,
     selected,
@@ -946,6 +964,9 @@ function AppShell() {
         setKnownHostsActionError(
           t('knownHosts.clearFailed', { reason: describeError(error) }),
         )
+        // E4：失败后回读缓存——损坏文件会置位 knownHostsError，详情/列表
+        // 随即显示"重建记录文件"恢复入口，无需关闭重开覆盖层。
+        await refreshKnownHosts()
       }
     },
     [refreshKnownHosts, t],
@@ -957,6 +978,8 @@ function AppShell() {
     try {
       await resetKnownHosts()
       await refreshKnownHosts()
+      // 全部记录已清空：详情快照不再对应任何记录，关闭避免误读。
+      setFingerprintDetail(null)
     } catch (error) {
       setKnownHostsActionError(
         t('knownHosts.resetFailed', { reason: describeError(error) }),
@@ -1221,8 +1244,10 @@ function AppShell() {
       }
       if (e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.altKey) return
       const el = document.activeElement
-      const tag = el?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      // 原生/自定义按钮已自带 Enter 激活：全局动作位不得重复触发（E1）。
+      // 覆盖 input/textarea/select（既有约定）与 button/[role=button]
+      // （指纹格、目录附录行等）。LedgerTable 行另有 stopPropagation。
+      if (el?.closest('input, textarea, select, button, [role="button"]') != null) return
       runTitleAction()
     }
     window.addEventListener('keydown', onKeyDown)
@@ -1663,6 +1688,23 @@ function AppShell() {
               <p className="overlay-error" role="alert">
                 {knownHostsActionError}
               </p>
+            )}
+            {/* E4：损坏文件导致清除失败时，详情现场直接提供重建恢复入口。 */}
+            {knownHostsError !== null && (
+              <>
+                <p className="overlay-error" role="alert">
+                  {t('knownHosts.loadFailed', { reason: knownHostsError })}
+                </p>
+                <div className="overlay-actions">
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => setPendingKnownHostsReset(true)}
+                  >
+                    {t('knownHosts.resetAction')}
+                  </button>
+                </div>
+              </>
             )}
             <div className="overlay-actions">
               <button

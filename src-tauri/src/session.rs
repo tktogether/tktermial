@@ -727,11 +727,11 @@ impl SessionService {
             AppError::Ssh(CONNECT_TIMEOUT_MESSAGE.to_string())
         })??;
         // Round 10：已建立态回传指纹（needs_confirm=false，图签"指纹"格显示；
-        // known_hosts 已在握手校验时记录/匹配）。kind 仅确认弹窗有语义，
-        // 展示回报固定为 first 且不触发确认。
+        // known_hosts 已在握手校验时记录/匹配）。E2 顺手①：直接使用握手
+        // 校验通过时捕获的出示指纹，不二次读盘——清除/重建记录窗口下
+        // "已建立"仍显示本次实际信任的指纹，而不是"—"。
         if let Some(reporter) = &hostkey
-            && let Ok(Some(fingerprint)) =
-                tk_core::ssh::KnownHosts::new(&self.known_hosts).lookup(&cfg_host, cfg_port)
+            && let Some(fingerprint) = session.verified_fingerprint().map(str::to_string)
         {
             reporter(HostKeyInfo {
                 host: cfg_host.clone(),
