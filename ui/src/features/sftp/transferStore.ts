@@ -1,4 +1,4 @@
-//! 传输队列前端 store（M2a Task 5，zustand）：队列视图、事件应用、
+//! 传输队列前端 store（M2a Task 5）：队列视图、事件应用、
 //! 命令联动与重启恢复语义。
 //!
 //! 持久化（localStorage `tk-transfers`）纪律：
@@ -11,6 +11,11 @@
 //!   恢复按钮仅在条目所属 hostId（书签 uuid）存在活跃会话时可用；restore
 //!   以旧任务元数据（含后端分配的 `.part` 路径）+ 该主机的新 sessionId
 //!   重新 `transfer_add`；实际 offset 由后端按旧 `.part` 长度裁定。
+//! - 恢复目标已存在时经注入的 `onConflict`（ConflictDialog 队列契约）选择
+//!   overwrite/skip/rename：skip 保持 restore-pending；overwrite 续用旧
+//!   `.part`/offset；rename 换目标后全新入队（旧 `.part` 不属于新目标）。
+//! - 会话关闭（`onSessionClosed`）：解除 host 登记，并把该会话 running/
+//!   queued 行本地置 paused（speed=0、落盘）；终态与 restore-pending 不动。
 //!
 //! 终态同步：后端在 `transfer_add` 返回前就可能完成（快速任务），事件可能
 //! 先于 store 行到达。`reconcile()` 用 `transfer_list` 按 id 合并状态/错误/
@@ -31,6 +36,7 @@ import {
   pauseTransfer,
   resumeTransfer,
   retryTransfer,
+  type ConflictHandler,
   type TransferAddResult,
   type TransferDirection,
   type TransferDonePayload,
@@ -45,6 +51,10 @@ export const TRANSFER_STORAGE_KEY = 'tk-transfers'
 
 /** 视图状态：后端状态 + 仅前端存在的 restore-pending。 */
 export type TransferStateView = TransferState | 'restore-pending'
+
+/** 恢复结果：成功返回后端新 id；用户选择跳过为 `skipped`；不可恢复
+ * （无活跃会话/状态变化/冲突未处理/响应无效）为 `null`。 */
+export type RestoreResult = number | 'skipped' | null
 
 /** 队列行视图（Task 10 消费）。hostId 为书签 uuid（恢复门控依据）。 */
 export interface TransferItemView {
@@ -109,13 +119,19 @@ export interface TransferStoreState {
   resume(id: number): Promise<boolean>
   cancel(id: number): Promise<boolean>
   retry(id: number): Promise<boolean>
-  /** 恢复 restore-pending 行：以新会话重新入队，返回后端新 id（不可恢复时 null）。 */
-  restore(id: number): Promise<number | null>
+  /** 恢复 restore-pending 行：以新会话重新入队，返回后端新 id（不可恢复时 null）。
+   * `onConflict` 提供时，目标已存在经该处理器选择 overwrite/skip/rename：
+   * skip 保持 restore-pending 并返回 `skipped`；overwrite 续用旧 `.part`；
+   * rename 换目标后全新入队（旧 `.part` 不属于新目标，后端会拒绝）。 */
+  restore(id: number, onConflict?: ConflictHandler): Promise<RestoreResult>
   /** 启动时载入持久化未完成条目并置 restore-pending；返回恢复条数。 */
   restoreFromStorage(): number
   /** 主机会话打开：登记 hostId → sessionId（恢复按钮门控）。 */
   registerHostSession(hostId: string, sessionId: number): void
-  /** 会话关闭：从所有 hostId 的活跃列表移除该 sessionId。 */
+  /** 会话关闭：解除 host 登记，并把该会话 running/queued 行本地置 paused
+   * （speed=0、落盘）；done/failed/restore-pending 不动；幂等。 */
+  onSessionClosed(sessionId: number): void
+  /** 会话关闭：从所有 hostId 的活跃列表移除该 sessionId（不暂停任务）。 */
   unregisterSession(sessionId: number): void
   /** 恢复按钮可用性：restore-pending 且对应 hostId 有活跃会话。 */
   canRestore(id: number): boolean
@@ -146,6 +162,31 @@ function patchItem(
   patch: (item: TransferItemView) => TransferItemView,
 ): TransferItemView[] {
   return items.map((item) => (item.id === id ? patch(item) : item))
+}
+
+/**
+ * Rename 恢复：目标换成后端候选名（裸文件名拼回原目标父目录），旧 `.part`
+ * 不再属于新目标，进度归零并从持久化元数据中移除 partPath。
+ */
+function renamedRestoreItem(
+  item: TransferItemView,
+  candidate: string | undefined,
+): TransferItemView {
+  const localPath =
+    item.direction === 'download' && candidate !== undefined
+      ? joinLocalPath(parentDirectory(item.localPath), candidate)
+      : item.localPath
+  const remotePath =
+    item.direction === 'upload' && candidate !== undefined
+      ? joinRemotePath(parentDirectory(item.remotePath), candidate)
+      : item.remotePath
+  return {
+    ...item,
+    localPath,
+    remotePath,
+    bytesDone: 0,
+    partPath: undefined,
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -366,14 +407,23 @@ function placeRestoredRow(
   }
   const local = items.find((item) => item.id === localId)
   if (local !== undefined) {
-    return patchItem(items, localId, (current) => ({
-      ...current,
-      id: newId,
-      sessionId,
-      state: 'queued',
-      speedBps: 0,
-      error: undefined,
-    }))
+    // 恢复元数据（rename 后的目标/进度/partPath 清空）整体落位；行身份与
+    // 状态覆写为正 id + queued。
+    const { partPath, ...restoredRest } = restored
+    return patchItem(items, localId, (current) => {
+      const next: TransferItemView = {
+        ...current,
+        ...restoredRest,
+        id: newId,
+        sessionId,
+        state: 'queued',
+        speedBps: 0,
+        error: undefined,
+      }
+      if (partPath === undefined) delete next.partPath
+      else next.partPath = partPath
+      return next
+    })
   }
   return [
     ...items,
@@ -568,8 +618,8 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
     if (item === undefined) return false
     if (item.state === 'restore-pending') {
       // 恢复流：旧任务元数据 + 该主机的活跃新会话重新入队。
-      const newId = await get().restore(id)
-      return newId !== null
+      const restored = await get().restore(id)
+      return typeof restored === 'number'
     }
     if (item.state !== 'paused') return false
     resumeInFlight.add(id)
@@ -621,7 +671,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
     return true
   },
 
-  async restore(id) {
+  async restore(id, onConflict) {
     // in-flight guard：并发第二次 restore 直接返回，避免双入队/隐形任务。
     if (restoreInFlight.has(id)) return null
     restoreInFlight.add(id)
@@ -640,15 +690,47 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
         offset: item.bytesDone,
       }
       if (item.partPath !== undefined) job.part_path = item.partPath
-      const results = await addTransfers([job])
-      const newId = results[0]?.id
-      if (!isPositiveInteger(newId)) {
-        // 目标冲突且无策略：保持 restore-pending，等用户选择冲突策略。
-        return null
+
+      const first = (await addTransfers([job]))[0]
+      let newId: number | undefined
+      let restored = item
+      if (first?.conflict === true) {
+        // 目标已存在：由上层 ConflictDialog/onConflict 队列决定策略。
+        // 无处理器时保持 restore-pending，等待用户下一次显式操作。
+        if (onConflict === undefined) return null
+        const strategy = await onConflict(job, first.rename_candidate)
+        if (strategy === 'skip') {
+          // 用户选择跳过：不重入队，行保持 restore-pending（可提示）。
+          return 'skipped'
+        }
+        const confirmedJob: TransferJob = { ...job, conflict: strategy }
+        if (strategy === 'rename') {
+          // 重命名后目标路径改变：旧 `.part` 属于旧目标（后端契约校验会
+          // 拒绝），故按新目标全新入队，进度从零开始。
+          delete confirmedJob.part_path
+          delete confirmedJob.offset
+        }
+        const confirmed = (await addTransfers([confirmedJob]))[0]
+        newId = confirmed?.id
+        if (!isPositiveInteger(newId)) {
+          // 策略确认后仍冲突/响应无效：保持 restore-pending。
+          return null
+        }
+        if (strategy === 'rename') {
+          // 以后端最终结果为准：目标若在两次探测之间消失，后端会按原目标
+          // 入队且不再返回候选名，此时行路径保持原目标。
+          restored = renamedRestoreItem(item, confirmed?.rename_candidate)
+        }
+      } else {
+        newId = first?.id
+        if (!isPositiveInteger(newId)) {
+          // 目标冲突且无策略（或响应无效）：保持 restore-pending。
+          return null
+        }
       }
       // 并发 reconcile 可能已为 newId 建行：合并元数据并移除旧负 id 行，
       // 保证内存/持久化只有一行、不共用同一 partPath 双任务。
-      const next = placeRestoredRow(get().items, id, newId, item, sessionId)
+      const next = placeRestoredRow(get().items, id, newId, restored, sessionId)
       // 新 id 的 done/progress 事件可能已先于本次登记到达：先消费缓冲。
       const consumed = consumePendingEvents(
         next,
@@ -734,6 +816,27 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       }
       return changed ? { activeHostSessions: next } : {}
     })
+  },
+
+  onSessionClosed(sessionId) {
+    // 先解除主机登记（恢复按钮门控），再把该会话未完成任务本地置 paused
+    //（后端已在会话结束时暂停；无需 transfer_pause IPC）。终态与待恢复行不动。
+    get().unregisterSession(sessionId)
+    const items = get().items
+    let changed = false
+    const next = items.map((item) => {
+      if (
+        item.sessionId !== sessionId ||
+        (item.state !== 'running' && item.state !== 'queued')
+      ) {
+        return item
+      }
+      changed = true
+      return { ...item, state: 'paused' as const, speedBps: 0 }
+    })
+    if (!changed) return
+    set({ items: next })
+    persist(next)
   },
 
   canRestore(id) {

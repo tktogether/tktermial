@@ -86,6 +86,13 @@ import {
   type SessionKind,
 } from './features/terminal/session'
 import { useWorkspace, type Pane, type PaneInit } from './stores/workspace'
+import {
+  notifyTransferSessionClosed,
+  registerTransferHostSession,
+  replaceTransferHostSession,
+} from './features/sftp/transferSession'
+import { useTransferEvents } from './features/sftp/useTransferEvents'
+import { useTransferStore } from './features/sftp/transferStore'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
 import { writeClipboardText } from './features/terminal/clipboard'
@@ -271,8 +278,13 @@ function AppShell() {
   // workspace 页签状态（store 记账，App 簿记会话生命周期）。
   const tabs = useWorkspace((s) => s.tabs)
   const activeTabId = useWorkspace((s) => s.activeTabId)
+  // 传输进度/完成事件订阅（Task 11）：正 id 行挂接后端事件，增删跟随。
+  useTransferEvents()
   // 在途 open 的代际守卫（按 pane 计）：pane 已关闭/被取代时晚到 resolve 回收。
   const openGenRef = useRef(new Map<string, number>())
+  // 启动恢复只执行一次（StrictMode 双 effect 下由 ref 挡住；store 自身也
+  // 只在本进程队列为空时载入，不覆盖已在跑任务）。
+  const transferRestoreStartedRef = useRef(false)
   // 指纹缓存刷新代际（E2 顺手②）：并发刷新只采用最后一次请求结果，防止
   // 先发后到的旧快照覆盖新记录。
   const knownHostsRequestGenRef = useRef(0)
@@ -353,6 +365,14 @@ function AppShell() {
     void fetchVaultStatus()
       .then(setVaultStatus)
       .catch(() => setVaultStatus('locked'))
+  }, [])
+
+  // 重启恢复（Task 11）：上一次进程遗留的未完成传输进入 restore-pending，
+  // 待用户打开对应主机会话后可恢复。StrictMode 下只执行一次。
+  useEffect(() => {
+    if (transferRestoreStartedRef.current) return
+    transferRestoreStartedRef.current = true
+    useTransferStore.getState().restoreFromStorage()
   }, [])
 
   useEffect(() => {
@@ -528,6 +548,9 @@ function AppShell() {
             return
           }
           useWorkspace.getState().setPaneSession(tabId, paneId, id)
+          // Task 11：SSH 会话登记 hostId → sessionId（传输恢复门控）；
+          // 本地会话无书签，不参与恢复。
+          if ('Ssh' in kind) registerTransferHostSession(kind.Ssh.bookmark_id, id)
           // Round 9：SSH 已建立态后端戳记书签 last_connected_at——刷新书签
           // 列表令台账"上次连接"列与图签"上次会话"即时更新（本地会话无戳记，
           // 刷新为幂等无害）。
@@ -744,7 +767,12 @@ function AppShell() {
       }
     }
     removeHostkeyPrompts((entry) => entry.tabId === tabId, true)
-    for (const id of sessionIds) void closeSession(id).catch(() => {})
+    for (const id of sessionIds) {
+      // Task 11：closeTab 返回的每个 sessionId 解除 host 登记并暂停任务
+      //（closed 事件可能因 pane 已移除而丢失，不能只依赖事件路径）。
+      notifyTransferSessionClosed(id)
+      void closeSession(id).catch(() => {})
+    }
   }, [removeHostkeyPrompts])
 
   /** 关闭分屏 pane：另一 pane 的会话不受影响。S4：该 pane 的全部指纹确认
@@ -756,25 +784,39 @@ function AppShell() {
     // 一并清空，防止迟到备注残留（S4 评审 Minor①）。
     hostkeyNoteRef.current.delete(paneId)
     removeHostkeyPrompts((entry) => entry.tabId === tabId && entry.paneId === paneId, true)
-    if (sessionId !== null) void closeSession(sessionId).catch(() => {})
+    if (sessionId !== null) {
+      // Task 11：关闭 pane 同样解除登记并暂停该会话任务。
+      notifyTransferSessionClosed(sessionId)
+      void closeSession(sessionId).catch(() => {})
+    }
   }, [removeHostkeyPrompts])
 
   /** pane 会话退出（session://closed）：established → 断开（页签状态点熄灭）；
-   * 其余状态忽略（重连窗口期旧会话的 closed 不回退新流程）。 */
+   * 其余状态忽略（重连窗口期旧会话的 closed 不回退新流程）。Task 11：无论
+   * 状态如何，closed 都要解除该会话的传输登记并暂停其任务（closed 载荷为
+   * S6 结构化失败，不做字符串分类；重复调用幂等）。 */
   const handleSessionClosed = useCallback((tabId: string, paneId: string, failure: SessionFailure): void => {
     const pane = useWorkspace
       .getState()
       .tabs.find((tab) => tab.id === tabId)
       ?.panes.find((p) => p.id === paneId)
+    // pane 已移除时 sessionId 由关闭页签/pane 的返回队列路径处理。
+    notifyTransferSessionClosed(pane?.sessionId)
     if (pane !== undefined && pane.status === 'established') {
       useWorkspace.getState().setPaneDisconnected(tabId, paneId, failure)
     }
   }, [])
 
   /** 终端内重连成功：新 sessionId 回写 pane（status → established），
-   * 文件栏按新 sessionId 重挂载并重新拉取目录。 */
+   * 文件栏按新 sessionId 重挂载并重新拉取目录。Task 11：先对旧 sessionId
+   * 解除传输登记（旧会话任务暂停），再登记新 sessionId。 */
   const handleSessionReplaced = useCallback(
     (tabId: string, paneId: string, sessionId: string): void => {
+      const pane = useWorkspace
+        .getState()
+        .tabs.find((tab) => tab.id === tabId)
+        ?.panes.find((p) => p.id === paneId)
+      replaceTransferHostSession(pane?.bookmarkId ?? null, pane?.sessionId ?? null, sessionId)
       useWorkspace.getState().setPaneSession(tabId, paneId, sessionId)
     },
     [],

@@ -8,12 +8,15 @@
 //!   failed→重试/取消，restore-pending→恢复（仅 `canRestore(id)` 为真
 //!   可用，否则禁用并以 title 说明）/取消，done→无操作；
 //! - 数据只消费 `useTransferStore` 的 items/actions；展开时调用
-//!   `reconcile()` 对账后端快照（进度/完成事件订阅归 Task 11）。
+//!   `reconcile()` 对账后端快照（进度/完成事件订阅由 App 的
+//!   `useTransferEvents` 承接）；restore-pending 恢复目标冲突经
+//!   `onRestoreConflict`（SftpPanel 的 ConflictDialog 队列）选择策略。
 
 import { useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp } from 'lucide-react'
 import { formatBytes, formatSpeed } from './format'
+import type { ConflictHandler } from './transferApi'
 import { useTransferStore, type TransferItemView } from './transferStore'
 
 /** failed 错误摘要最大字符数（title 始终保留完整原文）。 */
@@ -200,7 +203,13 @@ function TransferRow({
   )
 }
 
-export default function TransferQueue() {
+export interface TransferQueueProps {
+  /** 恢复目标冲突处理器（Task 11）：SftpPanel 注入其 ConflictDialog 队列
+   * 处理器；缺省时目标冲突保持 restore-pending 并由提示条说明。 */
+  onRestoreConflict?: ConflictHandler
+}
+
+export default function TransferQueue({ onRestoreConflict }: TransferQueueProps = {}) {
   const { t } = useTranslation()
   const items = useTransferStore((state) => state.items)
   const pause = useTransferStore((state) => state.pause)
@@ -240,14 +249,18 @@ export default function TransferQueue() {
   }
 
   /**
-   * 恢复动作（评审 I2）：store.restore 在目标冲突/状态变化时返回 null 而
-   * 不抛错；必须给用户可操作提示，避免待恢复行“点了没反应”。
-   * 完整冲突策略（恢复目标已存在时三选一）由 Task 11 承接。
+   * 恢复动作：目标冲突时经 `onRestoreConflict`（SftpPanel 的 ConflictDialog
+   * 队列）选择 overwrite/skip/rename；skip 保持 restore-pending 并提示，
+   * 其余不可恢复（null）显示可操作提示。
    */
   const performRestore = (id: number): void => {
     setActionError(null)
-    void Promise.resolve(restore(id)).then((newId) => {
-      if (newId === null) {
+    const pending =
+      onRestoreConflict === undefined ? restore(id) : restore(id, onRestoreConflict)
+    void Promise.resolve(pending).then((result) => {
+      if (result === 'skipped') {
+        setActionError({ message: t('transfer.restoreSkipped') })
+      } else if (result === null) {
         setActionError({ message: t('transfer.restoreConflict') })
       }
     }, reportFailure)

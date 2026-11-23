@@ -280,8 +280,9 @@ export default function SftpPanel({
                   {t('sftp.panelPending')}
                 </div>
               )}
-              {/* Task 10：底部传输队列抽屉（数据来自传输 store）。 */}
-              <TransferQueue />
+              {/* Task 10：底部传输队列抽屉（数据来自传输 store）。Task 11：
+                  恢复目标冲突复用本面板的 ConflictDialog 队列。 */}
+              <TransferQueue onRestoreConflict={handleConflict} />
             </div>
           </div>
           {conflictCurrent !== null && (
