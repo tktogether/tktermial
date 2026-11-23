@@ -248,3 +248,22 @@ type TransferItemView = { id: number; sessionId: number; direction: 'upload'|'do
   - 目录删除安全专项（Task 7 评审登记）：目录被替换为指向目录的 symlink → 确认删除时前端复核类型拒绝递归删除（证明不删除链接目标）。
 - [ ] **Step 3: 性能观测** —— 100MB 上传期间事件频率采样 ≤10Hz、UI 输入延迟无冻结（CDP 探活）。
 - [ ] **Step 4: m2a-report.md**（实测数字、截图清单、遗留）+ 提交。
+
+### Task 15: 本地/远端文件列表排序（名称/修改时间，含文件夹）
+
+**背景（用户 2026-11-23 追加）**：双栏浏览需要按文件名或修改时间升降序排列；文件夹与文件一同参与排序，不得只排文件。
+
+**Files:**
+- Modify: `src-tauri/src/local_fs.rs`（`LocalEntryDto` 增加 `mtime_secs`）、`ui/src/features/sftp/transferApi.ts`（`LocalEntry` 类型）、`ui/src/features/sftp/LocalBrowser.tsx`、`RemoteBrowser.tsx`（排序控件/表头）、`ui/src/i18n/zh-CN.json`
+- Test: `ui/src/features/sftp/__tests__/localBrowser.test.tsx`、`remoteBrowser.test.tsx`；`src-tauri/src/local_fs.rs` 单测
+
+**Interfaces:**
+- 排序键 `name | mtime`，方向 `asc | desc`；对两侧列表同时生效；文件夹与文件一起比较（名称使用大小写不敏感自然序，mtime 缺失排末尾/固定规则），同值以名称升序作稳定次级键。
+- UI 使用列头/排序按钮切换键与方向（可访问、可见当前排序状态）；默认名称升序；状态为浏览器会话内状态（本任务不要求持久化，若实现成本低可 localStorage）。
+- 本地 DTO 提供目录 mtime；远端 mtime 继续使用既有 `mtime`（缺失显示 `—` 且排序规则明确）。
+
+- [ ] **Step 1: 写失败测试** —— 名称/修改时间升降序、文件夹参与、mtime 缺失、稳定次级键、两侧 UI 切换状态与调用。
+- [ ] **Step 2:** FAIL → **Step 3: 实现**（UI 操作先加载 ui-polish）→ **Step 4:** PASS（cargo/UI/build/lint，既有用例不回归）。
+- [ ] **Step 5: Commit** `feat(ui,app): file browser sorting by name and mtime`
+
+> 后续文件管理需求（窗口自由度、传输历史/清理、跨会话小窗隔离与总列表汇总、目录递归/多选/树/搜索/系统拖拽）见 `docs/plans/2026-11-23-file-management-backlog.md`（已确认纳入规划，不在 M2a 验收范围）。
