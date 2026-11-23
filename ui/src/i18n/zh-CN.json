@@ -333,7 +333,12 @@
     "noSize": "—",
     "confirmDeleteFile": "删除文件「{{path}}」？",
     "confirmDeleteDir": "删除目录「{{path}}」及其全部内容？此操作不可撤销。",
-    "dragDirHint": "目录传输暂不支持"
+    "dragDirHint": "目录传输暂不支持",
+    "localPath": "本地路径",
+    "localPane": "本地",
+    "remotePane": "远端主机",
+    "localLoadError": "本地目录读取失败：{{reason}}",
+    "localHomeError": "无法确定用户主目录：{{reason}}"
   },
   "tabs": {
     "label": "会话页签"

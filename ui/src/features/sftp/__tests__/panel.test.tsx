@@ -23,6 +23,8 @@ import '../../../i18n'
 // （jsdom 无 canvas 测量能力），与既有 SplitPane 测试同一项目缝。
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+// 双栏左列（Task 8）起始路径：测试不依赖真实主目录。
+vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn().mockResolvedValue('/home/user') }))
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
     options: Record<string, unknown> = {}
@@ -178,6 +180,9 @@ describe('SftpPanel 外壳（页签级、焦点跟随）', () => {
     expect(screen.getByTestId('sftp-panel-disabled')).toBeTruthy()
     // 不渲染文件浏览占位（后续任务的两个浏览器与队列不挂载）。
     expect(screen.queryByTestId('sftp-panel-content')).toBeNull()
+    // spec §6.5：本机会话不显示本地双栏。
+    expect(screen.queryByTestId('dual-pane')).toBeNull()
+    expect(screen.queryByTestId('local-browser')).toBeNull()
   })
 
   it('非数字 sessionId 视为无效会话，不进入文件浏览上下文', () => {
@@ -202,6 +207,12 @@ describe('SftpPanel 外壳（页签级、焦点跟随）', () => {
     expect(screen.getByTestId('remote-browser').getAttribute('data-session-id')).toBe('101')
     expect(screen.getByTestId('remote-browser').getAttribute('data-host-id')).toBe('bm-1')
     expect(screen.queryByText('文件浏览与传输队列')).toBeNull()
+    // Task 8：内容区为 DualPane（左本地右远端），远端浏览器位于右栏。
+    expect(screen.getByTestId('dual-pane')).toBeTruthy()
+    expect(within(screen.getByTestId('dual-pane-local')).getByTestId('local-browser')).toBeTruthy()
+    expect(
+      within(screen.getByTestId('dual-pane-remote')).getByTestId('remote-browser'),
+    ).toBeTruthy()
   })
 
   it('会话断开 → 远端文件 UI 不渲染并给出可执行关闭入口；重连落位新会话后重拉', async () => {
@@ -223,6 +234,7 @@ describe('SftpPanel 外壳（页签级、焦点跟随）', () => {
     expect(screen.getByTestId('sftp-panel-disconnected')).toBeTruthy()
     expect(screen.getByText('会话已断开，远端文件列表不可用。关闭此分屏后可重新连接主机。')).toBeTruthy()
     expect(screen.queryByTestId('remote-browser')).toBeNull()
+    expect(screen.queryByTestId('dual-pane')).toBeNull()
     expect(screen.getByTestId('sftp-panel-disconnected').getAttribute('title')).toBe(
       'remote channel closed',
     )

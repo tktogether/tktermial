@@ -12,13 +12,14 @@
 //!   默认收起，折叠态只留右侧窄条按钮；
 //! - 宽度拖拽 280-520px（pointer events + clamp），`tk-sftppanel-width`
 //!   持久化，默认 320；
-//! - 本轮只做外壳：内容区为占位，远端/本地浏览器与传输队列由后续任务挂载。
+//! - 内容区（Task 8）：远端会话挂 DualPane（左本地/右远端固定 50/50）；
+//!   本机会话保持禁用提示；传输队列抽屉由后续任务挂载。
 
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { PanelRight } from 'lucide-react'
 import { useWorkspace } from '../../stores/workspace'
-import RemoteBrowser from './RemoteBrowser'
+import DualPane from './DualPane'
 
 /** 文件栏宽度边界与默认值（brief 固定：280-520px，默认 320）。 */
 const WIDTH_MIN = 280
@@ -184,9 +185,10 @@ export default function SftpPanel({ tabId, activePaneId, onClosePane }: SftpPane
                 </div>
               ) : sessionId !== null ? (
                 <div className="sftp-panel-content" data-testid="sftp-panel-content">
-                  {/* Task 7：远端浏览器挂入内容区；焦点切到另一 pane 时以
-                      sessionId 重挂载（路径状态回到根，不做跨会话猜测）。 */}
-                  <RemoteBrowser key={sessionId} hostId={hostId} sessionId={sessionId} />
+                  {/* Task 8：双栏（左本地/右远端）挂入内容区；焦点切到另一
+                      pane 时以 sessionId 重挂载（两侧路径状态回到起始，不做
+                      跨会话猜测）。 */}
+                  <DualPane key={sessionId} hostId={hostId} sessionId={sessionId} />
                 </div>
               ) : (
                 <div className="sftp-panel-note" data-testid="sftp-panel-pending">
