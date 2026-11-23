@@ -169,7 +169,7 @@ export default function SftpPanel({ tabId, activePaneId, onClosePane }: SftpPane
                 <div
                   className="sftp-panel-note sftp-panel-disconnected"
                   data-testid="sftp-panel-disconnected"
-                  title={pane.reason ?? undefined}
+                  title={pane.failure?.detail ?? undefined}
                 >
                   <span>{t('sftp.panelDisconnected')}</span>
                   {onClosePane !== undefined && (

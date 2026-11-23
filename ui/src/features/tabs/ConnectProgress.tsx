@@ -2,7 +2,7 @@
 //!
 //! - 具体（默认展开）：SSH 连接各阶段列表——阶段名 + 耗时 + 状态点
 //!   （完成=绿、失败落点=danger）；失败时保留已到达阶段 + 错误行
-//!   （错误落点 = 最后一个已收阶段的下一阶段，reason 来自 pane.reason）；
+//!   （错误落点 = 最后一个已收阶段的下一阶段，摘要来自 pane.failure）。
 //! - 简略：完成单行"已接通 · N.Ns"（总耗时 = 各阶段之和）；
 //! - 折叠开关持久化 localStorage（tk-connect-detail，默认展开=具体）；
 //! - 本机会话（ConPTY）不展示该条（由 SplitPane 按 pane.kind 判定）。
@@ -11,6 +11,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import type { Pane, PaneProgressMark } from '../../stores/workspace'
+import { failureSummary } from '../terminal/session'
 
 /** 折叠开关持久化键（具体='1' / 简略='0'）。 */
 const CONNECT_DETAIL_KEY = 'tk-connect-detail'
@@ -92,7 +93,13 @@ export default function ConnectProgress({ pane }: { pane: Pane }) {
           {failed && (
             <>
               <StageRow stage={nextStage} failed />
-              <div className="connect-error" title={pane.reason ?? ''}>{pane.reason ?? ''}</div>
+              {/* S6：错误行显示本地化摘要（按失败码），原文 detail 在 title。 */}
+              <div
+                className="connect-error"
+                title={pane.failure?.detail ?? ''}
+              >
+                {pane.failure === null ? '' : failureSummary(t, pane.failure)}
+              </div>
             </>
           )}
         </div>

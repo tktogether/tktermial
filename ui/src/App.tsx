@@ -67,7 +67,6 @@ import {
 } from './features/connections/store'
 import {
   assertConnectable,
-  classifyCredentialFailure,
   type ConnectBlockReason,
 } from './features/connections/connect-precheck'
 import TitleBlock, { type TitlePhase } from './features/titleblock/TitleBlock'
@@ -75,9 +74,14 @@ import TabBar from './features/tabs/TabBar'
 import SplitPane from './features/tabs/SplitPane'
 import {
   closeSession,
+  failureAction,
+  failureForCode,
+  failureFromCommandError,
+  failureSummary,
   openSession,
   writeSessionText,
   type HostKeyResponder,
+  type SessionFailure,
   type SessionHostKeyInfo,
   type SessionKind,
 } from './features/terminal/session'
@@ -259,9 +263,9 @@ function AppShell() {
   // 读写，避免快速连续操作落到过期闭包或重复答复。
   const hostkeyQueueRef = useRef<HostKeyPromptEntry[]>([])
   const hostkeyPrompt = hostkeyQueue[0] ?? null
-  // 指纹确认被拒绝/写入失败的本地化备注（按 pane 暂存，待 session_open
-  // 拒绝到达时落盘为 pane.reason；S6 收口为 {code,summary,detail}）。
-  const hostkeyNoteRef = useRef(new Map<string, string>())
+  // 指纹确认被拒绝的本地化失败信息（按 pane 暂存，待 session_open 拒绝
+  // 到达时补 detail 并落盘为 pane.failure；S6 结构化 {code,summary,detail}）。
+  const hostkeyNoteRef = useRef(new Map<string, SessionFailure>())
   // 本机 shell 探测结果（Round 10 D）：图签"主机:端口"格显示完整路径/版本。
   const [localShellLabel, setLocalShellLabel] = useState<string | null>(null)
   // workspace 页签状态（store 记账，App 簿记会话生命周期）。
@@ -418,8 +422,8 @@ function AppShell() {
     [commitHostkeyQueue],
   )
 
-  /** 解决队首提示（接受/拒绝），队列推进到下一提示。拒绝备注按类别暂存，
-   * 待该 pane 的 session_open 失败到达后落为失败原因。 */
+  /** 解决队首提示（接受/拒绝），队列推进到下一提示。拒绝按类别暂存结构化
+   * 失败，待该 pane 的 session_open 拒绝到达后补 detail 并落为 pane.failure。 */
   const resolveHostkeyPrompt = useCallback(
     (accept: boolean): void => {
       const current = hostkeyQueueRef.current[0]
@@ -430,14 +434,16 @@ function AppShell() {
       } else {
         hostkeyNoteRef.current.set(
           current.paneId,
-          isChangedHostKeyPrompt(current)
-            ? t('hostkey.changedRejectedNote')
-            : t('hostkey.firstRejectedNote'),
+          failureForCode(
+            isChangedHostKeyPrompt(current)
+              ? 'hostkey_changed_rejected'
+              : 'hostkey_first_rejected',
+          ),
         )
       }
       current.respond(accept)
     },
-    [commitHostkeyQueue, t],
+    [commitHostkeyQueue],
   )
 
   /** PSReadLine 历史预测注入（Round 4-8，仅本机 PowerShell 会话）：shell
@@ -536,23 +542,25 @@ function AppShell() {
           // 已随连接结束清理，答复不再有效；失败路径不逐条答复）。
           removeHostkeyPrompts((entry) => entry.paneId === paneId, false)
           const errorText = describeError(error)
-          // S3 信任边界失败态：拒绝/写失败/CAS 冲突落本地化备注（原文留在
-          // 后端错误链与审计日志；S6 收口失败码与 detail）。
-          const note =
-            hostkeyNoteRef.current.get(paneId) ??
-            (errorText.includes('host key write failed')
-              ? t('hostkey.writeFailedNote')
-              : errorText.includes('host key record conflict')
-                ? t('hostkey.recordConflictNote')
-                : errorText.includes('host key prompt timed out')
-                  ? t('hostkey.promptTimeoutNote')
-                  : null)
+          // S6：pre-session 失败在 UI 边界结构化。指纹确认被拒绝的 code 以
+          // 队列备注为准（HostKeyRejected 文案不区分首连/变更），detail 统一
+          // 补原始错误文本；其余错误走命令错误→code 映射。
+          const queued = hostkeyNoteRef.current.get(paneId)
+          const failure: SessionFailure =
+            queued === undefined
+              ? failureFromCommandError(error)
+              : { ...queued, detail: errorText }
           hostkeyNoteRef.current.delete(paneId)
-          useWorkspace.getState().setPaneFailed(tabId, paneId, note ?? errorText)
+          useWorkspace.getState().setPaneFailed(tabId, paneId, failure)
           // R1 I5：预检通过后凭证被并发删除（TOCTOU）→ 会话以 NoCredential/
           // credential not found 拒绝。刷新书签与凭证快照后转入"编辑主机"
-          // 预检；失败 pane 的重试动作同样经 guardCredential 进入该入口。
-          const credentialIssue = classifyCredentialFailure(error)
+          // 预检；失败 pane 的动作位同样直通编辑表单（S6）。
+          const credentialIssue: ConnectBlockReason | null =
+            failure.code === 'credential_missing'
+              ? 'missingCredential'
+              : failure.code === 'credential_deleted'
+                ? 'danglingCredential'
+                : null
           if (credentialIssue === null) return
           await refresh().catch(() => {})
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) return
@@ -563,7 +571,7 @@ function AppShell() {
           }
         })
     },
-    [bookmarks, enqueueHostkeyPrompt, paneExists, refresh, refreshKnownHosts, removeHostkeyPrompts, schedulePredictionInjection, t],
+    [bookmarks, enqueueHostkeyPrompt, paneExists, refresh, refreshKnownHosts, removeHostkeyPrompts, schedulePredictionInjection],
   )
 
   /** 接通/新开统一入口：新建页签（协商中）→ session_open → 落位。 */
@@ -729,13 +737,13 @@ function AppShell() {
 
   /** pane 会话退出（session://closed）：established → 断开（页签状态点熄灭）；
    * 其余状态忽略（重连窗口期旧会话的 closed 不回退新流程）。 */
-  const handleSessionClosed = useCallback((tabId: string, paneId: string, reason: string): void => {
+  const handleSessionClosed = useCallback((tabId: string, paneId: string, failure: SessionFailure): void => {
     const pane = useWorkspace
       .getState()
       .tabs.find((tab) => tab.id === tabId)
       ?.panes.find((p) => p.id === paneId)
     if (pane !== undefined && pane.status === 'established') {
-      useWorkspace.getState().setPaneDisconnected(tabId, paneId, reason)
+      useWorkspace.getState().setPaneDisconnected(tabId, paneId, failure)
     }
   }, [])
 
@@ -987,9 +995,8 @@ function AppShell() {
     }
   }, [refreshKnownHosts, t])
 
-  // 图签字段填充（§3 两态；fix wave B3）：失败态与断线态同构——状态格只放
-  // 短词（"失败"/"断开"），完整原因写备注格（验收截图 03 旧形态"失败 · 长
-  // 原因"挤在状态格截断，对齐 05 屏的正确落位）。
+  // 图签字段填充（§3 两态；S6）：失败/断线状态格只放短词（"失败"/"断开"），
+  // 备注格=按失败码本地化的摘要，原文 detail 进 note 的 title。
   const titleFields =
     activePane !== null
       ? {
@@ -1005,8 +1012,14 @@ function AppShell() {
               : '—',
           note:
             activePane.status === 'failed' || activePane.status === 'disconnected'
-              ? (activePane.reason ?? '—')
+              ? activePane.failure !== null
+                ? failureSummary(t, activePane.failure)
+                : '—'
               : '—',
+          noteTitle:
+            (activePane.status === 'failed' || activePane.status === 'disconnected')
+              ? activePane.failure?.detail
+              : undefined,
         }
       : selected !== null
         ? {
@@ -1037,8 +1050,33 @@ function AppShell() {
   // 不取已加载陈旧快照。0=未引用普通确认；N>0=danger。
   const pendingCredentialUsage = pendingCredential?.usage ?? 0
 
+  /** 失败 pane 的恢复动作（S6）：凭证类=编辑主机（直通表单）、记录损坏=
+   * 打开主机指纹恢复入口；其余（信任/传输类）=默认重试。 */
+  const titleFailureRecovery = useMemo(() => {
+    if (activePane === null || activePane.status !== 'failed' || activePane.failure === null) {
+      return null
+    }
+    const action = failureAction(activePane.failure.code)
+    if (action === 'editHost') {
+      const bookmark =
+        activePane.bookmarkId !== null
+          ? bookmarks.find((b) => b.id === activePane.bookmarkId)
+          : undefined
+      if (bookmark === undefined) return null
+      return {
+        label: t('failure.actionEditHost'),
+        run: () => setOverlay({ type: 'editBookmark', bookmark }),
+      }
+    }
+    if (action === 'openKnownHosts') {
+      return { label: t('failure.actionOpenKnownHosts'), run: openKnownHosts }
+    }
+    return null
+  }, [activePane, bookmarks, openKnownHosts, t])
+
   /** 图签动作位（§7.3）与 Enter 同效的唯一实现：
-   * 未连接=[接通选中行] 协商中=禁用 已建立=[新开] 失败/断开=[重连/重试原 pane]。 */
+   * 未连接=[接通选中行] 协商中=禁用 已建立=[新开] 失败/断开=[重连/重试原 pane]；
+   * 失败态按失败码覆盖恢复动作（编辑主机/主机指纹，S6）。 */
   const runTitleAction = useCallback((): void => {
     if (activePane !== null && activeTab !== null) {
       if (activePane.status === 'established') {
@@ -1050,14 +1088,30 @@ function AppShell() {
         if (bookmark !== undefined) connectBookmark(bookmark)
         return
       }
-      if (activePane.status === 'disconnected' || activePane.status === 'failed') {
+      if (activePane.status === 'failed') {
+        if (titleFailureRecovery !== null) {
+          titleFailureRecovery.run()
+          return
+        }
+        reconnectPane(activeTab.id, activePane.id)
+        return
+      }
+      if (activePane.status === 'disconnected') {
         reconnectPane(activeTab.id, activePane.id)
         return
       }
       return // 协商中：禁用
     }
     if (selected !== null) connectBookmark(selected) // 未连接：接通选中行
-  }, [activePane, activeTab, bookmarks, connectBookmark, reconnectPane, selected])
+  }, [
+    activePane,
+    activeTab,
+    bookmarks,
+    connectBookmark,
+    reconnectPane,
+    selected,
+    titleFailureRecovery,
+  ])
 
   // 台账状态列：页签接管后台账仅在无任何会话（无页签）时可见，此时无在线
   // 状态可标——保留 prop 以维持台账组件契约。
@@ -1454,6 +1508,11 @@ function AppShell() {
         phase={titlePhase}
         statusText={titleStatusText}
         onAction={runTitleAction}
+        actionOverride={
+          titleFailureRecovery === null
+            ? undefined
+            : { label: titleFailureRecovery.label, onClick: titleFailureRecovery.run }
+        }
         fingerprintInteractive={fingerprintView.target !== null}
         onFingerprintActivate={openFingerprintDetail}
         actionDisabled={

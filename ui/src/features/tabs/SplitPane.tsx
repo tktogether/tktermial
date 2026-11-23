@@ -18,7 +18,7 @@ import { X } from 'lucide-react'
 import TerminalView from '../terminal/TerminalView'
 import ConnectProgress from './ConnectProgress'
 import SftpPanel from '../sftp/SftpPanel'
-import { classifyDisconnect } from '../terminal/session'
+import { failureSummary, type SessionFailure } from '../terminal/session'
 import { paneDotClass, type SplitDir, type Tab } from '../../stores/workspace'
 
 export interface SplitPaneProps {
@@ -26,8 +26,8 @@ export interface SplitPaneProps {
   activeTabId: string | null
   onActivatePane: (tabId: string, paneId: string) => void
   onClosePane: (tabId: string, paneId: string) => void
-  /** pane 会话退出（session://closed，TerminalView 上抛）。 */
-  onSessionClosed: (tabId: string, paneId: string, reason: string) => void
+  /** pane 会话退出（session://closed，TerminalView 上抛的结构化失败）。 */
+  onSessionClosed: (tabId: string, paneId: string, failure: SessionFailure) => void
   /** 分隔条拖动回传的新比例（0–1 原值，夹紧在 store）。 */
   onRatioChange: (tabId: string, ratio: number) => void
   /** 终端内重连成功（新 sessionId）：上层回写 pane.sessionId（文件栏随
@@ -138,7 +138,7 @@ export default function SplitPane({
                       <TerminalView
                         sessionId={pane.sessionId}
                         kind={pane.kind}
-                        onClose={(reason) => onSessionClosed(tab.id, pane.id, reason)}
+                        onClose={(failure) => onSessionClosed(tab.id, pane.id, failure)}
                         onSessionReplaced={
                           onSessionReplaced === undefined
                             ? undefined
@@ -154,12 +154,13 @@ export default function SplitPane({
                   ) : (
                     <div
                       className="session-placeholder"
-                      // Round 10 B：失败占位显示本地化摘要；原始英文原因在
-                      // title 与图签备注格（去重）。
-                      title={pane.status === 'failed' ? (pane.reason ?? undefined) : undefined}
+                      // S6：失败占位显示本地化摘要（按失败码取 i18n）；原始
+                      // detail 在 title 与图签备注 title（去重）。pre-session
+                      // 失败不得显示"连接已断开"。
+                      title={pane.status === 'failed' ? (pane.failure?.detail ?? undefined) : undefined}
                     >
-                      {pane.status === 'failed'
-                        ? t(`terminal.disconnect.${classifyDisconnect(pane.reason ?? '')}`)
+                      {pane.status === 'failed' && pane.failure !== null
+                        ? failureSummary(t, pane.failure)
                         : t('session.negotiating')}
                     </div>
                   )}

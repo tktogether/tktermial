@@ -17,7 +17,9 @@
 //!
 //! 断线处理（Task 10，依据 T9 移交要点）：
 //! - 横幅以"收到 closed 事件"为准（open→attach 窗口的盲区场景由 T14
-//!   真实环境验证）；文案 = 分类标签（i18n）+ 后端原因原文；
+//!   真实环境验证）；已建立会话文案 = "连接已断开 · 本地化摘要"（按失败码
+//!   取 i18n），原文 detail 进 title；重连的 session_open 拒绝属 pre-session
+//!   失败，只显示摘要，不得复用"连接已断开"；
 //! - 重连：上层提供 `onReconnect` 时只上抛请求（由 App 凭证预检/统一连接流
 //!   执行，R1 C3）；缺省时以相同 kind 参数再次 `session_open`，新 sessionId
 //!   经 [activeId] 依赖复用组件重绑，旧会话不重复 close（后端幂等且已
@@ -31,10 +33,12 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
 import {
   bindSession,
-  classifyDisconnect,
   closeSession,
+  failureFromCommandError,
+  failureSummary,
   openSession,
   type DisconnectInfo,
+  type SessionFailure,
   type SessionKind,
   type TerminalSessionBinding,
 } from './session'
@@ -65,8 +69,8 @@ export interface TerminalViewProps {
   /** 会话来源（session_open 的 kind）。提供后断线横幅带"重连"，以相同
    * 参数重开；缺省（如 T9 本地冒烟挂载）只展示横幅。 */
   kind?: SessionKind
-  /** 会话退出（session://closed）回调；reason 为后端原因文本。 */
-  onClose: (reason: string) => void
+  /** 会话退出（session://closed）回调；failure 为结构化失败信息。 */
+  onClose: (failure: SessionFailure) => void
   /** 终端内重连成功：上抛新 sessionId，供上层回写 pane.sessionId（文件栏
    * 等外围视图随新会话重挂载）。缺省时仅组件内部换绑（既有行为）。 */
   onSessionReplaced?: (sessionId: string) => void
@@ -248,10 +252,10 @@ export default function TerminalView({
       onOutput: (data) => {
         term.write(data)
       },
-      onClosed: (reason) => {
+      onClosed: (failure) => {
         // 断线横幅（以收到 closed 事件为准）+ 上层回调（页签状态源）。
-        setDisconnect({ category: classifyDisconnect(reason), reason })
-        onCloseRef.current(reason)
+        setDisconnect({ failure, origin: 'closed' })
+        onCloseRef.current(failure)
       },
     }).then((bound) => {
       if (disposed) {
@@ -320,14 +324,9 @@ export default function TerminalView({
         onSessionReplaced?.(id)
       })
       .catch((error: unknown) => {
-        // Tauri 命令错误为 AppError 序列化字符串；兜底兼容 Error/其他。
-        const reason =
-          typeof error === 'string'
-            ? error
-            : error instanceof Error
-              ? error.message
-              : String(error)
-        setDisconnect({ category: classifyDisconnect(reason), reason })
+        // pre-session 失败在 UI 边界结构化：不落入 closed 处理器、不显示
+        // "连接已断开"（origin='open' 时横幅只显示本地化失败摘要）。
+        setDisconnect({ failure: failureFromCommandError(error), origin: 'open' })
       })
       .finally(() => {
         setReconnecting(false)
@@ -415,12 +414,13 @@ export default function TerminalView({
       {disconnect !== null && (
         <div role="alert" className="disconnect-banner">
           <span className="disconnect-dot" aria-hidden="true" />
-          {/* Round 10 G：横幅行只显示"连接已断开 · 原因摘要"（去重——完整
-           * 原始原因在 title 与图签备注格）；重连按钮迁 .btn 体系。 */}
-          <span className="disconnect-label" title={disconnect.reason}>
-            {disconnect.category === 'generic'
-              ? t('terminal.disconnect.generic')
-              : `${t('terminal.disconnect.generic')} · ${t(`terminal.disconnect.${disconnect.category}`)}`}
+          {/* S6：已建立会话的 closed 事件显示"连接已断开 · 本地化摘要"；
+           * 重连时 session_open 拒绝属 pre-session 失败，只显示摘要，不得
+           * 复用"连接已断开"；原文在 title（detail）。 */}
+          <span className="disconnect-label" title={disconnect.failure.detail}>
+            {disconnect.origin === 'closed'
+              ? `${t('terminal.disconnected')} · ${failureSummary(t, disconnect.failure)}`
+              : failureSummary(t, disconnect.failure)}
           </span>
           {kind !== undefined && (
             <button

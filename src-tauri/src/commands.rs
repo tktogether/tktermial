@@ -803,11 +803,13 @@ fn spawn_emitter(
                 SessionEvent::Output(data) => {
                     let _ = app.emit(&format!("session://output/{id}"), data);
                 }
-                SessionEvent::Closed(reason) => {
+                SessionEvent::Closed(failure) => {
                     if let Some(transfers) = &transfers {
                         transfers.on_session_closed(id);
                     }
-                    let _ = app.emit(&format!("session://closed/{id}"), reason);
+                    // S6：载荷为结构化对象 {code,summary,detail}；UI 按 code
+                    // 本地化摘要，detail 保留原文（title/日志）。
+                    let _ = app.emit(&format!("session://closed/{id}"), failure);
                     break;
                 }
             }

@@ -11,7 +11,7 @@
 //!   （brief Step 3），拖动回传后经 setSplitRatio 夹紧。
 
 import { create } from 'zustand'
-import type { SessionKind } from '../features/terminal/session'
+import type { SessionFailure, SessionKind } from '../features/terminal/session'
 
 /** pane 会话状态（与图签状态格同源，§6）。 */
 export type PaneStatus = 'negotiating' | 'established' | 'failed' | 'disconnected'
@@ -51,7 +51,8 @@ export interface Pane {
   hostPort: string
   authLabel: string
   status: PaneStatus
-  reason: string | null
+  /** 结构化失败信息（S6）：code + 英文兜底摘要 + 原始 detail。 */
+  failure: SessionFailure | null
   startedAt: number | null
   /** 主机指纹（Round 10：已建立后由 hostkey 事件回传；未连接/本地会话
    * 为 null——图签"指纹"格显示"—"）。 */
@@ -99,10 +100,10 @@ export interface WorkspaceState {
   setPaneHostKeyTarget(tabId: string, paneId: string, host: string, port: number): void
   /** 回到协商中（重连/重试起跑），清空旧会话 id。 */
   setPaneNegotiating(tabId: string, paneId: string): void
-  setPaneFailed(tabId: string, paneId: string, reason: string): void
+  setPaneFailed(tabId: string, paneId: string, failure: SessionFailure): void
   /** 断开（session://closed）：保留 sessionId——TerminalView 仍以旧 id
    * 渲染断线横幅。 */
-  setPaneDisconnected(tabId: string, paneId: string, reason: string): void
+  setPaneDisconnected(tabId: string, paneId: string, failure: SessionFailure): void
   setSplitRatio(tabId: string, ratio: number): void
 }
 
@@ -135,7 +136,7 @@ function makePane(init: PaneInit): Pane {
     hostPort: init.hostPort,
     authLabel: init.authLabel,
     status: 'negotiating',
-    reason: null,
+    failure: null,
     startedAt: null,
     fingerprint: null,
     targetHost: null,
@@ -201,7 +202,7 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
       id: newId(),
       sessionId: null,
       status: 'negotiating',
-      reason: null,
+      failure: null,
       startedAt: null,
       fingerprint: null,
       targetHost: null,
@@ -264,7 +265,7 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
         ...p,
         sessionId,
         status: 'established',
-        reason: null,
+        failure: null,
         startedAt: Date.now(),
       })),
     }))
@@ -301,7 +302,7 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
         ...p,
         sessionId: null,
         status: 'negotiating',
-        reason: null,
+        failure: null,
         startedAt: null,
         fingerprint: null,
         targetHost: null,
@@ -311,15 +312,15 @@ export const useWorkspace = create<WorkspaceState>()((set, get) => ({
     }))
   },
 
-  setPaneFailed(tabId, paneId, reason) {
+  setPaneFailed(tabId, paneId, failure) {
     set((state) => ({
-      tabs: mapPane(state.tabs, tabId, paneId, (p) => ({ ...p, status: 'failed', reason })),
+      tabs: mapPane(state.tabs, tabId, paneId, (p) => ({ ...p, status: 'failed', failure })),
     }))
   },
 
-  setPaneDisconnected(tabId, paneId, reason) {
+  setPaneDisconnected(tabId, paneId, failure) {
     set((state) => ({
-      tabs: mapPane(state.tabs, tabId, paneId, (p) => ({ ...p, status: 'disconnected', reason })),
+      tabs: mapPane(state.tabs, tabId, paneId, (p) => ({ ...p, status: 'disconnected', failure })),
     }))
   },
 

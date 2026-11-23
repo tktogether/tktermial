@@ -3,7 +3,7 @@
 //! - 命令：`session_open` / `session_attach` / `session_write` /
 //!   `session_resize` / `session_close`；
 //! - 事件：`session://output/{id}`（后端 `Vec<u8>` 经 JSON 送达为数字数组）、
-//!   `session://closed/{id}`（String 原因）。
+//!   `session://closed/{id}`（结构化 `{code,summary,detail}`）。
 //!
 //! 字节纪律（计划固定）：JS 层不做跨块重组/缓冲——输出事件到一次交付一次，
 //! UTF-8 截断由 xterm.js 统一解码；输入侧把 xterm `onData`（含 ConPTY DSR
@@ -26,8 +26,8 @@ export type SessionKind =
 export interface SessionEventHandlers {
   /** 输出分块：payload 原样转 Uint8Array 上抛（不做跨块重组）。 */
   onOutput: (data: Uint8Array) => void
-  /** 会话退出原因（`session://closed` payload 原文）。 */
-  onClosed: (reason: string) => void
+  /** 会话退出（`session://closed` 结构化载荷）。 */
+  onClosed: (failure: SessionFailure) => void
 }
 
 /** 输入源的最小结构类型（xterm `term.onData` 为可调用 IEvent，测试桩亦可）。 */
@@ -56,67 +56,152 @@ export interface TerminalSessionBinding {
 
 const TEXT_ENCODER = new TextEncoder()
 
-/** 断线原因分类（图签状态格语义，design-spec §6：失败/断开=danger）。 */
-export type DisconnectCategory =
-  /** 认证失败（core `SshError::Auth`）。 */
-  | 'auth'
-  /** 主机指纹变更（core `SshError::HostKeyChanged`）。 */
-  | 'hostKeyChanged'
-  /** 认证材料无效（core `SshError::Credential`）。 */
-  | 'credential'
-  /** 连接建立/握手失败（core `SshError::Connect`）。 */
-  | 'connect'
-  /** 远端进程退出（会话泵退出文案）。 */
-  | 'exited'
-  /** 未识别原因，按通用断开展示。 */
-  | 'generic'
-  /** 连接超时（Round 10 C：30s 全程超时）。 */
+/** 稳定失败码（S6，spec §2.9；与后端 `FailureCode` 的 serde snake_case 一一对齐）。 */
+export type FailureCode =
+  | 'hostkey_first_rejected'
+  | 'hostkey_changed_rejected'
+  | 'hostkey_prompt_timeout'
+  | 'hostkey_write_failed'
+  | 'hostkey_record_conflict'
+  | 'known_hosts_corrupt'
+  | 'credential_missing'
+  | 'credential_deleted'
+  | 'credential_invalid'
+  | 'connect_failed'
+  | 'auth_failed'
   | 'timeout'
-  /** TCP 连接被拒绝（对端无监听）。 */
-  | 'refused'
-  /** 网络不可达（路由/防火墙）。 */
   | 'unreachable'
-  /** 凭证解密失败（凭证库/材料损坏）。 */
-  | 'credentialDecrypt'
-  /** 用户取消指纹确认（Round 10 A）。 */
-  | 'hostkeyRejected'
+  | 'refused'
+  | 'process_exited'
+  | 'remote_channel_closed'
+  | 'credential_decrypt'
+  | 'generic'
 
-/** 断线信息：分类 + 后端原因原文（断线横幅渲染）。 */
-export interface DisconnectInfo {
-  category: DisconnectCategory
-  reason: string
+/** 结构化失败信息（`session://closed/{id}` 载荷；pre-session 失败在 UI 边界同构）。 */
+export interface SessionFailure {
+  code: FailureCode
+  /** 英文兜底摘要；zh-CN 界面按 code 取 i18n 文案。 */
+  summary: string
+  /** 原始错误文本（title 展示与日志排查）。 */
+  detail: string
+}
+
+/** 失败恢复动作位：重试 / 编辑主机 / 打开主机指纹入口（S6 裁定）。 */
+export type FailureAction = 'retry' | 'editHost' | 'openKnownHosts'
+
+/** 英文兜底摘要（与后端 `FailureCode::summary` 对齐）。 */
+const FAILURE_FALLBACK_SUMMARY: Record<FailureCode, string> = {
+  hostkey_first_rejected: 'host key confirmation cancelled',
+  hostkey_changed_rejected: 'host key changed; record was not updated',
+  hostkey_prompt_timeout: 'host key confirmation timed out',
+  hostkey_write_failed: 'failed to write host key record',
+  hostkey_record_conflict: 'host key record was updated by another connection',
+  known_hosts_corrupt: 'known hosts file is corrupt',
+  credential_missing: 'no authentication credential configured',
+  credential_deleted: 'referenced credential was deleted',
+  credential_invalid: 'authentication credential is invalid',
+  connect_failed: 'connection failed',
+  auth_failed: 'authentication failed',
+  timeout: 'connection timed out',
+  unreachable: 'network unreachable',
+  refused: 'connection refused',
+  process_exited: 'process exited',
+  remote_channel_closed: 'remote channel closed',
+  credential_decrypt: 'credential decryption failed',
+  generic: 'session failed',
+}
+
+/** 按 code 构造失败信息（summary 取英文兜底；detail 为原始文本）。 */
+export function failureForCode(code: FailureCode, detail = ''): SessionFailure {
+  return { code, summary: FAILURE_FALLBACK_SUMMARY[code], detail }
+}
+
+/** code → 恢复动作位（信任/传输类=重试；凭证类=编辑主机；记录损坏=主机指纹）。 */
+export function failureAction(code: FailureCode): FailureAction {
+  switch (code) {
+    case 'credential_missing':
+    case 'credential_deleted':
+      return 'editHost'
+    case 'known_hosts_corrupt':
+      return 'openKnownHosts'
+    default:
+      return 'retry'
+  }
+}
+
+/** 本地化摘要：zh-CN 以 i18n key `failure.<code>` 为准，缺 key 时退回后端 summary。 */
+export function failureSummary(
+  t: (key: string) => string,
+  failure: SessionFailure,
+): string {
+  const key = `failure.${failure.code}`
+  const translated = t(key)
+  return translated === key ? failure.summary : translated
+}
+
+/** 统一错误文本（Tauri 命令错误为 AppError 序列化字符串）。 */
+function commandErrorText(error: unknown): string {
+  if (typeof error === 'string') return error
+  if (error instanceof Error) return error.message
+  return String(error)
 }
 
 /**
- * 后端原因文本分类。`session://closed` 的原因与 `session_open` 拒绝文案
- * （AppError 序列化字符串）共用本分类，匹配对象为后端已知文案
- * （core `SshError` Display 前缀、src-tauri session.rs 会话泵退出文案）：
- * `ssh authentication failed` / `ssh host key fingerprint changed` /
- * `invalid ssh credential: …` / `ssh connect failed: …` /
- * `process exited …` / `remote channel closed`。未识别原因归入 generic。
+ * pre-session 失败（session_open 拒绝）在 UI 边界转换为结构化失败。
+ * 后端命令错误仍按 AppError Display 字符串透出（契约为兼容既有调用方）；
+ * 本函数是该边界唯一的字符串→code 映射，closed 事件不再经过字符串分类。
  */
-export function classifyDisconnect(reason: string): DisconnectCategory {
-  if (reason.includes('authentication failed')) return 'auth'
-  if (reason.includes('fingerprint changed')) return 'hostKeyChanged'
-  if (reason.includes('host key rejected') || reason.includes('user rejected host key')) {
-    return 'hostkeyRejected'
-  }
-  if (reason.includes('timeout')) return 'timeout'
-  if (reason.includes('refused') || reason.includes('os error 10061')) return 'refused'
-  if (
-    reason.includes('unreachable') ||
-    reason.includes('os error 10051') ||
-    reason.includes('os error 10065')
+export function failureFromCommandError(error: unknown): SessionFailure {
+  const detail = commandErrorText(error)
+  const lower = detail.toLowerCase()
+  let code: FailureCode = 'generic'
+  if (lower.includes('host key write failed')) {
+    code = 'hostkey_write_failed'
+  } else if (lower.includes('host key record conflict')) {
+    code = 'hostkey_record_conflict'
+  } else if (lower.includes('host key prompt timed out')) {
+    code = 'hostkey_prompt_timeout'
+  } else if (lower.includes('host key rejected') || lower.includes('user rejected host key')) {
+    code = 'hostkey_first_rejected'
+  } else if (lower.includes('malformed known_hosts') || lower.includes('known_hosts corrupt')) {
+    code = 'known_hosts_corrupt'
+  } else if (lower.includes('has no credential')) {
+    code = 'credential_missing'
+  } else if (lower.includes('credential not found')) {
+    code = 'credential_deleted'
+  } else if (lower.includes('authentication failed')) {
+    code = 'auth_failed'
+  } else if (lower.includes('invalid ssh credential')) {
+    code = 'credential_invalid'
+  } else if (lower.includes('connection timeout') || lower.includes('connect timeout')) {
+    code = 'timeout'
+  } else if (lower.includes('refused') || lower.includes('os error 10061')) {
+    code = 'refused'
+  } else if (
+    lower.includes('unreachable') ||
+    lower.includes('os error 10051') ||
+    lower.includes('os error 10065')
   ) {
-    return 'unreachable'
+    code = 'unreachable'
+  } else if (
+    lower.includes('decrypt') ||
+    lower.includes('credential vault is corrupt')
+  ) {
+    code = 'credential_decrypt'
+  } else if (lower.includes('connect failed')) {
+    code = 'connect_failed'
+  } else if (lower.includes('process exited')) {
+    code = 'process_exited'
+  } else if (lower.includes('remote channel closed')) {
+    code = 'remote_channel_closed'
   }
-  if (reason.includes('decrypt') || reason.includes('credential vault is corrupt')) {
-    return 'credentialDecrypt'
-  }
-  if (reason.includes('invalid ssh credential')) return 'credential'
-  if (reason.includes('connect failed')) return 'connect'
-  if (reason.includes('process exited')) return 'exited'
-  return 'generic'
+  return failureForCode(code, detail)
+}
+
+/** 会话事件来源：closed 事件（已建立后断开）或 open 拒绝（尚未建立）。 */
+export interface DisconnectInfo {
+  failure: SessionFailure
+  origin: 'closed' | 'open'
 }
 
 /** 会话 id 约定：session_open 返回的 u64 的十进制字符串。 */
@@ -256,7 +341,7 @@ export async function bindSession(
   )
   let unlistenClosed: UnlistenFn
   try {
-    unlistenClosed = await listen<string>(`session://closed/${sessionId}`, (event) => {
+    unlistenClosed = await listen<SessionFailure>(`session://closed/${sessionId}`, (event) => {
       handlers.onClosed(event.payload)
     })
   } catch (error) {

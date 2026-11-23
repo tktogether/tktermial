@@ -496,11 +496,15 @@ describe('S4 确认期限（超时）', () => {
     await waitFor(() => {
       expect(useWorkspace.getState().tabs[0].panes[0].status).toBe('failed')
     })
-    expect(useWorkspace.getState().tabs[0].panes[0].reason).toBe('指纹确认超时，连接已中止')
+    const failedPane = useWorkspace.getState().tabs[0].panes[0]
+    expect(failedPane.failure).toMatchObject({
+      code: 'hostkey_prompt_timeout',
+      detail: 'ssh error: ssh host key prompt timed out',
+    })
     expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(screen.getByRole('button', { name: '重试↵' })).toBeTruthy()
-    // 与用户拒绝区分：不得落“已取消/未信任”备注。
-    expect(useWorkspace.getState().tabs[0].panes[0].reason).not.toContain('已取消')
-    expect(useWorkspace.getState().tabs[0].panes[0].reason).not.toContain('未信任')
+    // 与用户拒绝区分：不得落首连拒绝/变更未信任码。
+    expect(failedPane.failure?.code).not.toBe('hostkey_first_rejected')
+    expect(failedPane.failure?.code).not.toBe('hostkey_changed_rejected')
   })
 })

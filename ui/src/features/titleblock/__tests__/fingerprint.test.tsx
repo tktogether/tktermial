@@ -465,7 +465,7 @@ describe('E3 详情/清除使用会话地址快照', () => {
               hostPort: '10.0.0.8:22',
               authLabel: '口令',
               status: 'established',
-              reason: null,
+              failure: null,
               startedAt: 1000,
               fingerprint: RECORD.fingerprint,
               targetHost: '10.0.0.8',

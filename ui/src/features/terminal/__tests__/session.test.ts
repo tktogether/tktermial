@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { bindSession, closeSession, openSession } from '../session'
+import { bindSession, closeSession, openSession, type SessionFailure } from '../session'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
@@ -24,13 +24,13 @@ function fireEvent(name: string, payload: unknown): void {
 
 function makeHandlers() {
   const outputs: Uint8Array[] = []
-  const closed: string[] = []
+  const closed: SessionFailure[] = []
   return {
     outputs,
     closed,
     handlers: {
       onOutput: (data: Uint8Array) => outputs.push(data),
-      onClosed: (reason: string) => closed.push(reason),
+      onClosed: (failure: SessionFailure) => closed.push(failure),
     },
   }
 }
@@ -72,13 +72,18 @@ describe('bindSession', () => {
     expect(outputs[1]).toEqual(new Uint8Array([32, 230, 177, 151]))
   })
 
-  it('session://closed payload 作为原因转发 onClosed', async () => {
+  it('session://closed payload 原样转发结构化失败对象', async () => {
     const { closed, handlers } = makeHandlers()
     await bindSession('7', handlers)
 
-    fireEvent('session://closed/7', 'process exited with code 0')
+    const payload: SessionFailure = {
+      code: 'process_exited',
+      summary: 'process exited',
+      detail: 'process exited with code 0',
+    }
+    fireEvent('session://closed/7', payload)
 
-    expect(closed).toEqual(['process exited with code 0'])
+    expect(closed).toEqual([payload])
   })
 
   it('xterm onData（ConPTY DSR 应答 \\x1b[6n）→ session_write 参数正确', async () => {

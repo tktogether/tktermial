@@ -16,6 +16,7 @@ import { listen } from '@tauri-apps/api/event'
 import SplitPane from '../../tabs/SplitPane'
 import SftpPanel from '../SftpPanel'
 import { useWorkspace, type PaneInit } from '../../../stores/workspace'
+import { failureForCode } from '../../terminal/session'
 import '../../../i18n'
 
 // 测试不依赖真实主机与 xterm 本体：IPC 桩 + 可 new 的 Terminal 类桩
@@ -206,7 +207,13 @@ describe('SftpPanel 外壳（页签级、焦点跟随）', () => {
   it('会话断开 → 远端文件 UI 不渲染并给出可执行关闭入口；重连落位新会话后重拉', async () => {
     const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
     act(() => {
-      useWorkspace.getState().setPaneDisconnected(tabId, paneId, 'remote channel closed')
+      useWorkspace
+        .getState()
+        .setPaneDisconnected(
+          tabId,
+          paneId,
+          failureForCode('remote_channel_closed', 'remote channel closed'),
+        )
     })
     const onClosePane = vi.fn()
     renderPanel(tabId, paneId, onClosePane)

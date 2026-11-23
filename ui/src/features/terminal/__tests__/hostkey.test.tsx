@@ -12,6 +12,7 @@ import { listen } from '@tauri-apps/api/event'
 import App from '../../../App'
 import type { Bookmark, CredentialSummary } from '../../connections/store'
 import { useWorkspace, type Pane, type Tab } from '../../../stores/workspace'
+import { failureForCode } from '../session'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -134,7 +135,7 @@ function presetDisconnectedPane(bookmarkId: string, sessionId = '7'): void {
     hostPort: '10.0.0.8:22',
     authLabel: '口令',
     status: 'disconnected',
-    reason: 'remote channel closed',
+    failure: failureForCode('remote_channel_closed', 'remote channel closed'),
     startedAt: null,
     fingerprint: null,
     progress: [],
@@ -282,7 +283,10 @@ describe('S3 指纹变更确认（App 事件消费）', () => {
     await waitFor(() => {
       expect(pane().status).toBe('failed')
     })
-    expect(pane().reason).toBe('主机指纹变更 · 未信任，记录未更新')
+    expect(pane().failure).toMatchObject({
+      code: 'hostkey_changed_rejected',
+      detail: 'ssh error: ssh host key rejected',
+    })
     // 动作位保留重试（失败 pane 的图签按钮文案）。
     expect(screen.getByRole('button', { name: '重试↵' })).toBeTruthy()
   })
@@ -349,7 +353,10 @@ describe('S3 指纹变更确认（App 事件消费）', () => {
     await waitFor(() => {
       expect(pane().status).toBe('failed')
     })
-    expect(pane().reason).toBe('主机指纹记录已被其他连接更新，请重试')
+    expect(pane().failure).toMatchObject({
+      code: 'hostkey_record_conflict',
+      detail: 'ssh error: ssh host key record conflict',
+    })
     expect(screen.getByRole('button', { name: '重试↵' })).toBeTruthy()
   })
 
@@ -381,7 +388,10 @@ describe('S3 指纹变更确认（App 事件消费）', () => {
     await waitFor(() => {
       expect(pane().status).toBe('failed')
     })
-    expect(pane().reason).toBe('指纹记录写入失败，连接已中止')
+    expect(pane().failure).toMatchObject({
+      code: 'hostkey_write_failed',
+      detail: 'ssh error: ssh host key write failed: io error: access denied',
+    })
   })
 
   it('确认框未答复时连接失败/超时：提示自动撤销，不留无法答复的悬挂弹窗', async () => {
@@ -452,7 +462,10 @@ describe('S3 指纹变更确认（App 事件消费）', () => {
     await waitFor(() => {
       expect(pane().status).toBe('failed')
     })
-    expect(pane().reason).toBe('主机指纹变更 · 未信任，记录未更新')
+    expect(pane().failure).toMatchObject({
+      code: 'hostkey_changed_rejected',
+      detail: 'ssh error: ssh host key rejected',
+    })
   })
 
   it('E3：提示打开时程序化关闭页签 → 答复拒绝并撤销提示（内部路径可执行）', async () => {
@@ -510,7 +523,7 @@ describe('S0 承接：交互重连必带 hostkey 确认通道（不静默信任�
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
     })
-    act(() => emitEvent('session://closed/7', 'remote channel closed'))
+    act(() => emitEvent('session://closed/7', failureForCode('remote_channel_closed', 'remote channel closed')))
 
     fireEvent.click(screen.getByRole('button', { name: '重连' }))
 
@@ -546,6 +559,9 @@ describe('S0 承接：交互重连必带 hostkey 确认通道（不静默信任�
     await waitFor(() => {
       expect(pane().status).toBe('failed')
     })
-    expect(pane().reason).toBe('已取消主机指纹确认')
+    expect(pane().failure).toMatchObject({
+      code: 'hostkey_first_rejected',
+      detail: 'ssh error: ssh host key rejected',
+    })
   })
 })

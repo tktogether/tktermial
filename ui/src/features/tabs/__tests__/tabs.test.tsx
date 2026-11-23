@@ -17,6 +17,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import TabBar from '../TabBar'
 import SplitPane from '../SplitPane'
 import { useWorkspace, type Pane, type Tab } from '../../../stores/workspace'
+import { failureForCode } from '../../terminal/session'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -226,10 +227,13 @@ describe('workspace store（页签状态）', () => {
       kind: SSH_KIND,
     })
 
-    ws.setPaneFailed(tabId, paneId, 'ssh connect failed: timeout')
+    ws.setPaneFailed(tabId, paneId, failureForCode('timeout', 'ssh connect failed: timeout'))
     let pane = paneOf(tabById(useWorkspace.getState().tabs, tabId), paneId)
     expect(pane.status).toBe('failed')
-    expect(pane.reason).toBe('ssh connect failed: timeout')
+    expect(pane.failure).toMatchObject({
+      code: 'timeout',
+      detail: 'ssh connect failed: timeout',
+    })
     expect(pane.sessionId).toBeNull()
 
     // 重试：回到协商中，随后会话落位。
@@ -240,11 +244,16 @@ describe('workspace store（页签状态）', () => {
     expect(pane.sessionId).toBe('7')
     expect(pane.startedAt).not.toBeNull()
 
-    // 断开：状态与原因更新，sessionId 保留（TerminalView 横幅仍渲染）。
-    ws.setPaneDisconnected(tabId, paneId, 'remote channel closed')
+    // 断开：状态与结构化原因更新，sessionId 保留（TerminalView 横幅仍渲染）。
+    ws.setPaneDisconnected(
+      tabId,
+      paneId,
+      failureForCode('remote_channel_closed', 'remote channel closed'),
+    )
     pane = paneOf(tabById(useWorkspace.getState().tabs, tabId), paneId)
     expect(pane.status).toBe('disconnected')
-    expect(pane.reason).toBe('remote channel closed')
+    expect(pane.failure?.code).toBe('remote_channel_closed')
+    expect(pane.failure?.detail).toBe('remote channel closed')
     expect(pane.sessionId).toBe('7')
   })
 
@@ -468,7 +477,11 @@ describe('TabBar 页签行', () => {
   it('页签=等宽字符标签+方形状态点（与图签状态同源）；活动页签指示', () => {
     const a = openEstablishedTab('web-01', '101', 'bm-1')
     const b = openEstablishedTab('web-02', '202', 'bm-2')
-    useWorkspace.getState().setPaneDisconnected(b.tabId, b.paneId, 'remote channel closed')
+    useWorkspace.getState().setPaneDisconnected(
+      b.tabId,
+      b.paneId,
+      failureForCode('remote_channel_closed', 'remote channel closed'),
+    )
     useWorkspace.getState().activateTab(a.tabId)
 
     render(
@@ -583,7 +596,7 @@ describe('Round 4 连接过程：pane.progress 记账与过程条渲染', () => 
       kind: { Ssh: { bookmark_id: 'bm-1' } },
     })
     useWorkspace.getState().appendPaneProgress(b.tabId, b.paneId, { stage: 'dial', ms: 12 })
-    useWorkspace.getState().setPaneFailed(b.tabId, b.paneId, 'ssh error')
+    useWorkspace.getState().setPaneFailed(b.tabId, b.paneId, failureForCode('generic', 'ssh error'))
     expect(useWorkspace.getState().tabs[0].panes[0].progress.length).toBe(1) // 失败保留错误落点
     useWorkspace.getState().setPaneNegotiating(b.tabId, b.paneId)
     expect(useWorkspace.getState().tabs[0].panes[0].progress).toEqual([])

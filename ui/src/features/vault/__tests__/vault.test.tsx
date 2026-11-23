@@ -22,6 +22,7 @@ import {
 } from '../../connections/connect-precheck'
 import type { Bookmark, CredentialSummary } from '../../connections/store'
 import { useWorkspace, type Pane, type Tab } from '../../../stores/workspace'
+import { failureForCode } from '../../terminal/session'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -168,7 +169,7 @@ function presetDisconnectedPane(bookmarkId: string, sessionId = '7'): void {
     hostPort: '10.0.0.9:22',
     authLabel: '口令',
     status: 'disconnected',
-    reason: 'remote channel closed',
+    failure: failureForCode('remote_channel_closed', 'remote channel closed'),
     startedAt: null,
     fingerprint: null,
     progress: [],
@@ -462,7 +463,12 @@ describe('App 断线终端重连（C3 / I5）', () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
     })
-    act(() => emitEvent('session://closed/7', 'remote channel closed'))
+    act(() =>
+      emitEvent(
+        'session://closed/7',
+        failureForCode('remote_channel_closed', 'remote channel closed'),
+      ),
+    )
 
     fireEvent.click(screen.getByRole('button', { name: '重连' }))
     const dialog = await screen.findByRole('alertdialog')
@@ -505,16 +511,13 @@ describe('App 断线终端重连（C3 / I5）', () => {
       invokeMock.mock.calls.filter(([command]) => command === 'session_open'),
     ).toHaveLength(1)
 
-    // 取消后，失败 pane 动作位[重试↵]必须再次进入编辑预检，而非直接重连。
+    // 取消后，失败 pane 动作位[编辑主机]直通编辑表单（S6），不发起重连。
     fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
-    fireEvent.click(screen.getByRole('button', { name: '重试↵' }))
-    const retryDialog = await screen.findByRole('alertdialog')
-    expect(retryDialog.textContent).toContain('引用的凭证已删除')
+    fireEvent.click(screen.getByRole('button', { name: '编辑主机' }))
+    expect(await screen.findByRole('form', { name: '编辑主机' })).toBeTruthy()
     expect(
       invokeMock.mock.calls.filter(([command]) => command === 'session_open'),
     ).toHaveLength(1)
-    fireEvent.click(within(retryDialog).getByRole('button', { name: '编辑主机' }))
-    expect(await screen.findByRole('form', { name: '编辑主机' })).toBeTruthy()
   })
 })
 

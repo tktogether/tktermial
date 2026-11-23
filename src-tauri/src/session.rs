@@ -10,7 +10,7 @@
 //!   输出按固定 256 KiB 分块推入有界 mpsc；通道满时 `send` 等待，从而
 //!   阻塞读取侧——不丢字节、不无限缓冲。
 //! - 生命周期：`open` 返回自增 [`SessionId`]；会话进程/通道退出时恰好
-//!   发送一次 `Closed(原因)`；`close` 幂等（不存在/已关闭为无操作）。
+//!   发送一次 `Closed(SessionFailure)`；`close` 幂等（不存在/已关闭为无操作）。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -53,13 +53,157 @@ pub enum SessionKind {
     Ssh { bookmark_id: Uuid },
 }
 
-/// 会话事件：输出分块或退出原因。
+/// 稳定失败码（S6，spec §2.9）：`session://closed` 与图签失败态共用。
+/// `serde(rename_all = "snake_case")` 与 UI `FailureCode` 联合类型一一对齐；
+/// UI 按 code 取本地化摘要，`summary` 仅作英文兜底，`detail` 保留原始错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCode {
+    /// 首连确认被用户拒绝（未写入 known_hosts）。
+    HostkeyFirstRejected,
+    /// 指纹变更确认被用户拒绝（记录保持原样）。
+    HostkeyChangedRejected,
+    /// 指纹确认等待超过独立期限。
+    HostkeyPromptTimeout,
+    /// 指纹记录写入失败（known_hosts 不可写等）。
+    HostkeyWriteFailed,
+    /// 指纹变更加锁 CAS 冲突（记录已被其他连接更新）。
+    HostkeyRecordConflict,
+    /// known_hosts 文件损坏/无法解析。
+    KnownHostsCorrupt,
+    /// 主机未配置认证凭证。
+    CredentialMissing,
+    /// 主机引用的凭证已删除（悬空引用）。
+    CredentialDeleted,
+    /// 认证材料无效（PEM/口令/编码等）。
+    CredentialInvalid,
+    /// 连接建立失败（未细分到网络类别）。
+    ConnectFailed,
+    /// 认证失败（服务器拒绝口令或公钥）。
+    AuthFailed,
+    /// 连接活动时间超过 30 秒预算。
+    Timeout,
+    /// 网络不可达（路由/防火墙）。
+    Unreachable,
+    /// TCP 连接被拒绝（对端无监听）。
+    Refused,
+    /// 进程退出（本地 shell 或远端进程）。
+    ProcessExited,
+    /// 远端通道关闭（无退出码）。
+    RemoteChannelClosed,
+    /// 凭证解密失败（凭证库/材料损坏）。
+    CredentialDecrypt,
+    /// 未识别的通用失败。
+    Generic,
+}
+
+impl FailureCode {
+    /// 简短英文兜底摘要（zh-CN 界面以 UI i18n 文案为准）。
+    pub fn summary(self) -> &'static str {
+        match self {
+            FailureCode::HostkeyFirstRejected => "host key confirmation cancelled",
+            FailureCode::HostkeyChangedRejected => "host key changed; record was not updated",
+            FailureCode::HostkeyPromptTimeout => "host key confirmation timed out",
+            FailureCode::HostkeyWriteFailed => "failed to write host key record",
+            FailureCode::HostkeyRecordConflict => {
+                "host key record was updated by another connection"
+            }
+            FailureCode::KnownHostsCorrupt => "known hosts file is corrupt",
+            FailureCode::CredentialMissing => "no authentication credential configured",
+            FailureCode::CredentialDeleted => "referenced credential was deleted",
+            FailureCode::CredentialInvalid => "authentication credential is invalid",
+            FailureCode::ConnectFailed => "connection failed",
+            FailureCode::AuthFailed => "authentication failed",
+            FailureCode::Timeout => "connection timed out",
+            FailureCode::Unreachable => "network unreachable",
+            FailureCode::Refused => "connection refused",
+            FailureCode::ProcessExited => "process exited",
+            FailureCode::RemoteChannelClosed => "remote channel closed",
+            FailureCode::CredentialDecrypt => "credential decryption failed",
+            FailureCode::Generic => "session failed",
+        }
+    }
+
+    /// `SshError` → 稳定失败码（信任边界变体独立成码；连接错误按文案细分）。
+    pub fn from_ssh_error(error: &tk_core::ssh::SshError) -> Self {
+        use tk_core::ssh::SshError;
+        match error {
+            SshError::Auth => FailureCode::AuthFailed,
+            SshError::HostKeyChanged { .. } => FailureCode::HostkeyChangedRejected,
+            SshError::HostKeyRejected => FailureCode::HostkeyFirstRejected,
+            SshError::HostKeyPromptTimeout => FailureCode::HostkeyPromptTimeout,
+            SshError::HostKeyWriteFailed(_) => FailureCode::HostkeyWriteFailed,
+            SshError::HostKeyRecordConflict => FailureCode::HostkeyRecordConflict,
+            SshError::Credential(_) => FailureCode::CredentialInvalid,
+            SshError::Connect(detail) => classify_connect_failure(detail),
+            SshError::Io(error) => classify_io_failure(&error.to_string()),
+        }
+    }
+}
+
+/// 连接错误文案 → 细分码（只用于既有英文错误链，不进入 UI 文案）。
+fn classify_connect_failure(detail: &str) -> FailureCode {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("malformed known_hosts") || lower.contains("known_hosts corrupt") {
+        return FailureCode::KnownHostsCorrupt;
+    }
+    if lower.contains("refused") || lower.contains("os error 10061") {
+        return FailureCode::Refused;
+    }
+    if lower.contains("unreachable")
+        || lower.contains("os error 10051")
+        || lower.contains("os error 10065")
+    {
+        return FailureCode::Unreachable;
+    }
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return FailureCode::Timeout;
+    }
+    FailureCode::ConnectFailed
+}
+
+/// 本地 IO 错误文案 → 稳定码：known_hosts 解析失败归入损坏文件恢复入口。
+fn classify_io_failure(detail: &str) -> FailureCode {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("malformed known_hosts") || lower.contains("known_hosts corrupt") {
+        FailureCode::KnownHostsCorrupt
+    } else {
+        FailureCode::Generic
+    }
+}
+
+/// 会话失败信息（`session://closed/{id}` 载荷）：稳定码 + 英文兜底摘要 +
+/// 原始错误文本（UI 以 code 本地化摘要，detail 进 title/日志）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFailure {
+    pub code: FailureCode,
+    pub summary: String,
+    pub detail: String,
+}
+
+impl SessionFailure {
+    /// 以稳定码与原始文本构造；summary 取该码的英文兜底。
+    pub fn new(code: FailureCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            summary: code.summary().to_string(),
+            detail: detail.into(),
+        }
+    }
+
+    /// `SshError` → 失败信息（detail 保留 `Display` 原文）。
+    pub fn from_ssh_error(error: &tk_core::ssh::SshError) -> Self {
+        Self::new(FailureCode::from_ssh_error(error), error.to_string())
+    }
+}
+
+/// 会话事件：输出分块或结构化失败原因。
 #[derive(Debug)]
 pub enum SessionEvent {
     /// 输出分块（长度 ≤ [`OUTPUT_CHUNK_MAX`]）。
     Output(Vec<u8>),
     /// 会话退出；恰好发送一次，之后通道关闭。
-    Closed(String),
+    Closed(SessionFailure),
 }
 
 /// SSH 连接（拨号/握手/认证/pty/shell）的活动时间预算（秒）。
@@ -954,6 +1098,20 @@ async fn forward_until_attach(
     }
 }
 
+/// 本地会话退出 → 结构化失败（退出码归入 process_exited；detail 保留泵文案）。
+fn local_session_failure(reason: &str) -> SessionFailure {
+    SessionFailure::new(FailureCode::ProcessExited, reason)
+}
+
+/// SSH 会话退出 → 结构化失败：有退出码=process_exited，无则 remote_channel_closed。
+fn ssh_session_failure(exit_code: Option<u32>, reason: &str) -> SessionFailure {
+    let code = match exit_code {
+        Some(_) => FailureCode::ProcessExited,
+        None => FailureCode::RemoteChannelClosed,
+    };
+    SessionFailure::new(code, reason)
+}
+
 /// 本地会话泵：阻塞读取 → 固定 256 KiB 分块推入有界 mpsc；EOF/读错误后经
 /// 退出监视线程取子进程退出码，恰好发送一次 `Closed`。接收端被丢弃时直接
 /// 退出。读取端异常中断（子进程仍在运行）时先终止子进程再收退出码。
@@ -997,7 +1155,7 @@ fn pump_local(
         (None, Some(code)) => format!("process exited with code {code}"),
         (None, None) => "process exited".to_string(),
     };
-    let _ = tx.blocking_send(SessionEvent::Closed(reason));
+    let _ = tx.blocking_send(SessionEvent::Closed(local_session_failure(&reason)));
 }
 
 /// SSH 会话泵：通道消息 → 同一事件管线；`ExitStatus` 记录退出码，EOF/Close
@@ -1029,7 +1187,7 @@ async fn pump_ssh(mut read_half: SshChannelReadHalf, tx: mpsc::Sender<SessionEve
         Some(code) => format!("remote process exited with code {code}"),
         None => "remote channel closed".to_string(),
     };
-    let _ = tx.send(SessionEvent::Closed(reason)).await;
+    let _ = tx.send(SessionEvent::Closed(ssh_session_failure(exit_code, &reason))).await;
 }
 
 // —— 主机指纹事件载荷测试（S3） ——
@@ -1281,5 +1439,118 @@ mod connect_deadline_tests {
             })
             .await;
         assert!(result.is_ok(), "10s of active work is within the 30s budget");
+    }
+}
+
+// —— S6 失败码映射测试（Task 7） ——
+
+#[cfg(test)]
+mod failure_code_tests {
+    use super::{
+        FailureCode, SessionFailure, local_session_failure, ssh_session_failure,
+    };
+    use tk_core::ssh::SshError;
+
+    /// 线协议：全部失败码以 snake_case 序列化（UI `FailureCode` 联合类型对齐）。
+    #[test]
+    fn failure_codes_serialize_snake_case() {
+        let cases = [
+            (FailureCode::HostkeyFirstRejected, "hostkey_first_rejected"),
+            (FailureCode::HostkeyChangedRejected, "hostkey_changed_rejected"),
+            (FailureCode::HostkeyPromptTimeout, "hostkey_prompt_timeout"),
+            (FailureCode::HostkeyWriteFailed, "hostkey_write_failed"),
+            (FailureCode::HostkeyRecordConflict, "hostkey_record_conflict"),
+            (FailureCode::KnownHostsCorrupt, "known_hosts_corrupt"),
+            (FailureCode::CredentialMissing, "credential_missing"),
+            (FailureCode::CredentialDeleted, "credential_deleted"),
+            (FailureCode::CredentialInvalid, "credential_invalid"),
+            (FailureCode::ConnectFailed, "connect_failed"),
+            (FailureCode::AuthFailed, "auth_failed"),
+            (FailureCode::Timeout, "timeout"),
+            (FailureCode::Unreachable, "unreachable"),
+            (FailureCode::Refused, "refused"),
+            (FailureCode::ProcessExited, "process_exited"),
+            (FailureCode::RemoteChannelClosed, "remote_channel_closed"),
+            (FailureCode::CredentialDecrypt, "credential_decrypt"),
+            (FailureCode::Generic, "generic"),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(
+                serde_json::to_value(code).expect("serialize failure code"),
+                serde_json::Value::String(expected.to_string())
+            );
+        }
+    }
+
+    /// SshError → 稳定码：信任边界失败各自独立，连接/认证/网络细分。
+    #[test]
+    fn ssh_errors_map_to_stable_failure_codes() {
+        let cases: Vec<(SshError, FailureCode)> = vec![
+            (SshError::Auth, FailureCode::AuthFailed),
+            (
+                SshError::HostKeyChanged {
+                    stored: "SHA256:old".into(),
+                    presented: "SHA256:new".into(),
+                },
+                FailureCode::HostkeyChangedRejected,
+            ),
+            (SshError::HostKeyRejected, FailureCode::HostkeyFirstRejected),
+            (SshError::HostKeyPromptTimeout, FailureCode::HostkeyPromptTimeout),
+            (
+                SshError::HostKeyWriteFailed("access denied".into()),
+                FailureCode::HostkeyWriteFailed,
+            ),
+            (SshError::HostKeyRecordConflict, FailureCode::HostkeyRecordConflict),
+            (SshError::Credential("bad pem".into()), FailureCode::CredentialInvalid),
+            (
+                SshError::Connect("os error 10061".into()),
+                FailureCode::Refused,
+            ),
+            (
+                SshError::Connect("network unreachable".into()),
+                FailureCode::Unreachable,
+            ),
+            (
+                SshError::Connect("connection timeout (30s)".into()),
+                FailureCode::Timeout,
+            ),
+            (
+                SshError::Connect("negotiation failed".into()),
+                FailureCode::ConnectFailed,
+            ),
+            (
+                SshError::Io(std::io::Error::other(
+                    "malformed known_hosts line: broken",
+                )),
+                FailureCode::KnownHostsCorrupt,
+            ),
+        ];
+        for (error, expected) in cases {
+            let failure = SessionFailure::from_ssh_error(&error);
+            assert_eq!(failure.code, expected, "error: {error}");
+            assert_eq!(
+                failure.detail,
+                error.to_string(),
+                "detail keeps the raw backend text"
+            );
+            assert!(!failure.summary.is_empty(), "summary fallback is present");
+        }
+    }
+
+    /// 会话泵退出：本地与远端进程退出统一 process_exited；远端无退出码时为
+    /// remote_channel_closed。detail 保留原始文案（UI title 展示）。
+    #[test]
+    fn pump_exit_paths_map_to_process_exit_or_channel_closed() {
+        let local = local_session_failure("process exited with code 0");
+        assert_eq!(local.code, FailureCode::ProcessExited);
+        assert_eq!(local.detail, "process exited with code 0");
+
+        let remote = ssh_session_failure(Some(3), "remote process exited with code 3");
+        assert_eq!(remote.code, FailureCode::ProcessExited);
+        assert_eq!(remote.detail, "remote process exited with code 3");
+
+        let channel = ssh_session_failure(None, "remote channel closed");
+        assert_eq!(channel.code, FailureCode::RemoteChannelClosed);
+        assert_eq!(channel.detail, "remote channel closed");
     }
 }

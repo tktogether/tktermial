@@ -14,6 +14,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import TerminalView from '../TerminalView'
+import { failureForCode, type SessionFailure } from '../session'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -113,26 +114,30 @@ describe('TerminalView 断线横幅', () => {
     const { onClose } = await renderAttachedSession()
 
     act(() => {
-      emit('session://closed/7', 'remote channel closed')
+      emit('session://closed/7', failureForCode('remote_channel_closed', 'remote channel closed'))
     })
 
     const banner = screen.getByRole('alert')
     // Round 10 G：横幅行只显示"连接已断开 · 原因摘要"；原始原因在 title。
-    expect(banner.textContent).toContain('连接已断开')
-    expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe('remote channel closed')
+    expect(banner.textContent).toContain('连接已断开 · 远端通道已关闭')
+    expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe(
+      'remote channel closed',
+    )
     // 分类文案走 i18n：渲染 zh-CN 值，不出现原始 key。
-    expect(screen.getByText('连接已断开')).toBeTruthy()
-    expect(document.body.textContent).not.toContain('terminal.disconnect')
+    expect(screen.getByText('连接已断开 · 远端通道已关闭')).toBeTruthy()
+    expect(document.body.textContent).not.toContain('failure.')
     // 重连按钮渲染。
     expect(screen.getByRole('button', { name: '重连' })).toBeTruthy()
     // 上层回调仍收到原因（T11 页签状态源）。
-    expect(onClose).toHaveBeenCalledWith('remote channel closed')
+    expect(onClose).toHaveBeenCalledWith(
+      failureForCode('remote_channel_closed', 'remote channel closed'),
+    )
   })
 
   it('点击重连：以相同 bookmark 参数调 session_open，新会话重绑、横幅清除、旧会话不重复 close', async () => {
     await renderAttachedSession()
     act(() => {
-      emit('session://closed/7', 'remote channel closed')
+      emit('session://closed/7', failureForCode('remote_channel_closed', 'remote channel closed'))
     })
 
     invokeMock.mockResolvedValueOnce(9) // session_open 返回新会话 id
@@ -166,7 +171,7 @@ describe('TerminalView 断线横幅', () => {
       expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
     })
     act(() => {
-      emit('session://closed/7', 'remote channel closed')
+      emit('session://closed/7', failureForCode('remote_channel_closed', 'remote channel closed'))
     })
 
     invokeMock.mockResolvedValueOnce(9)
@@ -180,7 +185,7 @@ describe('TerminalView 断线横幅', () => {
   it('重连失败（session_open 拒绝）→ 横幅保留，按失败原因分类渲染', async () => {
     await renderAttachedSession()
     act(() => {
-      emit('session://closed/7', 'remote channel closed')
+      emit('session://closed/7', failureForCode('remote_channel_closed', 'remote channel closed'))
     })
 
     // Tauri 命令错误为序列化字符串（AppError Display）。
@@ -191,7 +196,9 @@ describe('TerminalView 断线横幅', () => {
       expect(invokeMock).toHaveBeenCalledWith('session_open', { kind: SSH_KIND })
     })
     const banner = screen.getByRole('alert')
+    // pre-session 失败（重连的 session_open 拒绝）不得显示"连接已断开"。
     expect(banner.textContent).toContain('网络不可达')
+    expect(banner.textContent).not.toContain('连接已断开')
     expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe(
       'ssh error: ssh connect failed: network unreachable',
     )
@@ -202,23 +209,23 @@ describe('TerminalView 断线横幅', () => {
   it('横幅状态文案按原因分类：认证失败 / 主机指纹变更 / 凭证无效 / 进程退出 / 连接超时 / 用户取消 / 未识别归通用断开', async () => {
     await renderAttachedSession()
 
-    const cases: Array<[string, string]> = [
-      ['ssh error: ssh authentication failed', '连接已断开 · 认证失败'],
-      ['ssh error: ssh host key fingerprint changed', '连接已断开 · 主机指纹变更'],
-      ['ssh error: invalid ssh credential: bad PEM', '连接已断开 · 凭证无效'],
-      ['remote process exited with code 1', '连接已断开 · 进程已退出'],
-      ['connection timeout (30s)', '连接已断开 · 连接超时'],
-      ['ssh error: ssh connect failed: user rejected host key', '连接已断开 · 已取消指纹确认'],
-      ['bookmark not found: 3f9d1c7e', '连接已断开'],
+    const cases: Array<[SessionFailure, string]> = [
+      [failureForCode('auth_failed'), '连接已断开 · 认证失败'],
+      [failureForCode('hostkey_changed_rejected'), '连接已断开 · 主机指纹变更 · 未信任，记录未更新'],
+      [failureForCode('credential_invalid'), '连接已断开 · 凭证材料无效'],
+      [failureForCode('process_exited'), '连接已断开 · 进程已退出'],
+      [failureForCode('timeout'), '连接已断开 · 连接超时'],
+      [failureForCode('hostkey_first_rejected'), '连接已断开 · 已取消主机指纹确认'],
+      [failureForCode('generic'), '连接已断开 · 连接失败'],
     ]
-    for (const [reason, label] of cases) {
+    for (const [failure, label] of cases) {
       act(() => {
-        emit('session://closed/7', reason)
+        emit('session://closed/7', failure)
       })
       expect(screen.getByText(label)).toBeTruthy()
     }
     // 全程走 i18n key，不渲染原始 key。
-    expect(document.body.textContent).not.toContain('terminal.disconnect')
+    expect(document.body.textContent).not.toContain('failure.')
   })
 
   it('未提供 kind 时横幅仍渲染（含原因），但不出现重连按钮', async () => {
@@ -229,14 +236,18 @@ describe('TerminalView 断线横幅', () => {
     })
 
     act(() => {
-      emit('session://closed/7', 'remote channel closed')
+      emit('session://closed/7', failureForCode('remote_channel_closed', 'remote channel closed'))
     })
 
     const banner = screen.getByRole('alert')
-    expect(banner.textContent).toContain('连接已断开')
-    expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe('remote channel closed')
+    expect(banner.textContent).toContain('连接已断开 · 远端通道已关闭')
+    expect(banner.querySelector('.disconnect-label')!.getAttribute('title')).toBe(
+      'remote channel closed',
+    )
     expect(screen.queryByRole('button', { name: '重连' })).toBeNull()
-    expect(onClose).toHaveBeenCalledWith('remote channel closed')
+    expect(onClose).toHaveBeenCalledWith(
+      failureForCode('remote_channel_closed', 'remote channel closed'),
+    )
   })
 
   // R1 C3：终端内重连接口由上层注入（App 预检/统一重连流），不得绕过
@@ -255,7 +266,7 @@ describe('TerminalView 断线横幅', () => {
       expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
     })
     act(() => {
-      emit('session://closed/7', 'remote channel closed')
+      emit('session://closed/7', failureForCode('remote_channel_closed', 'remote channel closed'))
     })
 
     fireEvent.click(screen.getByRole('button', { name: '重连' }))
@@ -279,7 +290,7 @@ describe('TerminalView 断线横幅', () => {
       expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
     })
     act(() => {
-      emit('session://closed/7', 'remote channel closed')
+      emit('session://closed/7', failureForCode('remote_channel_closed', 'remote channel closed'))
     })
 
     const host = document.querySelector('.terminal-host') as HTMLElement

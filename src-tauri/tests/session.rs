@@ -21,7 +21,10 @@ use std::time::{Duration, Instant};
 
 use tk_core::credentials::CredentialStore;
 use tk_core::store::BookmarkStore;
-use tktermial_lib::session::{CHANNEL_BLOCKS, OUTPUT_CHUNK_MAX, AppError, SessionEvent, SessionKind, SessionService};
+use tktermial_lib::session::{
+    AppError, CHANNEL_BLOCKS, OUTPUT_CHUNK_MAX, SessionEvent, SessionFailure, SessionKind,
+    SessionService,
+};
 use tokio::sync::mpsc::Receiver;
 
 /// 单事件等待超时（100 MiB 管线中单块间隔远小于此值）。
@@ -101,7 +104,7 @@ async fn open_shell(service: &SessionService) -> (u64, Receiver<SessionEvent>) {
                 }
             }
             SessionEvent::Closed(reason) => {
-                panic!("session closed during shell handshake: {reason}");
+                panic!("session closed during shell handshake: {}", reason.detail);
             }
         }
         assert!(
@@ -142,7 +145,7 @@ async fn collect_until_contains(
                 }
             }
             SessionEvent::Closed(reason) => {
-                panic!("session closed unexpectedly before expected output: {reason}");
+                panic!("session closed unexpectedly before expected output: {}", reason.detail);
             }
         }
     }
@@ -153,7 +156,7 @@ async fn collect_until_closed(
     service: &SessionService,
     id: u64,
     rx: &mut Receiver<SessionEvent>,
-) -> (Vec<Vec<u8>>, String) {
+) -> (Vec<Vec<u8>>, SessionFailure) {
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     loop {
         let ev = tokio::time::timeout(EVENT_TIMEOUT, rx.recv())
@@ -249,7 +252,12 @@ async fn local_echo_output_and_closed_event_path() {
     // 触发进程退出 → closed 事件带原因。
     service.write(id, b"exit\r".to_vec()).await.expect("write exit command");
     let (_, reason) = collect_until_closed(&service, id, &mut rx).await;
-    assert!(reason.contains("exited"), "closed reason should mention exit: {reason}");
+    assert!(
+        reason.detail.contains("exited"),
+        "closed reason should mention exit: {} ({:?})",
+        reason.detail,
+        reason.code
+    );
 
     // close 幂等：会话已退出后 close 仍为 Ok，且重复 close 为无操作。
     service.close(id).await.expect("first close");
@@ -329,7 +337,7 @@ out.flush()
                 }
             }
             SessionEvent::Closed(reason) => {
-                panic!("session closed before payload completed: {reason}");
+                panic!("session closed before payload completed: {}", reason.detail);
             }
         }
     }
@@ -340,7 +348,12 @@ out.flush()
     service.write(id, b"exit\r".to_vec()).await.expect("write exit command");
     let (tail, reason) = collect_until_closed(&service, id, &mut rx).await;
     stream.extend(tail.into_iter().flatten());
-    assert!(reason.contains("exited"), "closed reason should mention exit: {reason}");
+    assert!(
+        reason.detail.contains("exited"),
+        "closed reason should mention exit: {} ({:?})",
+        reason.detail,
+        reason.code
+    );
 
     // 字节守恒：剔除 ConPTY 伪影（`\r` 与转义序列）后，模式串必须恰好出现
     // LINES 次，且从首个模式串开始的 payload 区域严格等于逐行重复
@@ -434,7 +447,7 @@ out.flush()
                 }
             }
             SessionEvent::Closed(reason) => {
-                panic!("session closed before utf8 payload completed: {reason}");
+                panic!("session closed before utf8 payload completed: {}", reason.detail);
             }
         }
     }
@@ -442,7 +455,12 @@ out.flush()
     tokio::time::sleep(Duration::from_millis(500)).await;
     service.write(id, b"exit\r".to_vec()).await.expect("write exit command");
     let (_, reason) = collect_until_closed(&service, id, &mut rx).await;
-    assert!(reason.contains("exited"), "closed reason should mention exit: {reason}");
+    assert!(
+        reason.detail.contains("exited"),
+        "closed reason should mention exit: {} ({:?})",
+        reason.detail,
+        reason.code
+    );
 
     // 提取哨兵之间的字节流；剔除 ConPTY 伪影（`\r`/`\n`/转义序列均为 ASCII
     // 控制字节，中文 UTF-8 序列字节均 ≥ 0x80，剔除是无损的）。
@@ -522,7 +540,7 @@ async fn close_on_live_session_emits_closed_once() {
 
     service.close(id).await.expect("close live session");
     let (_, reason) = collect_until_closed(&service, id, &mut rx).await;
-    assert!(!reason.is_empty(), "closed event must carry a reason");
+    assert!(!reason.detail.is_empty(), "closed event must carry an original detail");
 
     // 幂等：重复 close 无操作。
     service.close(id).await.expect("repeat close (idempotent)");

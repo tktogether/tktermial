@@ -28,6 +28,8 @@ export interface TitleBlockFields {
   fingerprintTitle?: string
   lastSession: string
   note: string
+  /** 备注格 title（S6：失败原文 detail；缺省用 note 值）。 */
+  noteTitle?: string
 }
 
 export interface TitleBlockProps {
@@ -37,6 +39,8 @@ export interface TitleBlockProps {
   statusText?: string
   /** 动作位点击（接通/新开/重试/重连；协商中禁用）。 */
   onAction: () => void
+  /** 动作位覆盖（S6：按失败码切换为编辑主机/主机指纹；缺省按 phase 取文案）。 */
+  actionOverride?: { label: string; onClick: () => void }
   /** 无选中且无会话时动作位禁用。 */
   actionDisabled?: boolean
   /** 指纹格可操作（有可查看的指纹记录/会话指纹）：渲染为按钮，
@@ -64,7 +68,7 @@ const STATUS_KEY_BY_PHASE: Record<TitlePhase, string> = {
 /** 状态格翻转闪落时长（ms，spec §8 状态变更提示）。 */
 const STATUS_FLASH_MS = 200
 
-export default function TitleBlock({ fields, phase, statusText, onAction, actionDisabled, fingerprintInteractive, onFingerprintActivate }: TitleBlockProps) {
+export default function TitleBlock({ fields, phase, statusText, onAction, actionOverride, actionDisabled, fingerprintInteractive, onFingerprintActivate }: TitleBlockProps) {
   const { t } = useTranslation()
   const statusValue = statusText ?? t(STATUS_KEY_BY_PHASE[phase])
 
@@ -145,15 +149,19 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
         <span className="tb-label">{t('titleblock.status')}</span>
         <span className={`tb-value ${phase}`}>{statusValue}</span>
       </div>
-      {cell(t('titleblock.note'), fields.note, { kind: 'note', wrap2: true })}
+      {cell(t('titleblock.note'), fields.note, {
+        kind: 'note',
+        wrap2: true,
+        title: fields.noteTitle ?? fields.note,
+      })}
       <div className="tb-action">
         <button
           type="button"
           className={phase === 'established' ? 'btn' : 'btn btn-primary'}
-          onClick={onAction}
+          onClick={actionOverride?.onClick ?? onAction}
           disabled={phase === 'negotiating' || actionDisabled === true}
         >
-          {t(ACTION_KEY_BY_PHASE[phase])}
+          {actionOverride?.label ?? t(ACTION_KEY_BY_PHASE[phase])}
         </button>
       </div>
     </footer>
