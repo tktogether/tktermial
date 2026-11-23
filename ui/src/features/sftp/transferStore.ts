@@ -17,6 +17,15 @@
 //! - 会话关闭（`onSessionClosed`）：解除 host 登记，并把该会话 running/
 //!   queued 行本地置 paused（speed=0、落盘）；终态与 restore-pending 不动。
 //!
+//! 跨会话重绑（Task 13）：failed 行的 `retry` 与 paused 行的 `resume` 先看
+//! 原 sessionId：仍活跃则沿用后端 `transfer_retry`/`transfer_resume`；旧
+//! 会话已关闭但该 hostId 有活跃新会话时，以新 sessionId + 原路径 + 原
+//! `part_path`/offset 重新 `transfer_add`（与 restore 共用重绑 helper），
+//! 目标冲突同样经 `onConflict` 三策略；成功后旧行替换为后端新 id 行。
+//! 无活跃 host 会话返回 `session-closed`（UI 禁用并提示）；retry/resume/
+//! restore 共用单行 in-flight 闸门，禁止双入队。旧失败后端任务不会自行
+//! 出队，重绑成功后其 id 记入 `retiredIds`，`reconcile` 跳过以免重建孤儿行。
+//!
 //! 终态同步：后端在 `transfer_add` 返回前就可能完成（快速任务），事件可能
 //! 先于 store 行到达。`reconcile()` 用 `transfer_list` 按 id 合并状态/错误/
 //! partPath；未知 id 的 progress/done 事件先入 pending 缓冲，行登记或
@@ -55,6 +64,21 @@ export type TransferStateView = TransferState | 'restore-pending'
 /** 恢复结果：成功返回后端新 id；用户选择跳过为 `skipped`；不可恢复
  * （无活跃会话/状态变化/冲突未处理/响应无效）为 `null`。 */
 export type RestoreResult = number | 'skipped' | null
+
+/** 队列动作（retry/resume）明确结果：`queued` 成功重新入队；`skipped`
+ * 用户跳过冲突（行保持原状态）；`conflict-unhandled` 冲突但无处理器；
+ * `session-closed` 无活跃 host 会话；`invalid` 行状态不允许；`in-flight`
+ * 单行闸门拦截的重复点击。 */
+export type TransferActionOutcome =
+  | 'queued'
+  | 'skipped'
+  | 'conflict-unhandled'
+  | 'session-closed'
+  | 'invalid'
+  | 'in-flight'
+
+/** 跨会话重绑结果（restore/retry/resume 共用 helper）。 */
+type RebindOutcome = 'queued' | 'skipped' | 'conflict-unhandled' | 'session-closed'
 
 /** 队列行视图（Task 10 消费）。hostId 为书签 uuid（恢复门控依据）。 */
 export interface TransferItemView {
@@ -102,6 +126,10 @@ export interface TransferStoreState {
   /** hostId（书签 uuid）→ 当前活跃会话 id 列表（进程内，不持久化）。
    * 同主机可多会话（分屏/多页签），任一存活即可恢复。 */
   activeHostSessions: Record<string, number[]>
+  /** 已成功跨会话重绑、从视图移除的旧后端任务 id（进程内，不持久化）。
+   * 后端 failed 记录仍留在 `transfer_list`，reconcile/迟到事件按此跳过，
+   * 避免旧行被重建为孤儿。 */
+  retiredIds: number[]
   /** 行登记前到达的未知 id 进度（只保留最新一条）。 */
   pendingProgress: Record<number, TransferProgressPayload>
   /** 行登记前到达的未知 id 完成事件。 */
@@ -116,9 +144,15 @@ export interface TransferStoreState {
   /** `transfer://done/{id}`：成功置 done、失败置 failed。 */
   applyDone(id: number, payload: TransferDonePayload): void
   pause(id: number): Promise<boolean>
-  resume(id: number): Promise<boolean>
+  /** 恢复暂停行：原 session 活跃→`transfer_resume`；旧会话关闭但主机有
+   * 活跃新会话→跨会话重绑（新 session + 原 part/offset，冲突三策略）。
+   * 不可执行/重复点击按 `TransferActionOutcome` 明确返回。 */
+  resume(id: number, onConflict?: ConflictHandler): Promise<TransferActionOutcome>
   cancel(id: number): Promise<boolean>
-  retry(id: number): Promise<boolean>
+  /** 重试失败行：原 session 活跃→`transfer_retry`；旧会话关闭但主机有
+   * 活跃新会话→跨会话重绑（新 session + 原 part/offset，冲突三策略）。
+   * 不可执行/重复点击按 `TransferActionOutcome` 明确返回。 */
+  retry(id: number, onConflict?: ConflictHandler): Promise<TransferActionOutcome>
   /** 恢复 restore-pending 行：以新会话重新入队，返回后端新 id（不可恢复时 null）。
    * `onConflict` 提供时，目标已存在经该处理器选择 overwrite/skip/rename：
    * skip 保持 restore-pending 并返回 `skipped`；overwrite 续用旧 `.part`；
@@ -135,6 +169,12 @@ export interface TransferStoreState {
   unregisterSession(sessionId: number): void
   /** 恢复按钮可用性：restore-pending 且对应 hostId 有活跃会话。 */
   canRestore(id: number): boolean
+  /** 重试按钮可用性：failed 且（旧 session 活跃或对应 host 有活跃会话）。 */
+  canRetry(id: number): boolean
+  /** 恢复按钮可用性：paused 且（旧 session 活跃或对应 host 有活跃会话）。 */
+  canResume(id: number): boolean
+  /** 该 hostId 是否有活跃会话（跨会话重绑门控）。 */
+  hasActiveHostSession(hostId: string | null): boolean
   /** 任务所属会话是否仍活跃（断线后 paused 行的恢复按钮门控；旧 id 在
    * 重连后仍视为不活跃——后端任务仍绑定已关闭的会话）。 */
   isSessionActive(sessionId: number): boolean
@@ -376,11 +416,11 @@ function consumePendingEvents(
 }
 
 /**
- * restore 换 id 落位：处理并发 reconcile 已在 newId 建行的竞态。
+ * restore / retry / resume 换 id 落位：处理并发 reconcile 已在 newId 建行的竞态。
  *
  * - newId 行已存在（reconcile 从 transfer_list 先建）：保留该行的后端快照
- *   状态/进度/partPath，补旧恢复行的 hostId，并移除旧负 id 行（只留一行）。
- * - newId 行不存在：把旧负 id 行原地改为 newId（原行为）。
+ *   状态/进度/partPath，补旧行的 hostId，并移除旧行（只留一行）。
+ * - newId 行不存在：把旧行原地改为 newId（原行为）。
  * - 旧行在 await 期间被移除：按旧元数据补一行，避免后端任务无对应视图。
  */
 function placeRestoredRow(
@@ -441,15 +481,100 @@ function placeRestoredRow(
   ]
 }
 
-/** 恢复动作 in-flight guard（以本地行 id 为键）：并发第二次直接返回。 */
-const restoreInFlight = new Set<number>()
+/**
+ * 跨会话重绑（restore/retry/resume 共用）：以该行 hostId 的当前活跃会话
+ * + 原 local/remote 路径 + 原 `part_path`/offset 重新 `transfer_add`。
+ *
+ * - 目标冲突经 `onConflict` 三策略：skip 保持原行状态；overwrite 带策略
+ *   重入队并续用旧 part/offset；rename 按候选名换目标、丢弃旧 part/offset。
+ * - 成功后旧行替换为后端新 id 行（旧 id 记入 `retiredIds`，reconcile 不再
+ *   重建）；失败/无处理器时保持原行状态。
+ * - 无活跃 host 会话返回 `session-closed`（不发 IPC）。
+ */
+async function rebindAcrossSession(
+  get: () => TransferStoreState,
+  set: (partial: Partial<TransferStoreState>) => void,
+  item: TransferItemView,
+  onConflict?: ConflictHandler,
+): Promise<RebindOutcome> {
+  const sessionId = sessionForHost(get().activeHostSessions, item.hostId)
+  if (sessionId === null) return 'session-closed'
+  // 旧任务元数据 + 旧 `.part` 路径 + 旧 offset：后端按 `.part` 实际长度
+  // 校正起点，并校验 part 必须属于目标（不接受任意路径）。
+  const job: TransferJob = {
+    session_id: sessionId,
+    direction: item.direction,
+    local_path: item.localPath,
+    remote_path: item.remotePath,
+    offset: item.bytesDone,
+  }
+  if (item.partPath !== undefined) job.part_path = item.partPath
 
-/** 暂停任务 resume 的 in-flight guard（以任务 id 为键）。 */
-const resumeInFlight = new Set<number>()
+  const first = (await addTransfers([job]))[0]
+  let newId: number | undefined
+  let rebound = item
+  if (first?.conflict === true) {
+    // 目标已存在：由上层 ConflictDialog/onConflict 队列决定策略。
+    if (onConflict === undefined) return 'conflict-unhandled'
+    const strategy = await onConflict(job, first.rename_candidate)
+    if (strategy === 'skip') {
+      // 用户选择跳过：不重入队，行保持原状态（可提示后取消重拖）。
+      return 'skipped'
+    }
+    const confirmedJob: TransferJob = { ...job, conflict: strategy }
+    if (strategy === 'rename') {
+      // 重命名后目标改变：旧 `.part` 属于旧目标，按新目标全新入队。
+      delete confirmedJob.part_path
+      delete confirmedJob.offset
+    }
+    const confirmed = (await addTransfers([confirmedJob]))[0]
+    newId = confirmed?.id
+    if (!isPositiveInteger(newId)) {
+      // 策略确认后仍冲突/响应无效：保持原状态。
+      return 'conflict-unhandled'
+    }
+    if (strategy === 'rename') {
+      // 以后端最终结果为准（目标可能在探测后消失，此时路径保持原目标）。
+      rebound = renamedRestoreItem(item, confirmed?.rename_candidate)
+    }
+  } else {
+    newId = first?.id
+    if (!isPositiveInteger(newId)) return 'conflict-unhandled'
+  }
+
+  const oldId = item.id
+  // 后端旧 failed 任务仍留在 transfer_list：记入 retiredIds，避免 reconcile
+  // 把已替换的旧行重建为孤儿。
+  if (isPositiveInteger(oldId) && !get().retiredIds.includes(oldId)) {
+    set({ retiredIds: [...get().retiredIds, oldId] })
+  }
+  // 并发 reconcile 可能已为 newId 建行：合并元数据并移除旧行，保证内存/
+  // 持久化只有一行、不共用同一 partPath 双任务。
+  const next = placeRestoredRow(get().items, oldId, newId, rebound, sessionId)
+  // 新 id 的 done/progress 事件可能已先于本次登记到达：先消费缓冲。
+  const consumed = consumePendingEvents(
+    next,
+    get().pendingProgress,
+    get().pendingDone,
+  )
+  set({
+    items: consumed.items,
+    pendingProgress: consumed.pendingProgress,
+    pendingDone: consumed.pendingDone,
+  })
+  persist(consumed.items)
+  await get().reconcile()
+  return 'queued'
+}
+
+/** restore/retry/resume 共用的单行动作 in-flight 闸门（以行 id 为键）：
+ * 并发第二次动作直接返回，禁止同一行双入队。 */
+const actionInFlight = new Set<number>()
 
 export const useTransferStore = create<TransferStoreState>()((set, get) => ({
   items: [],
   activeHostSessions: {},
+  retiredIds: [],
   pendingProgress: {},
   pendingDone: {},
 
@@ -529,8 +654,11 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
     if (!Array.isArray(rows)) return
     let next = get().items
     const known = new Set(next.map((item) => item.id))
+    const retired = new Set(get().retiredIds)
     for (const dto of rows) {
       if (!isPositiveInteger(dto.id)) continue
+      // 已成功换绑的旧后端任务仍在 list 中：不重建孤儿行。
+      if (retired.has(dto.id)) continue
       if (known.has(dto.id)) {
         next = patchItem(next, dto.id, (item) => mergeDto(item, dto))
       } else {
@@ -552,6 +680,8 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
   },
 
   applyProgress(id, payload) {
+    // 已换绑的旧后端任务：迟到事件不建行、不缓存。
+    if (get().retiredIds.includes(id)) return
     const item = findItem(get().items, id)
     if (item === undefined) {
       // 行尚未登记：缓存最新进度，登记/对账时消费（仅后端正 id）。
@@ -575,6 +705,8 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
   },
 
   applyDone(id, payload) {
+    // 已换绑的旧后端任务：迟到终态不建行、不缓存。
+    if (get().retiredIds.includes(id)) return
     const item = findItem(get().items, id)
     if (item === undefined) {
       // 行尚未登记：缓存终态，登记/对账时消费，避免行永久停在 queued。
@@ -614,31 +746,37 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
     return true
   },
 
-  async resume(id) {
-    // 并发第二次直接返回（await 期间同一行不再发第二条 resume）。
-    if (resumeInFlight.has(id)) return false
+  async resume(id, onConflict) {
+    // 单行闸门（restore/retry/resume 共用）：并发第二次直接返回。
+    if (actionInFlight.has(id)) return 'in-flight'
     const item = findItem(get().items, id)
-    if (item === undefined) return false
+    if (item === undefined) return 'invalid'
     if (item.state === 'restore-pending') {
-      // 恢复流：旧任务元数据 + 该主机的活跃新会话重新入队。
-      const restored = await get().restore(id)
-      return typeof restored === 'number'
+      // 恢复流：旧任务元数据 + 该主机的活跃新会话重新入队（restore 自持
+      // 同一闸门，此处不预先占用）。
+      const restored = await get().restore(id, onConflict)
+      if (typeof restored === 'number') return 'queued'
+      return restored === 'skipped' ? 'skipped' : 'invalid'
     }
-    if (item.state !== 'paused') return false
-    resumeInFlight.add(id)
+    if (item.state !== 'paused') return 'invalid'
+    actionInFlight.add(id)
     try {
-      await resumeTransfer(id)
-      const next = patchItem(get().items, id, (current) => ({
-        ...current,
-        state: 'queued',
-        speedBps: 0,
-        error: undefined,
-      }))
-      set({ items: next })
-      persist(next)
-      return true
+      if (get().isSessionActive(item.sessionId)) {
+        await resumeTransfer(id)
+        const next = patchItem(get().items, id, (current) => ({
+          ...current,
+          state: 'queued',
+          speedBps: 0,
+          error: undefined,
+        }))
+        set({ items: next })
+        persist(next)
+        return 'queued'
+      }
+      // 旧会话已关闭：对应主机有活跃新会话时以新 sessionId 重绑。
+      return await rebindAcrossSession(get, set, item, onConflict)
     } finally {
-      resumeInFlight.delete(id)
+      actionInFlight.delete(id)
     }
   },
 
@@ -659,25 +797,36 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
     return true
   },
 
-  async retry(id) {
-    const item = findItem(get().items, id)
-    if (item === undefined || item.state !== 'failed') return false
-    await retryTransfer(id)
-    const next = patchItem(get().items, id, (current) => ({
-      ...current,
-      state: 'queued',
-      speedBps: 0,
-      error: undefined,
-    }))
-    set({ items: next })
-    persist(next)
-    return true
+  async retry(id, onConflict) {
+    // 单行闸门（restore/retry/resume 共用）：并发第二次直接返回。
+    if (actionInFlight.has(id)) return 'in-flight'
+    actionInFlight.add(id)
+    try {
+      const item = findItem(get().items, id)
+      if (item === undefined || item.state !== 'failed') return 'invalid'
+      if (get().isSessionActive(item.sessionId)) {
+        await retryTransfer(id)
+        const next = patchItem(get().items, id, (current) => ({
+          ...current,
+          state: 'queued',
+          speedBps: 0,
+          error: undefined,
+        }))
+        set({ items: next })
+        persist(next)
+        return 'queued'
+      }
+      // 旧会话已关闭：对应主机有活跃新会话时以新 sessionId 重绑。
+      return await rebindAcrossSession(get, set, item, onConflict)
+    } finally {
+      actionInFlight.delete(id)
+    }
   },
 
   async restore(id, onConflict) {
-    // in-flight guard：并发第二次 restore 直接返回，避免双入队/隐形任务。
-    if (restoreInFlight.has(id)) return null
-    restoreInFlight.add(id)
+    // in-flight guard：retry/resume/restore 共用，并发第二次直接返回。
+    if (actionInFlight.has(id)) return null
+    actionInFlight.add(id)
     try {
       const item = findItem(get().items, id)
       if (item === undefined || item.state !== 'restore-pending') return null
@@ -749,7 +898,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       await get().reconcile()
       return newId
     } finally {
-      restoreInFlight.delete(id)
+      actionInFlight.delete(id)
     }
   },
 
@@ -849,6 +998,23 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       item.state === 'restore-pending' &&
       sessionForHost(get().activeHostSessions, item.hostId) !== null
     )
+  },
+
+  hasActiveHostSession(hostId) {
+    return sessionForHost(get().activeHostSessions, hostId) !== null
+  },
+
+  canRetry(id) {
+    const item = findItem(get().items, id)
+    if (item === undefined || item.state !== 'failed') return false
+    // 旧 session 活跃→transfer_retry；否则该主机有活跃新会话→跨会话重绑。
+    return get().isSessionActive(item.sessionId) || get().hasActiveHostSession(item.hostId)
+  },
+
+  canResume(id) {
+    const item = findItem(get().items, id)
+    if (item === undefined || item.state !== 'paused') return false
+    return get().isSessionActive(item.sessionId) || get().hasActiveHostSession(item.hostId)
   },
 
   isSessionActive(sessionId) {

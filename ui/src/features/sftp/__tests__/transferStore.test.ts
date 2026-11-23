@@ -36,10 +36,14 @@ function viewItem(patch: Partial<TransferItemView> = {}): TransferItemView {
   }
 }
 
-function seed(items: TransferItemView[]): void {
+function seed(
+  items: TransferItemView[],
+  activeHostSessions: Record<string, number[]> = {},
+): void {
   useTransferStore.setState({
     items,
-    activeHostSessions: {},
+    activeHostSessions,
+    retiredIds: [],
     pendingProgress: {},
     pendingDone: {},
   })
@@ -79,6 +83,7 @@ beforeEach(() => {
   useTransferStore.setState({
     items: [],
     activeHostSessions: {},
+    retiredIds: [],
     pendingProgress: {},
     pendingDone: {},
   })
@@ -320,6 +325,7 @@ describe('入队登记与持久化', () => {
     useTransferStore.setState({
       items: [],
       activeHostSessions: {},
+      retiredIds: [],
       pendingProgress: {},
       pendingDone: {},
     })
@@ -662,7 +668,7 @@ describe('restore-pending 会话门控与恢复', () => {
     const restoredId = useTransferStore.getState().items[0].id
     invokeMock.mockResolvedValueOnce([{ id: 41 }])
 
-    expect(await useTransferStore.getState().resume(restoredId)).toBe(true)
+    expect(await useTransferStore.getState().resume(restoredId)).toBe('queued')
     expect(useTransferStore.getState().items[0]).toMatchObject({
       id: 41,
       sessionId: 22,
@@ -804,10 +810,12 @@ describe('任务动作联动后端', () => {
   })
 
   it('resume 调用 transfer_resume 并重新排队、清除错误', async () => {
-    seed([viewItem({ id: 5, state: 'paused', error: 'session closed' })])
+    seed([viewItem({ id: 5, state: 'paused', error: 'session closed' })], {
+      'host-a': [7],
+    })
     invokeMock.mockResolvedValueOnce(undefined)
 
-    expect(await useTransferStore.getState().resume(5)).toBe(true)
+    expect(await useTransferStore.getState().resume(5)).toBe('queued')
 
     expect(invokeMock).toHaveBeenCalledWith('transfer_resume', { id: 5 })
     const item = useTransferStore.getState().items[0]
@@ -828,10 +836,10 @@ describe('任务动作联动后端', () => {
   })
 
   it('retry 调用 transfer_retry 并重新排队、清除错误', async () => {
-    seed([viewItem({ id: 5, state: 'failed', error: 'boom' })])
+    seed([viewItem({ id: 5, state: 'failed', error: 'boom' })], { 'host-a': [7] })
     invokeMock.mockResolvedValueOnce(undefined)
 
-    expect(await useTransferStore.getState().retry(5)).toBe(true)
+    expect(await useTransferStore.getState().retry(5)).toBe('queued')
 
     expect(invokeMock).toHaveBeenCalledWith('transfer_retry', { id: 5 })
     const item = useTransferStore.getState().items[0]
@@ -840,7 +848,7 @@ describe('任务动作联动后端', () => {
   })
 
   it('并发 resume 只发一次 transfer_resume', async () => {
-    seed([viewItem({ id: 5, state: 'paused' })])
+    seed([viewItem({ id: 5, state: 'paused' })], { 'host-a': [7] })
     let resumeCalls = 0
     invokeMock.mockImplementation((command: string) => {
       if (command === 'transfer_resume') resumeCalls += 1
@@ -850,20 +858,20 @@ describe('任务动作联动后端', () => {
     const first = useTransferStore.getState().resume(5)
     const second = useTransferStore.getState().resume(5)
 
-    expect(await second).toBe(false)
-    expect(await first).toBe(true)
+    expect(await second).toBe('in-flight')
+    expect(await first).toBe('queued')
     expect(resumeCalls).toBe(1)
   })
 
   it('状态不允许的动作不发 IPC', async () => {
     seed([viewItem({ id: 5, state: 'paused' })])
     expect(await useTransferStore.getState().pause(5)).toBe(false)
-    expect(await useTransferStore.getState().retry(5)).toBe(false)
+    expect(await useTransferStore.getState().retry(5)).toBe('invalid')
     expect(invokeMock).not.toHaveBeenCalled()
   })
 
   it('后端拒绝时上抛且本地状态不变（不乐观改态）', async () => {
-    seed([viewItem({ id: 5, state: 'failed', error: 'boom' })])
+    seed([viewItem({ id: 5, state: 'failed', error: 'boom' })], { 'host-a': [7] })
     invokeMock.mockRejectedValueOnce(new Error('cannot retry'))
 
     await expect(useTransferStore.getState().retry(5)).rejects.toThrow('cannot retry')

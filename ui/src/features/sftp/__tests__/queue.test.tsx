@@ -85,6 +85,7 @@ function seed(
       activeHostSessions,
       pendingProgress: {},
       pendingDone: {},
+      retiredIds: [],
     })
   })
 }
@@ -303,9 +304,9 @@ describe('传输队列抽屉：行渲染', () => {
 describe('传输队列抽屉：按状态分派操作', () => {
   it('queued/running→暂停+取消，paused→恢复+取消，failed→重试+取消，done 无操作', () => {
     const pause = vi.fn(async () => true)
-    const resume = vi.fn(async () => true)
+    const resume = vi.fn(async () => 'queued' as const)
     const cancel = vi.fn(async () => true)
-    const retry = vi.fn(async () => true)
+    const retry = vi.fn(async () => 'queued' as const)
     useTransferStore.setState({ pause, resume, cancel, retry })
 
     seed(
@@ -386,7 +387,7 @@ describe('传输队列抽屉：按状态分派操作', () => {
       throw new Error('retry failed')
     })
     useTransferStore.setState({ retry })
-    seed([viewItem({ id: 4, state: 'failed', error: 'boom' })])
+    seed([viewItem({ id: 4, state: 'failed', error: 'boom' })], { 'host-a': [7] })
     render(<TransferQueue />)
     openDrawer()
 
@@ -394,6 +395,69 @@ describe('传输队列抽屉：按状态分派操作', () => {
     const error = await screen.findByTestId('transfer-queue-error')
     expect(error.textContent).toContain('操作失败：retry failed')
     expect(error.getAttribute('title')).toBe('retry failed')
+  })
+
+  it('retry 返回 session-closed：提示“打开主机后可重试”', async () => {
+    const retry = vi.fn(async () => 'session-closed' as const)
+    useTransferStore.setState({ retry })
+    seed([viewItem({ id: 4, state: 'failed', error: 'boom' })], { 'host-a': [7] })
+    render(<TransferQueue />)
+    openDrawer()
+
+    fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
+    const error = await screen.findByTestId('transfer-queue-error')
+    expect(error.textContent).toBe('会话已断开：打开主机后可重试')
+  })
+
+  it('failed 行跨会话重试冲突 skip：提示已跳过并保持失败', async () => {
+    const handler = vi.fn(async (): Promise<ConflictStrategy> => 'skip')
+    useTransferStore.setState({
+      ...ORIGINAL_ACTIONS,
+      items: [
+        viewItem({
+          id: 4,
+          hostId: 'host-a',
+          state: 'failed',
+          error: 'boom',
+          bytesDone: 100,
+          partPath: 'C:/tmp/a.bin.4.part',
+        }),
+      ],
+      activeHostSessions: { 'host-a': [22] },
+      pendingProgress: {},
+      pendingDone: {},
+      retiredIds: [],
+    })
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'transfer_add') return [{ conflict: true, rename_candidate: 'a (1).bin' }]
+      if (command === 'transfer_list') return []
+      return undefined
+    })
+    render(<TransferQueue onConflict={handler} />)
+    openDrawer()
+
+    fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
+    const error = await screen.findByTestId('transfer-queue-error')
+    expect(error.textContent).toBe('已跳过重试，该任务保持失败；可取消该行后重新传输。')
+    expect(handler).toHaveBeenCalled()
+    expect(useTransferStore.getState().items[0]).toMatchObject({
+      id: 4,
+      state: 'failed',
+      partPath: 'C:/tmp/a.bin.4.part',
+    })
+  })
+
+  it('paused 行旧 session 关闭但 host 有新会话：恢复按钮可用', () => {
+    seed(
+      [viewItem({ id: 3, sessionId: 7, hostId: 'host-a', state: 'paused' })],
+      { 'host-a': [22] },
+    )
+    render(<TransferQueue />)
+    openDrawer()
+
+    const resumeButton = within(rowEl(3)).getByRole('button', { name: '恢复' }) as HTMLButtonElement
+    expect(resumeButton.disabled).toBe(false)
+    expect(resumeButton.getAttribute('title')).toBeNull()
   })
 
   it('restore 返回 null（目标冲突/状态变化）：显示恢复未完成的可操作提示', async () => {

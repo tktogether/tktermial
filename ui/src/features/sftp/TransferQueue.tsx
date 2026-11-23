@@ -4,14 +4,15 @@
 //! - 行：方向图标 + 文件名（basename 兼容 `/` 与 `\`，ellipsis + title
 //!   完整路径）+ 进度条百分比（size=0 不除零）+ 运行中速度 + 状态；
 //!   failed 显示错误摘要（首行、超长截断），title 保存原文；
-//! - 操作按状态分派：queued/running→暂停/取消，paused→恢复（仅该行
-//!   sessionId 仍活跃时可用，断线旧会话禁用并提示）/取消，
+//! - 操作按状态分派：queued/running→暂停/取消，paused→恢复/取消，
 //!   failed→重试/取消，restore-pending→恢复（仅 `canRestore(id)` 为真
 //!   可用，否则禁用并以 title 说明）/取消，done→无操作；
+//!   paused/failed 行的动作门控（Task 13）：原 session 活跃或该 host 有
+//!   活跃新会话即可用（跨会话重绑），都没有时禁用并提示“打开主机后…”；
 //! - 数据只消费 `useTransferStore` 的 items/actions；展开时调用
 //!   `reconcile()` 对账后端快照（进度/完成事件订阅由 App 的
-//!   `useTransferEvents` 承接）；restore-pending 恢复目标冲突经
-//!   `onRestoreConflict`（SftpPanel 的 ConflictDialog 队列）选择策略。
+//!   `useTransferEvents` 承接）；restore/retry/resume 的恢复目标冲突经
+//!   `onConflict`（SftpPanel 的 ConflictDialog 队列）选择策略。
 
 import { useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -99,9 +100,10 @@ function TransferRow({
   const { t } = useTranslation()
   // 订阅 canRestore(id)：主机活跃会话登记变化会触发按钮可用性重算。
   const restoreAvailable = useTransferStore((state) => state.canRestore(item.id))
-  // 断线暂停行：恢复动作绑定旧 sessionId，后端会话已关闭——重连后的新
-  // sessionId 不能复活旧任务，故按该 id 是否仍活跃门控（评审 I2）。
-  const sessionActive = useTransferStore((state) => state.isSessionActive(item.sessionId))
+  // paused/failed 动作门控（Task 13）：原 session 活跃，或旧会话已关闭但
+  // 该 host 有活跃新会话（跨会话重绑）。
+  const resumeAvailable = useTransferStore((state) => state.canResume(item.id))
+  const retryAvailable = useTransferStore((state) => state.canRetry(item.id))
   const percent = progressPercent(item)
   const directionLabel =
     item.direction === 'upload'
@@ -142,14 +144,20 @@ function TransferRow({
               type="button"
               className="transfer-action"
               onClick={onResume}
-              disabled={!sessionActive}
-              title={sessionActive ? undefined : t('transfer.resumeSessionClosed')}
+              disabled={!resumeAvailable}
+              title={resumeAvailable ? undefined : t('transfer.resumeSessionClosed')}
             >
               {t('transfer.actionResume')}
             </button>
           )}
           {item.state === 'failed' && (
-            <button type="button" className="transfer-action" onClick={onRetry}>
+            <button
+              type="button"
+              className="transfer-action"
+              onClick={onRetry}
+              disabled={!retryAvailable}
+              title={retryAvailable ? undefined : t('transfer.retrySessionClosed')}
+            >
               {t('transfer.actionRetry')}
             </button>
           )}
@@ -214,12 +222,17 @@ function TransferRow({
 }
 
 export interface TransferQueueProps {
-  /** 恢复目标冲突处理器（Task 11）：SftpPanel 注入其 ConflictDialog 队列
-   * 处理器；缺省时目标冲突保持 restore-pending 并由提示条说明。 */
+  /** 目标冲突处理器（restore/retry/resume 共用）：SftpPanel 注入其
+   * ConflictDialog 队列处理器；缺省时目标冲突保持原状态并由提示条说明。 */
+  onConflict?: ConflictHandler
+  /** Task 11 兼容名（等价 `onConflict`）。 */
   onRestoreConflict?: ConflictHandler
 }
 
-export default function TransferQueue({ onRestoreConflict }: TransferQueueProps = {}) {
+export default function TransferQueue({
+  onConflict,
+  onRestoreConflict,
+}: TransferQueueProps = {}) {
   const { t } = useTranslation()
   const items = useTransferStore((state) => state.items)
   const pause = useTransferStore((state) => state.pause)
@@ -227,6 +240,7 @@ export default function TransferQueue({ onRestoreConflict }: TransferQueueProps 
   const cancel = useTransferStore((state) => state.cancel)
   const retry = useTransferStore((state) => state.retry)
   const restore = useTransferStore((state) => state.restore)
+  const conflictHandler = onConflict ?? onRestoreConflict
   const [expanded, setExpanded] = useState(false)
   const [actionError, setActionError] = useState<{
     message: string
@@ -259,19 +273,53 @@ export default function TransferQueue({ onRestoreConflict }: TransferQueueProps 
   }
 
   /**
-   * 恢复动作：目标冲突时经 `onRestoreConflict`（SftpPanel 的 ConflictDialog
-   * 队列）选择 overwrite/skip/rename；skip 保持 restore-pending 并提示，
-   * 其余不可恢复（null）显示可操作提示。
+   * 恢复动作：目标冲突时经 `onConflict`（SftpPanel 的 ConflictDialog 队列）
+   * 选择 overwrite/skip/rename；skip 保持 restore-pending 并提示，其余
+   * 不可恢复（null）显示可操作提示。
    */
   const performRestore = (id: number): void => {
     setActionError(null)
     const pending =
-      onRestoreConflict === undefined ? restore(id) : restore(id, onRestoreConflict)
+      conflictHandler === undefined ? restore(id) : restore(id, conflictHandler)
     void Promise.resolve(pending).then((result) => {
       if (result === 'skipped') {
         setActionError({ message: t('transfer.restoreSkipped') })
       } else if (result === null) {
         setActionError({ message: t('transfer.restoreConflict') })
+      }
+    }, reportFailure)
+  }
+
+  /** 重试动作：同一主机新会话时跨会话重绑；skip/冲突未处理/会话断开
+   * 按明确结果给出提示（行保持失败）。 */
+  const performRetry = (id: number): void => {
+    setActionError(null)
+    const pending =
+      conflictHandler === undefined ? retry(id) : retry(id, conflictHandler)
+    void Promise.resolve(pending).then((result) => {
+      if (result === 'skipped') {
+        setActionError({ message: t('transfer.retrySkipped') })
+      } else if (result === 'conflict-unhandled') {
+        setActionError({ message: t('transfer.retryConflict') })
+      } else if (result === 'session-closed') {
+        setActionError({ message: t('transfer.retrySessionClosed') })
+      }
+    }, reportFailure)
+  }
+
+  /** 恢复暂停行：原会话活跃走 transfer_resume；旧会话关闭但主机有新会话
+   * 时跨会话重绑，冲突/跳过/断开提示与 retry 同构。 */
+  const performResume = (id: number): void => {
+    setActionError(null)
+    const pending =
+      conflictHandler === undefined ? resume(id) : resume(id, conflictHandler)
+    void Promise.resolve(pending).then((result) => {
+      if (result === 'skipped') {
+        setActionError({ message: t('transfer.resumeSkipped') })
+      } else if (result === 'conflict-unhandled') {
+        setActionError({ message: t('transfer.resumeConflict') })
+      } else if (result === 'session-closed') {
+        setActionError({ message: t('transfer.resumeSessionClosed') })
       }
     }, reportFailure)
   }
@@ -322,9 +370,9 @@ export default function TransferQueue({ onRestoreConflict }: TransferQueueProps 
                 key={item.id}
                 item={item}
                 onPause={() => perform(pause, item.id)}
-                onResume={() => perform(resume, item.id)}
+                onResume={() => performResume(item.id)}
                 onCancel={() => perform(cancel, item.id)}
-                onRetry={() => perform(retry, item.id)}
+                onRetry={() => performRetry(item.id)}
                 onRestore={() => performRestore(item.id)}
               />
             ))
