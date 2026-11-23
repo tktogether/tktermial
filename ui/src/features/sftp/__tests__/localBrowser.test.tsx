@@ -8,8 +8,8 @@
 //!   原始错误 title + 重试）；`homeDir()` 失败显示可重试错误且不静默空列表；
 //! - 拖拽源（Task 9）：文件行以 `application/x-tk-local` 携带
 //!   JSON `{path,name,isDir,size}`；目录行 dragstart 阻止并提示；
-//! - DualPane：左本地右远端固定 50/50 结构，两侧预留 `data-drag-over`
-//!   钩子（本任务不实现跨栏 drop）。
+//! - DualPane：左本地右远端固定 50/50 结构，两侧 `data-drag-over` 钩子
+//!   由 Task 9 跨栏拖拽状态驱动。
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'

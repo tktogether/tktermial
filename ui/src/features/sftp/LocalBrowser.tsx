@@ -24,6 +24,7 @@ import {
   REMOTE_DRAG_MIME,
   dropTargetDirectory,
   hasDragMime,
+  isSafeEntryName,
   joinLocalPath,
   readDragPayload,
   useDragOverSignal,
@@ -51,13 +52,14 @@ export interface LocalBrowserProps {
   onDragOverChange?: (over: boolean) => void
 }
 
-/** 远端源载荷守卫：字段缺失/类型不符按忽略处理。 */
+/** 远端源载荷守卫：字段缺失/类型不符/名称不安全均拒绝（下载侧防护）。 */
 function isRemoteDragPayload(value: unknown): value is RemoteDragPayload {
   if (typeof value !== 'object' || value === null) return false
   const record = value as Record<string, unknown>
   return (
     typeof record.path === 'string' &&
     typeof record.name === 'string' &&
+    isSafeEntryName(record.name) &&
     typeof record.is_dir === 'boolean'
   )
 }
@@ -246,13 +248,19 @@ export default function LocalBrowser({
     dragOver.reset()
 
     const payload = readDragPayload<unknown>(dataTransfer, REMOTE_DRAG_MIME)
-    if (!isRemoteDragPayload(payload)) return
+    if (!isRemoteDragPayload(payload)) {
+      setDropNotice({ message: t('sftp.invalidDragPayload') })
+      return
+    }
     if (payload.is_dir) {
       setDropNotice({ message: t('sftp.directoryDragUnsupported') })
       return
     }
     // 起始路径尚未解析（homeDir 失败/加载中）：没有可用目标目录。
-    if (path === null) return
+    if (path === null) {
+      setDropNotice({ message: t('sftp.dropTargetUnavailable') })
+      return
+    }
 
     const targetDir = dropTargetDirectory(event.target, path)
     setDropNotice(null)
@@ -266,6 +274,8 @@ export default function LocalBrowser({
       (outcome) => {
         if (outcome === 'conflict-unhandled') {
           setDropNotice({ message: t('sftp.dropConflictUnavailable') })
+        } else if (outcome === 'invalid-result') {
+          setDropNotice({ message: t('sftp.dropEnqueueInvalid') })
         }
       },
       (reason: unknown) => {

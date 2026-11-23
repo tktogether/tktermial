@@ -6,9 +6,12 @@
 //! - drop 目标目录：目录行取其 `data-path`，文件行/列表空白/工具栏取
 //!   当前路径（由调用方传入）；
 //! - 入栏高亮用 enter/leave 计数：子元素间移动会成对触发 enter/leave，
-//!   计数归零才熄灭，避免拖拽经过行/图标时抖动。
+//!   计数归零才熄灭，避免拖拽经过行/图标时抖动；document 级 dragend/drop
+//!   兜底重置，防止拖拽取消或落下在组件外时高亮残留；
+//! - 名称安全：拖拽载荷的 `name` 必须是单层文件名（拒绝空、`.`、`..`、
+//!   含 `/` 或 `\`），防止远端可控名称在下载时写出本地目标目录。
 
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 
 /** 本地拖拽源 MIME（Task 9 契约）。 */
 export const LOCAL_DRAG_MIME = 'application/x-tk-local'
@@ -52,12 +55,35 @@ export interface DragOverSignal {
 export function useDragOverSignal(onChange?: (over: boolean) => void): DragOverSignal {
   const depth = useRef(0)
   const active = useRef(false)
+  const onChangeRef = useRef(onChange)
+
+  useEffect(() => {
+    onChangeRef.current = onChange
+  }, [onChange])
 
   const emit = (next: boolean): void => {
     if (active.current === next) return
     active.current = next
-    onChange?.(next)
+    onChangeRef.current?.(next)
   }
+
+  // 拖拽取消/在组件外落下：document 级兜底重置（capture 阶段先于目标
+  // 处理器执行，组件内 drop 的后续 reset 为幂等）。卸载时移除监听。
+  useEffect(() => {
+    const cancel = (): void => {
+      depth.current = 0
+      if (active.current) {
+        active.current = false
+        onChangeRef.current?.(false)
+      }
+    }
+    document.addEventListener('dragend', cancel, true)
+    document.addEventListener('drop', cancel, true)
+    return () => {
+      document.removeEventListener('dragend', cancel, true)
+      document.removeEventListener('drop', cancel, true)
+    }
+  }, [])
 
   return {
     enter: (compatible) => {
@@ -87,7 +113,7 @@ export function hasDragMime(dataTransfer: DataTransfer | null, mime: string): bo
   return Array.from(dataTransfer.types as ArrayLike<string>).includes(mime)
 }
 
-/** 读取 JSON 拖拽载荷；缺失/损坏返回 null（调用方按忽略处理）。 */
+/** 读取 JSON 拖拽载荷；缺失/损坏返回 null（调用方按无效载荷提示）。 */
 export function readDragPayload<T>(
   dataTransfer: DataTransfer | null,
   mime: string,
@@ -100,6 +126,16 @@ export function readDragPayload<T>(
   } catch {
     return null
   }
+}
+
+/**
+ * 载荷名称安全校验：仅允许单层文件名。拒绝空名、`.`、`..` 以及含
+ * `/` 或 `\` 的名称（同时覆盖 Windows 与 POSIX 分隔符），防止远端可控
+ * 名称在本地拼接时越出目标目录。
+ */
+export function isSafeEntryName(name: string): boolean {
+  if (name === '' || name === '.' || name === '..') return false
+  return !name.includes('/') && !name.includes('\\')
 }
 
 /** drop 目标目录：目录行取该行路径，文件行与空白区取当前路径。 */

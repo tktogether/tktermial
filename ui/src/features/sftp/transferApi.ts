@@ -126,28 +126,45 @@ export type ConflictHandler = (
   renameCandidate?: string,
 ) => Promise<ConflictStrategy>
 
-/** 单项入队结果：已入队 / 按用户选择跳过 / 冲突但无处理入口。 */
-export type EnqueueOutcome = 'queued' | 'skipped' | 'conflict-unhandled'
+/** 单项入队结果：已入队 / 按用户选择跳过 / 冲突但无处理入口 / 响应无效。 */
+export type EnqueueOutcome =
+  | 'queued'
+  | 'skipped'
+  | 'conflict-unhandled'
+  | 'invalid-result'
+
+/** `transfer_add` 成功入队必须返回后端任务 id（u64 正整数）。 */
+function hasTransferId(result: TransferAddResult | undefined): boolean {
+  return (
+    result !== undefined &&
+    typeof result.id === 'number' &&
+    Number.isSafeInteger(result.id) &&
+    result.id > 0
+  )
+}
 
 /**
  * 单项入队（Task 9）：先无策略预判冲突；目标已存在时由 `onConflict`
  * 决定策略后带 `conflict` 字段重入队。skip 不入队；未注入回调时返回
  * `conflict-unhandled`（调用方必须提示，不得静默覆盖/跳过）；回调拒绝
- * 原样上抛（调用方提示后可继续操作）。
+ * 原样上抛（调用方提示后可继续操作）；空/缺 id 结果返回
+ * `invalid-result`，不得当作成功。
  */
 export async function enqueueTransferWithConflict(
   job: TransferJob,
   onConflict?: ConflictHandler,
 ): Promise<EnqueueOutcome> {
   const first = (await addTransfers([job]))[0]
-  if (first === undefined || first.conflict !== true) return 'queued'
-  if (onConflict === undefined) return 'conflict-unhandled'
-  const strategy = await onConflict(job, first.rename_candidate)
-  if (strategy === 'skip') return 'skipped'
-  // overwrite/rename 由后端在指定策略下选目标（rename 用后端空闲候选名）。
-  const confirmed = (await addTransfers([{ ...job, conflict: strategy }]))[0]
-  if (confirmed !== undefined && confirmed.conflict === true) return 'conflict-unhandled'
-  return 'queued'
+  if (first !== undefined && first.conflict === true) {
+    if (onConflict === undefined) return 'conflict-unhandled'
+    const strategy = await onConflict(job, first.rename_candidate)
+    if (strategy === 'skip') return 'skipped'
+    // overwrite/rename 由后端在指定策略下选目标（rename 用后端空闲候选名）。
+    const confirmed = (await addTransfers([{ ...job, conflict: strategy }]))[0]
+    if (confirmed !== undefined && confirmed.conflict === true) return 'conflict-unhandled'
+    return hasTransferId(confirmed) ? 'queued' : 'invalid-result'
+  }
+  return hasTransferId(first) ? 'queued' : 'invalid-result'
 }
 
 /** 队列快照（按任务 id 升序）。 */

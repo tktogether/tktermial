@@ -43,6 +43,7 @@ import {
   REMOTE_DRAG_MIME,
   dropTargetDirectory,
   hasDragMime,
+  isSafeEntryName,
   joinRemotePath,
   readDragPayload,
   useDragOverSignal,
@@ -75,13 +76,14 @@ export interface RemoteBrowserProps {
   onDragOverChange?: (over: boolean) => void
 }
 
-/** 本地源载荷守卫：字段缺失/类型不符按忽略处理。 */
+/** 本地源载荷守卫：字段缺失/类型不符/名称不安全均拒绝（上传侧防御）。 */
 function isLocalDragPayload(value: unknown): value is LocalDragPayload {
   if (typeof value !== 'object' || value === null) return false
   const record = value as Record<string, unknown>
   return (
     typeof record.path === 'string' &&
     typeof record.name === 'string' &&
+    isSafeEntryName(record.name) &&
     typeof record.isDir === 'boolean'
   )
 }
@@ -387,7 +389,10 @@ export default function RemoteBrowser({
     dragOver.reset()
 
     const payload = readDragPayload<unknown>(dataTransfer, LOCAL_DRAG_MIME)
-    if (!isLocalDragPayload(payload)) return
+    if (!isLocalDragPayload(payload)) {
+      setDropNotice({ message: t('sftp.invalidDragPayload') })
+      return
+    }
     if (payload.isDir) {
       setDropNotice({ message: t('sftp.directoryDragUnsupported') })
       return
@@ -405,6 +410,8 @@ export default function RemoteBrowser({
       (outcome) => {
         if (outcome === 'conflict-unhandled') {
           setDropNotice({ message: t('sftp.dropConflictUnavailable') })
+        } else if (outcome === 'invalid-result') {
+          setDropNotice({ message: t('sftp.dropEnqueueInvalid') })
         }
       },
       (reason: unknown) => {
