@@ -1,7 +1,8 @@
 //! 冲突处理对话框（M2a Task 10/11 契约）：上传/下载目标已存在时三选一。
 //!
 //! - 覆盖 / 跳过 / 重命名（重命名候选名由后端 `rename_candidate` 生成）；
-//! - 展示目标路径与候选名（完整路径、等宽、可选中）；
+//! - 展示目标路径与候选名（完整路径、等宽、可选中）；重命名分支固定说明
+//!   “从零开始、旧临时文件不会自动删除”（评审 M1）；
 //! - 覆盖为破坏性动作：`btn-danger` 底 + `--on-danger` 文字；
 //! - Esc 与背板取消一律按 `skip` 返回（安全、不覆盖）；初始焦点落跳过；
 //! - 跨请求输入闸门（评审 C1）：新实例挂载后的 ARM 窗口内忽略指针/Enter
@@ -159,6 +160,14 @@ export default function ConflictDialog({
             </span>
           </div>
         )}
+        {/* 重命名语义固定说明（评审 M1）：新目标没有旧 `.part` 进度，且
+            旧临时文件不会自动清理（避免用户误以为续传/清理）。 */}
+        <p
+          className="overlay-hint conflict-rename-note"
+          data-testid="conflict-rename-note"
+        >
+          {t('transfer.conflictRenameNote')}
+        </p>
         <div className="overlay-actions">
           <button
             ref={skipRef}

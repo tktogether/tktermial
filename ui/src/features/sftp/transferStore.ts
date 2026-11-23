@@ -135,6 +135,9 @@ export interface TransferStoreState {
   unregisterSession(sessionId: number): void
   /** 恢复按钮可用性：restore-pending 且对应 hostId 有活跃会话。 */
   canRestore(id: number): boolean
+  /** 任务所属会话是否仍活跃（断线后 paused 行的恢复按钮门控；旧 id 在
+   * 重连后仍视为不活跃——后端任务仍绑定已关闭的会话）。 */
+  isSessionActive(sessionId: number): boolean
 }
 
 function findItem(items: TransferItemView[], id: number): TransferItemView | undefined {
@@ -845,6 +848,12 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       item !== undefined &&
       item.state === 'restore-pending' &&
       sessionForHost(get().activeHostSessions, item.hostId) !== null
+    )
+  },
+
+  isSessionActive(sessionId) {
+    return Object.values(get().activeHostSessions).some((sessions) =>
+      sessions.includes(sessionId),
     )
   },
 }))

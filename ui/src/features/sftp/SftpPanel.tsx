@@ -110,10 +110,15 @@ export default function SftpPanel({
   const [conflictCurrent, setConflictCurrent] = useState<PendingConflict | null>(null)
   const conflictQueueRef = useRef<PendingConflict[]>([])
   const conflictIdRef = useRef(0)
+  // 卸载守卫（评审 I1）：卸载后到达的冲突（如延迟的恢复探测）没有可展示
+  // 的对话框——必须立即按 skip 结算，否则调用方 await 永久悬挂。
+  const mountedRef = useRef(true)
 
   useEffect(() => {
+    mountedRef.current = true
     const queue = conflictQueueRef
     return () => {
+      mountedRef.current = false
       for (const request of queue.current) {
         if (request.settled) continue
         request.settled = true
@@ -124,9 +129,11 @@ export default function SftpPanel({
     }
   }, [])
 
-  /** DualPane 冲突回调：登记请求并返回等待用户选择的 Promise。 */
-  const handleConflict: ConflictHandler = (job, renameCandidate) =>
-    new Promise<ConflictStrategy>((resolve) => {
+  /** DualPane/恢复共用冲突回调：登记请求并返回等待用户选择的 Promise。
+   * 已卸载时立即返回 skip（不登记、不 setState），保证调用方 Promise 落定。 */
+  const handleConflict: ConflictHandler = (job, renameCandidate) => {
+    if (!mountedRef.current) return Promise.resolve('skip')
+    return new Promise<ConflictStrategy>((resolve) => {
       conflictIdRef.current += 1
       const request: PendingConflict = {
         id: conflictIdRef.current,
@@ -139,6 +146,7 @@ export default function SftpPanel({
       // 已有展示中的冲突时不抢占（队首保持）。
       setConflictCurrent((current) => current ?? request)
     })
+  }
 
   /** 用户选择（含 Esc/背板 → skip）：resolve 当前请求并推进队首。 */
   const settleConflict = (request: PendingConflict, strategy: ConflictStrategy): void => {

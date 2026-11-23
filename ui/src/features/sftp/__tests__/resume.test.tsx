@@ -30,7 +30,12 @@ import {
   useTransferStore,
   type TransferItemView,
 } from '../transferStore'
-import type { ConflictHandler, ConflictStrategy, TransferJob } from '../transferApi'
+import type {
+  ConflictHandler,
+  ConflictStrategy,
+  TransferAddResult,
+  TransferJob,
+} from '../transferApi'
 import {
   notifyTransferSessionClosed,
   registerTransferHostSession,
@@ -343,6 +348,9 @@ describe('transferStore.onSessionClosed', () => {
   })
 
   it('幂等：重复调用不改变状态，也不重复落盘', () => {
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    const transferWrites = (): number =>
+      setItemSpy.mock.calls.filter(([key]) => key === TRANSFER_STORAGE_KEY).length
     useTransferStore.setState({
       items: [viewItem({ id: 1, sessionId: 7, state: 'running', bytesDone: 400, speedBps: 500 })],
       activeHostSessions: { 'host-a': [7] },
@@ -350,12 +358,17 @@ describe('transferStore.onSessionClosed', () => {
     useTransferStore.getState().onSessionClosed(7)
     const first = useTransferStore.getState()
     const persistedFirst = readStorage()
+    // 仅一次持久化写入（暂停点落盘）。
+    expect(transferWrites()).toBe(1)
 
     useTransferStore.getState().onSessionClosed(7)
 
     expect(useTransferStore.getState().items).toEqual(first.items)
     expect(useTransferStore.getState().activeHostSessions).toEqual(first.activeHostSessions)
     expect(readStorage()).toEqual(persistedFirst)
+    // 幂等调用不再落盘。
+    expect(transferWrites()).toBe(1)
+    setItemSpy.mockRestore()
   })
 })
 
@@ -437,6 +450,43 @@ describe('App 会话生命周期接线', () => {
     expect(useTransferStore.getState().activeHostSessions[BOOKMARK_ID]).toBeUndefined()
     expect(useTransferStore.getState().items[0]?.state).toBe('paused')
     expect(invokeMock).toHaveBeenCalledWith('session_close', { id: 7 })
+  })
+
+  it('关闭含两个 pane 的页签：两个 sessionId 都解除登记、暂停并关闭', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark()],
+      credentials: [credential()],
+      sessionOpens: [],
+    }
+    installBackend(state)
+    render(<App />)
+    await connect(state)
+    await establish(state, 0, 7)
+
+    fireEvent.keyDown(window, { key: '\\', ctrlKey: true })
+    await waitFor(() => expect(state.sessionOpens.length).toBe(2))
+    await establish(state, 1, 8, 1)
+    await waitFor(() => expect(useWorkspace.getState().tabs[0]?.panes).toHaveLength(2))
+    expect(useTransferStore.getState().activeHostSessions[BOOKMARK_ID]).toEqual([7, 8])
+
+    act(() => {
+      useTransferStore.setState({
+        items: [
+          viewItem({ id: 1, sessionId: 7, state: 'running', bytesDone: 100 }),
+          viewItem({ id: 2, sessionId: 8, state: 'queued' }),
+        ],
+      })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭会话' }))
+    await waitFor(() => expect(useWorkspace.getState().tabs).toHaveLength(0))
+
+    const store = useTransferStore.getState()
+    expect(store.activeHostSessions[BOOKMARK_ID]).toBeUndefined()
+    expect(store.items.find((item) => item.id === 1)?.state).toBe('paused')
+    expect(store.items.find((item) => item.id === 2)?.state).toBe('paused')
+    expect(invokeMock).toHaveBeenCalledWith('session_close', { id: 7 })
+    expect(invokeMock).toHaveBeenCalledWith('session_close', { id: 8 })
   })
 
   it('关闭分屏 pane：只解除/暂停被关闭 pane 的会话，另一 pane 不受影响', async () => {
@@ -755,6 +805,9 @@ describe('useTransferEvents', () => {
       expect(listenerCount('transfer://done/3')).toBe(1)
     })
 
+    // failed 行保留监听（重试后仍需接收事件）。
+    expect(listenerCount('transfer://progress/3')).toBe(1)
+
     // 新增正 id 行 → 增订监听。
     act(() => {
       useTransferStore.setState((current) => ({
@@ -765,6 +818,25 @@ describe('useTransferEvents', () => {
       expect(listenerCount('transfer://progress/4')).toBe(1)
       expect(listenerCount('transfer://done/4')).toBe(1)
     })
+
+    // done 行不再需要事件：终态到达即注销监听（评审 M2）。
+    act(() => {
+      emitEvent('transfer://done/4', { ok: true })
+    })
+    expect(useTransferStore.getState().items.find((item) => item.id === 4)?.state).toBe('done')
+    await waitFor(() => {
+      expect(listenerCount('transfer://progress/4')).toBe(0)
+      expect(listenerCount('transfer://done/4')).toBe(0)
+    })
+
+    // 已处于 done 的行加入 store 时不订阅。
+    act(() => {
+      useTransferStore.setState((current) => ({
+        items: [...current.items, viewItem({ id: 5, sessionId: 8, state: 'done' })],
+      }))
+    })
+    expect(listenerCount('transfer://progress/5')).toBe(0)
+    expect(listenerCount('transfer://done/5')).toBe(0)
 
     // 移除行 → 注销其监听。
     act(() => {
@@ -782,9 +854,64 @@ describe('useTransferEvents', () => {
     expect(listenerCount('transfer://progress/4')).toBe(0)
     expect(listenerCount('transfer://done/4')).toBe(0)
   })
+
+  it('StrictMode 双挂载不重复监听（每事件仅一个存活监听）', async () => {
+    useTransferStore.setState({
+      items: [viewItem({ id: 6, sessionId: 8, state: 'running' })],
+    })
+    render(
+      <StrictMode>
+        <EventsHarness />
+      </StrictMode>,
+    )
+    await waitFor(() => {
+      expect(listenerCount('transfer://progress/6')).toBe(1)
+      expect(listenerCount('transfer://done/6')).toBe(1)
+    })
+    // 清理后不残留首挂载的监听。
+    expect(listenerCount('transfer://progress/6')).toBe(1)
+    expect(listenerCount('transfer://done/6')).toBe(1)
+  })
 })
 
-// —— 6. 队列/面板接线：恢复冲突经 onConflict 队列 ——
+// —— 6. 断线暂停行恢复门控（评审 I2） ——
+
+describe('断线暂停行的恢复门控', () => {
+  it('断线后 paused 行恢复禁用并提示；重连新 session 后仍禁用（旧 id）；取消可用', () => {
+    useTransferStore.setState({
+      items: [
+        viewItem({ id: 5, sessionId: 7, state: 'running', bytesDone: 100, hostId: 'host-a' }),
+      ],
+      activeHostSessions: { 'host-a': [7] },
+    })
+    act(() => useTransferStore.getState().onSessionClosed(7))
+    expect(useTransferStore.getState().items[0]?.state).toBe('paused')
+
+    render(<TransferQueue />)
+    fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
+    const row = screen.getByTestId('transfer-row-5')
+    const resumeButton = within(row).getByRole('button', { name: '恢复' }) as HTMLButtonElement
+    expect(resumeButton.disabled).toBe(true)
+    expect(resumeButton.getAttribute('title')).toBe(
+      '会话已断开：重启应用后可恢复，或取消该行后重新传输。',
+    )
+    expect((within(row).getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    )
+
+    // 重连登记新 sessionId：旧任务仍绑定已关闭的 7，恢复仍不得启用。
+    act(() => useTransferStore.getState().registerHostSession('host-a', 9))
+    expect(useTransferStore.getState().isSessionActive(7)).toBe(false)
+    expect(useTransferStore.getState().isSessionActive(9)).toBe(true)
+    const refreshed = within(row).getByRole('button', { name: '恢复' }) as HTMLButtonElement
+    expect(refreshed.disabled).toBe(true)
+    expect(refreshed.getAttribute('title')).toBe(
+      '会话已断开：重启应用后可恢复，或取消该行后重新传输。',
+    )
+  })
+})
+
+// —— 7. 队列/面板接线：恢复冲突经 onConflict 队列 ——
 
 describe('TransferQueue 恢复冲突接线', () => {
   function seedRestoreRow(): void {
@@ -889,5 +1016,67 @@ describe('SftpPanel 恢复冲突：复用 ConflictDialog 队列', () => {
       offset: 512,
     })
     await waitFor(() => expect(screen.queryByTestId('conflict-dialog')).toBeNull())
+  })
+
+  it('面板卸载后到达的恢复冲突按 skip 结算：行保持待恢复、恢复锁释放', async () => {
+    const ws = useWorkspace.getState()
+    const { tabId, paneId } = ws.openTab({
+      title: 'web-01',
+      hostPort: '10.0.0.8:22',
+      authLabel: '口令',
+      bookmarkId: BOOKMARK_ID,
+      kind: { Ssh: { bookmark_id: BOOKMARK_ID } },
+    })
+    ws.setPaneSession(tabId, paneId, '22')
+    useTransferStore.setState({
+      items: [
+        viewItem({
+          id: -1,
+          hostId: BOOKMARK_ID,
+          state: 'restore-pending',
+          direction: 'download',
+          localPath: 'C:/tmp/x.bin',
+          remotePath: '/home/user/x.bin',
+          bytesDone: 512,
+          size: 2048,
+          partPath: 'C:/tmp/x.bin.3.part',
+        }),
+      ],
+      activeHostSessions: { [BOOKMARK_ID]: [22] },
+    })
+    let addCalls = 0
+    let resolveFirst: ((value: TransferAddResult[]) => void) | undefined
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_add') {
+        addCalls += 1
+        if (addCalls === 1) {
+          return new Promise<TransferAddResult[]>((resolve) => {
+            resolveFirst = resolve
+          })
+        }
+        // 第二次恢复探测仍返回冲突，验证 onConflict 立即结算。
+        return Promise.resolve([{ conflict: true, rename_candidate: 'x (1).bin' }])
+      }
+      if (command === 'transfer_list') return Promise.resolve([])
+      return Promise.resolve(undefined)
+    })
+    const { unmount } = render(<SftpPanel tabId={tabId} activePaneId={paneId} />)
+
+    fireEvent.keyDown(window, { key: 'F', ctrlKey: true, shiftKey: true })
+    fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
+    fireEvent.click(within(screen.getByTestId('transfer-row--1')).getByRole('button', { name: '恢复' }))
+    await waitFor(() => expect(resolveFirst).toBeDefined())
+
+    // 面板卸载（页签关闭等）后，延迟的冲突探测才返回。
+    unmount()
+    await act(async () => {
+      resolveFirst?.([{ conflict: true, rename_candidate: 'x (1).bin' }])
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    expect(useTransferStore.getState().items[0]?.state).toBe('restore-pending')
+    // 恢复锁已释放：再次恢复会真正发起 transfer_add（handler 立即 skip）。
+    expect(await useTransferStore.getState().restore(-1, async () => 'skip')).toBe('skipped')
+    expect(addCalls).toBe(2)
   })
 })

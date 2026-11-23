@@ -4,7 +4,8 @@
 //! - 行：方向图标 + 文件名（basename 兼容 `/` 与 `\`，ellipsis + title
 //!   完整路径）+ 进度条百分比（size=0 不除零）+ 运行中速度 + 状态；
 //!   failed 显示错误摘要（首行、超长截断），title 保存原文；
-//! - 操作按状态分派：queued/running→暂停/取消，paused→恢复/取消，
+//! - 操作按状态分派：queued/running→暂停/取消，paused→恢复（仅该行
+//!   sessionId 仍活跃时可用，断线旧会话禁用并提示）/取消，
 //!   failed→重试/取消，restore-pending→恢复（仅 `canRestore(id)` 为真
 //!   可用，否则禁用并以 title 说明）/取消，done→无操作；
 //! - 数据只消费 `useTransferStore` 的 items/actions；展开时调用
@@ -98,6 +99,9 @@ function TransferRow({
   const { t } = useTranslation()
   // 订阅 canRestore(id)：主机活跃会话登记变化会触发按钮可用性重算。
   const restoreAvailable = useTransferStore((state) => state.canRestore(item.id))
+  // 断线暂停行：恢复动作绑定旧 sessionId，后端会话已关闭——重连后的新
+  // sessionId 不能复活旧任务，故按该 id 是否仍活跃门控（评审 I2）。
+  const sessionActive = useTransferStore((state) => state.isSessionActive(item.sessionId))
   const percent = progressPercent(item)
   const directionLabel =
     item.direction === 'upload'
@@ -134,7 +138,13 @@ function TransferRow({
             </button>
           )}
           {item.state === 'paused' && (
-            <button type="button" className="transfer-action" onClick={onResume}>
+            <button
+              type="button"
+              className="transfer-action"
+              onClick={onResume}
+              disabled={!sessionActive}
+              title={sessionActive ? undefined : t('transfer.resumeSessionClosed')}
+            >
               {t('transfer.actionResume')}
             </button>
           )}

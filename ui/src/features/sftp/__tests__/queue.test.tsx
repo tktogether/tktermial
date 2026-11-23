@@ -308,13 +308,17 @@ describe('传输队列抽屉：按状态分派操作', () => {
     const retry = vi.fn(async () => true)
     useTransferStore.setState({ pause, resume, cancel, retry })
 
-    seed([
-      viewItem({ id: 1, state: 'queued' }),
-      viewItem({ id: 2, state: 'running' }),
-      viewItem({ id: 3, state: 'paused' }),
-      viewItem({ id: 4, state: 'failed', error: 'boom' }),
-      viewItem({ id: 5, state: 'done' }),
-    ])
+    seed(
+      [
+        viewItem({ id: 1, state: 'queued' }),
+        viewItem({ id: 2, state: 'running' }),
+        viewItem({ id: 3, state: 'paused' }),
+        viewItem({ id: 4, state: 'failed', error: 'boom' }),
+        viewItem({ id: 5, state: 'done' }),
+      ],
+      // paused 行恢复需要其 session 仍活跃（评审 I2 门控）。
+      { 'host-a': [7] },
+    )
     render(<TransferQueue />)
     openDrawer()
 
@@ -454,6 +458,10 @@ describe('ConflictDialog：三种策略与安全取消', () => {
     expect(screen.getByTestId('conflict-candidate').textContent).toContain(CANDIDATE)
     const renameButton = screen.getByRole('button', { name: /重命名/ })
     expect(renameButton.textContent).toContain('report (1).txt')
+    // 评审 M1：重命名分支固定说明（从零开始、旧临时文件不自动删除）。
+    expect(screen.getByTestId('conflict-rename-note').textContent).toContain(
+      '旧临时文件不会自动删除',
+    )
 
     const overwrite = screen.getByRole('button', { name: '覆盖' })
     expect(overwrite.className).toContain('btn-danger')
