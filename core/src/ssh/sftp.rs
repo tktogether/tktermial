@@ -21,8 +21,10 @@
 //!   [`SshSession::disconnect`] 负责。
 
 use std::fmt;
+use std::future::Future;
 use std::io::{ErrorKind, SeekFrom};
 use std::path::Path;
+use std::pin::Pin;
 
 use russh_sftp::client::{Config as SftpConfig, SftpSession as RusshSftpSession};
 use russh_sftp::protocol::{OpenFlags, Status, StatusCode};
@@ -410,6 +412,15 @@ impl SftpSession {
         Ok(())
     }
 
+    /// 安全覆盖重命名远端文件。
+    ///
+    /// 目标不存在时等价于 [`SftpSession::rename`]；目标存在且为目录时拒绝
+    /// （不递归删除目录）；目标为文件时以临时名/备份名三阶段替换，失败按
+    /// 逆序回滚，成功后删除备份（清理失败仅记录 warn）。
+    pub async fn rename_overwrite(&self, from: &str, to: &str) -> Result<(), SshError> {
+        rename_overwrite_with(self, from, to).await
+    }
+
     /// 递归删除远端目录及其全部内容。
     ///
     /// 先深度遍历删除文件，再自底向上删除目录；符号链接按文件删除
@@ -469,17 +480,117 @@ impl SftpSession {
     }
 }
 
+/// 注入式重命名操作（生产实现为 [`SftpSession`]，单元测试注入假远端）。
+type RenameOpFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+trait RenameOps {
+    /// 查询目标是否为目录；不存在返回 `None`。
+    fn stat_directory<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> RenameOpFuture<'a, Result<Option<bool>, SshError>>;
+    /// 严格 rename（目标存在时由服务器拒绝）。
+    fn rename_path<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> RenameOpFuture<'a, Result<(), SshError>>;
+    /// 删除文件（备份清理）。
+    fn remove_path<'a>(&'a self, path: &'a str) -> RenameOpFuture<'a, Result<(), SshError>>;
+}
+
+impl RenameOps for SftpSession {
+    fn stat_directory<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> RenameOpFuture<'a, Result<Option<bool>, SshError>> {
+        Box::pin(async move { Ok(self.stat(path).await?.map(|entry| entry.is_dir)) })
+    }
+
+    fn rename_path<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> RenameOpFuture<'a, Result<(), SshError>> {
+        Box::pin(async move { SftpSession::rename(self, from, to).await })
+    }
+
+    fn remove_path<'a>(&'a self, path: &'a str) -> RenameOpFuture<'a, Result<(), SshError>> {
+        Box::pin(async move { self.remove_file(Path::new(path)).await })
+    }
+}
+
+/// 三阶段安全覆盖重命名（见 [`SftpSession::rename_overwrite`]）。
+///
+/// 目标不存在：直接严格 rename。目标为目录：拒绝（不递归删除）。目标为
+/// 文件：源→临时（uuid 命名，与目标同目录）、目标→备份（uuid）、临时→
+/// 目标；任一步失败逆序回滚已完成的移动。成功后删除备份，清理失败只
+/// 记录 warn，不改变成功结果。
+async fn rename_overwrite_with<O: RenameOps + ?Sized>(
+    ops: &O,
+    from: &str,
+    to: &str,
+) -> Result<(), SshError> {
+    let Some(target_is_dir) = ops.stat_directory(to).await? else {
+        return ops.rename_path(from, to).await;
+    };
+    if target_is_dir {
+        return Err(SshError::Io(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "refusing to overwrite directory target \"{to}\": \
+                 remove it first or choose another name"
+            ),
+        )));
+    }
+
+    let token = uuid::Uuid::new_v4();
+    let temp = format!("{to}.tktermial-{token}.rename-tmp");
+    let backup = format!("{to}.tktermial-{token}.rename-bak");
+
+    // 1. 源 → 临时：此后源路径为空，但内容仍完整可用。
+    ops.rename_path(from, &temp).await?;
+    // 2. 目标 → 备份：失败时把源移回原位。
+    if let Err(error) = ops.rename_path(to, &backup).await {
+        rollback(ops, &temp, from).await;
+        return Err(error);
+    }
+    // 3. 临时 → 目标：失败时逆序恢复目标与源。
+    if let Err(error) = ops.rename_path(&temp, to).await {
+        rollback(ops, &backup, to).await;
+        rollback(ops, &temp, from).await;
+        return Err(error);
+    }
+    // 成功：删除备份。清理失败只影响遗留文件，不谎报重命名失败。
+    if let Err(error) = ops.remove_path(&backup).await {
+        log::warn!("rename overwrite backup cleanup failed for {backup}: {error}");
+    }
+    Ok(())
+}
+
+/// 回滚单步移动；失败只记录 warn，避免覆盖原始错误。
+async fn rollback<O: RenameOps + ?Sized>(ops: &O, from: &str, to: &str) {
+    if let Err(error) = ops.rename_path(from, to).await {
+        log::warn!("rename overwrite rollback {from} -> {to} failed: {error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::RemoteEntry;
     use super::SshError;
     use super::entry_name;
     use super::remote_path;
+    use super::rename_overwrite_with;
     use super::sort_entries;
     use super::validate_offset_within_source;
     use super::validate_part_length;
+    use super::RenameOpFuture;
+    use super::RenameOps;
+    use std::collections::HashMap;
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
     /// 构造一条排序用条目（路径与大小不参与排序）。
     fn entry(name: &str, is_dir: bool) -> RemoteEntry {
@@ -614,5 +725,275 @@ mod tests {
     fn part_length_match_is_accepted() {
         assert!(validate_part_length(0, 0).is_ok());
         assert!(validate_part_length(600 * 1024, 600 * 1024).is_ok());
+    }
+
+    // —— 安全覆盖重命名（注入式假远端） ——
+
+    #[derive(Default)]
+    struct FakeRemoteState {
+        /// 路径 → 是否目录。
+        entries: HashMap<String, bool>,
+        renames: Vec<(String, String)>,
+        removes: Vec<String>,
+        /// 第 n 次 rename 调用注入一次失败（1 起）。
+        fail_rename_call: Option<usize>,
+        fail_remove: bool,
+    }
+
+    /// 假远端：记录 rename/remove 调用，可按序号注入一次失败。
+    struct FakeRemote(Mutex<FakeRemoteState>);
+
+    impl FakeRemote {
+        fn with_entries(entries: &[(&str, bool)]) -> Self {
+            Self(Mutex::new(FakeRemoteState {
+                entries: entries
+                    .iter()
+                    .map(|(path, is_dir)| ((*path).to_owned(), *is_dir))
+                    .collect(),
+                ..FakeRemoteState::default()
+            }))
+        }
+
+        fn fail_rename_at(self, call: usize) -> Self {
+            self.0.lock().expect("fake state poisoned").fail_rename_call = Some(call);
+            self
+        }
+
+        fn fail_remove(self) -> Self {
+            self.0.lock().expect("fake state poisoned").fail_remove = true;
+            self
+        }
+
+        fn renames(&self) -> Vec<(String, String)> {
+            self.0.lock().expect("fake state poisoned").renames.clone()
+        }
+
+        fn removes(&self) -> Vec<String> {
+            self.0.lock().expect("fake state poisoned").removes.clone()
+        }
+
+        fn contains(&self, path: &str) -> Option<bool> {
+            self.0
+                .lock()
+                .expect("fake state poisoned")
+                .entries
+                .get(path)
+                .copied()
+        }
+    }
+
+    impl RenameOps for FakeRemote {
+        fn stat_directory<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> RenameOpFuture<'a, Result<Option<bool>, SshError>> {
+            let path = path.to_owned();
+            Box::pin(async move {
+                let state = self.0.lock().expect("fake state poisoned");
+                Ok(state.entries.get(&path).copied())
+            })
+        }
+
+        fn rename_path<'a>(
+            &'a self,
+            from: &'a str,
+            to: &'a str,
+        ) -> RenameOpFuture<'a, Result<(), SshError>> {
+            let from = from.to_owned();
+            let to = to.to_owned();
+            Box::pin(async move {
+                let mut state = self.0.lock().expect("fake state poisoned");
+                state.renames.push((from.clone(), to.clone()));
+                let call = state.renames.len();
+                if state.fail_rename_call == Some(call) {
+                    state.fail_rename_call = None;
+                    return Err(SshError::Connect("injected rename failure".into()));
+                }
+                let Some(is_dir) = state.entries.remove(&from) else {
+                    return Err(SshError::Io(std::io::Error::new(
+                        ErrorKind::NotFound,
+                        format!("fake remote has no path: {from}"),
+                    )));
+                };
+                state.entries.insert(to, is_dir);
+                Ok(())
+            })
+        }
+
+        fn remove_path<'a>(&'a self, path: &'a str) -> RenameOpFuture<'a, Result<(), SshError>> {
+            let path = path.to_owned();
+            Box::pin(async move {
+                let mut state = self.0.lock().expect("fake state poisoned");
+                state.removes.push(path.clone());
+                if state.fail_remove {
+                    return Err(SshError::Connect("injected remove failure".into()));
+                }
+                state.entries.remove(&path);
+                Ok(())
+            })
+        }
+    }
+
+    /// 目标文件存在：源→临时、目标→备份、临时→目标；源消失、目标为新
+    /// 内容、备份成功清理。
+    #[tokio::test]
+    async fn rename_overwrite_replaces_existing_file_and_removes_backup() {
+        let fake = FakeRemote::with_entries(&[("/src", false), ("/dst", false)]);
+        rename_overwrite_with(&fake, "/src", "/dst")
+            .await
+            .expect("file target is replaced");
+
+        let renames = fake.renames();
+        assert_eq!(renames.len(), 3, "three-phase replacement: {renames:?}");
+        let temp = renames[0].1.clone();
+        let backup = renames[1].1.clone();
+        assert_eq!(renames[0].0, "/src", "source moves to temp first");
+        assert!(temp.starts_with("/dst.tktermial-"), "temp next to target: {temp}");
+        assert!(temp.ends_with(".rename-tmp"), "temp name marker: {temp}");
+        assert_eq!(renames[1].0, "/dst", "target moves to backup");
+        assert!(backup.starts_with("/dst.tktermial-"), "backup next to target: {backup}");
+        assert!(backup.ends_with(".rename-bak"), "backup name marker: {backup}");
+        assert_eq!(renames[2], (temp.clone(), "/dst".to_owned()));
+
+        assert_eq!(fake.contains("/src"), None, "source path must disappear");
+        assert_eq!(fake.contains("/dst"), Some(false), "target holds the replacement");
+        assert_eq!(fake.contains(&temp), None, "temp path must not remain");
+        assert_eq!(fake.contains(&backup), None, "backup removed after success");
+        assert_eq!(fake.removes(), vec![backup], "backup cleanup attempted once");
+    }
+
+    /// 目标目录：拒绝并给出明确错误；源/目标都不移动，不做递归删除。
+    #[tokio::test]
+    async fn rename_overwrite_rejects_directory_target_without_changes() {
+        let fake = FakeRemote::with_entries(&[("/src", false), ("/dst", true)]);
+        let error = rename_overwrite_with(&fake, "/src", "/dst")
+            .await
+            .expect_err("directory target must be rejected");
+        match error {
+            SshError::Io(io) => {
+                assert_eq!(io.kind(), ErrorKind::AlreadyExists, "directory collision kind");
+                assert!(
+                    io.to_string().contains("directory"),
+                    "error must name the directory target: {io}"
+                );
+            }
+            other => panic!("directory target must yield Io(AlreadyExists), got {other:?}"),
+        }
+        assert!(fake.renames().is_empty(), "no rename issued for directory target");
+        assert!(fake.removes().is_empty(), "no recursive remove attempted");
+        assert_eq!(fake.contains("/src"), Some(false), "source unchanged");
+        assert_eq!(fake.contains("/dst"), Some(true), "target directory unchanged");
+    }
+
+    /// 目标不存在：普通严格 rename（一次调用，无备份/清理）。
+    #[tokio::test]
+    async fn rename_overwrite_uses_strict_rename_when_target_absent() {
+        let fake = FakeRemote::with_entries(&[("/src", false)]);
+        rename_overwrite_with(&fake, "/src", "/dst")
+            .await
+            .expect("absent target uses strict rename");
+        assert_eq!(
+            fake.renames(),
+            vec![("/src".to_owned(), "/dst".to_owned())],
+            "single strict rename"
+        );
+        assert!(fake.removes().is_empty(), "no backup cleanup needed");
+        assert_eq!(fake.contains("/src"), None);
+        assert_eq!(fake.contains("/dst"), Some(false));
+    }
+
+    /// 源→临时成功、目标→备份失败：回滚源，目标保持原样。
+    #[tokio::test]
+    async fn rename_overwrite_rolls_back_source_when_target_move_fails() {
+        let fake =
+            FakeRemote::with_entries(&[("/src", false), ("/dst", false)]).fail_rename_at(2);
+        rename_overwrite_with(&fake, "/src", "/dst")
+            .await
+            .expect_err("second rename failure is propagated");
+
+        let renames = fake.renames();
+        assert_eq!(renames.len(), 3, "source→temp, target→backup(fail), temp→source");
+        assert_eq!(renames[1].0, "/dst");
+        assert_eq!(renames[2].1, "/src", "rollback returns source to its original path");
+        assert_eq!(fake.contains("/src"), Some(false), "source restored");
+        assert_eq!(fake.contains("/dst"), Some(false), "target untouched");
+        assert!(fake.contains(&renames[0].1).is_none(), "temp cleaned by rollback");
+        assert!(fake.contains(&renames[1].1).is_none(), "backup never created");
+        assert!(fake.removes().is_empty(), "failed overwrite must not delete backup");
+    }
+
+    /// 临时→目标失败：逆序回滚目标（备份→目标）与源（临时→源）。
+    #[tokio::test]
+    async fn rename_overwrite_rolls_back_both_when_commit_fails() {
+        let fake =
+            FakeRemote::with_entries(&[("/src", false), ("/dst", false)]).fail_rename_at(3);
+        rename_overwrite_with(&fake, "/src", "/dst")
+            .await
+            .expect_err("third rename failure is propagated");
+
+        let renames = fake.renames();
+        assert_eq!(renames.len(), 5, "three phases plus two rollbacks: {renames:?}");
+        let temp = renames[0].1.clone();
+        let backup = renames[1].1.clone();
+        assert_eq!(renames[3], (backup.clone(), "/dst".to_owned()), "backup restored to target");
+        assert_eq!(renames[4], (temp.clone(), "/src".to_owned()), "temp restored to source");
+        assert_eq!(fake.contains("/src"), Some(false), "source restored after failed commit");
+        assert_eq!(fake.contains("/dst"), Some(false), "original target restored");
+        assert!(fake.contains(&temp).is_none(), "temp cleaned by rollback");
+        assert!(fake.contains(&backup).is_none(), "backup cleaned by rollback");
+        assert!(fake.removes().is_empty(), "failed overwrite must not delete backup");
+    }
+
+    /// 成功后备份清理失败：不谎报整体失败。
+    #[tokio::test]
+    async fn rename_overwrite_tolerates_backup_cleanup_failure() {
+        let fake =
+            FakeRemote::with_entries(&[("/src", false), ("/dst", false)]).fail_remove();
+        rename_overwrite_with(&fake, "/src", "/dst")
+            .await
+            .expect("backup cleanup failure is only a warning");
+        assert_eq!(fake.contains("/src"), None, "source replaced");
+        assert_eq!(fake.contains("/dst"), Some(false), "target holds new content");
+        assert_eq!(fake.removes().len(), 1, "cleanup was attempted");
+    }
+
+    /// 临时/备份名由 uuid 生成，且与既有路径不重复。
+    #[tokio::test]
+    async fn rename_overwrite_uses_uuid_temp_and_backup_names() {
+        let fake = FakeRemote::with_entries(&[("/src", false), ("/dst", false)]);
+        rename_overwrite_with(&fake, "/src", "/dst")
+            .await
+            .expect("overwrite succeeds");
+        let renames = fake.renames();
+        let temp = &renames[0].1;
+        let backup = &renames[1].1;
+        assert_ne!(temp, backup, "temp and backup must be distinct");
+        assert_ne!(*temp, "/dst", "temp must not reuse the target path");
+        assert_ne!(*backup, "/dst", "backup must not reuse the target path");
+        for (path, suffix) in [(temp, ".rename-tmp"), (backup, ".rename-bak")] {
+            let token = path
+                .strip_prefix("/dst.tktermial-")
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .expect("temp/backup names carry the fixed prefix and suffix");
+            uuid::Uuid::parse_str(token).expect("generated token is a uuid");
+        }
+    }
+
+    /// 源不可移动（不存在/服务器拒绝）：错误原样上抛，目标保持原样。
+    #[tokio::test]
+    async fn rename_overwrite_propagates_source_rename_failure() {
+        let fake = FakeRemote::with_entries(&[("/dst", false)]);
+        let error = rename_overwrite_with(&fake, "/missing", "/dst")
+            .await
+            .expect_err("missing source must fail");
+        match error {
+            SshError::Io(io) => assert_eq!(io.kind(), ErrorKind::NotFound),
+            other => panic!("missing source must yield Io(NotFound), got {other:?}"),
+        }
+        let renames = fake.renames();
+        assert_eq!(renames.len(), 1, "fails on the first rename only");
+        assert_eq!(renames[0].0, "/missing");
+        assert_eq!(fake.contains("/dst"), Some(false), "target untouched");
+        assert_eq!(fake.contains("/missing"), None);
     }
 }

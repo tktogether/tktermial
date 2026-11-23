@@ -157,10 +157,19 @@ describe('远端管理命令（Task 7 薄封装）', () => {
       sessionId: 3,
       fromPath: '/home/user/old.txt',
       toPath: '/home/user/new.txt',
+      overwrite: false,
+    })
+
+    await renameRemote(3, '/home/user/old.txt', '/home/user/new.txt', true)
+    expect(invokeMock).toHaveBeenNthCalledWith(3, 'remote_rename', {
+      sessionId: 3,
+      fromPath: '/home/user/old.txt',
+      toPath: '/home/user/new.txt',
+      overwrite: true,
     })
 
     await removeRemote(3, '/home/user/docs', true)
-    expect(invokeMock).toHaveBeenNthCalledWith(3, 'remote_remove', {
+    expect(invokeMock).toHaveBeenNthCalledWith(4, 'remote_remove', {
       sessionId: 3,
       remotePath: '/home/user/docs',
       isDir: true,

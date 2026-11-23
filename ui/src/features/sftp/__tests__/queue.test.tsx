@@ -400,6 +400,50 @@ describe('传输队列抽屉：按状态分派操作', () => {
     expect(error.getAttribute('title')).toBe('retry failed')
   })
 
+  it('retry 后后端已因源指纹变化失败：行即时显示失败原因（无需重开抽屉）', async () => {
+    seed([viewItem({ id: 4, state: 'failed', error: 'old failure' })], { 'host-a': [7] })
+    const reason =
+      'source changed since first attempt (fingerprint mismatch); resume refused'
+    let retried = false
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_retry') {
+        retried = true
+        return Promise.resolve(undefined)
+      }
+      if (command === 'transfer_list') {
+        if (!retried) return Promise.resolve([])
+        return Promise.resolve([
+          {
+            id: 4,
+            session_id: 7,
+            direction: 'upload',
+            local_path: 'C:/tmp/a.bin',
+            remote_path: '/home/user/a.bin',
+            size: 1000,
+            bytes_done: 0,
+            state: 'failed',
+            part_path: '',
+            error: reason,
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+    render(<TransferQueue />)
+    openDrawer()
+
+    fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
+
+    await waitFor(() => expect(rowEl(4).getAttribute('data-state')).toBe('failed'))
+    const error = within(rowEl(4)).getByTestId('transfer-error-4')
+    expect(error.textContent).toContain('fingerprint mismatch')
+    expect(error.getAttribute('title')).toBe(reason)
+    // 行仍可操作（闸门已释放），不会卡在“操作进行中”。
+    expect(
+      within(rowEl(4)).getByRole('button', { name: '取消' }).hasAttribute('disabled'),
+    ).toBe(false)
+  })
+
   it('retry 返回 session-closed：提示“打开主机后可重试”', async () => {
     const retry = vi.fn(async () => 'session-closed' as const)
     useTransferStore.setState({ retry })

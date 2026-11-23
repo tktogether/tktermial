@@ -313,7 +313,9 @@ export default function RemoteBrowser({
           setPendingRename({ source, target })
           return
         }
-        void renameRemote(sessionId, source.path, target).then(reload, (reason: unknown) => {
+        void renameRemote(sessionId, source.path, target, false).then(reload, (
+          reason: unknown,
+        ) => {
           setActionError(errorText(reason))
         })
       })
@@ -322,12 +324,12 @@ export default function RemoteBrowser({
       })
   }
 
-  /** 覆盖确认：用户显式确认后才以源/目标路径调用重命名。 */
+  /** 覆盖确认：用户显式确认后才以源/目标路径与 overwrite=true 调用重命名。 */
   const confirmRenameOverwrite = (): void => {
     const pending = pendingRename
     setPendingRename(null)
     if (pending === null) return
-    void renameRemote(sessionId, pending.source.path, pending.target).then(
+    void renameRemote(sessionId, pending.source.path, pending.target, true).then(
       reload,
       (reason: unknown) => {
         setActionError(errorText(reason))

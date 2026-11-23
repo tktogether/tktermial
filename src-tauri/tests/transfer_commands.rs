@@ -13,9 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tk_core::ssh::TransferFingerprint;
 use tktermial_lib::commands::{
     ensure_overwrite_authorized, finalize_local, item_to_dto, job_to_item,
-    part_path_belongs_to_target, part_path_for, resolve_conflict, validate_resume_request,
-    verify_transfer_complete, ConflictDecision, ConflictStrategy, ExistsFuture, TargetProbe,
-    TransferJob,
+    part_path_belongs_to_target, part_path_for, remote_rename_mode, resolve_conflict,
+    validate_resume_request, verify_transfer_complete, ConflictDecision, ConflictStrategy,
+    ExistsFuture, RemoteRenameMode, TargetProbe, TransferJob,
 };
 use tktermial_lib::local_fs::list_dir;
 use tktermial_lib::transfers::{
@@ -534,4 +534,25 @@ fn transfer_event_names_are_stable() {
     assert_eq!(progress_event_name(42), "transfer://progress/42");
     assert_eq!(done_event_name(1), "transfer://done/1");
     assert_eq!(done_event_name(42), "transfer://done/42");
+}
+
+/// `remote_rename` 的 overwrite 裁定：仅显式 true 走安全覆盖；
+/// 缺省/false 保持严格 rename（目标出现即失败，不静默覆盖）。
+#[test]
+fn remote_rename_overwrite_flag_selects_mode() {
+    assert_eq!(
+        remote_rename_mode(None),
+        RemoteRenameMode::Strict,
+        "missing overwrite defaults to strict rename"
+    );
+    assert_eq!(
+        remote_rename_mode(Some(false)),
+        RemoteRenameMode::Strict,
+        "explicit false stays strict"
+    );
+    assert_eq!(
+        remote_rename_mode(Some(true)),
+        RemoteRenameMode::Overwrite,
+        "confirmed overwrite uses safe replacement"
+    );
 }

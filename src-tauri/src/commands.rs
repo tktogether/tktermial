@@ -2111,19 +2111,45 @@ pub async fn remote_mkdir(
         .map_err(|e| AppError::Ssh(e.to_string()))
 }
 
-/// 重命名远端文件或目录（Task 1 `SftpSession::rename` 薄封装）。
+/// 远端重命名模式（`remote_rename` 的 `overwrite` 参数裁定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteRenameMode {
+    /// 严格 rename：目标存在即失败，不静默覆盖。
+    Strict,
+    /// 安全覆盖：临时/备份三阶段替换（目标为目录时拒绝）。
+    Overwrite,
+}
+
+/// `overwrite: Option<bool>` 的裁定：仅显式 `true` 授权覆盖；
+/// `false` 与缺省均保持严格 rename。
+pub fn remote_rename_mode(overwrite: Option<bool>) -> RemoteRenameMode {
+    if overwrite == Some(true) {
+        RemoteRenameMode::Overwrite
+    } else {
+        RemoteRenameMode::Strict
+    }
+}
+
+/// 重命名远端文件或目录（Task 1 `SftpSession::rename` 的薄封装）。
+///
+/// `overwrite=true`（UI 覆盖确认后）走 [`SftpSession::rename_overwrite`]：
+/// 目标为文件时安全替换，目标为目录时拒绝；缺省/false 保持严格 rename，
+/// 目标出现即失败，不静默覆盖。
 #[tauri::command]
 pub async fn remote_rename(
     session_id: u64,
     from_path: String,
     to_path: String,
+    overwrite: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     let service = state.service().ok_or_else(vault_locked_error)?;
     let sftp = service.sftp(session_id).await?;
-    sftp.rename(&from_path, &to_path)
-        .await
-        .map_err(|e| AppError::Ssh(e.to_string()))
+    let result = match remote_rename_mode(overwrite) {
+        RemoteRenameMode::Strict => sftp.rename(&from_path, &to_path).await,
+        RemoteRenameMode::Overwrite => sftp.rename_overwrite(&from_path, &to_path).await,
+    };
+    result.map_err(|e| AppError::Ssh(e.to_string()))
 }
 
 /// 删除远端文件或目录（目录走 Task 1 递归删除：先内容后目录，符号链接

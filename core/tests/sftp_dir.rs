@@ -270,6 +270,93 @@ async fn sftp_directory_api_closed_loop() {
         "renamed entry keeps directory type"
     );
 
+    // 安全覆盖重命名：目标文件存在 → 替换成功、源消失、目标为源内容，
+    // 临时/备份文件不残留。
+    let overwrite_source = join_remote(&dir, "overwrite-source.txt");
+    let overwrite_target = join_remote(&dir, "overwrite-target.txt");
+    let source_payload = b"new overwrite payload\n";
+    let target_payload = b"old target payload\n";
+    let local_source = local_dir.join("overwrite-source.txt");
+    let local_target = local_dir.join("overwrite-target.txt");
+    std::fs::write(&local_source, source_payload).expect("write overwrite source");
+    std::fs::write(&local_target, target_payload).expect("write overwrite target");
+    sftp.upload(&local_source, Path::new(&overwrite_source))
+        .await
+        .expect("upload overwrite source");
+    sftp.upload(&local_target, Path::new(&overwrite_target))
+        .await
+        .expect("upload overwrite target");
+    sftp.rename_overwrite(&overwrite_source, &overwrite_target)
+        .await
+        .expect("file target is safely replaced");
+    assert!(
+        sftp.stat(&overwrite_source)
+            .await
+            .expect("stat overwrite source")
+            .is_none(),
+        "overwrite source must disappear after replacement"
+    );
+    let replaced = sftp
+        .stat(&overwrite_target)
+        .await
+        .expect("stat overwrite target")
+        .expect("overwrite target exists");
+    assert_eq!(
+        replaced.size,
+        source_payload.len() as u64,
+        "target holds the replacement payload"
+    );
+    let downloaded = local_dir.join("overwrite-downloaded.txt");
+    sftp.download(Path::new(&overwrite_target), &downloaded)
+        .await
+        .expect("download replaced target");
+    assert_eq!(
+        std::fs::read(&downloaded).expect("read downloaded target"),
+        source_payload,
+        "replacement content matches the source"
+    );
+    let overwrite_listing = sftp.list_dir(&dir).await.expect("list after overwrite");
+    assert!(
+        !overwrite_listing
+            .iter()
+            .any(|entry| entry.name.contains(".tktermial-")),
+        "temp/backup rename artifacts must not remain: {overwrite_listing:?}"
+    );
+
+    // 目标为目录：明确拒绝且不递归删除、不移动源。
+    let overwrite_dir = join_remote(&dir, "overwrite-dir");
+    sftp.mkdir(&overwrite_dir).await.expect("mkdir overwrite dir target");
+    let dir_source = join_remote(&dir, "dir-source.txt");
+    let local_dir_source = local_dir.join("dir-source.txt");
+    std::fs::write(&local_dir_source, b"directory target source\n")
+        .expect("write directory target source");
+    sftp.upload(&local_dir_source, Path::new(&dir_source))
+        .await
+        .expect("upload directory target source");
+    let error = sftp
+        .rename_overwrite(&dir_source, &overwrite_dir)
+        .await
+        .expect_err("directory target must be rejected");
+    assert!(
+        error.to_string().contains("directory"),
+        "directory rejection must be explicit: {error}"
+    );
+    assert!(
+        sftp.stat(&dir_source)
+            .await
+            .expect("stat dir source")
+            .is_some(),
+        "source must remain after directory rejection"
+    );
+    assert!(
+        sftp.stat(&overwrite_dir)
+            .await
+            .expect("stat dir target")
+            .expect("directory target exists")
+            .is_dir,
+        "directory target must remain a directory"
+    );
+
     // 递归删除：目录与嵌套目录/文件全部消失。
     sftp.remove_dir_recursive(&dir)
         .await

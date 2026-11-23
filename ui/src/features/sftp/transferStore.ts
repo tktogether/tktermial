@@ -28,6 +28,11 @@
 //! restore 共用单行 in-flight 闸门，禁止双入队。旧失败后端任务不会自行
 //! 出队，重绑成功后其 id 记入 `retiredIds`，`reconcile` 跳过以免重建孤儿行。
 //!
+//! 同会话 retry/resume（旧 session 活跃路径）：命令返回后立即以
+//! `transfer_list` 收敛，不先乐观置 queued；后端异步/同步拒绝（源指纹
+//! 变化等）直接让行落 failed 并显示原因，无需重开抽屉。跨会话重绑路径
+//! 保持 Task 13 语义不变。
+//!
 //! 终态同步：后端在 `transfer_add` 返回前就可能完成（快速任务），事件可能
 //! 先于 store 行到达。`reconcile()` 用 `transfer_list` 按 id 合并状态/错误/
 //! partPath；未知 id 的 progress/done 事件先入 pending 缓冲，行登记或
@@ -69,14 +74,16 @@ export type TransferStateView = TransferState | 'restore-pending'
  * （无活跃会话/状态变化/冲突未处理/响应无效）为 `null`。 */
 export type RestoreResult = number | 'skipped' | 'restarted' | null
 
-/** 队列动作（retry/resume）明确结果：`queued` 成功重新入队；`restarted`
- * 跨会话续传凭据缺失，已丢弃旧 part/offset 从头入队；`skipped` 用户跳过
- * 冲突（行保持原状态）；`conflict-unhandled` 冲突但无处理器；
+/** 队列动作（retry/resume）明确结果：`queued` 成功重新入队；`failed`
+ * 动作已执行但后端立即拒绝（源指纹变化等），行落失败并显示原因；
+ * `restarted` 跨会话续传凭据缺失，已丢弃旧 part/offset 从头入队；`skipped`
+ * 用户跳过冲突（行保持原状态）；`conflict-unhandled` 冲突但无处理器；
  * `session-closed` 无活跃 host 会话；`unavailable` 恢复流未完成（无会话/
  * 冲突未处理/响应无效）；`invalid` 行状态不允许；`in-flight` 单行闸门拦截
  * 的重复点击。 */
 export type TransferActionOutcome =
   | 'queued'
+  | 'failed'
   | 'restarted'
   | 'skipped'
   | 'conflict-unhandled'
@@ -161,8 +168,10 @@ export interface TransferStoreState {
   /** 登记后端入队结果：有 id 的项进入队列视图（冲突/跳过项忽略），消费
    * 缓冲事件，并立即 `transfer_list` 对账（捕获 partPath/终态）。 */
   trackEnqueued(requests: EnqueueRequest[], results: TransferAddResult[]): Promise<number[]>
-  /** 以 `transfer_list` 按 id 合并后端状态/partPath/错误（抽屉打开时亦可调）。 */
-  reconcile(): Promise<void>
+  /** 以 `transfer_list` 按 id 合并后端状态/partPath/错误（抽屉打开时亦可调）。
+   * 返回本次后端快照（对账失败/响应无效为 null），供 retry/resume 命令
+   * 返回后立即收敛；调用方可忽略返回值。 */
+  reconcile(): Promise<TransferItemDto[] | null>
   /** `transfer://progress/{id}`：更新字节/尺寸/速度；排队项转 running。 */
   applyProgress(id: number, payload: TransferProgressPayload): void
   /** `transfer://done/{id}`：成功置 done、失败置 failed。 */
@@ -410,7 +419,9 @@ function viewFromDto(dto: TransferItemDto): TransferItemView {
 
 /** 以后端快照合并既有视图行；store 已收到的终态（done/failed）不被旧快照
  * 降级；本地 paused 不被后端 queued/running 快照复活（后端会话关闭只暂停
- * Running，排队任务可能仍是 Queued；落位 paused 也需保持到用户显式恢复）。 */
+ * Running，排队任务可能仍是 Queued；落位 paused 也需保持到用户显式恢复）。
+ * 同为 failed 时采用后端快照的错误原因（重试/恢复后源指纹变化等新的失败
+ * 必须覆盖旧错误）。 */
 function mergeDto(item: TransferItemView, dto: TransferItemDto): TransferItemView {
   const terminal = item.state === 'done' || item.state === 'failed'
   const keepPaused =
@@ -419,6 +430,12 @@ function mergeDto(item: TransferItemView, dto: TransferItemDto): TransferItemVie
   // DTO 指纹缺省时保留行内既有凭据（避免入队后首次探测前 reconcile 清空）。
   const fingerprint =
     dto.fingerprint === undefined ? undefined : parseFingerprint(dto.fingerprint)
+  const error =
+    state === 'failed'
+      ? dto.state === 'failed'
+        ? (dto.error ?? item.error)
+        : item.error
+      : dto.error
   return {
     ...item,
     sessionId: dto.session_id,
@@ -429,7 +446,7 @@ function mergeDto(item: TransferItemView, dto: TransferItemDto): TransferItemVie
     bytesDone: dto.bytes_done,
     state,
     speedBps: state === 'running' ? item.speedBps : 0,
-    error: terminal ? item.error : dto.error,
+    error,
     ...(dto.part_path === '' ? {} : { partPath: dto.part_path }),
     ...(fingerprint === null || fingerprint === undefined ? {} : { fingerprint }),
   }
@@ -439,6 +456,73 @@ function omitKey<T>(record: Record<number, T>, key: number): Record<number, T> {
   const next = { ...record }
   delete next[key]
   return next
+}
+
+/**
+ * 同一会话 retry/resume 命令返回后的即时收敛：后端命令成功返回不代表任务
+ * 已真正重新入队（源指纹复核在尝试启动时执行，可能在命令返回前/后立即
+ * 失败）。先 reconcile 后端快照；后端已失败（或等待期间 done 事件更新了
+ * 错误）时行落 failed 并保留原因，不得再乐观改回 queued。仅当后端没有
+ * 给出该行的失败态时，才按动作成功落 queued（清旧错误）；快照已显示
+ * paused（会话在动作后关闭）时保持 paused。
+ *
+ * 返回 `'failed'` 表示动作已被后端拒绝；`'queued'` 表示任务已重新入队
+ * （含已运行/完成）。跨会话重绑不经过此路径（沿用 T13 语义）。
+ */
+async function settleActionFromBackend(
+  get: () => TransferStoreState,
+  set: (partial: Partial<TransferStoreState>) => void,
+  id: number,
+  before: TransferItemView,
+): Promise<'queued' | 'failed'> {
+  const rows = await get().reconcile()
+  const snapshot = rows?.find((row) => row.id === id)
+  const current = findItem(get().items, id)
+  if (current === undefined) return 'queued'
+  if (current.state === 'done') return 'queued'
+  // 后端快照失败：以快照状态/原因落定（快照是权威；即使行已是 failed，
+  // 也可能需要更新为本次拒绝的失败原因）。
+  if (snapshot?.state === 'failed') {
+    const failed = patchItem(get().items, id, (item) =>
+      item.state === 'done'
+        ? item
+        : {
+            ...item,
+            state: 'failed',
+            speedBps: 0,
+            error: snapshot.error ?? item.error,
+          },
+    )
+    set({ items: failed })
+    persist(failed)
+    return 'failed'
+  }
+  // 等待 reconcile 期间到达的 done 事件已更新失败原因：保持失败。
+  if (current.state === 'failed' && current.error !== before.error) return 'failed'
+  if (snapshot?.state === 'paused') {
+    // 动作执行后会话立即关闭：保持后端 paused，避免行被复活为 queued。
+    const paused = patchItem(get().items, id, (item) =>
+      item.state === 'done'
+        ? item
+        : { ...item, state: 'paused', speedBps: 0 },
+    )
+    set({ items: paused })
+    persist(paused)
+    return 'queued'
+  }
+  // 动作成功：清除旧失败/暂停错误；后端已运行则保持 running。
+  const landing: TransferState =
+    current.state === 'running' || snapshot?.state === 'running'
+      ? 'running'
+      : 'queued'
+  const next = patchItem(get().items, id, (item) =>
+    item.state === 'done'
+      ? item
+      : { ...item, state: landing, speedBps: 0, error: undefined },
+  )
+  set({ items: next })
+  persist(next)
+  return 'queued'
 }
 
 /** 消费未知 id 缓冲事件（progress 先于 done；done 终态覆盖）。 */
@@ -774,9 +858,9 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       rows = await listTransfers()
     } catch {
       // 对账失败不阻断入队/抽屉：内存状态仍可用，下次重试。
-      return
+      return null
     }
-    if (!Array.isArray(rows)) return
+    if (!Array.isArray(rows)) return null
     let next = get().items
     const known = new Set(next.map((item) => item.id))
     const retired = new Set(get().retiredIds)
@@ -802,6 +886,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       pendingDone: consumed.pendingDone,
     })
     persist(consumed.items)
+    return rows
   },
 
   applyProgress(id, payload) {
@@ -890,16 +975,15 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
     beginAction(get, set, id)
     try {
       if (get().isSessionActive(item.sessionId)) {
-        await resumeTransfer(id)
-        const next = patchItem(get().items, id, (current) => ({
-          ...current,
-          state: 'queued',
-          speedBps: 0,
-          error: undefined,
-        }))
-        set({ items: next })
-        persist(next)
-        return 'queued'
+        try {
+          await resumeTransfer(id)
+        } catch (reason) {
+          // 后端同步拒绝（如源指纹变化）已把任务置 Failed：先对账再上抛，
+          // 行即时显示失败原因，无需重新展开抽屉。
+          await get().reconcile()
+          throw reason
+        }
+        return await settleActionFromBackend(get, set, id, item)
       }
       // 旧会话已关闭：对应主机有活跃新会话时以新 sessionId 重绑。
       return await rebindAcrossSession(get, set, item, onConflict)
@@ -943,16 +1027,14 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       const item = findItem(get().items, id)
       if (item === undefined || item.state !== 'failed') return 'invalid'
       if (get().isSessionActive(item.sessionId)) {
-        await retryTransfer(id)
-        const next = patchItem(get().items, id, (current) => ({
-          ...current,
-          state: 'queued',
-          speedBps: 0,
-          error: undefined,
-        }))
-        set({ items: next })
-        persist(next)
-        return 'queued'
+        try {
+          await retryTransfer(id)
+        } catch (reason) {
+          // 后端同步拒绝：先对账捕捉失败态/原因，再上抛给错误条。
+          await get().reconcile()
+          throw reason
+        }
+        return await settleActionFromBackend(get, set, id, item)
       }
       // 旧会话已关闭：对应主机有活跃新会话时以新 sessionId 重绑。
       return await rebindAcrossSession(get, set, item, onConflict)

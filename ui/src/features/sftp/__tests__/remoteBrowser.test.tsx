@@ -308,7 +308,7 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(existsMock).toHaveBeenCalledWith(SESSION_ID, '/manual'))
     expect(renameMock).toHaveBeenCalledTimes(1)
-    expect(renameMock.mock.calls[0]).toEqual([SESSION_ID, '/docs', '/manual'])
+    expect(renameMock.mock.calls[0]).toEqual([SESSION_ID, '/docs', '/manual', false])
     await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2))
   })
 
@@ -331,7 +331,7 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('覆盖确认 → 以源/目标精确路径调用 remote_rename', async () => {
+  it('覆盖确认 → 以源/目标精确路径与 overwrite=true 调用 remote_rename', async () => {
     listMock.mockResolvedValue([fileEntry('a.txt', 10)])
     existsMock.mockResolvedValueOnce(true)
     renderBrowser()
@@ -345,9 +345,31 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
     fireEvent.click(within(overwrite).getByRole('button', { name: '覆盖' }))
 
     await waitFor(() => expect(renameMock).toHaveBeenCalledTimes(1))
-    expect(renameMock.mock.calls[0]).toEqual([SESSION_ID, '/a.txt', '/b.txt'])
+    expect(renameMock.mock.calls[0]).toEqual([SESSION_ID, '/a.txt', '/b.txt', true])
     await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2))
     expect(existsMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('覆盖确认后的替换失败：错误显示在 action-error（含后端原因）', async () => {
+    listMock.mockResolvedValue([fileEntry('a.txt', 10)])
+    existsMock.mockResolvedValueOnce(true)
+    renameMock.mockRejectedValueOnce(
+      'refusing to overwrite directory target "/b.txt": remove it first or choose another name',
+    )
+    renderBrowser()
+
+    await screen.findByTestId('remote-entry-a.txt')
+    fireEvent.click(within(rowOf('a.txt')).getByRole('button', { name: '重命名' }))
+    const prompt = screen.getByRole('dialog')
+    fireEvent.change(within(prompt).getByRole('textbox'), { target: { value: 'b.txt' } })
+    fireEvent.click(within(prompt).getByRole('button', { name: '确定' }))
+    const overwrite = await screen.findByRole('alertdialog')
+    fireEvent.click(within(overwrite).getByRole('button', { name: '覆盖' }))
+
+    const bar = await screen.findByTestId('remote-action-error')
+    expect(bar.textContent).toContain('操作失败')
+    expect(bar.textContent).toContain('refusing to overwrite directory target')
+    expect(bar.getAttribute('title')).toContain('refusing to overwrite directory target')
   })
 
   it('重命名目标预检失败：不发起重命名并显示错误条', async () => {

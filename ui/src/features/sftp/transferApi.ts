@@ -240,13 +240,19 @@ export async function mkdirRemote(sessionId: number, remotePath: string): Promis
   await invoke('remote_mkdir', { sessionId, remotePath })
 }
 
-/** 重命名远端文件或目录。 */
+/**
+ * 重命名远端文件或目录。
+ *
+ * `overwrite` 默认 false（严格 rename：目标出现即失败，不静默覆盖）；
+ * 用户完成覆盖确认后才传 true，由后端走安全三阶段替换（目标为目录拒绝）。
+ */
 export async function renameRemote(
   sessionId: number,
   fromPath: string,
   toPath: string,
+  overwrite = false,
 ): Promise<void> {
-  await invoke('remote_rename', { sessionId, fromPath, toPath })
+  await invoke('remote_rename', { sessionId, fromPath, toPath, overwrite })
 }
 
 /** 删除远端文件或目录（目录按递归删除语义，由后端执行）。 */

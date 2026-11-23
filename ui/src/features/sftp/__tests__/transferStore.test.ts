@@ -13,7 +13,11 @@ import {
   type EnqueueRequest,
   type TransferItemView,
 } from '../transferStore'
-import type { ConflictHandler, TransferJob } from '../transferApi'
+import type {
+  ConflictHandler,
+  TransferItemDto,
+  TransferJob,
+} from '../transferApi'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
@@ -1132,5 +1136,176 @@ describe('任务动作联动后端', () => {
     const item = useTransferStore.getState().items[0]
     expect(item.state).toBe('failed')
     expect(item.error).toBe('boom')
+  })
+
+  /** 后端 transfer_list 行夹具（同一 id 的重试/恢复结果）。 */
+  function backendRow(patch: Partial<TransferItemDto>): TransferItemDto {
+    return {
+      id: 5,
+      session_id: 7,
+      direction: 'upload',
+      local_path: 'C:/tmp/a.bin',
+      remote_path: '/home/user/a.bin',
+      size: 100,
+      bytes_done: 0,
+      state: 'queued',
+      part_path: 'C:/tmp/a.bin.5.part',
+      ...patch,
+    }
+  }
+
+  it('retry：命令返回时后端已因源指纹变化失败 → 行立即 failed+原因，不停留 queued', async () => {
+    seed(
+      [
+        viewItem({
+          id: 5,
+          state: 'failed',
+          error: 'old failure',
+          fingerprint: TEST_FINGERPRINT,
+          partPath: 'C:/tmp/a.bin.5.part',
+        }),
+      ],
+      { 'host-a': [7] },
+    )
+    const reason =
+      'source changed since first attempt (fingerprint mismatch); resume refused'
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_retry') return Promise.resolve(undefined)
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          backendRow({ state: 'failed', error: reason, bytes_done: 0 }),
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    expect(await useTransferStore.getState().retry(5)).toBe('failed')
+
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('failed')
+    expect(item.error).toContain('fingerprint mismatch')
+    expect(item.error).toBe(reason)
+    expect(useTransferStore.getState().busyIds).not.toContain(5)
+    expect(readStorage()).toEqual([
+      expect.objectContaining({ id: 5, state: 'failed' }),
+    ])
+  })
+
+  it('retry：后端 done 事件先于命令返回 → 命令返回后不得覆盖为 queued', async () => {
+    seed([viewItem({ id: 5, state: 'failed', error: 'old failure' })], { 'host-a': [7] })
+    let resolveRetry: (() => void) | undefined
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_retry') {
+        return new Promise<void>((resolve) => {
+          resolveRetry = resolve
+        })
+      }
+      if (command === 'transfer_list') return Promise.resolve([])
+      return Promise.resolve(undefined)
+    })
+
+    const pending = useTransferStore.getState().retry(5)
+    expect(resolveRetry).toBeDefined()
+    // 后端异步尝试在命令返回前就因指纹不匹配失败。
+    useTransferStore
+      .getState()
+      .applyDone(5, { ok: false, error: 'source changed; retry refused' })
+    resolveRetry?.()
+
+    expect(await pending).toBe('failed')
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('failed')
+    expect(item.error).toBe('source changed; retry refused')
+  })
+
+  it('retry：done 事件在命令返回后、reconcile 期间到达 → 行保持 failed', async () => {
+    seed([viewItem({ id: 5, state: 'failed', error: 'old failure' })], { 'host-a': [7] })
+    let resolveList: ((rows: TransferItemDto[]) => void) | undefined
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_retry') return Promise.resolve(undefined)
+      if (command === 'transfer_list') {
+        return new Promise<TransferItemDto[]>((resolve) => {
+          resolveList = resolve
+        })
+      }
+      return Promise.resolve(undefined)
+    })
+
+    const pending = useTransferStore.getState().retry(5)
+    // 等命令返回并进入命令后的即时 reconcile。
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(resolveList).toBeDefined()
+    useTransferStore
+      .getState()
+      .applyDone(5, { ok: false, error: 'source changed; retry refused' })
+    resolveList?.([backendRow({ state: 'queued' })])
+
+    expect(await pending).toBe('failed')
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('failed')
+    expect(item.error).toBe('source changed; retry refused')
+  })
+
+  it('resume：后端 done 事件先于命令返回 → 命令返回后不得覆盖为 queued', async () => {
+    seed([viewItem({ id: 5, state: 'paused', error: 'old failure' })], { 'host-a': [7] })
+    let resolveResume: (() => void) | undefined
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_resume') {
+        return new Promise<void>((resolve) => {
+          resolveResume = resolve
+        })
+      }
+      if (command === 'transfer_list') return Promise.resolve([])
+      return Promise.resolve(undefined)
+    })
+
+    const pending = useTransferStore.getState().resume(5)
+    expect(resolveResume).toBeDefined()
+    useTransferStore
+      .getState()
+      .applyDone(5, { ok: false, error: 'source changed; resume refused' })
+    resolveResume?.()
+
+    expect(await pending).toBe('failed')
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('failed')
+    expect(item.error).toBe('source changed; resume refused')
+    expect(useTransferStore.getState().busyIds).not.toContain(5)
+  })
+
+  it('resume：后端以指纹不匹配拒绝 → 命令上抛但行即时 failed+原因', async () => {
+    seed(
+      [
+        viewItem({
+          id: 5,
+          state: 'paused',
+          error: 'session closed',
+          fingerprint: TEST_FINGERPRINT,
+        }),
+      ],
+      { 'host-a': [7] },
+    )
+    const reason =
+      'source changed since first attempt (fingerprint mismatch); resume refused'
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_resume') return Promise.reject(new Error(reason))
+      if (command === 'transfer_list') {
+        return Promise.resolve([backendRow({ state: 'failed', error: reason })])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await expect(useTransferStore.getState().resume(5)).rejects.toThrow(
+      'fingerprint mismatch',
+    )
+
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('failed')
+    expect(item.error).toBe(reason)
+    expect(useTransferStore.getState().busyIds).not.toContain(5)
+    expect(readStorage()).toEqual([
+      expect.objectContaining({ id: 5, state: 'failed' }),
+    ])
   })
 })
