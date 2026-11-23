@@ -13,7 +13,7 @@
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { homeDir } from '@tauri-apps/api/path'
 import DualPane from '../DualPane'
@@ -54,6 +54,26 @@ function css(): string {
     join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
     'utf-8',
   )
+}
+
+/** 面包屑纯文本（排除工具栏 `..` 按钮；用于直接断言分隔符不重复）。 */
+function breadcrumbText(): string {
+  const nav = screen.getByRole('navigation', { name: '本地路径' })
+  return Array.from(nav.children)
+    .filter((node) => !node.classList.contains('sftp-parent'))
+    .map((node) => node.textContent ?? '')
+    .join('')
+}
+
+/** 手动控制 promise 的 resolve/reject（晚到响应丢弃断言用）。 */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
 
 beforeEach(() => {
@@ -109,6 +129,8 @@ describe('加载 / 空 / 错误状态', () => {
     renderLocal()
     await screen.findByTestId('local-empty')
     expect(screen.getByText('此目录为空')).toBeTruthy()
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+    expect(breadcrumbText()).toBe(HOME)
     expect(screen.queryByTestId('local-loading')).toBeNull()
   })
 
@@ -174,6 +196,18 @@ describe('路径导航（点击进入 / 返回上级 / 根不可再上）', () =
     expect(within(nav).getByRole('button', { name: '/' })).toBeTruthy()
     expect(within(nav).getByRole('button', { name: 'home' })).toBeTruthy()
     expect(within(nav).getByRole('button', { name: 'user' })).toBeTruthy()
+    // POSIX 面包屑文本：根已含 `/`，段间只渲染一个分隔符（评审 I1）。
+    expect(breadcrumbText()).toBe('/home/user/docs')
+    const seps = nav.querySelectorAll('.sftp-crumb-sep')
+    expect(Array.from(seps).map((sep) => sep.textContent)).toEqual(['/', '/'])
+    // 当前段/根 aria-current 正确（评审 M6 的 POSIX 基线）。
+    expect(
+      within(nav).getByRole('button', { name: 'docs' }).getAttribute('aria-current'),
+    ).toBe('page')
+    expect(
+      within(nav).getByRole('button', { name: 'user' }).getAttribute('aria-current'),
+    ).toBeNull()
+    expect(within(nav).getByRole('button', { name: '/' }).getAttribute('aria-current')).toBeNull()
     fireEvent.click(within(nav).getByRole('button', { name: 'user' }))
     await screen.findByTestId('local-entry-docs')
     expect(localListMock.mock.calls.at(-1)).toEqual([HOME])
@@ -199,6 +233,147 @@ describe('路径导航（点击进入 / 返回上级 / 根不可再上）', () =
   })
 })
 
+describe('Windows 路径导航与尾分隔符（评审 I2 / M6）', () => {
+  it('盘符根 C:\\：上级禁用、面包屑文本与 aria-current', async () => {
+    homeMock.mockResolvedValue('C:\\')
+    renderLocal()
+
+    await screen.findByTestId('local-empty')
+    expect(localListMock).toHaveBeenCalledWith('C:\\')
+    expect(breadcrumbText()).toBe('C:\\')
+    const nav = screen.getByRole('navigation', { name: '本地路径' })
+    expect(
+      within(nav).getByRole('button', { name: 'C:\\' }).getAttribute('aria-current'),
+    ).toBe('page')
+    expect(
+      (within(nav).getByRole('button', { name: '上级目录' }) as HTMLButtonElement).disabled,
+    ).toBe(true)
+  })
+
+  it('盘符根 C:/（尾分隔符归一化）：C:/Users/ → C:/Users，上级回到 C:/ 并禁用', async () => {
+    homeMock.mockResolvedValue('C:/Users/')
+    localListMock.mockImplementation(async (path) => {
+      if (path === 'C:/Users') {
+        return [{ name: 'Docs', path: 'C:/Users/Docs', is_dir: true, size: 0 }]
+      }
+      return []
+    })
+    renderLocal()
+
+    await screen.findByTestId('local-entry-Docs')
+    // 尾分隔符在发起请求前已裁剪。
+    expect(localListMock).toHaveBeenCalledWith('C:/Users')
+    expect(breadcrumbText()).toBe('C:/Users')
+    const nav = screen.getByRole('navigation', { name: '本地路径' })
+    expect(
+      within(nav).getByRole('button', { name: 'Users' }).getAttribute('aria-current'),
+    ).toBe('page')
+    expect(
+      within(nav).getByRole('button', { name: 'C:/' }).getAttribute('aria-current'),
+    ).toBeNull()
+
+    fireEvent.click(within(nav).getByRole('button', { name: '上级目录' }))
+    await waitFor(() => expect(localListMock.mock.calls.at(-1)).toEqual(['C:/']))
+    expect(breadcrumbText()).toBe('C:/')
+    expect(
+      within(nav).getByRole('button', { name: 'C:/' }).getAttribute('aria-current'),
+    ).toBe('page')
+    expect(
+      (within(nav).getByRole('button', { name: '上级目录' }) as HTMLButtonElement).disabled,
+    ).toBe(true)
+  })
+
+  it('Windows 尾分隔符 C:\\Users\\：面包屑文本、段分隔符、上级与根禁用', async () => {
+    homeMock.mockResolvedValue('C:\\Users\\')
+    localListMock.mockImplementation(async (path) => {
+      if (path === 'C:\\Users') {
+        return [{ name: 'Docs', path: 'C:\\Users\\Docs', is_dir: true, size: 0 }]
+      }
+      return []
+    })
+    renderLocal()
+
+    await screen.findByTestId('local-entry-Docs')
+    expect(localListMock).toHaveBeenCalledWith('C:\\Users')
+    expect(breadcrumbText()).toBe('C:\\Users')
+    const nav = screen.getByRole('navigation', { name: '本地路径' })
+    expect(
+      within(nav).getByRole('button', { name: 'Users' }).getAttribute('aria-current'),
+    ).toBe('page')
+
+    // 进入子目录：Windows 面包屑段间只有一个 `\` 分隔符。
+    fireEvent.click(rowOf('Docs'))
+    await screen.findByTestId('local-empty')
+    expect(breadcrumbText()).toBe('C:\\Users\\Docs')
+    const seps = nav.querySelectorAll('.sftp-crumb-sep')
+    expect(Array.from(seps).map((sep) => sep.textContent)).toEqual(['\\'])
+    expect(
+      within(nav).getByRole('button', { name: 'Docs' }).getAttribute('aria-current'),
+    ).toBe('page')
+    expect(
+      within(nav).getByRole('button', { name: 'C:\\' }).getAttribute('aria-current'),
+    ).toBeNull()
+
+    // C:\Users\Docs → C:\Users → C:\；根处上级禁用。
+    fireEvent.click(within(nav).getByRole('button', { name: '上级目录' }))
+    await screen.findByTestId('local-entry-Docs')
+    expect(localListMock.mock.calls.at(-1)).toEqual(['C:\\Users'])
+    fireEvent.click(within(nav).getByRole('button', { name: '上级目录' }))
+    await waitFor(() => expect(localListMock.mock.calls.at(-1)).toEqual(['C:\\']))
+    expect(breadcrumbText()).toBe('C:\\')
+    expect(
+      within(nav).getByRole('button', { name: 'C:\\' }).getAttribute('aria-current'),
+    ).toBe('page')
+    expect(
+      (within(nav).getByRole('button', { name: '上级目录' }) as HTMLButtonElement).disabled,
+    ).toBe(true)
+  })
+})
+
+describe('晚到响应丢弃（评审 M2）', () => {
+  it('目录 A 请求未返回时切到根目录：A 晚到结果不得覆盖 B', async () => {
+    const pendingA = deferred<LocalEntry[]>()
+    const aPath = `${HOME}/a`
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return [dirEntry('a')]
+      if (path === aPath) return pendingA.promise
+      return [dirEntry('root-item', '/root-item')]
+    })
+    renderLocal()
+
+    await screen.findByTestId('local-entry-a')
+    fireEvent.click(rowOf('a'))
+    expect(screen.getByTestId('local-loading')).toBeTruthy()
+
+    // A 未返回时经面包屑切到根目录（B）。
+    const nav = screen.getByRole('navigation', { name: '本地路径' })
+    fireEvent.click(within(nav).getByRole('button', { name: '/' }))
+    expect(await screen.findByTestId('local-entry-root-item')).toBeTruthy()
+
+    await act(async () => {
+      pendingA.resolve([dirEntry('stale', `${aPath}/stale`)])
+      await pendingA.promise
+    })
+    expect(screen.getByTestId('local-entry-root-item')).toBeTruthy()
+    expect(screen.queryByTestId('local-entry-stale')).toBeNull()
+    expect(screen.queryByTestId('local-loading')).toBeNull()
+  })
+
+  it('homeDir 晚到（组件已卸载）：不再发起目录请求', async () => {
+    const pendingHome = deferred<string>()
+    homeMock.mockReturnValueOnce(pendingHome.promise)
+    const view = renderLocal()
+    expect(screen.getByTestId('local-loading')).toBeTruthy()
+
+    view.unmount()
+    await act(async () => {
+      pendingHome.resolve(HOME)
+      await pendingHome.promise
+    })
+    expect(localListMock).not.toHaveBeenCalled()
+  })
+})
+
 describe('拖拽源（Task 9 交接）', () => {
   it('文件与目录行都可拖拽，application/x-tk-local 携带 {path,name,isDir,size}', async () => {
     localListMock.mockResolvedValueOnce([dirEntry('docs'), fileEntry('zeta.txt', 1536)])
@@ -210,13 +385,18 @@ describe('拖拽源（Task 9 交接）', () => {
     expect(dirRow.getAttribute('draggable')).toBe('true')
     expect(fileRow.getAttribute('draggable')).toBe('true')
 
-    const dirSetData = vi.fn()
+    const dirDataTransfer = {
+      setData: vi.fn(),
+      effectAllowed: 'none',
+    }
     fireEvent.dragStart(dirRow, {
-      dataTransfer: { setData: dirSetData } as unknown as DataTransfer,
+      dataTransfer: dirDataTransfer as unknown as DataTransfer,
     })
-    const [dirType, dirPayload] = dirSetData.mock.calls[0] as [string, string]
+    const [dirType, dirPayload] = dirDataTransfer.setData.mock.calls[0] as [string, string]
     expect(dirType).toBe(LOCAL_DRAG_MIME)
     expect(LOCAL_DRAG_MIME).toBe('application/x-tk-local')
+    // 拖拽源声明 copy（T9 drop 端只决定 dropEffect）。
+    expect(dirDataTransfer.effectAllowed).toBe('copy')
     expect(JSON.parse(dirPayload)).toEqual({
       path: `${HOME}/docs`,
       name: 'docs',
@@ -224,12 +404,16 @@ describe('拖拽源（Task 9 交接）', () => {
       size: 0,
     })
 
-    const fileSetData = vi.fn()
+    const fileDataTransfer = {
+      setData: vi.fn(),
+      effectAllowed: 'none',
+    }
     fireEvent.dragStart(fileRow, {
-      dataTransfer: { setData: fileSetData } as unknown as DataTransfer,
+      dataTransfer: fileDataTransfer as unknown as DataTransfer,
     })
-    const [fileType, filePayload] = fileSetData.mock.calls[0] as [string, string]
+    const [fileType, filePayload] = fileDataTransfer.setData.mock.calls[0] as [string, string]
     expect(fileType).toBe(LOCAL_DRAG_MIME)
+    expect(fileDataTransfer.effectAllowed).toBe('copy')
     expect(JSON.parse(filePayload)).toEqual({
       path: `${HOME}/zeta.txt`,
       name: 'zeta.txt',
@@ -288,5 +472,7 @@ describe('DualPane（左本地右远端，固定 50/50 v1）', () => {
     expect(styles).toMatch(
       /\.local-browser\s+\.sftp-row:hover\s+\.sftp-size\s*\{[^}]*visibility:\s*visible/,
     )
+    // 行高沿用远端 36px 紧凑语法（用例标题的直接断言）。
+    expect(styles).toMatch(/\.sftp-row\s*\{[^}]*height:\s*36px/)
   })
 })

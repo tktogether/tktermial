@@ -40,6 +40,11 @@ function trimTrailingSeparators(path: string): string {
   return path.replace(/[\\/]+$/, '')
 }
 
+/** 路径归一化：统一裁剪末尾分隔符（根保持原样），用于路径状态与请求。 */
+function normalizeLocalPath(path: string): string {
+  return trimTrailingSeparators(path)
+}
+
 /** 父目录；根返回 null（上级按钮禁用）。 */
 function parentLocalPath(path: string): string | null {
   const trimmed = trimTrailingSeparators(path)
@@ -64,7 +69,8 @@ function localPathCrumbs(path: string): {
   const drive = /^([A-Za-z]:[\\/])/.exec(trimmed)
   if (drive !== null) {
     const root = drive[1]
-    const separator = root[1]
+    // 盘符根形如 `C:\` / `C:/`，第 3 个字符才是路径分隔符。
+    const separator = root[2]
     let prefix = root
     const crumbs = trimmed
       .slice(root.length)
@@ -115,7 +121,8 @@ export default function LocalBrowser() {
         (home) => {
           if (!active) return
           setHomeError(null)
-          setPath(home)
+          // 尾分隔符归一化：后续面包屑/aria-current 与目录请求使用同一形态。
+          setPath(normalizeLocalPath(home))
         },
         (reason: unknown) => {
           if (!active) return
@@ -155,12 +162,13 @@ export default function LocalBrowser() {
 
   /** 切换目录（清空旧列表与错误；同路径点击不重复拉取）。 */
   const navigate = (next: string): void => {
-    if (next === path) return
+    const target = normalizeLocalPath(next)
+    if (target === path) return
     setLoading(true)
     setError(null)
     setHomeError(null)
     setEntries([])
-    setPath(next)
+    setPath(target)
   }
 
   /** 错误重试：homeDir 失败重试起始路径；目录读取失败重拉当前路径。 */
@@ -191,7 +199,12 @@ export default function LocalBrowser() {
             isDir,
             size: entry.size,
           }
-          event.dataTransfer?.setData(LOCAL_DRAG_MIME, JSON.stringify(payload))
+          const dataTransfer = event.dataTransfer
+          if (dataTransfer !== null) {
+            // 拖拽源声明 copy；drop 端（Task 9）只决定 dropEffect。
+            dataTransfer.effectAllowed = 'copy'
+            dataTransfer.setData(LOCAL_DRAG_MIME, JSON.stringify(payload))
+          }
         }}
       >
         {isDir ? (
@@ -253,11 +266,14 @@ export default function LocalBrowser() {
               >
                 {breadcrumb.root}
               </button>
-              {breadcrumb.crumbs.map((segment) => (
+              {breadcrumb.crumbs.map((segment, index) => (
                 <span key={segment.path} className="sftp-crumb-group">
-                  <span className="sftp-crumb-sep" aria-hidden="true">
-                    {breadcrumb.separator}
-                  </span>
+                  {/* 根字符串已含尾分隔符：仅段间渲染分隔符（同 RemoteBrowser）。 */}
+                  {index > 0 && (
+                    <span className="sftp-crumb-sep" aria-hidden="true">
+                      {breadcrumb.separator}
+                    </span>
+                  )}
                   <button
                     type="button"
                     className={`sftp-crumb${segment.path === path ? ' current' : ''}`}
