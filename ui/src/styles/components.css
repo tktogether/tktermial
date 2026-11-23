@@ -767,7 +767,7 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-panel-collapse:hover { background: var(--cell); color: var(--text); }
 .sftp-panel-collapse:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.sftp-panel-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+.sftp-panel-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .sftp-panel-content { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .sftp-panel-note {
   flex: 1;
@@ -796,6 +796,152 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-panel-rail:hover { background: var(--cell); color: var(--text); }
 .sftp-panel-rail:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+/* ===== 传输队列抽屉（SFTP 面板底部，M2a Task 10） =====
+ * 收起态只显示聚合头（running/queued 计数）；展开最多 200px 内滚动。
+ * 行两段式：主行（方向图标/文件名/操作）+ 元信息行（进度条/百分比/
+ * 状态/速度）；failed 追加错误摘要行。全部直角、1px、token 色。 */
+
+.transfer-queue {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+.transfer-queue-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  text-align: left;
+  cursor: pointer;
+}
+.transfer-queue-toggle:hover { background: var(--cell); color: var(--text); }
+.transfer-queue-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-queue-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 12px/1 var(--font-ui);
+}
+.transfer-queue-toggle svg { flex-shrink: 0; color: var(--dim); }
+.transfer-queue-body {
+  max-height: 200px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+}
+.transfer-queue-empty {
+  padding: 12px 10px;
+  font: 12px/1.5 var(--font-note);
+  color: var(--dim-strong);
+}
+.transfer-queue-error {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--cell);
+  color: var(--danger);
+  font: 12px/1.5 var(--font-note);
+  word-break: break-all;
+}
+.transfer-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.transfer-row:last-child { border-bottom: none; }
+.transfer-row-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.transfer-direction { display: inline-flex; flex-shrink: 0; color: var(--dim-strong); }
+.transfer-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 12px/1.4 var(--font-ui);
+  color: var(--text);
+}
+.transfer-actions { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.transfer-action {
+  height: 20px;
+  padding: 0 5px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 11px/1 var(--font-ui);
+  cursor: pointer;
+}
+.transfer-action:hover { background: var(--cell); color: var(--text); }
+.transfer-action:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-action:disabled {
+  color: var(--disabled);
+  cursor: default;
+  background: transparent;
+}
+.transfer-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.transfer-progress {
+  flex: 1;
+  min-width: 24px;
+  height: 3px;
+  background: var(--line);
+}
+.transfer-progress-fill { height: 100%; background: var(--accent); }
+.transfer-percent {
+  flex-shrink: 0;
+  font: 11px/1 var(--font-mono);
+  color: var(--dim-strong);
+}
+.transfer-state {
+  flex-shrink: 0;
+  font: 11px/1 var(--font-ui);
+  color: var(--dim-strong);
+}
+.transfer-state[data-state="failed"] { color: var(--danger); }
+.transfer-speed {
+  flex-shrink: 0;
+  font: 11px/1 var(--font-mono);
+  color: var(--dim);
+}
+.transfer-error {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 11px/1.4 var(--font-note);
+  color: var(--danger);
+}
+
+/* 冲突对话框（覆盖/跳过/重命名）：沿用 confirm-dialog 窄面板语法；
+ * 目标/候选路径等宽、可选中、长路径换行。 */
+.conflict-dialog { min-width: 400px; max-width: 520px; }
+.conflict-row { display: flex; flex-direction: column; gap: 4px; }
+.conflict-label { font: 12px var(--font-note); color: var(--dim-strong); }
+.conflict-path {
+  font: 12px/1.5 var(--font-mono);
+  color: var(--text);
+  word-break: break-all;
+  user-select: text;
+}
 
 /* ===== 远端浏览器（SFTP 面板内容区，M2a Task 7） =====
  * 工具行（面包屑 + 新建目录）+ 列表/状态区。行 36px 紧凑、悬停 --sel；

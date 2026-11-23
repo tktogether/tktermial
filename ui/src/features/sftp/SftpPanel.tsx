@@ -13,13 +13,23 @@
 //! - 宽度拖拽 280-520px（pointer events + clamp），`tk-sftppanel-width`
 //!   持久化，默认 320；
 //! - 内容区（Task 8）：远端会话挂 DualPane（左本地/右远端固定 50/50）；
-//!   本机会话保持禁用提示；传输队列抽屉由后续任务挂载。
+//!   本机会话保持禁用提示；
+//! - 底部传输队列抽屉（Task 10）：始终随展开面板挂载，数据来自传输
+//!   store；冲突请求在面板内维护队列，逐条经 ConflictDialog 解析后回传
+//!   策略给 DualPane 的 onConflict 约定。
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { PanelRight } from 'lucide-react'
 import { useWorkspace } from '../../stores/workspace'
+import ConflictDialog from './ConflictDialog'
 import DualPane from './DualPane'
+import TransferQueue from './TransferQueue'
+import type {
+  ConflictHandler,
+  ConflictStrategy,
+  TransferJob,
+} from './transferApi'
 
 /** 文件栏宽度边界与默认值（brief 固定：280-520px，默认 320）。 */
 const WIDTH_MIN = 280
@@ -55,6 +65,16 @@ function saveWidth(storage: Storage, width: number): void {
   }
 }
 
+/** 面板内待处理冲突请求（Promise 由 ConflictDialog 选择后 resolve）。 */
+interface PendingConflict {
+  /** 面板内自增请求号（对话框 key：连续冲突逐条重挂载、初始焦点复位）。 */
+  id: number
+  job: TransferJob
+  renameCandidate?: string
+  resolve: (strategy: ConflictStrategy) => void
+  settled: boolean
+}
+
 export interface SftpPanelProps {
   /** 页签 id（页签级单实例的身份）。 */
   tabId: string
@@ -74,6 +94,51 @@ export default function SftpPanel({ tabId, activePaneId, onClosePane }: SftpPane
 
   const [open, setOpen] = useState(false)
   const [width, setWidth] = useState(() => loadWidth(window.localStorage))
+
+  // 冲突请求队列：并发多个冲突按到达顺序逐条弹窗（队首展示、resolve 后
+  // 推进到下一条）；Promise 在面板卸载时按 skip 收尾，避免悬挂入队请求。
+  const [conflictCurrent, setConflictCurrent] = useState<PendingConflict | null>(null)
+  const conflictQueueRef = useRef<PendingConflict[]>([])
+  const conflictIdRef = useRef(0)
+
+  useEffect(() => {
+    const queue = conflictQueueRef
+    return () => {
+      for (const request of queue.current) {
+        if (request.settled) continue
+        request.settled = true
+        // 面板关闭/卸载时按安全默认跳过，不静默覆盖目标。
+        request.resolve('skip')
+      }
+      queue.current = []
+    }
+  }, [])
+
+  /** DualPane 冲突回调：登记请求并返回等待用户选择的 Promise。 */
+  const handleConflict: ConflictHandler = (job, renameCandidate) =>
+    new Promise<ConflictStrategy>((resolve) => {
+      conflictIdRef.current += 1
+      const request: PendingConflict = {
+        id: conflictIdRef.current,
+        job,
+        renameCandidate,
+        resolve,
+        settled: false,
+      }
+      conflictQueueRef.current.push(request)
+      // 已有展示中的冲突时不抢占（队首保持）。
+      setConflictCurrent((current) => current ?? request)
+    })
+
+  /** 用户选择（含 Esc/背板 → skip）：resolve 当前请求并推进队首。 */
+  const settleConflict = (request: PendingConflict, strategy: ConflictStrategy): void => {
+    if (request.settled) return
+    request.settled = true
+    const index = conflictQueueRef.current.indexOf(request)
+    if (index >= 0) conflictQueueRef.current.splice(index, 1)
+    request.resolve(strategy)
+    setConflictCurrent(conflictQueueRef.current[0] ?? null)
+  }
 
   // 宽度变化即写（单键小值；与侧栏宽度持久化同一模式）。
   useEffect(() => {
@@ -187,16 +252,36 @@ export default function SftpPanel({ tabId, activePaneId, onClosePane }: SftpPane
                 <div className="sftp-panel-content" data-testid="sftp-panel-content">
                   {/* Task 8：双栏（左本地/右远端）挂入内容区；焦点切到另一
                       pane 时以 sessionId 重挂载（两侧路径状态回到起始，不做
-                      跨会话猜测）。 */}
-                  <DualPane key={sessionId} hostId={hostId} sessionId={sessionId} />
+                      跨会话猜测）。Task 10：冲突请求统一由本面板弹窗解析。 */}
+                  <DualPane
+                    key={sessionId}
+                    hostId={hostId}
+                    sessionId={sessionId}
+                    onConflict={handleConflict}
+                  />
                 </div>
               ) : (
                 <div className="sftp-panel-note" data-testid="sftp-panel-pending">
                   {t('sftp.panelPending')}
                 </div>
               )}
+              {/* Task 10：底部传输队列抽屉（数据来自传输 store）。 */}
+              <TransferQueue />
             </div>
           </div>
+          {conflictCurrent !== null && (
+            <ConflictDialog
+              key={conflictCurrent.id}
+              open
+              targetPath={
+                conflictCurrent.job.direction === 'upload'
+                  ? conflictCurrent.job.remote_path
+                  : conflictCurrent.job.local_path
+              }
+              renameCandidate={conflictCurrent.renameCandidate}
+              onResolve={(strategy) => settleConflict(conflictCurrent, strategy)}
+            />
+          )}
         </>
       ) : (
         <button

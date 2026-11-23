@@ -358,11 +358,25 @@
     "stateDone": "已完成",
     "stateFailed": "失败",
     "stateRestorePending": "待恢复",
+    "summary": "传输中 {{running}} / 排队 {{queued}}",
+    "queueExpand": "展开传输队列",
+    "queueCollapse": "收起传输队列",
+    "queueEmpty": "暂无传输任务",
+    "queueProgress": "传输进度",
     "actionPause": "暂停",
     "actionResume": "恢复",
     "actionCancel": "取消",
     "actionRetry": "重试",
     "actionRestore": "恢复",
-    "restoreHint": "重新打开该主机会话后可恢复"
+    "restoreHint": "重新打开该主机会话后可恢复",
+    "actionFailed": "操作失败：{{reason}}",
+    "conflictTitle": "目标已存在",
+    "conflictMessage": "目标路径已存在同名文件，请选择处理方式。",
+    "conflictTargetLabel": "目标路径",
+    "conflictCandidateLabel": "重命名候选",
+    "conflictSkip": "跳过",
+    "conflictOverwrite": "覆盖",
+    "conflictRename": "重命名",
+    "conflictRenameTo": "重命名为「{{name}}」"
   }
 }
