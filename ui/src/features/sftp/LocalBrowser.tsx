@@ -7,26 +7,59 @@
 //!   全名）+ 大小（等宽 dim、右对齐；目录为占位符）；
 //! - 导航：点击目录进入；工具栏 `..` 返回上级（根路径禁用）；面包屑根与
 //!   路径段逐级可点（Windows 盘符根 `C:\` 单列，POSIX 根 `/`）；
-//! - 拖拽源（Task 9 交接）：文件与目录行都可 draggable，dataTransfer 的
-//!   `application/x-tk-local` 携带 JSON `{path,name,isDir,size}`；本任务
-//!   不实现 drop 入队。
+//! - 拖拽源：文件行 draggable，dataTransfer 的 `application/x-tk-local`
+//!   携带 JSON `{path,name,isDir,size}`；目录行 v1 不支持拖拽，dragstart
+//!   直接阻止并以提示条说明原因；
+//! - drop 目标（Task 9）：接受远端源的 `application/x-tk-remote`，按
+//!   Download 入队；目标目录为 drop 所在目录行路径，文件行/空白区取
+//!   当前本地路径；入栏高亮经 `data-drag-over` 由 DualPane 呈现。
 
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useState, type DragEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { homeDir } from '@tauri-apps/api/path'
 import { File as FileIcon, Folder } from 'lucide-react'
 import { formatBytes } from './format'
-import { listLocalDirectory, type LocalEntry } from './transferApi'
+import {
+  LOCAL_DRAG_MIME,
+  REMOTE_DRAG_MIME,
+  dropTargetDirectory,
+  hasDragMime,
+  joinLocalPath,
+  readDragPayload,
+  useDragOverSignal,
+  type DropNotice,
+  type LocalDragPayload,
+  type RemoteDragPayload,
+} from './dragDrop'
+import {
+  enqueueTransferWithConflict,
+  listLocalDirectory,
+  type ConflictHandler,
+  type LocalEntry,
+  type TransferJob,
+} from './transferApi'
 
-/** 拖拽源 MIME（Task 9 契约）。 */
-export const LOCAL_DRAG_MIME = 'application/x-tk-local'
+/** 拖拽源 MIME（Task 9 契约；定义在 dragDrop，保留此导出供既有引用）。 */
+export { LOCAL_DRAG_MIME } from './dragDrop'
 
-/** 拖拽源载荷（Task 9 消费；字段名为跨栏契约，保持 camelCase）。 */
-export interface LocalDragPayload {
-  path: string
-  name: string
-  isDir: boolean
-  size: number
+export interface LocalBrowserProps {
+  /** 后端 u64 会话号（下载入队用；与远端栏同一会话）。 */
+  sessionId: number
+  /** 冲突处理回调（T10 以 ConflictDialog 注入；缺省时提示且不入队）。 */
+  onConflict?: ConflictHandler
+  /** 跨栏拖拽入栏状态（DualPane 消费）。 */
+  onDragOverChange?: (over: boolean) => void
+}
+
+/** 远端源载荷守卫：字段缺失/类型不符按忽略处理。 */
+function isRemoteDragPayload(value: unknown): value is RemoteDragPayload {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.path === 'string' &&
+    typeof record.name === 'string' &&
+    typeof record.is_dir === 'boolean'
+  )
 }
 
 /** 路径是否根（POSIX `/`、Windows 盘符根 `C:\` / `C:/`）。 */
@@ -103,7 +136,11 @@ function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
-export default function LocalBrowser() {
+export default function LocalBrowser({
+  sessionId,
+  onConflict,
+  onDragOverChange,
+}: LocalBrowserProps) {
   const { t } = useTranslation()
   const [path, setPath] = useState<string | null>(null)
   const [entries, setEntries] = useState<LocalEntry[]>([])
@@ -111,6 +148,8 @@ export default function LocalBrowser() {
   const [homeError, setHomeError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
+  const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
+  const dragOver = useDragOverSignal(onDragOverChange)
 
   // 起始路径与列表：path 为 null 时先解析 homeDir；失败落到可重试错误。
   // 卸载或切换时丢弃晚到的结果（防止旧目录响应覆盖新目录）。
@@ -167,6 +206,7 @@ export default function LocalBrowser() {
     setLoading(true)
     setError(null)
     setHomeError(null)
+    setDropNotice(null)
     setEntries([])
     setPath(target)
   }
@@ -179,6 +219,84 @@ export default function LocalBrowser() {
     setReloadToken((token) => token + 1)
   }
 
+  // —— 本地侧 drop 目标（远端 → 本地 = Download）——
+  // 只接受远端源 MIME；enter/leave 计数驱动 DualPane 入栏高亮。
+
+  const handleDragEnter = (event: DragEvent<HTMLDivElement>): void => {
+    dragOver.enter(hasDragMime(event.dataTransfer, REMOTE_DRAG_MIME))
+  }
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>): void => {
+    if (!hasDragMime(event.dataTransfer, REMOTE_DRAG_MIME)) return
+    event.preventDefault()
+    if (event.dataTransfer !== null) event.dataTransfer.dropEffect = 'copy'
+    dragOver.over(true)
+  }
+
+  // leave 无条件递减：enter 已按 MIME 过滤，不兼容拖拽的深度恒为 0；避免
+  // 个别浏览器在 dragleave 阶段不再暴露 types 时高亮卡住。
+  const handleDragLeave = (): void => {
+    dragOver.leave(true)
+  }
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>): void => {
+    const dataTransfer = event.dataTransfer
+    if (!hasDragMime(dataTransfer, REMOTE_DRAG_MIME)) return
+    event.preventDefault()
+    dragOver.reset()
+
+    const payload = readDragPayload<unknown>(dataTransfer, REMOTE_DRAG_MIME)
+    if (!isRemoteDragPayload(payload)) return
+    if (payload.is_dir) {
+      setDropNotice({ message: t('sftp.directoryDragUnsupported') })
+      return
+    }
+    // 起始路径尚未解析（homeDir 失败/加载中）：没有可用目标目录。
+    if (path === null) return
+
+    const targetDir = dropTargetDirectory(event.target, path)
+    setDropNotice(null)
+    const job: TransferJob = {
+      session_id: sessionId,
+      direction: 'download',
+      local_path: joinLocalPath(targetDir, payload.name),
+      remote_path: payload.path,
+    }
+    void enqueueTransferWithConflict(job, onConflict).then(
+      (outcome) => {
+        if (outcome === 'conflict-unhandled') {
+          setDropNotice({ message: t('sftp.dropConflictUnavailable') })
+        }
+      },
+      (reason: unknown) => {
+        const detail = errorText(reason)
+        setDropNotice({ message: t('sftp.dropFailed', { reason: detail }), detail })
+      },
+    )
+  }
+
+  /** 行拖拽源：文件行写本地载荷；目录行 v1 阻止并提示。 */
+  const startDrag = (entry: LocalEntry) => (event: DragEvent<HTMLDivElement>): void => {
+    setDropNotice(null)
+    if (entry.is_dir) {
+      event.preventDefault()
+      setDropNotice({ message: t('sftp.directoryDragUnsupported') })
+      return
+    }
+    const payload: LocalDragPayload = {
+      path: entry.path,
+      name: entry.name,
+      isDir: false,
+      size: entry.size,
+    }
+    const dataTransfer = event.dataTransfer
+    if (dataTransfer !== null) {
+      // 拖拽源声明 copy；drop 端只决定 dropEffect。
+      dataTransfer.effectAllowed = 'copy'
+      dataTransfer.setData(LOCAL_DRAG_MIME, JSON.stringify(payload))
+    }
+  }
+
   const renderRow = (entry: LocalEntry): ReactNode => {
     const isDir = entry.is_dir
     return (
@@ -189,23 +307,10 @@ export default function LocalBrowser() {
         data-name={entry.name}
         data-path={entry.path}
         data-is-dir={isDir ? '1' : '0'}
-        // 文件与目录行都为拖拽源（目录是否可入队由 Task 9 决定）。
+        // 文件行为拖拽源；目录行保持可尝试但 dragstart 被阻止并提示。
         draggable
         onClick={isDir ? () => navigate(entry.path) : undefined}
-        onDragStart={(event) => {
-          const payload: LocalDragPayload = {
-            path: entry.path,
-            name: entry.name,
-            isDir,
-            size: entry.size,
-          }
-          const dataTransfer = event.dataTransfer
-          if (dataTransfer !== null) {
-            // 拖拽源声明 copy；drop 端（Task 9）只决定 dropEffect。
-            dataTransfer.effectAllowed = 'copy'
-            dataTransfer.setData(LOCAL_DRAG_MIME, JSON.stringify(payload))
-          }
-        }}
+        onDragStart={startDrag(entry)}
       >
         {isDir ? (
           <Folder size={14} strokeWidth={1.5} aria-hidden="true" className="sftp-icon" />
@@ -239,6 +344,10 @@ export default function LocalBrowser() {
       data-testid="local-browser"
       data-path={path ?? ''}
       aria-busy={loading}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
     >
       <div className="sftp-toolbar">
         <nav className="sftp-breadcrumb" aria-label={t('sftp.localPath')}>
@@ -289,6 +398,16 @@ export default function LocalBrowser() {
           )}
         </nav>
       </div>
+
+      {dropNotice !== null && (
+        <div
+          className="sftp-action-error"
+          data-testid="local-drop-notice"
+          title={dropNotice.detail ?? dropNotice.message}
+        >
+          {dropNotice.message}
+        </div>
+      )}
 
       {loading ? (
         <div className="sftp-loading" data-testid="local-loading" aria-label={t('sftp.loading')}>

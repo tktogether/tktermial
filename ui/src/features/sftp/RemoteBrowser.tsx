@@ -17,9 +17,12 @@
 //! - 状态：loading 骨架、empty（此目录为空）、error（按权限/SFTP 不可用/
 //!   其他分类的 i18n 原因 + 原始错误 title + 重试）；工具栏显式刷新用于
 //!   动作结果不确定后的对账，刷新不复位动作错误条；
-//! - 拖拽源（Task 9 交接）：文件行 draggable，dataTransfer 的
-//!   `application/x-tk-remote` 携带 JSON `{path, name, is_dir}`；目录行
-//!   v1 不可拖拽（draggable=false，title 提示）。
+//! - 拖拽源：文件行 draggable，dataTransfer 的 `application/x-tk-remote`
+//!   携带 JSON `{path, name, is_dir}`；目录行 v1 不可拖拽（draggable=false，
+//!   title 提示）；
+//! - drop 目标（Task 9）：接受本地源的 `application/x-tk-local`，按 Upload
+//!   入队；目标目录为 drop 所在目录行路径，文件行/空白区取当前远端路径；
+//!   入栏高亮经 `data-drag-over` 由 DualPane 呈现。
 
 import { useEffect, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -36,22 +39,51 @@ import ConfirmDialog from '../../components/ConfirmDialog'
 import TextPromptDialog from '../../components/TextPromptDialog'
 import { formatBytes, formatRemoteMtime } from './format'
 import {
+  LOCAL_DRAG_MIME,
+  REMOTE_DRAG_MIME,
+  dropTargetDirectory,
+  hasDragMime,
+  joinRemotePath,
+  readDragPayload,
+  useDragOverSignal,
+  type DropNotice,
+  type LocalDragPayload,
+} from './dragDrop'
+import {
+  enqueueTransferWithConflict,
   listRemoteDirectory,
   mkdirRemote,
   remotePathExists,
   removeRemote,
   renameRemote,
+  type ConflictHandler,
   type RemoteEntry,
+  type TransferJob,
 } from './transferApi'
 
-/** 拖拽源 MIME（Task 9 契约）。 */
-export const REMOTE_DRAG_MIME = 'application/x-tk-remote'
+/** 拖拽源 MIME（Task 9 契约；定义在 dragDrop，保留此导出供既有引用）。 */
+export { REMOTE_DRAG_MIME } from './dragDrop'
 
 export interface RemoteBrowserProps {
   /** 传输 store 的主机身份（SftpPanel 交接上下文；本任务不消费，随根节点暴露）。 */
   hostId: string | null
   /** 后端 u64 会话号（SftpPanel 已校验为正安全整数）。 */
   sessionId: number
+  /** 冲突处理回调（T10 以 ConflictDialog 注入；缺省时提示且不入队）。 */
+  onConflict?: ConflictHandler
+  /** 跨栏拖拽入栏状态（DualPane 消费）。 */
+  onDragOverChange?: (over: boolean) => void
+}
+
+/** 本地源载荷守卫：字段缺失/类型不符按忽略处理。 */
+function isLocalDragPayload(value: unknown): value is LocalDragPayload {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.path === 'string' &&
+    typeof record.name === 'string' &&
+    typeof record.isDir === 'boolean'
+  )
 }
 
 /** 右键菜单条目。 */
@@ -82,11 +114,6 @@ interface PendingRename {
 
 /** 列表错误分类：权限拒绝 / SFTP 不可用 / 其他（决定错误文案，避免只有重试）。 */
 type LoadFailureKind = 'permission' | 'unavailable' | 'generic'
-
-/** 远端 POSIX 路径拼接（根路径避免产生 `//name`）。 */
-function joinRemotePath(base: string, name: string): string {
-  return base.endsWith('/') ? `${base}${name}` : `${base}/${name}`
-}
 
 /** 跳转路径归一化：去掉重复/末尾 `/`，保留绝对路径语义。 */
 function normalizeRemotePath(value: string): string {
@@ -125,14 +152,21 @@ function classifyLoadFailure(reason: string): LoadFailureKind {
   return 'generic'
 }
 
-export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps) {
+export default function RemoteBrowser({
+  hostId,
+  sessionId,
+  onConflict,
+  onDragOverChange,
+}: RemoteBrowserProps) {
   const { t } = useTranslation()
   const [path, setPath] = useState('/')
   const [entries, setEntries] = useState<RemoteEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
+  const dragOver = useDragOverSignal(onDragOverChange)
   const [prompt, setPrompt] = useState<PromptState | null>(null)
   const [pendingDelete, setPendingDelete] = useState<RemoteEntry | null>(null)
   const [pendingRename, setPendingRename] = useState<PendingRename | null>(null)
@@ -152,6 +186,7 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
     setLoading(true)
     setError(null)
     setActionError(null)
+    setDropNotice(null)
     setEntries([])
     setPath(next)
   }
@@ -325,11 +360,72 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
       .catch(fail)
   }
 
-  /** 文件行拖拽源：dataTransfer 携带远端路径/名称/类型（Task 9 消费）。 */
+  // —— 远端侧 drop 目标（本地 → 远端 = Upload）——
+  // 只接受本地源 MIME；enter/leave 计数驱动 DualPane 入栏高亮。
+
+  const handleDragEnter = (event: DragEvent<HTMLDivElement>): void => {
+    dragOver.enter(hasDragMime(event.dataTransfer, LOCAL_DRAG_MIME))
+  }
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>): void => {
+    if (!hasDragMime(event.dataTransfer, LOCAL_DRAG_MIME)) return
+    event.preventDefault()
+    if (event.dataTransfer !== null) event.dataTransfer.dropEffect = 'copy'
+    dragOver.over(true)
+  }
+
+  // leave 无条件递减：enter 已按 MIME 过滤，不兼容拖拽的深度恒为 0；避免
+  // 个别浏览器在 dragleave 阶段不再暴露 types 时高亮卡住。
+  const handleDragLeave = (): void => {
+    dragOver.leave(true)
+  }
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>): void => {
+    const dataTransfer = event.dataTransfer
+    if (!hasDragMime(dataTransfer, LOCAL_DRAG_MIME)) return
+    event.preventDefault()
+    dragOver.reset()
+
+    const payload = readDragPayload<unknown>(dataTransfer, LOCAL_DRAG_MIME)
+    if (!isLocalDragPayload(payload)) return
+    if (payload.isDir) {
+      setDropNotice({ message: t('sftp.directoryDragUnsupported') })
+      return
+    }
+
+    const targetDir = dropTargetDirectory(event.target, path)
+    setDropNotice(null)
+    const job: TransferJob = {
+      session_id: sessionId,
+      direction: 'upload',
+      local_path: payload.path,
+      remote_path: joinRemotePath(targetDir, payload.name),
+    }
+    void enqueueTransferWithConflict(job, onConflict).then(
+      (outcome) => {
+        if (outcome === 'conflict-unhandled') {
+          setDropNotice({ message: t('sftp.dropConflictUnavailable') })
+        }
+      },
+      (reason: unknown) => {
+        const detail = errorText(reason)
+        setDropNotice({ message: t('sftp.dropFailed', { reason: detail }), detail })
+      },
+    )
+  }
+
+  /** 文件行拖拽源：dataTransfer 携带远端路径/名称/类型（本地侧下载消费）。 */
   const startDrag = (entry: RemoteEntry) => (event: DragEvent<HTMLDivElement>): void => {
+    setDropNotice(null)
+    // 目录行 v1 不可拖拽（draggable=false）；此处防御性阻止外部误触发。
+    if (entry.is_dir) {
+      event.preventDefault()
+      setDropNotice({ message: t('sftp.directoryDragUnsupported') })
+      return
+    }
     event.dataTransfer?.setData(
       REMOTE_DRAG_MIME,
-      JSON.stringify({ path: entry.path, name: entry.name, is_dir: entry.is_dir }),
+      JSON.stringify({ path: entry.path, name: entry.name, is_dir: false }),
     )
   }
 
@@ -430,6 +526,10 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
       data-host-id={hostId ?? ''}
       data-session-id={String(sessionId)}
       aria-busy={loading}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
     >
       <div className="sftp-toolbar">
         <nav className="sftp-breadcrumb" aria-label={t('sftp.path')}>
@@ -499,6 +599,16 @@ export default function RemoteBrowser({ hostId, sessionId }: RemoteBrowserProps)
           <FolderPlus size={14} strokeWidth={1.5} />
         </button>
       </div>
+
+      {dropNotice !== null && (
+        <div
+          className="sftp-action-error"
+          data-testid="remote-drop-notice"
+          title={dropNotice.detail ?? dropNotice.message}
+        >
+          {dropNotice.message}
+        </div>
+      )}
 
       {actionError !== null && (
         <div className="sftp-action-error" data-testid="remote-action-error" title={actionError}>

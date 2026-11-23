@@ -6,8 +6,8 @@
 //! - 导航：点击目录进入、`..` 返回上级、根路径上级按钮禁用；
 //! - 状态：loading 骨架、empty（此目录为空）、error（分类 i18n 原因 +
 //!   原始错误 title + 重试）；`homeDir()` 失败显示可重试错误且不静默空列表；
-//! - 拖拽源（Task 9 交接）：文件与目录行都为 draggable，
-//!   `application/x-tk-local` 携带 JSON `{path,name,isDir,size}`；
+//! - 拖拽源（Task 9）：文件行以 `application/x-tk-local` 携带
+//!   JSON `{path,name,isDir,size}`；目录行 dragstart 阻止并提示；
 //! - DualPane：左本地右远端固定 50/50 结构，两侧预留 `data-drag-over`
 //!   钩子（本任务不实现跨栏 drop）。
 
@@ -42,7 +42,7 @@ function fileEntry(name: string, size: number, path = `${HOME}/${name}`): LocalE
 }
 
 function renderLocal() {
-  return render(<LocalBrowser />)
+  return render(<LocalBrowser sessionId={7} />)
 }
 
 function rowOf(name: string): HTMLElement {
@@ -374,8 +374,8 @@ describe('晚到响应丢弃（评审 M2）', () => {
   })
 })
 
-describe('拖拽源（Task 9 交接）', () => {
-  it('文件与目录行都可拖拽，application/x-tk-local 携带 {path,name,isDir,size}', async () => {
+describe('拖拽源（Task 9）', () => {
+  it('文件行写入 application/x-tk-local 载荷；目录行 dragstart 被阻止并提示', async () => {
     localListMock.mockResolvedValueOnce([dirEntry('docs'), fileEntry('zeta.txt', 1536)])
     renderLocal()
     await screen.findByTestId('local-entry-docs')
@@ -385,24 +385,20 @@ describe('拖拽源（Task 9 交接）', () => {
     expect(dirRow.getAttribute('draggable')).toBe('true')
     expect(fileRow.getAttribute('draggable')).toBe('true')
 
+    // 目录拖拽 v1 不支持：dragstart 阻止且不写入载荷，提示条说明原因。
     const dirDataTransfer = {
       setData: vi.fn(),
       effectAllowed: 'none',
     }
-    fireEvent.dragStart(dirRow, {
-      dataTransfer: dirDataTransfer as unknown as DataTransfer,
-    })
-    const [dirType, dirPayload] = dirDataTransfer.setData.mock.calls[0] as [string, string]
-    expect(dirType).toBe(LOCAL_DRAG_MIME)
-    expect(LOCAL_DRAG_MIME).toBe('application/x-tk-local')
-    // 拖拽源声明 copy（T9 drop 端只决定 dropEffect）。
-    expect(dirDataTransfer.effectAllowed).toBe('copy')
-    expect(JSON.parse(dirPayload)).toEqual({
-      path: `${HOME}/docs`,
-      name: 'docs',
-      isDir: true,
-      size: 0,
-    })
+    expect(
+      fireEvent.dragStart(dirRow, {
+        dataTransfer: dirDataTransfer as unknown as DataTransfer,
+      }),
+    ).toBe(false)
+    expect(dirDataTransfer.setData).not.toHaveBeenCalled()
+    expect(screen.getByTestId('local-drop-notice').textContent).toContain(
+      '目录拖拽暂不支持，请拖拽文件',
+    )
 
     const fileDataTransfer = {
       setData: vi.fn(),

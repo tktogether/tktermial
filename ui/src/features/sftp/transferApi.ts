@@ -120,6 +120,36 @@ export async function addTransfers(jobs: TransferJob[]): Promise<TransferAddResu
   return invoke<TransferAddResult[]>('transfer_add', { jobs })
 }
 
+/** 冲突处理回调（Task 9 契约）：由上层以对话框注入，A10 接入实现。 */
+export type ConflictHandler = (
+  job: TransferJob,
+  renameCandidate?: string,
+) => Promise<ConflictStrategy>
+
+/** 单项入队结果：已入队 / 按用户选择跳过 / 冲突但无处理入口。 */
+export type EnqueueOutcome = 'queued' | 'skipped' | 'conflict-unhandled'
+
+/**
+ * 单项入队（Task 9）：先无策略预判冲突；目标已存在时由 `onConflict`
+ * 决定策略后带 `conflict` 字段重入队。skip 不入队；未注入回调时返回
+ * `conflict-unhandled`（调用方必须提示，不得静默覆盖/跳过）；回调拒绝
+ * 原样上抛（调用方提示后可继续操作）。
+ */
+export async function enqueueTransferWithConflict(
+  job: TransferJob,
+  onConflict?: ConflictHandler,
+): Promise<EnqueueOutcome> {
+  const first = (await addTransfers([job]))[0]
+  if (first === undefined || first.conflict !== true) return 'queued'
+  if (onConflict === undefined) return 'conflict-unhandled'
+  const strategy = await onConflict(job, first.rename_candidate)
+  if (strategy === 'skip') return 'skipped'
+  // overwrite/rename 由后端在指定策略下选目标（rename 用后端空闲候选名）。
+  const confirmed = (await addTransfers([{ ...job, conflict: strategy }]))[0]
+  if (confirmed !== undefined && confirmed.conflict === true) return 'conflict-unhandled'
+  return 'queued'
+}
+
 /** 队列快照（按任务 id 升序）。 */
 export async function listTransfers(): Promise<TransferItemDto[]> {
   return invoke<TransferItemDto[]>('transfer_list')
