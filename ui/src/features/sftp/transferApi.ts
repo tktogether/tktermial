@@ -22,6 +22,13 @@ export type ConflictStrategy = 'overwrite' | 'skip' | 'rename'
 /** 后端队列状态（restore-pending 只存在于前端视图，不在线格式中）。 */
 export type TransferState = 'queued' | 'running' | 'paused' | 'done' | 'failed'
 
+/** 源文件续传指纹（与后端 `TransferFingerprint` 线格式一致）。 */
+export interface TransferFingerprint {
+  size: number
+  /** 修改时间（Unix 秒）；服务器/平台无法提供时为缺省或 null。 */
+  mtime_secs?: number | null
+}
+
 /** `transfer_add` 单项入队请求（字段名与后端 serde 结构一一对应）。 */
 export interface TransferJob {
   session_id: number
@@ -34,6 +41,8 @@ export interface TransferJob {
   part_path?: string
   /** 旧进度元数据；实际 offset 以后端 `.part` 长度为权威。 */
   offset?: number
+  /** 跨会话续传凭据：旧任务源指纹；不一致时后端首次尝试立即失败。 */
+  source_fingerprint?: TransferFingerprint
 }
 
 /** `transfer_add` 单项结果；Skip 策略与冲突预判时 id 缺省。 */
@@ -56,6 +65,8 @@ export interface TransferItemDto {
   /** 本次任务创建的 `.part` 路径；前端持久化后供重启恢复复用。 */
   part_path: string
   error?: string
+  /** 源续传凭据（首次尝试捕获/重绑带入）；前端持久化后供后续恢复/重绑。 */
+  fingerprint?: TransferFingerprint
 }
 
 /** 远端目录条目（`remote_list` 行）。 */

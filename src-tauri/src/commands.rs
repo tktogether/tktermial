@@ -1235,6 +1235,10 @@ pub struct TransferJob {
     /// 旧进度元数据（初始展示值）；实际恢复点由服务按 `.part` 长度校正。
     #[serde(default)]
     pub offset: Option<u64>,
+    /// 跨会话续传凭据：旧任务的源指纹。提供时服务首次尝试即复核当前源，
+    /// 不一致立即 Failed（复用 `.part` 前拒绝）；前端只在行有指纹时携带。
+    #[serde(default)]
+    pub source_fingerprint: Option<TransferFingerprint>,
 }
 
 /// `transfer_add` 的单项结果：
@@ -1291,6 +1295,9 @@ pub struct TransferItemDto {
     pub part_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 源续传凭据（首次尝试捕获/重绑带入）；前端落盘后供下次恢复/重绑复核。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<TransferFingerprint>,
 }
 
 /// `TransferItem` → 队列 DTO（任务 id 升序由服务保证）。
@@ -1306,6 +1313,7 @@ pub fn item_to_dto(item: &TransferItem) -> TransferItemDto {
         state: item.state,
         part_path: item.part_path.clone(),
         error: item.error.clone(),
+        fingerprint: item.fingerprint.clone(),
     }
 }
 
@@ -1505,6 +1513,7 @@ pub fn job_to_item(job: &TransferJob, target: String, size: u64) -> TransferItem
         offset: job.offset.unwrap_or(0),
         state: TransferState::Queued,
         error: None,
+        fingerprint: job.source_fingerprint.clone(),
         overwrite_authorized: matches!(job.conflict, Some(ConflictStrategy::Overwrite)),
     };
     match job.direction {

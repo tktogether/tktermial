@@ -86,6 +86,7 @@ function seed(
       pendingProgress: {},
       pendingDone: {},
       retiredIds: [],
+      busyIds: [],
     })
   })
 }
@@ -153,6 +154,8 @@ beforeEach(() => {
     activeHostSessions: {},
     pendingProgress: {},
     pendingDone: {},
+    retiredIds: [],
+    busyIds: [],
     ...ORIGINAL_ACTIONS,
   })
 })
@@ -305,7 +308,7 @@ describe('传输队列抽屉：按状态分派操作', () => {
   it('queued/running→暂停+取消，paused→恢复+取消，failed→重试+取消，done 无操作', () => {
     const pause = vi.fn(async () => true)
     const resume = vi.fn(async () => 'queued' as const)
-    const cancel = vi.fn(async () => true)
+    const cancel = vi.fn(async () => 'canceled' as const)
     const retry = vi.fn(async () => 'queued' as const)
     useTransferStore.setState({ pause, resume, cancel, retry })
 
@@ -348,7 +351,7 @@ describe('传输队列抽屉：按状态分派操作', () => {
 
   it('restore-pending：恢复按钮仅在 canRestore=true 时可用，不可用有 title 说明', () => {
     const restore = vi.fn(async () => 9)
-    const cancel = vi.fn(async () => true)
+    const cancel = vi.fn(async () => 'canceled' as const)
     useTransferStore.setState({ restore, cancel })
 
     const restored = viewItem({
@@ -409,6 +412,18 @@ describe('传输队列抽屉：按状态分派操作', () => {
     expect(error.textContent).toBe('会话已断开：打开主机后可重试')
   })
 
+  it('retry 返回 restarted：提示续传凭据缺失、已从头开始', async () => {
+    const retry = vi.fn(async () => 'restarted' as const)
+    useTransferStore.setState({ retry })
+    seed([viewItem({ id: 4, state: 'failed', error: 'boom' })], { 'host-a': [7] })
+    render(<TransferQueue />)
+    openDrawer()
+
+    fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
+    const error = await screen.findByTestId('transfer-queue-error')
+    expect(error.textContent).toBe('跨会话续传凭据缺失，已从头开始传输。')
+  })
+
   it('failed 行跨会话重试冲突 skip：提示已跳过并保持失败', async () => {
     const handler = vi.fn(async (): Promise<ConflictStrategy> => 'skip')
     useTransferStore.setState({
@@ -427,6 +442,7 @@ describe('传输队列抽屉：按状态分派操作', () => {
       pendingProgress: {},
       pendingDone: {},
       retiredIds: [],
+      busyIds: [],
     })
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'transfer_add') return [{ conflict: true, rename_candidate: 'a (1).bin' }]

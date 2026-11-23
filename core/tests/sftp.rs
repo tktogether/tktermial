@@ -19,7 +19,31 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use tk_core::ssh::{HostKeyConfirm, SshAuth, SshConfig, SshError, SshSession, source_fingerprint};
+use tk_core::ssh::{HostKeyConfirm, SshAuth, SshConfig, SshError, SshSession, TransferFingerprint, source_fingerprint};
+
+/// 续传指纹 IPC 线格式：`mtime_secs` 缺省/`null` 均反序列化为 `None`。
+#[test]
+fn transfer_fingerprint_serde_defaults_missing_mtime() {
+    let fingerprint = TransferFingerprint {
+        size: 42,
+        mtime_secs: Some(1_700_000_000),
+    };
+    let json = serde_json::to_string(&fingerprint).expect("serialize fingerprint");
+    assert_eq!(json, r#"{"size":42,"mtime_secs":1700000000}"#);
+
+    let missing: TransferFingerprint =
+        serde_json::from_str(r#"{"size":7}"#).expect("missing mtime defaults");
+    assert_eq!(
+        missing,
+        TransferFingerprint {
+            size: 7,
+            mtime_secs: None,
+        }
+    );
+    let null: TransferFingerprint =
+        serde_json::from_str(r#"{"size":7,"mtime_secs":null}"#).expect("null mtime");
+    assert_eq!(null, missing);
+}
 
 /// 1 MiB roundtrip 测试文件大小（M0 计划既定值）。
 const ROUNDTRIP_SIZE: u64 = 1024 * 1024;

@@ -72,6 +72,10 @@ pub struct TransferItem {
     pub offset: u64,
     pub state: TransferState,
     pub error: Option<String>,
+    /// 源文件续传凭据（首次尝试捕获或跨会话重绑时由命令层带入）。
+    /// 提供时首次尝试会与当前探测比较：不一致立即 Failed 且不复用 `.part`。
+    /// 成功后同步入 DTO，供前端落盘及下一次恢复/重绑。
+    pub fingerprint: Option<TransferFingerprint>,
     /// 仅当用户明确选择 Overwrite 时为 true。收尾（rename part→目标）在
     /// 目标已存在时据此决定是否允许替换；未授权任务发现目标被他人创建即
     /// 拒绝收尾并保留 `.part`（内部字段，不进入 IPC）。
@@ -279,10 +283,12 @@ impl TransferService {
         item.state = TransferState::Queued;
         item.error = None;
         let initial_offset = item.offset;
+        // 命令层带入的旧指纹（跨会话重绑续传凭据）作为首次尝试的比对基线。
+        let fingerprint = item.fingerprint.clone();
         let record = Arc::new(Record {
             data: Mutex::new(RecordData {
                 item,
-                fingerprint: None,
+                fingerprint,
                 pause_requested: false,
                 cancel_requested: false,
                 active_attempt: None,
@@ -396,7 +402,8 @@ impl TransferService {
             }
         } else {
             data.item.size = current.size;
-            data.fingerprint = Some(current);
+            data.fingerprint = Some(current.clone());
+            data.item.fingerprint = Some(current);
         }
         self.inner.requeue_locked(&mut data);
         let attempt = data.attempt;
@@ -656,9 +663,12 @@ impl ServiceInner {
                     self.emit_done(id, false, Some(reason));
                     return;
                 }
+                // 指纹一致：保持 DTO 中的续传凭据（含命令层提供的旧值）。
+                data.item.fingerprint = Some(stored.clone());
             } else {
                 data.item.size = fingerprint.size;
-                data.fingerprint = Some(fingerprint);
+                data.fingerprint = Some(fingerprint.clone());
+                data.item.fingerprint = Some(fingerprint);
             }
         }
 

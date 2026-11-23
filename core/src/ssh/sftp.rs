@@ -26,6 +26,7 @@ use std::path::Path;
 
 use russh_sftp::client::{Config as SftpConfig, SftpSession as RusshSftpSession};
 use russh_sftp::protocol::{OpenFlags, Status, StatusCode};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::SshError;
@@ -106,12 +107,14 @@ fn sort_entries(entries: &mut [RemoteEntry]) {
 /// 本地源文件指纹（续传凭据）：大小与修改时间（秒）。
 ///
 /// 续传前重新计算并与队列元数据中的记录比对；任一字段变化即视为源文件
-/// 已变更，不得继续使用旧 offset。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 已变更，不得继续使用旧 offset。跨进程恢复/跨会话重绑经 IPC 传递，
+/// 故直接参与 serde 线格式（`{size, mtime_secs}`；mtime 缺省为 `None`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferFingerprint {
     /// 文件大小（字节）。
     pub size: u64,
     /// 修改时间（自 Unix 纪元起的秒数）；时间早于纪元或平台无法提供时为 `None`。
+    #[serde(default)]
     pub mtime_secs: Option<u64>,
 }
 

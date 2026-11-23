@@ -250,6 +250,7 @@ function resetTransferStore(): void {
     pendingProgress: {},
     pendingDone: {},
     retiredIds: [],
+    busyIds: [],
     restore: realRestore,
   })
 }
@@ -886,6 +887,7 @@ describe('断线行的动作门控', () => {
       ],
       activeHostSessions: { 'host-a': [7] },
       retiredIds: [],
+      busyIds: [],
     })
     act(() => useTransferStore.getState().onSessionClosed(7))
     expect(useTransferStore.getState().items[0]?.state).toBe('paused')
@@ -916,6 +918,7 @@ describe('断线行的动作门控', () => {
       ],
       activeHostSessions: {},
       retiredIds: [],
+      busyIds: [],
     })
     render(<TransferQueue />)
     fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
@@ -931,6 +934,58 @@ describe('断线行的动作门控', () => {
     const refreshed = within(row).getByRole('button', { name: '重试' }) as HTMLButtonElement
     expect(refreshed.disabled).toBe(false)
     expect(refreshed.getAttribute('title')).toBeNull()
+  })
+
+  it('重绑动作在途时取消按钮禁用并提示，落定后新行可取消', async () => {
+    useTransferStore.setState({
+      items: [
+        viewItem({
+          id: 4,
+          sessionId: 7,
+          hostId: 'host-a',
+          state: 'failed',
+          error: 'boom',
+          bytesDone: 100,
+          size: 1000,
+          partPath: 'C:/tmp/f.bin.4.part',
+          fingerprint: { size: 1000, mtime_secs: 1_700_000_000 },
+        }),
+      ],
+      activeHostSessions: { 'host-a': [22] },
+      retiredIds: [],
+      busyIds: [],
+    })
+    let resolveAdd: ((results: TransferAddResult[]) => void) | undefined
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_add') {
+        return new Promise<TransferAddResult[]>((resolve) => {
+          resolveAdd = resolve
+        })
+      }
+      if (command === 'transfer_list') return Promise.resolve([])
+      return Promise.resolve(undefined)
+    })
+    render(<TransferQueue />)
+    fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
+    fireEvent.click(within(screen.getByTestId('transfer-row-4')).getByRole('button', { name: '重试' }))
+
+    await waitFor(() => {
+      const cancel = within(screen.getByTestId('transfer-row-4')).getByRole('button', {
+        name: '取消',
+      }) as HTMLButtonElement
+      expect(cancel.disabled).toBe(true)
+      expect(cancel.getAttribute('title')).toBe('操作进行中，完成后可取消')
+    })
+
+    resolveAdd?.([{ id: 41 }])
+    await waitFor(() => {
+      expect(useTransferStore.getState().items[0]?.id).toBe(41)
+      const cancel = within(screen.getByTestId('transfer-row-41')).getByRole('button', {
+        name: '取消',
+      }) as HTMLButtonElement
+      expect(cancel.disabled).toBe(false)
+      expect(cancel.getAttribute('title')).toBeNull()
+    })
   })
 })
 
@@ -1106,6 +1161,8 @@ describe('SftpPanel 恢复冲突：复用 ConflictDialog 队列', () => {
 
 // —— 8. 跨会话重绑（Task 13）：failed 行重试 / paused 行恢复 ——
 
+const REBIND_FINGERPRINT = { size: 2048, mtime_secs: 1_700_000_000 }
+
 const REBIND_FIELDS = {
   direction: 'download' as const,
   localPath: 'C:/tmp/f.bin',
@@ -1113,6 +1170,7 @@ const REBIND_FIELDS = {
   bytesDone: 512,
   size: 2048,
   partPath: 'C:/tmp/f.bin.5.part',
+  fingerprint: REBIND_FINGERPRINT,
 }
 
 function rebindItem(
@@ -1130,8 +1188,8 @@ function rebindItem(
   })
 }
 
-/** `transfer_add` 按调用顺序返回给定结果（缺省成功 id=99）；`transfer_list`
- * 固定返回 list。 */
+/** `transfer_add` 按调用顺序返回给定结果；多余调用视为测试错误（不掩盖
+ * 额外入队）。`transfer_list` 固定返回 list。 */
 function installAddSequence(
   results: TransferAddResult[],
   list: TransferItemDto[] = [],
@@ -1141,7 +1199,10 @@ function installAddSequence(
     if (command === 'transfer_add') {
       const result = results[calls]
       calls += 1
-      return Promise.resolve([result ?? { id: 99 }])
+      if (result === undefined) {
+        throw new Error(`unexpected extra transfer_add call #${calls}`)
+      }
+      return Promise.resolve([result])
     }
     if (command === 'transfer_list') return Promise.resolve(list)
     return Promise.resolve(undefined)
@@ -1158,6 +1219,7 @@ function seedRebind(
     pendingProgress: {},
     pendingDone: {},
     retiredIds: [],
+    busyIds: [],
   })
 }
 
@@ -1169,6 +1231,7 @@ function rebackJob(): TransferJob {
     remote_path: '/home/user/f.bin',
     part_path: 'C:/tmp/f.bin.5.part',
     offset: 512,
+    source_fingerprint: REBIND_FINGERPRINT,
   }
 }
 
@@ -1182,7 +1245,8 @@ describe.each([
       useTransferStore.getState()[action](5, onConflict)
 
     it('旧 session 关闭 + 新 host 会话活跃：以新 session/part/offset 重新入队并替换旧行', async () => {
-      seedRebind(state, { 'host-a': [22] })
+      // 多个活跃会话时取最后登记的一个作为重绑目标。
+      seedRebind(state, { 'host-a': [11, 22] })
       // 后端旧 failed 任务仍在 transfer_list（不会自行出队）：reconcile 必须
       // 跳过旧 id，不能把已替换的旧行重建为孤儿。
       installAddSequence(
@@ -1199,6 +1263,7 @@ describe.each([
             state: 'failed',
             part_path: 'C:/tmp/f.bin.5.part',
             error: 'session closed',
+            fingerprint: REBIND_FINGERPRINT,
           },
           {
             id: 41,
@@ -1210,6 +1275,7 @@ describe.each([
             bytes_done: 512,
             state: 'queued',
             part_path: 'C:/tmp/f.bin.5.part',
+            fingerprint: REBIND_FINGERPRINT,
           },
         ],
       )
@@ -1225,11 +1291,28 @@ describe.each([
         state: 'queued',
         bytesDone: 512,
         partPath: 'C:/tmp/f.bin.5.part',
+        fingerprint: REBIND_FINGERPRINT,
       })
       expect(readStorage()).toEqual([
-        expect.objectContaining({ id: 41, sessionId: 22, state: 'queued' }),
+        expect.objectContaining({
+          id: 41,
+          sessionId: 22,
+          state: 'queued',
+          fingerprint: REBIND_FINGERPRINT,
+        }),
       ])
       expect(invokeMock).not.toHaveBeenCalledWith(sameSessionCommand, { id: 5 })
+      expect(useTransferStore.getState().retiredIds).toContain(5)
+
+      // 已退休旧 id 的迟到进度/终态：不重建行、不入 pending 缓冲。
+      useTransferStore.getState().applyProgress(5, {
+        bytes_done: 600,
+        size: 2048,
+        speed_bps: 100,
+      })
+      useTransferStore.getState().applyDone(5, { ok: false, error: 'late failure' })
+      expect(useTransferStore.getState().items).toHaveLength(1)
+      expect(useTransferStore.getState().pendingDone).toEqual({})
     })
 
     it('同 session 仍活跃：沿用后端命令，不重新入队', async () => {
@@ -1357,5 +1440,225 @@ describe.each([
       expect(useTransferStore.getState().items).toHaveLength(1)
       expect(useTransferStore.getState().items[0]?.id).toBe(41)
     })
+
+    it('动作在途时 cancel 返回 in-flight：不取消旧任务；落定后可取消新行', async () => {
+      seedRebind(state, { 'host-a': [22] })
+      let resolveAdd: ((results: TransferAddResult[]) => void) | undefined
+      let cancelCalls = 0
+      invokeMock.mockImplementation((command: string) => {
+        if (command === 'transfer_add') {
+          return new Promise<TransferAddResult[]>((resolve) => {
+            resolveAdd = resolve
+          })
+        }
+        if (command === 'transfer_cancel') {
+          cancelCalls += 1
+          return Promise.resolve(undefined)
+        }
+        if (command === 'transfer_list') return Promise.resolve([])
+        return Promise.resolve(undefined)
+      })
+
+      const pending = run()
+      expect(useTransferStore.getState().busyIds).toContain(5)
+      expect(await useTransferStore.getState().cancel(5)).toBe('in-flight')
+      expect(cancelCalls).toBe(0)
+      expect(useTransferStore.getState().items).toHaveLength(1)
+      expect(useTransferStore.getState().items[0]?.id).toBe(5)
+
+      resolveAdd?.([{ id: 41 }])
+      expect(await pending).toBe('queued')
+      expect(useTransferStore.getState().busyIds).not.toContain(5)
+      expect(useTransferStore.getState().items).toHaveLength(1)
+      expect(useTransferStore.getState().items[0]?.id).toBe(41)
+
+      // 落定后取消作用于新行 id，旧后端任务不会再被取消。
+      expect(await useTransferStore.getState().cancel(41)).toBe('canceled')
+      expect(cancelCalls).toBe(1)
+      expect(invokeMock).toHaveBeenCalledWith('transfer_cancel', { id: 41 })
+      expect(useTransferStore.getState().items).toHaveLength(0)
+    })
+
+    it('add 成功后、落位前会话关闭：新行落 paused 并保留 part/offset', async () => {
+      seedRebind(state, { 'host-a': [22] })
+      let resolveAdd: ((results: TransferAddResult[]) => void) | undefined
+      invokeMock.mockImplementation((command: string) => {
+        if (command === 'transfer_add') {
+          return new Promise<TransferAddResult[]>((resolve) => {
+            resolveAdd = resolve
+          })
+        }
+        if (command === 'transfer_list') return Promise.resolve([])
+        return Promise.resolve(undefined)
+      })
+
+      const pending = run()
+      useTransferStore.getState().onSessionClosed(22)
+      resolveAdd?.([{ id: 41 }])
+      expect(await pending).toBe('queued')
+      const item = useTransferStore.getState().items[0]
+      expect(item).toMatchObject({
+        id: 41,
+        sessionId: 22,
+        state: 'paused',
+        bytesDone: 512,
+        partPath: 'C:/tmp/f.bin.5.part',
+        fingerprint: REBIND_FINGERPRINT,
+      })
+      expect(item.error).toBeUndefined()
+    })
+
+    it('冲突确认期间会话关闭：不再二次入队，旧行保持原状态并返回 session-closed', async () => {
+      seedRebind(state, { 'host-a': [22] })
+      installAddSequence([{ conflict: true, rename_candidate: 'f (1).bin' }])
+      const handler = vi.fn(async () => {
+        useTransferStore.getState().onSessionClosed(22)
+        return 'overwrite' as const
+      })
+
+      expect(await run(handler)).toBe('session-closed')
+      expect(addJobs()).toHaveLength(1)
+      expect(useTransferStore.getState().items[0]).toMatchObject({
+        id: 5,
+        state,
+        partPath: 'C:/tmp/f.bin.5.part',
+        bytesDone: 512,
+      })
+    })
+
+    it('冲突二次 add 成功后、落位前会话关闭：新行落 paused', async () => {
+      seedRebind(state, { 'host-a': [22] })
+      let addCalls = 0
+      let resolveSecond: ((results: TransferAddResult[]) => void) | undefined
+      invokeMock.mockImplementation((command: string) => {
+        if (command === 'transfer_add') {
+          addCalls += 1
+          if (addCalls === 1) {
+            return Promise.resolve<TransferAddResult[]>([
+              { conflict: true, rename_candidate: 'f (1).bin' },
+            ])
+          }
+          return new Promise<TransferAddResult[]>((resolve) => {
+            resolveSecond = resolve
+          })
+        }
+        if (command === 'transfer_list') return Promise.resolve([])
+        return Promise.resolve(undefined)
+      })
+      const handler = vi.fn(async () => 'overwrite' as const)
+
+      const pending = run(handler)
+      await waitFor(() => expect(resolveSecond).toBeDefined())
+      useTransferStore.getState().onSessionClosed(22)
+      resolveSecond?.([{ id: 41 }])
+      expect(await pending).toBe('queued')
+      expect(useTransferStore.getState().items[0]).toMatchObject({
+        id: 41,
+        sessionId: 22,
+        state: 'paused',
+        bytesDone: 512,
+        partPath: 'C:/tmp/f.bin.5.part',
+      })
+    })
+
+    it('缺少指纹：不复用 part/offset，从头入队并返回 restarted', async () => {
+      useTransferStore.setState({
+        items: [rebindItem(state, { fingerprint: undefined })],
+        activeHostSessions: { 'host-a': [22] },
+        pendingProgress: {},
+        pendingDone: {},
+        retiredIds: [],
+        busyIds: [],
+      })
+      installAddSequence([{ id: 41 }])
+
+      expect(await run()).toBe('restarted')
+      expect(addJobs()[0]).toEqual({
+        session_id: 22,
+        direction: 'download',
+        local_path: 'C:/tmp/f.bin',
+        remote_path: '/home/user/f.bin',
+      })
+      expect(addJobs()[0]).not.toHaveProperty('part_path')
+      expect(addJobs()[0]).not.toHaveProperty('offset')
+      expect(addJobs()[0]).not.toHaveProperty('source_fingerprint')
+      expect(useTransferStore.getState().items[0]).toMatchObject({
+        id: 41,
+        sessionId: 22,
+        state: 'queued',
+        bytesDone: 0,
+      })
+      expect(useTransferStore.getState().items[0]?.partPath).toBeUndefined()
+    })
+
+    it('重绑入队被拒后可再次重试成功（错误可恢复）', async () => {
+      seedRebind(state, { 'host-a': [22] })
+      let addCalls = 0
+      invokeMock.mockImplementation((command: string) => {
+        if (command === 'transfer_add') {
+          addCalls += 1
+          if (addCalls === 1) return Promise.reject(new Error('add failed'))
+          return Promise.resolve<TransferAddResult[]>([{ id: 41 }])
+        }
+        if (command === 'transfer_list') return Promise.resolve([])
+        return Promise.resolve(undefined)
+      })
+
+      await expect(run()).rejects.toThrow('add failed')
+      expect(useTransferStore.getState().items[0]).toMatchObject({
+        id: 5,
+        state,
+        partPath: 'C:/tmp/f.bin.5.part',
+      })
+      expect(useTransferStore.getState().busyIds).not.toContain(5)
+
+      expect(await run()).toBe('queued')
+      expect(useTransferStore.getState().items).toHaveLength(1)
+      expect(useTransferStore.getState().items[0]?.id).toBe(41)
+    })
   },
 )
+
+describe('重绑目标路径（上传 rename）', () => {
+  it('上传方向 rename：候选名换远端目标，本地源路径不变', async () => {
+    useTransferStore.setState({
+      items: [
+        rebindItem('failed', {
+          direction: 'upload',
+          localPath: 'C:/tmp/f.bin',
+          remotePath: '/home/user/f.bin',
+        }),
+      ],
+      activeHostSessions: { 'host-a': [22] },
+      pendingProgress: {},
+      pendingDone: {},
+      retiredIds: [],
+      busyIds: [],
+    })
+    installAddSequence([
+      { conflict: true, rename_candidate: 'f (1).bin' },
+      { id: 42, rename_candidate: 'f (1).bin' },
+    ])
+    const handler = vi.fn(async () => 'rename' as const)
+
+    expect(await useTransferStore.getState().retry(5, handler)).toBe('queued')
+    expect(addJobs()[1]).toMatchObject({
+      session_id: 22,
+      direction: 'upload',
+      conflict: 'rename',
+      source_fingerprint: REBIND_FINGERPRINT,
+    })
+    expect(addJobs()[1]).not.toHaveProperty('part_path')
+    expect(addJobs()[1]).not.toHaveProperty('offset')
+    const item = useTransferStore.getState().items[0]
+    expect(item).toMatchObject({
+      id: 42,
+      direction: 'upload',
+      localPath: 'C:/tmp/f.bin',
+      remotePath: '/home/user/f (1).bin',
+      bytesDone: 0,
+      state: 'queued',
+    })
+    expect(item.partPath).toBeUndefined()
+  })
+})

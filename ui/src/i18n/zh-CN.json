@@ -378,6 +378,8 @@
     "retrySessionClosed": "会话已断开：打开主机后可重试",
     "retrySkipped": "已跳过重试，该任务保持失败；可取消该行后重新传输。",
     "retryConflict": "重试未完成（目标已存在或会话状态已变化）：请重试，或取消该行后重新传输。",
+    "rebindRestarted": "跨会话续传凭据缺失，已从头开始传输。",
+    "cancelBusy": "操作进行中，完成后可取消",
     "conflictTitle": "目标已存在",
     "conflictMessage": "目标路径已存在同名文件，请选择处理方式。",
     "conflictTargetLabel": "目标路径",

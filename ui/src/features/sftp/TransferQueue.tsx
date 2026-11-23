@@ -104,6 +104,8 @@ function TransferRow({
   // 该 host 有活跃新会话（跨会话重绑）。
   const resumeAvailable = useTransferStore((state) => state.canResume(item.id))
   const retryAvailable = useTransferStore((state) => state.canRetry(item.id))
+  // 同行 retry/resume/restore 在途时禁用取消（避免旧 `.part` 清理与新任务竞态）。
+  const actionBusy = useTransferStore((state) => state.isActionInFlight(item.id))
   const percent = progressPercent(item)
   const directionLabel =
     item.direction === 'upload'
@@ -173,7 +175,13 @@ function TransferRow({
             </button>
           )}
           {item.state !== 'done' && (
-            <button type="button" className="transfer-action" onClick={onCancel}>
+            <button
+              type="button"
+              className="transfer-action"
+              onClick={onCancel}
+              disabled={actionBusy}
+              title={actionBusy ? t('transfer.cancelBusy') : undefined}
+            >
               {t('transfer.actionCancel')}
             </button>
           )}
@@ -299,6 +307,8 @@ export default function TransferQueue({
     void Promise.resolve(pending).then((result) => {
       if (result === 'skipped') {
         setActionError({ message: t('transfer.retrySkipped') })
+      } else if (result === 'restarted') {
+        setActionError({ message: t('transfer.rebindRestarted') })
       } else if (result === 'conflict-unhandled') {
         setActionError({ message: t('transfer.retryConflict') })
       } else if (result === 'session-closed') {
@@ -316,10 +326,24 @@ export default function TransferQueue({
     void Promise.resolve(pending).then((result) => {
       if (result === 'skipped') {
         setActionError({ message: t('transfer.resumeSkipped') })
+      } else if (result === 'restarted') {
+        setActionError({ message: t('transfer.rebindRestarted') })
       } else if (result === 'conflict-unhandled') {
         setActionError({ message: t('transfer.resumeConflict') })
+      } else if (result === 'unavailable') {
+        setActionError({ message: t('transfer.restoreConflict') })
       } else if (result === 'session-closed') {
         setActionError({ message: t('transfer.resumeSessionClosed') })
+      }
+    }, reportFailure)
+  }
+
+  /** 取消动作：在途竞态下显示忙碌提示（正常情况下按钮已禁用）。 */
+  const performCancel = (id: number): void => {
+    setActionError(null)
+    void Promise.resolve(cancel(id)).then((result) => {
+      if (result === 'in-flight') {
+        setActionError({ message: t('transfer.cancelBusy') })
       }
     }, reportFailure)
   }
@@ -371,7 +395,7 @@ export default function TransferQueue({
                 item={item}
                 onPause={() => perform(pause, item.id)}
                 onResume={() => performResume(item.id)}
-                onCancel={() => perform(cancel, item.id)}
+                onCancel={() => performCancel(item.id)}
                 onRetry={() => performRetry(item.id)}
                 onRestore={() => performRestore(item.id)}
               />

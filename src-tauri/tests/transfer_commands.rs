@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tk_core::ssh::TransferFingerprint;
 use tktermial_lib::commands::{
     ensure_overwrite_authorized, finalize_local, item_to_dto, job_to_item,
     part_path_belongs_to_target, part_path_for, resolve_conflict, verify_transfer_complete,
@@ -79,6 +80,7 @@ fn upload_job() -> TransferJob {
         conflict: None,
         part_path: None,
         offset: None,
+        source_fingerprint: None,
     }
 }
 
@@ -91,6 +93,7 @@ fn download_job() -> TransferJob {
         conflict: None,
         part_path: None,
         offset: None,
+        source_fingerprint: None,
     }
 }
 
@@ -130,7 +133,7 @@ fn transfer_job_maps_restore_part_path_and_offset() {
     assert_eq!(item.size, 1000, "size still comes from source stat");
 }
 
-/// 普通入队不携带恢复字段：缺失的 part_path/offset/conflict 反序列化为 None。
+/// 普通入队不携带恢复字段：缺失的 part_path/offset/conflict/指纹反序列化为 None。
 #[test]
 fn transfer_job_missing_restore_fields_deserializes() {
     let json = r#"{"session_id":7,"direction":"upload","local_path":"/local/a","remote_path":"/remote/b"}"#;
@@ -138,6 +141,39 @@ fn transfer_job_missing_restore_fields_deserializes() {
     assert!(job.conflict.is_none());
     assert!(job.part_path.is_none());
     assert!(job.offset.is_none());
+    assert!(job.source_fingerprint.is_none());
+}
+
+/// 跨会话重绑：旧源指纹随 job 进入队列条目，供服务首次尝试复核。
+#[test]
+fn transfer_job_carries_source_fingerprint_into_item() {
+    let mut job = upload_job();
+    job.part_path = Some(String::from("/remote/target.bin.42.part"));
+    job.offset = Some(700);
+    job.source_fingerprint = Some(TransferFingerprint {
+        size: 1000,
+        mtime_secs: None,
+    });
+    let item = job_to_item(&job, String::from("/remote/target.bin"), 1000);
+    assert_eq!(
+        item.fingerprint,
+        Some(TransferFingerprint {
+            size: 1000,
+            mtime_secs: None,
+        }),
+        "fingerprint preserved for first-attempt validation"
+    );
+
+    // 线格式：mtime 缺省/`null` 均反序列化为 None。
+    let json = r#"{"session_id":7,"direction":"upload","local_path":"/local/a","remote_path":"/remote/b","source_fingerprint":{"size":10}}"#;
+    let job: TransferJob = serde_json::from_str(json).expect("fingerprint job deserializes");
+    assert_eq!(
+        job.source_fingerprint,
+        Some(TransferFingerprint {
+            size: 10,
+            mtime_secs: None,
+        })
+    );
 }
 
 /// 恢复 part 路径必须形如 `{target}.{旧id}.part`，拒绝任意文件复用。
@@ -328,6 +364,10 @@ fn transfer_item_to_dto_maps_offset_and_state() {
         offset: 512,
         state: TransferState::Paused,
         error: Some(String::from("paused")),
+        fingerprint: Some(TransferFingerprint {
+            size: 2048,
+            mtime_secs: Some(1_700_000_000),
+        }),
         overwrite_authorized: false,
     };
     let dto = item_to_dto(&item);
@@ -337,6 +377,11 @@ fn transfer_item_to_dto_maps_offset_and_state() {
     assert_eq!(dto.bytes_done, 512, "offset exposed as bytes_done");
     assert_eq!(dto.size, 2048, "size mapped");
     assert_eq!(dto.state, TransferState::Paused, "state mapped");
+    assert_eq!(
+        dto.fingerprint,
+        item.fingerprint,
+        "fingerprint exposed for persistence/rebind"
+    );
     assert_eq!(
         dto.part_path, "/local/out.bin.5.part",
         "part path exposed for restart restore persistence"

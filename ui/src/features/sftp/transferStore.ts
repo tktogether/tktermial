@@ -49,6 +49,7 @@ import {
   type TransferAddResult,
   type TransferDirection,
   type TransferDonePayload,
+  type TransferFingerprint,
   type TransferItemDto,
   type TransferJob,
   type TransferProgressPayload,
@@ -65,20 +66,34 @@ export type TransferStateView = TransferState | 'restore-pending'
  * （无活跃会话/状态变化/冲突未处理/响应无效）为 `null`。 */
 export type RestoreResult = number | 'skipped' | null
 
-/** 队列动作（retry/resume）明确结果：`queued` 成功重新入队；`skipped`
- * 用户跳过冲突（行保持原状态）；`conflict-unhandled` 冲突但无处理器；
- * `session-closed` 无活跃 host 会话；`invalid` 行状态不允许；`in-flight`
- * 单行闸门拦截的重复点击。 */
+/** 队列动作（retry/resume）明确结果：`queued` 成功重新入队；`restarted`
+ * 跨会话续传凭据缺失，已丢弃旧 part/offset 从头入队；`skipped` 用户跳过
+ * 冲突（行保持原状态）；`conflict-unhandled` 冲突但无处理器；
+ * `session-closed` 无活跃 host 会话；`unavailable` 恢复流未完成（无会话/
+ * 冲突未处理/响应无效）；`invalid` 行状态不允许；`in-flight` 单行闸门拦截
+ * 的重复点击。 */
 export type TransferActionOutcome =
   | 'queued'
+  | 'restarted'
   | 'skipped'
   | 'conflict-unhandled'
   | 'session-closed'
+  | 'unavailable'
   | 'invalid'
   | 'in-flight'
 
+/** 取消结果：`canceled` 已执行（后端任务已取消/本地待恢复行已移除）；
+ * `in-flight` 同行 retry/resume/restore 正在执行（未发后端取消）；`invalid`
+ * 行不存在或已完成。 */
+export type CancelOutcome = 'canceled' | 'in-flight' | 'invalid'
+
 /** 跨会话重绑结果（restore/retry/resume 共用 helper）。 */
-type RebindOutcome = 'queued' | 'skipped' | 'conflict-unhandled' | 'session-closed'
+type RebindOutcome =
+  | 'queued'
+  | 'restarted'
+  | 'skipped'
+  | 'conflict-unhandled'
+  | 'session-closed'
 
 /** 队列行视图（Task 10 消费）。hostId 为书签 uuid（恢复门控依据）。 */
 export interface TransferItemView {
@@ -94,6 +109,8 @@ export interface TransferItemView {
   speedBps: number
   /** 后端为该任务分配的 `.part` 路径（经 transfer_list 捕获；恢复时回传）。 */
   partPath?: string
+  /** 源续传凭据（经 transfer_list 捕获；跨会话重绑/重启恢复时回传复核）。 */
+  fingerprint?: TransferFingerprint
   error?: string
 }
 
@@ -119,6 +136,7 @@ interface PersistedTransferItem {
   bytesDone: number
   size: number
   partPath?: string
+  fingerprint?: TransferFingerprint
 }
 
 export interface TransferStoreState {
@@ -127,9 +145,12 @@ export interface TransferStoreState {
    * 同主机可多会话（分屏/多页签），任一存活即可恢复。 */
   activeHostSessions: Record<string, number[]>
   /** 已成功跨会话重绑、从视图移除的旧后端任务 id（进程内，不持久化）。
-   * 后端 failed 记录仍留在 `transfer_list`，reconcile/迟到事件按此跳过，
-   * 避免旧行被重建为孤儿。 */
+   * 后端 failed/paused 记录仍留在 `transfer_list`，reconcile/迟到事件按此
+   * 跳过，避免旧行被重建为孤儿。条目数随重绑次数增长，量级受用户传输行
+   * 数约束，进程重启即清空。 */
   retiredIds: number[]
+  /** retry/resume/restore 正在执行的行 id（UI 据此禁用取消；动作落定后恢复）。 */
+  busyIds: number[]
   /** 行登记前到达的未知 id 进度（只保留最新一条）。 */
   pendingProgress: Record<number, TransferProgressPayload>
   /** 行登记前到达的未知 id 完成事件。 */
@@ -148,7 +169,9 @@ export interface TransferStoreState {
    * 活跃新会话→跨会话重绑（新 session + 原 part/offset，冲突三策略）。
    * 不可执行/重复点击按 `TransferActionOutcome` 明确返回。 */
   resume(id: number, onConflict?: ConflictHandler): Promise<TransferActionOutcome>
-  cancel(id: number): Promise<boolean>
+  /** 取消：同行 retry/resume/restore 在途时返回 `in-flight` 且不发后端取消；
+   * 只有空闲行才执行取消/移除。 */
+  cancel(id: number): Promise<CancelOutcome>
   /** 重试失败行：原 session 活跃→`transfer_retry`；旧会话关闭但主机有
    * 活跃新会话→跨会话重绑（新 session + 原 part/offset，冲突三策略）。
    * 不可执行/重复点击按 `TransferActionOutcome` 明确返回。 */
@@ -175,6 +198,8 @@ export interface TransferStoreState {
   canResume(id: number): boolean
   /** 该 hostId 是否有活跃会话（跨会话重绑门控）。 */
   hasActiveHostSession(hostId: string | null): boolean
+  /** 该行是否有 retry/resume/restore 在途（UI 取消按钮门控）。 */
+  isActionInFlight(id: number): boolean
   /** 任务所属会话是否仍活跃（断线后 paused 行的恢复按钮门控；旧 id 在
    * 重连后仍视为不活跃——后端任务仍绑定已关闭的会话）。 */
   isSessionActive(sessionId: number): boolean
@@ -254,6 +279,23 @@ function isRestorableState(value: unknown): value is TransferStateView {
   )
 }
 
+/** 持久化/DTO 指纹形态校验；`mtime_secs` 缺省或 null 归一为缺省。 */
+function parseFingerprint(value: unknown): TransferFingerprint | null {
+  if (!isRecord(value)) return null
+  const { size, mtime_secs } = value
+  if (!isNonNegativeInteger(size)) return null
+  if (
+    mtime_secs !== undefined &&
+    mtime_secs !== null &&
+    !isNonNegativeInteger(mtime_secs)
+  ) {
+    return null
+  }
+  return mtime_secs === undefined || mtime_secs === null
+    ? { size }
+    : { size, mtime_secs }
+}
+
 /** 持久化值的形态校验（存档可能来自旧版本/被篡改；非法条目丢弃）。 */
 function parsePersistedItem(value: unknown): PersistedTransferItem | null {
   if (!isRecord(value)) return null
@@ -268,6 +310,7 @@ function parsePersistedItem(value: unknown): PersistedTransferItem | null {
     bytesDone,
     size,
     partPath,
+    fingerprint,
   } = value
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id === 0) return null
   if (!isPositiveInteger(sessionId)) return null
@@ -278,6 +321,12 @@ function parsePersistedItem(value: unknown): PersistedTransferItem | null {
   if (!isRestorableState(state)) return null
   if (!isNonNegativeInteger(bytesDone) || !isNonNegativeInteger(size)) return null
   if (partPath !== undefined && (typeof partPath !== 'string' || partPath === '')) return null
+  let parsedFingerprint: TransferFingerprint | undefined
+  if (fingerprint !== undefined) {
+    const parsed = parseFingerprint(fingerprint)
+    if (parsed === null) return null
+    parsedFingerprint = parsed
+  }
   return {
     id,
     sessionId,
@@ -289,6 +338,7 @@ function parsePersistedItem(value: unknown): PersistedTransferItem | null {
     bytesDone,
     size,
     ...(partPath === undefined ? {} : { partPath }),
+    ...(parsedFingerprint === undefined ? {} : { fingerprint: parsedFingerprint }),
   }
 }
 
@@ -305,6 +355,7 @@ function toPersistedItem(item: TransferItemView): PersistedTransferItem | null {
     bytesDone: item.bytesDone,
     size: item.size,
     ...(item.partPath === undefined ? {} : { partPath: item.partPath }),
+    ...(item.fingerprint === undefined ? {} : { fingerprint: item.fingerprint }),
   }
 }
 
@@ -334,6 +385,8 @@ function sessionForHost(
 
 /** 后端队列行 → 视图行（reconcile 发现 store 未登记的 id 时创建）。 */
 function viewFromDto(dto: TransferItemDto): TransferItemView {
+  const fingerprint =
+    dto.fingerprint === undefined ? undefined : parseFingerprint(dto.fingerprint)
   return {
     id: dto.id,
     sessionId: dto.session_id,
@@ -346,6 +399,7 @@ function viewFromDto(dto: TransferItemDto): TransferItemView {
     size: dto.size,
     speedBps: 0,
     ...(dto.part_path === '' ? {} : { partPath: dto.part_path }),
+    ...(fingerprint === null || fingerprint === undefined ? {} : { fingerprint }),
     ...(dto.error === undefined ? {} : { error: dto.error }),
   }
 }
@@ -354,6 +408,9 @@ function viewFromDto(dto: TransferItemDto): TransferItemView {
 function mergeDto(item: TransferItemView, dto: TransferItemDto): TransferItemView {
   const terminal = item.state === 'done' || item.state === 'failed'
   const state = terminal ? item.state : dto.state
+  // DTO 指纹缺省时保留行内既有凭据（避免入队后首次探测前 reconcile 清空）。
+  const fingerprint =
+    dto.fingerprint === undefined ? undefined : parseFingerprint(dto.fingerprint)
   return {
     ...item,
     sessionId: dto.session_id,
@@ -366,6 +423,7 @@ function mergeDto(item: TransferItemView, dto: TransferItemDto): TransferItemVie
     speedBps: state === 'running' ? item.speedBps : 0,
     error: terminal ? item.error : dto.error,
     ...(dto.part_path === '' ? {} : { partPath: dto.part_path }),
+    ...(fingerprint === null || fingerprint === undefined ? {} : { fingerprint }),
   }
 }
 
@@ -419,8 +477,9 @@ function consumePendingEvents(
  * restore / retry / resume 换 id 落位：处理并发 reconcile 已在 newId 建行的竞态。
  *
  * - newId 行已存在（reconcile 从 transfer_list 先建）：保留该行的后端快照
- *   状态/进度/partPath，补旧行的 hostId，并移除旧行（只留一行）。
- * - newId 行不存在：把旧行原地改为 newId（原行为）。
+ *   状态/进度/partPath，补旧行的 hostId，并移除旧行（只留一行）；非终态行
+ *   按 `landingState` 落位（落位前会话关闭时不得显示 queued）。
+ * - newId 行不存在：把旧行原地改为 newId，状态按 `landingState`。
  * - 旧行在 await 期间被移除：按旧元数据补一行，避免后端任务无对应视图。
  */
 function placeRestoredRow(
@@ -429,9 +488,11 @@ function placeRestoredRow(
   newId: number,
   restored: TransferItemView,
   sessionId: number,
+  landingState: 'queued' | 'paused' = 'queued',
 ): TransferItemView[] {
   const existing = items.find((item) => item.id === newId)
   if (existing !== undefined) {
+    const terminal = existing.state === 'done' || existing.state === 'failed'
     return items
       .filter((item) => item.id !== localId)
       .map((item) =>
@@ -441,6 +502,13 @@ function placeRestoredRow(
               // reconcile 行可能没有 hostId（入队登记尚未发生），从恢复行补齐。
               hostId: item.hostId ?? restored.hostId,
               sessionId,
+              ...(terminal
+                ? {}
+                : {
+                    state: landingState,
+                    speedBps: 0,
+                    error: undefined,
+                  }),
               ...(item.partPath === undefined && restored.partPath !== undefined
                 ? { partPath: restored.partPath }
                 : {}),
@@ -451,7 +519,7 @@ function placeRestoredRow(
   const local = items.find((item) => item.id === localId)
   if (local !== undefined) {
     // 恢复元数据（rename 后的目标/进度/partPath 清空）整体落位；行身份与
-    // 状态覆写为正 id + queued。
+    // 状态覆写为正 id + landingState。
     const { partPath, ...restoredRest } = restored
     return patchItem(items, localId, (current) => {
       const next: TransferItemView = {
@@ -459,7 +527,7 @@ function placeRestoredRow(
         ...restoredRest,
         id: newId,
         sessionId,
-        state: 'queued',
+        state: landingState,
         speedBps: 0,
         error: undefined,
       }
@@ -474,7 +542,7 @@ function placeRestoredRow(
       ...restored,
       id: newId,
       sessionId,
-      state: 'queued',
+      state: landingState,
       speedBps: 0,
       error: undefined,
     },
@@ -499,20 +567,32 @@ async function rebindAcrossSession(
 ): Promise<RebindOutcome> {
   const sessionId = sessionForHost(get().activeHostSessions, item.hostId)
   if (sessionId === null) return 'session-closed'
-  // 旧任务元数据 + 旧 `.part` 路径 + 旧 offset：后端按 `.part` 实际长度
-  // 校正起点，并校验 part 必须属于目标（不接受任意路径）。
+  // 续传凭据：仅当行有源指纹时才复用旧 `.part`/offset 并携带指纹复核；
+  // 缺指纹时旧 part/offset 不可信，按全新传输入队（避免续错源内容）。
+  const hasFingerprint = item.fingerprint !== undefined
+  const discardedProgress =
+    !hasFingerprint && (item.partPath !== undefined || item.bytesDone > 0)
   const job: TransferJob = {
     session_id: sessionId,
     direction: item.direction,
     local_path: item.localPath,
     remote_path: item.remotePath,
-    offset: item.bytesDone,
   }
-  if (item.partPath !== undefined) job.part_path = item.partPath
+  if (hasFingerprint) {
+    job.offset = item.bytesDone
+    if (item.partPath !== undefined) job.part_path = item.partPath
+    job.source_fingerprint = item.fingerprint
+  }
+  // 新行元数据：无指纹时进度归零并清 part；rename 再按候选名换目标。
+  const baseRebound: TransferItemView = hasFingerprint
+    ? item
+    : { ...item, bytesDone: 0, partPath: undefined }
+  // 会话在 add 返回后可能已关闭：落位前复检，失效则落 paused 而非 queued。
+  const sessionStillActive = (): boolean => get().isSessionActive(sessionId)
 
   const first = (await addTransfers([job]))[0]
   let newId: number | undefined
-  let rebound = item
+  let rebound = baseRebound
   if (first?.conflict === true) {
     // 目标已存在：由上层 ConflictDialog/onConflict 队列决定策略。
     if (onConflict === undefined) return 'conflict-unhandled'
@@ -521,6 +601,8 @@ async function rebindAcrossSession(
       // 用户选择跳过：不重入队，行保持原状态（可提示后取消重拖）。
       return 'skipped'
     }
+    // 冲突确认期间会话可能关闭：不再以已关闭会话发起第二次入队。
+    if (!sessionStillActive()) return 'session-closed'
     const confirmedJob: TransferJob = { ...job, conflict: strategy }
     if (strategy === 'rename') {
       // 重命名后目标改变：旧 `.part` 属于旧目标，按新目标全新入队。
@@ -535,7 +617,7 @@ async function rebindAcrossSession(
     }
     if (strategy === 'rename') {
       // 以后端最终结果为准（目标可能在探测后消失，此时路径保持原目标）。
-      rebound = renamedRestoreItem(item, confirmed?.rename_candidate)
+      rebound = renamedRestoreItem(baseRebound, confirmed?.rename_candidate)
     }
   } else {
     newId = first?.id
@@ -543,14 +625,25 @@ async function rebindAcrossSession(
   }
 
   const oldId = item.id
-  // 后端旧 failed 任务仍留在 transfer_list：记入 retiredIds，避免 reconcile
-  // 把已替换的旧行重建为孤儿。
+  // 后端旧 failed/paused 任务仍留在 transfer_list：记入 retiredIds，避免
+  // reconcile 把已替换的旧行重建为孤儿（进程重启即清空）。
   if (isPositiveInteger(oldId) && !get().retiredIds.includes(oldId)) {
     set({ retiredIds: [...get().retiredIds, oldId] })
   }
+  // 先对账再落位：捕获新 id 的后端快照/partPath；landingState 在落位时
+  // 强制生效，避免 reconcile 把“落位前会话关闭”的 paused 行显示回 queued。
+  await get().reconcile()
+  const landingState = sessionStillActive() ? 'queued' : 'paused'
   // 并发 reconcile 可能已为 newId 建行：合并元数据并移除旧行，保证内存/
   // 持久化只有一行、不共用同一 partPath 双任务。
-  const next = placeRestoredRow(get().items, oldId, newId, rebound, sessionId)
+  const next = placeRestoredRow(
+    get().items,
+    oldId,
+    newId,
+    rebound,
+    sessionId,
+    landingState,
+  )
   // 新 id 的 done/progress 事件可能已先于本次登记到达：先消费缓冲。
   const consumed = consumePendingEvents(
     next,
@@ -563,18 +656,42 @@ async function rebindAcrossSession(
     pendingDone: consumed.pendingDone,
   })
   persist(consumed.items)
-  await get().reconcile()
-  return 'queued'
+  return discardedProgress ? 'restarted' : 'queued'
 }
 
 /** restore/retry/resume 共用的单行动作 in-flight 闸门（以行 id 为键）：
  * 并发第二次动作直接返回，禁止同一行双入队。 */
 const actionInFlight = new Set<number>()
 
+/** 进入动作：登记模块级闸门并同步响应式 busyIds（UI 取消按钮据此禁用）。 */
+function beginAction(
+  get: () => TransferStoreState,
+  set: (partial: Partial<TransferStoreState>) => void,
+  id: number,
+): void {
+  actionInFlight.add(id)
+  if (!get().busyIds.includes(id)) {
+    set({ busyIds: [...get().busyIds, id] })
+  }
+}
+
+/** 动作落定：释放闸门并移除 busyIds（重复调用安全）。 */
+function endAction(
+  get: () => TransferStoreState,
+  set: (partial: Partial<TransferStoreState>) => void,
+  id: number,
+): void {
+  actionInFlight.delete(id)
+  if (get().busyIds.includes(id)) {
+    set({ busyIds: get().busyIds.filter((current) => current !== id) })
+  }
+}
+
 export const useTransferStore = create<TransferStoreState>()((set, get) => ({
   items: [],
   activeHostSessions: {},
   retiredIds: [],
+  busyIds: [],
   pendingProgress: {},
   pendingDone: {},
 
@@ -756,10 +873,12 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       // 同一闸门，此处不预先占用）。
       const restored = await get().restore(id, onConflict)
       if (typeof restored === 'number') return 'queued'
-      return restored === 'skipped' ? 'skipped' : 'invalid'
+      if (restored === 'skipped') return 'skipped'
+      // 无活跃会话/冲突未处理/响应无效：区别于“行状态不允许”的 invalid。
+      return 'unavailable'
     }
     if (item.state !== 'paused') return 'invalid'
-    actionInFlight.add(id)
+    beginAction(get, set, id)
     try {
       if (get().isSessionActive(item.sessionId)) {
         await resumeTransfer(id)
@@ -776,31 +895,41 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       // 旧会话已关闭：对应主机有活跃新会话时以新 sessionId 重绑。
       return await rebindAcrossSession(get, set, item, onConflict)
     } finally {
-      actionInFlight.delete(id)
+      endAction(get, set, id)
     }
   },
 
   async cancel(id) {
-    const item = findItem(get().items, id)
-    if (item === undefined || item.state === 'done') return false
-    if (item.state === 'restore-pending') {
-      // 旧进程的队列条目已不存在，不能 transfer_cancel；仅移除本地行。
+    // 同行 retry/resume/restore 在途：拒绝取消，避免旧 `.part` 正被新任务
+    // 复用/替换时后端 cancel 把它删除（清理与新任务竞态）。
+    if (actionInFlight.has(id)) return 'in-flight'
+    // 取消自身也占用闸门：并发 retry/resume 不得在取消清理期间入队。
+    actionInFlight.add(id)
+    try {
+      const item = findItem(get().items, id)
+      if (item === undefined || item.state === 'done') return 'invalid'
+      if (item.state === 'restore-pending') {
+        // 旧进程的队列条目已不存在，不能 transfer_cancel；仅移除本地行。
+        const next = get().items.filter((current) => current.id !== id)
+        set({ items: next })
+        persist(next)
+        return 'canceled'
+      }
+      await cancelTransfer(id)
+      // 取消后行被移除：即便此 id 曾被重绑退休，也不再需要额外标记。
       const next = get().items.filter((current) => current.id !== id)
       set({ items: next })
       persist(next)
-      return true
+      return 'canceled'
+    } finally {
+      actionInFlight.delete(id)
     }
-    await cancelTransfer(id)
-    const next = get().items.filter((current) => current.id !== id)
-    set({ items: next })
-    persist(next)
-    return true
   },
 
   async retry(id, onConflict) {
     // 单行闸门（restore/retry/resume 共用）：并发第二次直接返回。
     if (actionInFlight.has(id)) return 'in-flight'
-    actionInFlight.add(id)
+    beginAction(get, set, id)
     try {
       const item = findItem(get().items, id)
       if (item === undefined || item.state !== 'failed') return 'invalid'
@@ -819,14 +948,14 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       // 旧会话已关闭：对应主机有活跃新会话时以新 sessionId 重绑。
       return await rebindAcrossSession(get, set, item, onConflict)
     } finally {
-      actionInFlight.delete(id)
+      endAction(get, set, id)
     }
   },
 
   async restore(id, onConflict) {
     // in-flight guard：retry/resume/restore 共用，并发第二次直接返回。
     if (actionInFlight.has(id)) return null
-    actionInFlight.add(id)
+    beginAction(get, set, id)
     try {
       const item = findItem(get().items, id)
       if (item === undefined || item.state !== 'restore-pending') return null
@@ -842,6 +971,8 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
         offset: item.bytesDone,
       }
       if (item.partPath !== undefined) job.part_path = item.partPath
+      // 有指纹时随恢复请求回传，后端首次尝试即复核源是否变化。
+      if (item.fingerprint !== undefined) job.source_fingerprint = item.fingerprint
 
       const first = (await addTransfers([job]))[0]
       let newId: number | undefined
@@ -898,7 +1029,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       await get().reconcile()
       return newId
     } finally {
-      actionInFlight.delete(id)
+      endAction(get, set, id)
     }
   },
 
@@ -937,6 +1068,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
         size: record.size,
         speedBps: 0,
         ...(record.partPath === undefined ? {} : { partPath: record.partPath }),
+        ...(record.fingerprint === undefined ? {} : { fingerprint: record.fingerprint }),
       })
     }
     set({ items: restored })
@@ -1002,6 +1134,10 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
 
   hasActiveHostSession(hostId) {
     return sessionForHost(get().activeHostSessions, hostId) !== null
+  },
+
+  isActionInFlight(id) {
+    return get().busyIds.includes(id)
   },
 
   canRetry(id) {

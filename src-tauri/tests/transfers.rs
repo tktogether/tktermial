@@ -405,6 +405,7 @@ fn item(session_id: u64, part_path: &str, size: u64) -> TransferItem {
         offset: 0,
         state: TransferState::Queued,
         error: None,
+        fingerprint: None,
         overwrite_authorized: false,
     }
 }
@@ -871,5 +872,140 @@ async fn short_transfer_fails_without_finalize_and_keeps_part() {
             .iter()
             .any(|event| matches!(event, TransferEvent::Done { ok: false, .. })),
         "failure reported via done event"
+    );
+}
+
+/// 12. 跨会话重绑：旧指纹与当前 probe 一致 → 复用旧 `.part` 续传，成功
+/// 后把指纹同步到队列条目（供前端落盘与下次重绑）。
+#[tokio::test]
+async fn provided_fingerprint_matching_probe_reuses_part_and_syncs_item() {
+    let (fake, mut stops, _gate) = make_fake(
+        FakeMode::Stream {
+            chunk: 10,
+            delay: Duration::from_millis(1),
+        },
+        100,
+    );
+    let service = make_service(&fake);
+    let part = "fingerprint-match.part";
+    fake.set_written(part, 40);
+    let expected = TransferFingerprint {
+        size: 100,
+        mtime_secs: Some(1_700_000_000),
+    };
+    let mut rebind = item(1, part, 100);
+    rebind.offset = 40;
+    rebind.fingerprint = Some(expected.clone());
+    let id = service.add(rebind);
+
+    eventually(|| find(&service, id).state == TransferState::Done).await;
+    let _ = next_stop(&mut stops).await;
+    let queued = find(&service, id);
+    assert_eq!(
+        queued.fingerprint,
+        Some(expected),
+        "confirmed fingerprint exposed for later persistence/rebind"
+    );
+    assert_eq!(
+        fake.starts.lock().expect("starts lock").first().copied(),
+        Some((id, 40)),
+        "first attempt resumes from the actual .part length"
+    );
+    assert_eq!(
+        fake.written_at(part),
+        100,
+        "reused .part completed to source size"
+    );
+    assert!(
+        fake.targets
+            .lock()
+            .expect("targets lock")
+            .contains_key("/remote/fingerprint-match.part"),
+        "finalized target produced from resumed part"
+    );
+}
+
+/// 13. 跨会话重绑：旧指纹与当前 probe 不一致 → 首次尝试启动前立即 Failed，
+/// 不发起传输、不探测/改写 `.part`，旧凭据保留供用户排查。
+#[tokio::test]
+async fn provided_fingerprint_mismatch_fails_before_part_probe_and_keeps_part() {
+    let (fake, _stops, _gate) = make_fake(
+        FakeMode::Stream {
+            chunk: 10,
+            delay: Duration::from_millis(1),
+        },
+        100,
+    );
+    // 源已变化：当前 probe size/mtime 与旧指纹不同。
+    fake.change_fingerprint();
+    let service = make_service(&fake);
+    let part = "fingerprint-mismatch.part";
+    fake.set_written(part, 40);
+    let recorded = TransferFingerprint {
+        size: 100,
+        mtime_secs: Some(1_700_000_000),
+    };
+    let mut rebind = item(1, part, 100);
+    rebind.offset = 40;
+    rebind.fingerprint = Some(recorded.clone());
+    let id = service.add(rebind);
+
+    eventually(|| find(&service, id).state == TransferState::Failed).await;
+    let failed = find(&service, id);
+    assert_eq!(
+        failed.fingerprint,
+        Some(recorded),
+        "old credential retained on failure"
+    );
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("fingerprint mismatch")),
+        "failure explains the changed source: {:?}",
+        failed.error
+    );
+    assert!(
+        fake.starts.lock().expect("starts lock").is_empty(),
+        "no transfer attempt started with a stale fingerprint"
+    );
+    assert_eq!(
+        fake.written_at(part),
+        40,
+        ".part length untouched before fingerprint validation"
+    );
+    assert!(
+        fake.removed.lock().expect("removed lock").is_empty(),
+        "part must not be deleted on fingerprint mismatch"
+    );
+    assert!(
+        fake.events_for(id)
+            .iter()
+            .any(|event| matches!(event, TransferEvent::Done { ok: false, .. })),
+        "mismatch reported via done event"
+    );
+}
+
+/// 14. 普通首传未提供指纹：首次尝试捕获当前 probe 并同步到队列条目
+/// （DTO/list 由此可落盘，后续重绑才有凭据）。
+#[tokio::test]
+async fn first_attempt_without_provided_fingerprint_captures_and_exposes_it() {
+    let (fake, mut stops, _gate) = make_fake(
+        FakeMode::Stream {
+            chunk: 10,
+            delay: Duration::from_millis(1),
+        },
+        20,
+    );
+    let service = make_service(&fake);
+    let id = service.add(item(1, "capture.part", 20));
+
+    eventually(|| find(&service, id).state == TransferState::Done).await;
+    let _ = next_stop(&mut stops).await;
+    let captured = fake.fingerprint.lock().expect("fingerprint lock").clone();
+    assert_eq!(
+        find(&service, id).fingerprint,
+        Some(captured),
+        "first attempt fingerprint synced into item for persistence"
     );
 }

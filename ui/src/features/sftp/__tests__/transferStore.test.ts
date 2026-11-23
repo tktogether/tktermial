@@ -19,6 +19,9 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
 
 const invokeMock = vi.mocked(invoke)
 
+/** 续传源指纹夹具（size + mtime；与后端 `TransferFingerprint` 线格式一致）。 */
+const TEST_FINGERPRINT = { size: 100, mtime_secs: 1_700_000_000 }
+
 /** 视图条目构造器（默认一条运行中的上传任务）。 */
 function viewItem(patch: Partial<TransferItemView> = {}): TransferItemView {
   return {
@@ -44,6 +47,7 @@ function seed(
     items,
     activeHostSessions,
     retiredIds: [],
+    busyIds: [],
     pendingProgress: {},
     pendingDone: {},
   })
@@ -84,6 +88,7 @@ beforeEach(() => {
     items: [],
     activeHostSessions: {},
     retiredIds: [],
+    busyIds: [],
     pendingProgress: {},
     pendingDone: {},
   })
@@ -326,6 +331,7 @@ describe('入队登记与持久化', () => {
       items: [],
       activeHostSessions: {},
       retiredIds: [],
+      busyIds: [],
       pendingProgress: {},
       pendingDone: {},
     })
@@ -341,6 +347,31 @@ describe('入队登记与持久化', () => {
     expect(restored.bytesDone).toBe(50)
     expect(restored.speedBps).toBe(0)
     expect(restored.error).toBeUndefined()
+  })
+
+  it('源指纹随失败点落盘并在重启恢复行保留（续传凭据）', async () => {
+    seed([viewItem({ id: 4, state: 'running', fingerprint: TEST_FINGERPRINT })])
+    useTransferStore.getState().applyDone(4, { ok: false, error: 'boom' })
+
+    const persisted = readStorage() as Array<Record<string, unknown>>
+    expect(persisted).toEqual([
+      expect.objectContaining({
+        id: 4,
+        state: 'failed',
+        fingerprint: TEST_FINGERPRINT,
+      }),
+    ])
+
+    useTransferStore.setState({
+      items: [],
+      activeHostSessions: {},
+      retiredIds: [],
+      busyIds: [],
+      pendingProgress: {},
+      pendingDone: {},
+    })
+    expect(useTransferStore.getState().restoreFromStorage()).toBe(1)
+    expect(useTransferStore.getState().items[0]?.fingerprint).toEqual(TEST_FINGERPRINT)
   })
 
   it('进度事件不实时落盘（设计规范：仅在暂停/失败点持久化）', async () => {
@@ -488,6 +519,36 @@ describe('reconcile 与迟到终态', () => {
         partPath: '/home/user/a.bin.3.part',
       }),
     ])
+  })
+
+  it('reconcile 捕获后端源指纹供后续持久化/跨会话续传', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 7,
+            session_id: 7,
+            direction: 'download',
+            local_path: 'C:/tmp/f.bin',
+            remote_path: '/home/user/f.bin',
+            size: 2048,
+            bytes_done: 512,
+            state: 'paused',
+            part_path: 'C:/tmp/f.bin.7.part',
+            fingerprint: TEST_FINGERPRINT,
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await useTransferStore.getState().reconcile()
+    const item = useTransferStore.getState().items[0]
+    expect(item).toMatchObject({
+      id: 7,
+      state: 'paused',
+      fingerprint: TEST_FINGERPRINT,
+    })
   })
 
   it('done 先于行到达：缓冲后 reconcile 补齐行且状态正确', async () => {
@@ -676,6 +737,41 @@ describe('restore-pending 会话门控与恢复', () => {
     })
   })
 
+  it('restore-pending 行 resume 无活跃会话：返回 unavailable 并保持待恢复', async () => {
+    writePersisted([RESTORE_RECORD])
+    useTransferStore.getState().restoreFromStorage()
+    const restoredId = useTransferStore.getState().items[0].id
+
+    expect(await useTransferStore.getState().resume(restoredId)).toBe('unavailable')
+    expect(invokeMock).not.toHaveBeenCalled()
+    expect(useTransferStore.getState().items[0]?.state).toBe('restore-pending')
+  })
+
+  it('restore 携带持久化指纹供后端复核，新行保留指纹', async () => {
+    const record = { ...RESTORE_RECORD, fingerprint: TEST_FINGERPRINT }
+    writePersisted([record])
+    useTransferStore.getState().restoreFromStorage()
+    useTransferStore.getState().registerHostSession('host-a', 22)
+    const restoredId = useTransferStore.getState().items[0].id
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_add') return Promise.resolve([{ id: 41 }])
+      if (command === 'transfer_list') return Promise.resolve([])
+      return Promise.resolve(undefined)
+    })
+
+    expect(await useTransferStore.getState().restore(restoredId)).toBe(41)
+    const addCall = invokeMock.mock.calls.find(([command]) => command === 'transfer_add')
+    if (addCall === undefined) throw new Error('transfer_add was not called')
+    const job = (addCall[1] as { jobs: Array<Record<string, unknown>> }).jobs[0]
+    expect(job).toMatchObject({
+      session_id: 22,
+      part_path: 'C:/tmp/x.bin.3.part',
+      offset: 512,
+      source_fingerprint: TEST_FINGERPRINT,
+    })
+    expect(useTransferStore.getState().items[0]?.fingerprint).toEqual(TEST_FINGERPRINT)
+  })
+
   it('并发 restore 只产生一次 transfer_add（local id in-flight guard）', async () => {
     writePersisted([RESTORE_RECORD])
     useTransferStore.getState().restoreFromStorage()
@@ -786,7 +882,7 @@ describe('restore-pending 会话门控与恢复', () => {
     useTransferStore.getState().restoreFromStorage()
     const restoredId = useTransferStore.getState().items[0].id
 
-    expect(await useTransferStore.getState().cancel(restoredId)).toBe(true)
+    expect(await useTransferStore.getState().cancel(restoredId)).toBe('canceled')
     expect(invokeMock).not.toHaveBeenCalled()
     expect(useTransferStore.getState().items).toEqual([])
     expect(readStorage()).toEqual([])
@@ -828,7 +924,7 @@ describe('任务动作联动后端', () => {
     window.localStorage.setItem(TRANSFER_STORAGE_KEY, JSON.stringify([{ id: 5 }]))
     invokeMock.mockResolvedValueOnce(undefined)
 
-    expect(await useTransferStore.getState().cancel(5)).toBe(true)
+    expect(await useTransferStore.getState().cancel(5)).toBe('canceled')
 
     expect(invokeMock).toHaveBeenCalledWith('transfer_cancel', { id: 5 })
     expect(useTransferStore.getState().items).toEqual([])
