@@ -170,7 +170,7 @@ describe('入队登记与持久化', () => {
         hostId: 'host-b',
         sessionId: 8,
         direction: 'download',
-        localPath: 'C:/tmp/c.bin',
+        localPath: 'C:\\tmp\\c.bin',
         remotePath: '/home/user/c.bin',
         size: 300,
       },
@@ -178,8 +178,8 @@ describe('入队登记与持久化', () => {
 
     const ids = await useTransferStore.getState().trackEnqueued(requests, [
       { id: 3 },
-      { conflict: true, rename_candidate: '/home/user/b (1).bin' },
-      { id: 4, rename_candidate: 'C:/tmp/c (1).bin' },
+      { conflict: true, rename_candidate: 'b (1).bin' },
+      { id: 4, rename_candidate: 'c (1).bin' },
     ])
 
     expect(ids).toEqual([3, 4])
@@ -195,11 +195,11 @@ describe('入队登记与持久化', () => {
       speedBps: 0,
       remotePath: '/home/user/a.bin',
     })
-    // Rename 候选名是最终目标：下载方向改的是本地路径。
+    // Rename 候选名是裸文件名：拼回原目标父目录（下载改本地、上传改远端）。
     expect(items[1]).toMatchObject({
       id: 4,
       hostId: 'host-b',
-      localPath: 'C:/tmp/c (1).bin',
+      localPath: 'C:\\tmp\\c (1).bin',
       remotePath: '/home/user/c.bin',
     })
 
@@ -208,6 +208,71 @@ describe('入队登记与持久化', () => {
     expect(persisted.map((record) => record.id)).toEqual([3, 4])
     expect(persisted[0].hostId).toBe('host-a')
     expect(JSON.stringify(persisted)).not.toMatch(/secret|password|passphrase|token/i)
+  })
+
+  it('rename_candidate 裸名按原目标父目录拼接（上传改远端、下载改本地）', async () => {
+    const requests: EnqueueRequest[] = [
+      {
+        hostId: 'host-a',
+        sessionId: 7,
+        direction: 'upload',
+        localPath: 'C:\\src\\a.txt',
+        remotePath: '/srv/docs/a.txt',
+        size: 10,
+      },
+      {
+        hostId: 'host-b',
+        sessionId: 8,
+        direction: 'download',
+        localPath: 'C:\\Users\\me\\b.txt',
+        remotePath: '/srv/b.txt',
+        size: 20,
+      },
+    ]
+    await useTransferStore.getState().trackEnqueued(requests, [
+      { id: 7, rename_candidate: 'a (1).txt' },
+      { id: 8, rename_candidate: 'b (1).txt' },
+    ])
+
+    const items = useTransferStore.getState().items
+    expect(items[0]).toMatchObject({
+      remotePath: '/srv/docs/a (1).txt',
+      localPath: 'C:\\src\\a.txt',
+    })
+    expect(items[1]).toMatchObject({
+      remotePath: '/srv/b.txt',
+      localPath: 'C:\\Users\\me\\b (1).txt',
+    })
+
+    // 随后的 transfer_list 对账快照与拼接结果一致时不改写目标。
+    invokeMock.mockResolvedValueOnce([
+      {
+        id: 7,
+        session_id: 7,
+        direction: 'upload',
+        local_path: 'C:\\src\\a.txt',
+        remote_path: '/srv/docs/a (1).txt',
+        size: 10,
+        bytes_done: 0,
+        state: 'queued',
+        part_path: '',
+      },
+      {
+        id: 8,
+        session_id: 8,
+        direction: 'download',
+        local_path: 'C:\\Users\\me\\b (1).txt',
+        remote_path: '/srv/b.txt',
+        size: 20,
+        bytes_done: 0,
+        state: 'queued',
+        part_path: '',
+      },
+    ])
+    await useTransferStore.getState().reconcile()
+    const reconciled = useTransferStore.getState().items
+    expect(reconciled[0].remotePath).toBe('/srv/docs/a (1).txt')
+    expect(reconciled[1].localPath).toBe('C:\\Users\\me\\b (1).txt')
   })
 
   it('持久化 roundtrip：done 不落盘、failed 保留；重启后置 restore-pending', async () => {
@@ -704,7 +769,7 @@ describe('restore-pending 会话门控与恢复', () => {
     useTransferStore.getState().restoreFromStorage()
     useTransferStore.getState().registerHostSession('host-a', 22)
     const restoredId = useTransferStore.getState().items[0].id
-    invokeMock.mockResolvedValueOnce([{ conflict: true, rename_candidate: 'C:/tmp/x (1).bin' }])
+    invokeMock.mockResolvedValueOnce([{ conflict: true, rename_candidate: 'x (1).bin' }])
 
     expect(await useTransferStore.getState().restore(restoredId)).toBeNull()
     expect(useTransferStore.getState().items[0].state).toBe('restore-pending')

@@ -67,7 +67,7 @@ import {
 export { REMOTE_DRAG_MIME } from './dragDrop'
 
 export interface RemoteBrowserProps {
-  /** 传输 store 的主机身份（SftpPanel 交接上下文；本任务不消费，随根节点暴露）。 */
+  /** 传输 store 的主机身份（入队登记与重启恢复门控用）。 */
   hostId: string | null
   /** 后端 u64 会话号（SftpPanel 已校验为正安全整数）。 */
   sessionId: number

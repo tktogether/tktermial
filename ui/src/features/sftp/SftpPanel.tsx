@@ -82,9 +82,19 @@ export interface SftpPanelProps {
   activePaneId: string
   /** 关闭活动 pane（断开态提供可执行关闭入口；缺省时只显示提示）。 */
   onClosePane?: (tabId: string, paneId: string) => void
+  /**
+   * 测试/集成诊断缝：冲突处理器就绪时回调（生产不传）。用于在组件卸载
+   * 后直接 await 处理器返回的 Promise，验证未决请求按 skip 收尾。
+   */
+  onConflictHandlerReady?: (handler: ConflictHandler) => void
 }
 
-export default function SftpPanel({ tabId, activePaneId, onClosePane }: SftpPanelProps) {
+export default function SftpPanel({
+  tabId,
+  activePaneId,
+  onClosePane,
+  onConflictHandlerReady,
+}: SftpPanelProps) {
   const { t } = useTranslation()
   // 面板上下文 = 活动 pane；store 后续落位（会话建立/断开）会触发重渲染。
   const pane = useWorkspace((state) => {
@@ -139,6 +149,11 @@ export default function SftpPanel({ tabId, activePaneId, onClosePane }: SftpPane
     request.resolve(strategy)
     setConflictCurrent(conflictQueueRef.current[0] ?? null)
   }
+
+  // 诊断缝：发布当前处理器（每次渲染刷新引用；生产不传则无操作）。
+  useEffect(() => {
+    onConflictHandlerReady?.(handleConflict)
+  })
 
   // 宽度变化即写（单键小值；与侧栏宽度持久化同一模式）。
   useEffect(() => {

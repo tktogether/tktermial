@@ -23,6 +23,7 @@
 //! 为后端返回的新 id。持久化按行 id 原样落盘（负数行下一次重启重新编号）。
 
 import { create } from 'zustand'
+import { joinLocalPath, joinRemotePath } from './dragDrop'
 import {
   addTransfers,
   cancelTransfer,
@@ -122,6 +123,21 @@ export interface TransferStoreState {
 
 function findItem(items: TransferItemView[], id: number): TransferItemView | undefined {
   return items.find((item) => item.id === id)
+}
+
+/**
+ * 目标路径的父目录（同时接受 `/` 与 `\`；POSIX 根/Windows 盘符根保持）。
+ * Rename 候选名是裸文件名，需要拼回原目标父目录。
+ */
+function parentDirectory(path: string): string {
+  if (path === '/' || path === '\\' || /^[A-Za-z]:[\\/]$/.test(path)) return path
+  const index = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  if (index < 0) return ''
+  if (index === 0) return path[0]
+  const parent = path.slice(0, index)
+  // `C:\a.txt` 的父目录是盘符根 `C:\`，而不是 `C:`。
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}${path[index]}`
+  return parent
 }
 
 function patchItem(
@@ -392,15 +408,17 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       const result = results[index]
       const id = result?.id
       if (!isPositiveInteger(id)) return
-      // Rename 策略下候选名是最终目标：上传改远端路径、下载改本地路径。
+      // Rename 策略下候选名是**裸文件名**（后端 `{name} ({n})`）：上传改
+      // 远端目标、下载改本地目标；按原目标父目录拼回完整路径，不假设
+      // candidate 含目录（Windows/POSIX 分隔符由 join 逻辑保持）。
       const renamed = result?.rename_candidate
       const targetLocal =
         request.direction === 'download' && renamed !== undefined
-          ? renamed
+          ? joinLocalPath(parentDirectory(request.localPath), renamed)
           : request.localPath
       const targetRemote =
         request.direction === 'upload' && renamed !== undefined
-          ? renamed
+          ? joinRemotePath(parentDirectory(request.remotePath), renamed)
           : request.remotePath
       if (known.has(id)) {
         // reconcile 可能先于登记创建了该行：补 hostId/会话/尺寸，保留终态。

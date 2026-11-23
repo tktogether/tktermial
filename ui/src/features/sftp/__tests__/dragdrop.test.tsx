@@ -320,7 +320,7 @@ describe('拖拽高亮（data-drag-over）', () => {
 describe('冲突流程（onConflict 契约）', () => {
   const conflictResult: TransferAddResult = {
     conflict: true,
-    rename_candidate: '/local (1).txt',
+    rename_candidate: 'local (1).txt',
   }
 
   it('skip：回调收到 job 与候选名，仅一次入队请求', async () => {
@@ -338,7 +338,7 @@ describe('冲突流程（onConflict 契约）', () => {
         local_path: `${HOME}/local.txt`,
         remote_path: '/local.txt',
       },
-      '/local (1).txt',
+      'local (1).txt',
     )
     expect(addCalls()).toHaveLength(1)
   })
@@ -365,7 +365,7 @@ describe('冲突流程（onConflict 契约）', () => {
           },
         ],
       })
-      expect(onConflict).toHaveBeenCalledWith(addCalls()[0].jobs[0], '/local (1).txt')
+      expect(onConflict).toHaveBeenCalledWith(addCalls()[0].jobs[0], 'local (1).txt')
     },
   )
 
@@ -533,7 +533,7 @@ describe('评审 M3：拖拽取消重置高亮', () => {
 describe('评审 M4：补充覆盖', () => {
   it('下载方向冲突：回调收到 download job，skip 仅一次入队请求', async () => {
     transferResponses = [
-      [{ conflict: true, rename_candidate: `${HOME}/remote (1).txt` }],
+      [{ conflict: true, rename_candidate: 'remote (1).txt' }],
     ]
     const onConflict = vi.fn<ConflictHandler>(async () => 'skip' as ConflictStrategy)
     await renderPane(onConflict)
@@ -549,7 +549,7 @@ describe('评审 M4：补充覆盖', () => {
         local_path: `${HOME}/remote.txt`,
         remote_path: '/remote.txt',
       },
-      `${HOME}/remote (1).txt`,
+      'remote (1).txt',
     )
     expect(addCalls()).toHaveLength(1)
   })
@@ -591,7 +591,7 @@ describe('评审 M4：补充覆盖', () => {
 
   it('重入队失败：提示原始错误，下一次拖拽可恢复', async () => {
     transferResponses = [
-      [{ conflict: true, rename_candidate: '/local (1).txt' }],
+      [{ conflict: true, rename_candidate: 'local (1).txt' }],
       new Error('requeue failed'),
     ]
     const onConflict = vi.fn<ConflictHandler>(async () => 'overwrite' as ConflictStrategy)

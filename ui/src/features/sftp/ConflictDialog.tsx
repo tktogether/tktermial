@@ -22,7 +22,7 @@ export interface ConflictDialogProps {
   open: boolean
   /** 冲突目标路径（上传为远端目标、下载为本地目标）。 */
   targetPath: string
-  /** 后端生成的重命名候选（完整路径；缺省时重命名按钮用通用文案）。 */
+  /** 后端生成的重命名候选（裸文件名，如 `a (1).txt`；缺省时按钮用通用文案）。 */
   renameCandidate?: string
   /** 用户选择（Esc/背板 → skip）；调用方负责关闭并推进下一个冲突请求。 */
   onResolve: (strategy: ConflictStrategy) => void

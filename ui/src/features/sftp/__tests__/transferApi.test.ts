@@ -57,7 +57,7 @@ describe('队列命令', () => {
   it('addTransfers 把 snake_case TransferJob 放进 jobs 并返回逐项结果', async () => {
     invokeMock.mockResolvedValueOnce([
       { id: 7 },
-      { conflict: true, rename_candidate: '/home/user/b (1).bin' },
+      { conflict: true, rename_candidate: 'b (1).bin' },
       { },
     ])
 
@@ -94,7 +94,7 @@ describe('队列命令', () => {
         },
       ],
     })
-    expect(results).toEqual([{ id: 7 }, { conflict: true, rename_candidate: '/home/user/b (1).bin' }, {}])
+    expect(results).toEqual([{ id: 7 }, { conflict: true, rename_candidate: 'b (1).bin' }, {}])
   })
 
   it('队列命令参数：list/pause/resume/cancel/retry', async () => {
