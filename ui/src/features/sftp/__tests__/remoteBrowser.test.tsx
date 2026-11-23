@@ -350,11 +350,13 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
     expect(existsMock).toHaveBeenCalledTimes(1)
   })
 
-  it('覆盖确认后的替换失败：错误显示在 action-error（含后端原因）', async () => {
+  it('覆盖确认后的替换失败：错误显示在 action-error（含回滚残留路径）', async () => {
     listMock.mockResolvedValue([fileEntry('a.txt', 10)])
     existsMock.mockResolvedValueOnce(true)
     renameMock.mockRejectedValueOnce(
-      'refusing to overwrite directory target "/b.txt": remove it first or choose another name',
+      'ssh error: ssh io error: sftp: Failure: Failure; rollback incomplete; ' +
+        'source "/a.txt" is empty, content remains at ' +
+        '"/b.txt.tktermial-token.rename-tmp" (.rename-tmp, rollback error: sftp: Failure)',
     )
     renderBrowser()
 
@@ -368,8 +370,9 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
 
     const bar = await screen.findByTestId('remote-action-error')
     expect(bar.textContent).toContain('操作失败')
-    expect(bar.textContent).toContain('refusing to overwrite directory target')
-    expect(bar.getAttribute('title')).toContain('refusing to overwrite directory target')
+    expect(bar.textContent).toContain('rollback incomplete')
+    expect(bar.textContent).toContain('.rename-tmp')
+    expect(bar.getAttribute('title')).toContain('/b.txt.tktermial-token.rename-tmp')
   })
 
   it('重命名目标预检失败：不发起重命名并显示错误条', async () => {

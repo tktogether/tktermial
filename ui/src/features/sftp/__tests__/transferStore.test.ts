@@ -659,6 +659,37 @@ describe('reconcile 与迟到终态', () => {
     })
   })
 
+  it('done 失败原因不被旧 failed 快照覆盖（评审 M5）', async () => {
+    seed([viewItem({ id: 7, state: 'failed', error: 'old failure' })])
+    // 事件先带来新的失败原因，随后对账返回事件前的旧 failed 快照。
+    useTransferStore.getState().applyDone(7, { ok: false, error: 'source changed' })
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 7,
+            session_id: 7,
+            direction: 'upload',
+            local_path: 'C:/tmp/f.bin',
+            remote_path: '/home/user/f.bin',
+            size: 1000,
+            bytes_done: 0,
+            state: 'failed',
+            part_path: 'C:/tmp/f.bin.7.part',
+            error: 'old failure',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await useTransferStore.getState().reconcile()
+
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('failed')
+    expect(item.error).toBe('source changed')
+  })
+
   it('done 先于行到达：缓冲后 reconcile 补齐行且状态正确', async () => {
     // 事件先到（store 尚无该 id 的行）。
     useTransferStore.getState().applyDone(9, { ok: true })
@@ -1272,6 +1303,80 @@ describe('任务动作联动后端', () => {
     expect(item.state).toBe('failed')
     expect(item.error).toBe('source changed; resume refused')
     expect(useTransferStore.getState().busyIds).not.toContain(5)
+  })
+
+  it('retry：同文案 done 失败与 reconcile queued 快照交错 → 行保持 failed', async () => {
+    const reason =
+      'source changed since first attempt (fingerprint mismatch); resume refused'
+    seed([viewItem({ id: 5, state: 'failed', error: reason })], { 'host-a': [7] })
+    let resolveList: ((rows: TransferItemDto[]) => void) | undefined
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_retry') return Promise.resolve(undefined)
+      if (command === 'transfer_list') {
+        return new Promise<TransferItemDto[]>((resolve) => {
+          resolveList = resolve
+        })
+      }
+      return Promise.resolve(undefined)
+    })
+
+    const pending = useTransferStore.getState().retry(5)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(resolveList).toBeDefined()
+    // 与旧错误完全同文案的失败事件：不得因文案未变而被 queued 快照覆盖。
+    useTransferStore.getState().applyDone(5, { ok: false, error: reason })
+    resolveList?.([backendRow({ state: 'queued' })])
+
+    expect(await pending).toBe('failed')
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('failed')
+    expect(item.error).toBe(reason)
+  })
+
+  it('retry：同文案 done 失败先于命令返回 → 行保持 failed', async () => {
+    const reason =
+      'source changed since first attempt (fingerprint mismatch); resume refused'
+    seed([viewItem({ id: 5, state: 'failed', error: reason })], { 'host-a': [7] })
+    let resolveRetry: (() => void) | undefined
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_retry') {
+        return new Promise<void>((resolve) => {
+          resolveRetry = resolve
+        })
+      }
+      if (command === 'transfer_list') return Promise.resolve([])
+      return Promise.resolve(undefined)
+    })
+
+    const pending = useTransferStore.getState().retry(5)
+    expect(resolveRetry).toBeDefined()
+    useTransferStore.getState().applyDone(5, { ok: false, error: reason })
+    resolveRetry?.()
+
+    expect(await pending).toBe('failed')
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('failed')
+    expect(item.error).toBe(reason)
+  })
+
+  it('retry：无 done 事件且快照 running → 正常落 running 并返回 queued', async () => {
+    seed([viewItem({ id: 5, state: 'failed', error: 'old failure' })], { 'host-a': [7] })
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_retry') return Promise.resolve(undefined)
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          backendRow({ state: 'running', bytes_done: 100 }),
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    expect(await useTransferStore.getState().retry(5)).toBe('queued')
+    const item = useTransferStore.getState().items[0]
+    expect(item.state).toBe('running')
+    expect(item.bytesDone).toBe(100)
+    expect(item.error).toBeUndefined()
   })
 
   it('resume：后端以指纹不匹配拒绝 → 命令上抛但行即时 failed+原因', async () => {

@@ -430,10 +430,24 @@ function mergeDto(item: TransferItemView, dto: TransferItemDto): TransferItemVie
   // DTO 指纹缺省时保留行内既有凭据（避免入队后首次探测前 reconcile 清空）。
   const fingerprint =
     dto.fingerprint === undefined ? undefined : parseFingerprint(dto.fingerprint)
+  // 同为 failed 时默认采用后端快照原因（重试/恢复后的新失败）；但若行内
+  // 原因来自已应用的 done 事件，则保持事件原因——快照可能请求于事件之前，
+  // 不得用旧错误覆盖新事件错误（评审 M5）。更新的事件到达后会再覆盖。
+  const latestDone = doneEventRecords.get(item.id)
+  const latestEventError =
+    latestDone !== undefined && !latestDone.payload.ok
+      ? latestDone.payload.error
+      : undefined
+  const eventErrorApplied =
+    item.error !== undefined &&
+    latestEventError !== undefined &&
+    item.error === latestEventError
   const error =
     state === 'failed'
       ? dto.state === 'failed'
-        ? (dto.error ?? item.error)
+        ? eventErrorApplied
+          ? item.error
+          : (dto.error ?? item.error)
         : item.error
       : dto.error
   return {
@@ -474,11 +488,29 @@ async function settleActionFromBackend(
   set: (partial: Partial<TransferStoreState>) => void,
   id: number,
   before: TransferItemView,
+  beforeDoneRevision: number,
 ): Promise<'queued' | 'failed'> {
   const rows = await get().reconcile()
   const snapshot = rows?.find((row) => row.id === id)
   const current = findItem(get().items, id)
   if (current === undefined) return 'queued'
+  // 动作期间到达 done 事件（包括与旧错误同文案的失败）：事件终态与原因是
+  // 权威，覆盖 reconcile 合并出的 queued/running 或旧错误。
+  if (doneEventRevision(id) > beforeDoneRevision) {
+    const event = doneEventRecords.get(id)
+    if (event !== undefined) {
+      const next = patchItem(get().items, id, (item) =>
+        applyDonePayload(item, event.payload),
+      )
+      set({
+        items: next,
+        pendingProgress: omitKey(get().pendingProgress, id),
+        pendingDone: omitKey(get().pendingDone, id),
+      })
+      persist(next)
+      return event.payload.ok ? 'queued' : 'failed'
+    }
+  }
   if (current.state === 'done') return 'queued'
   // 后端快照失败：以快照状态/原因落定（快照是权威；即使行已是 failed，
   // 也可能需要更新为本次拒绝的失败原因）。
@@ -523,6 +555,42 @@ async function settleActionFromBackend(
   set({ items: next })
   persist(next)
   return 'queued'
+}
+
+/** 每个后端正 id 的最近一次 done 事件（修订号单调递增，进程内）。
+ *
+ * retry/resume 在命令发出前捕获修订号，settle 时若修订变化则采用 done 事件
+ * 的终态与原因：即便失败文案与旧错误完全相同，也不得被 reconcile 的
+ * queued 快照或旧错误覆盖。 */
+interface DoneEventRecord {
+  revision: number
+  payload: TransferDonePayload
+}
+
+const doneEventRecords = new Map<number, DoneEventRecord>()
+let doneEventSequence = 0
+
+function recordDoneEvent(id: number, payload: TransferDonePayload): void {
+  doneEventSequence += 1
+  doneEventRecords.set(id, { revision: doneEventSequence, payload })
+}
+
+function doneEventRevision(id: number): number {
+  return doneEventRecords.get(id)?.revision ?? 0
+}
+
+/** 应用 done 事件到视图行（成功置 done 满进度，失败置 failed 并保留原因）。 */
+function applyDonePayload(
+  item: TransferItemView,
+  payload: TransferDonePayload,
+): TransferItemView {
+  return {
+    ...item,
+    state: payload.ok ? 'done' : 'failed',
+    bytesDone: payload.ok ? item.size : item.bytesDone,
+    speedBps: 0,
+    error: payload.ok ? undefined : payload.error,
+  }
 }
 
 /** 消费未知 id 缓冲事件（progress 先于 done；done 终态覆盖）。 */
@@ -917,6 +985,8 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
   applyDone(id, payload) {
     // 已换绑的旧后端任务：迟到终态不建行、不缓存。
     if (get().retiredIds.includes(id)) return
+    // 记录修订号：retry/resume 的 settle 依据它识别动作期间到达的终态。
+    if (isPositiveInteger(id)) recordDoneEvent(id, payload)
     const item = findItem(get().items, id)
     if (item === undefined) {
       // 行尚未登记：缓存终态，登记/对账时消费，避免行永久停在 queued。
@@ -925,13 +995,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       }
       return
     }
-    const next = patchItem(get().items, id, (current) => ({
-      ...current,
-      state: payload.ok ? 'done' : 'failed',
-      bytesDone: payload.ok ? current.size : current.bytesDone,
-      speedBps: 0,
-      error: payload.ok ? undefined : payload.error,
-    }))
+    const next = patchItem(get().items, id, (current) => applyDonePayload(current, payload))
     set({
       items: next,
       pendingProgress: omitKey(get().pendingProgress, id),
@@ -975,6 +1039,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
     beginAction(get, set, id)
     try {
       if (get().isSessionActive(item.sessionId)) {
+        const beforeDoneRevision = doneEventRevision(id)
         try {
           await resumeTransfer(id)
         } catch (reason) {
@@ -983,7 +1048,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
           await get().reconcile()
           throw reason
         }
-        return await settleActionFromBackend(get, set, id, item)
+        return await settleActionFromBackend(get, set, id, item, beforeDoneRevision)
       }
       // 旧会话已关闭：对应主机有活跃新会话时以新 sessionId 重绑。
       return await rebindAcrossSession(get, set, item, onConflict)
@@ -1027,6 +1092,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       const item = findItem(get().items, id)
       if (item === undefined || item.state !== 'failed') return 'invalid'
       if (get().isSessionActive(item.sessionId)) {
+        const beforeDoneRevision = doneEventRevision(id)
         try {
           await retryTransfer(id)
         } catch (reason) {
@@ -1034,7 +1100,7 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
           await get().reconcile()
           throw reason
         }
-        return await settleActionFromBackend(get, set, id, item)
+        return await settleActionFromBackend(get, set, id, item, beforeDoneRevision)
       }
       // 旧会话已关闭：对应主机有活跃新会话时以新 sessionId 重绑。
       return await rebindAcrossSession(get, set, item, onConflict)
