@@ -23,6 +23,7 @@ import { useMemo, useRef, useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   ChevronRight,
+  Fingerprint,
   Folder,
   KeyRound,
   LayoutGrid,
@@ -92,6 +93,8 @@ export interface BookmarkTreeProps {
   onConnectBookmark: (bookmark: Bookmark) => void
   onOpenLocal: () => void
   onOpenCredentials: () => void
+  /** 附录区"主机指纹"入口：主机指纹记录列表覆盖层（S5）。 */
+  onOpenKnownHosts: () => void
   onNewBookmark: (groupId: string | null) => void
   onNewGroup: (parentId: string | null) => void
   /** 编辑分组（分组行铅笔/右键菜单，复用分组表单编辑模式）。 */
@@ -461,6 +464,18 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         >
           <KeyRound size={14} strokeWidth={1.5} />
           <span className="tree-name">{t('tree.credentials')}</span>
+        </div>
+        <div
+          className="tree-row"
+          role="button"
+          tabIndex={0}
+          onClick={() => props.onOpenKnownHosts()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') props.onOpenKnownHosts()
+          }}
+        >
+          <Fingerprint size={14} strokeWidth={1.5} />
+          <span className="tree-name">{t('tree.knownHosts')}</span>
         </div>
       </div>
       <div className="tree-footer">

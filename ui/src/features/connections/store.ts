@@ -60,6 +60,30 @@ export interface CredentialUpdateInput {
   clearKeyPassphrase?: boolean
 }
 
+// —— 主机指纹记录（known_hosts；S5 展示/清除/重建） ——
+
+/** 一条 known_hosts 记录（与后端 tk_core `KnownHostEntry` 一致）。 */
+export interface KnownHostRecord {
+  host: string
+  port: number
+  fingerprint: string
+}
+
+/** 全部记录（文件损坏时命令报错，前端据此显示"读取失败"而非空态）。 */
+export async function listKnownHosts(): Promise<KnownHostRecord[]> {
+  return invoke<KnownHostRecord[]>('known_hosts_list')
+}
+
+/** 清除单条记录；返回是否实际删除（幂等）。 */
+export async function forgetKnownHost(host: string, port: number): Promise<boolean> {
+  return invoke<boolean>('known_hosts_forget', { host, port })
+}
+
+/** 重建记录文件（清空全部指纹记录；调用方须先经 danger 确认）。 */
+export async function resetKnownHosts(): Promise<void> {
+  await invoke('known_hosts_reset')
+}
+
 // —— 书签 ——
 
 export async function listBookmarks(): Promise<Bookmark[]> {

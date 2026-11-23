@@ -24,6 +24,8 @@ export interface TitleBlockFields {
   fingerprint: string
   /** 指纹完整值（title 提示；空则 title 用 fingerprint 值）。 */
   fingerprintFull?: string
+  /** 指纹格 title 覆写（读取失败时承载错误摘要）。 */
+  fingerprintTitle?: string
   lastSession: string
   note: string
 }
@@ -37,6 +39,10 @@ export interface TitleBlockProps {
   onAction: () => void
   /** 无选中且无会话时动作位禁用。 */
   actionDisabled?: boolean
+  /** 指纹格可操作（有可查看的指纹记录/会话指纹）：渲染为按钮，
+   * Enter/Space 打开详情小面板（S5）。 */
+  fingerprintInteractive?: boolean
+  onFingerprintActivate?: () => void
 }
 
 const ACTION_KEY_BY_PHASE: Record<TitlePhase, string> = {
@@ -58,7 +64,7 @@ const STATUS_KEY_BY_PHASE: Record<TitlePhase, string> = {
 /** 状态格翻转闪落时长（ms，spec §8 状态变更提示）。 */
 const STATUS_FLASH_MS = 200
 
-export default function TitleBlock({ fields, phase, statusText, onAction, actionDisabled }: TitleBlockProps) {
+export default function TitleBlock({ fields, phase, statusText, onAction, actionDisabled, fingerprintInteractive, onFingerprintActivate }: TitleBlockProps) {
   const { t } = useTranslation()
   const statusValue = statusText ?? t(STATUS_KEY_BY_PHASE[phase])
 
@@ -83,18 +89,38 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
   const cell = (
     label: string,
     value: string,
-    opts: { grow?: boolean; wrap2?: boolean; kind?: 'note' | 'last' | 'fingerprint'; title?: string } = {},
-  ): React.ReactNode => (
-    <div className={`tb-cell${opts.grow ? ' grow' : ''}${opts.kind !== undefined ? ` ${opts.kind}` : ''}`}>
-      <span className="tb-label">{label}</span>
-      <span
-        className={`tb-value${opts.wrap2 ? ' wrap2' : ''}${opts.kind === 'note' ? ' clamp1' : ''}`}
-        title={opts.title ?? value}
-      >
-        {value}
-      </span>
-    </div>
-  )
+    opts: {
+      grow?: boolean
+      wrap2?: boolean
+      kind?: 'note' | 'last' | 'fingerprint'
+      title?: string
+      /** 提供时值渲染为按钮（Enter/Space 原生激活）。 */
+      onActivate?: () => void
+      actionLabel?: string
+    } = {},
+  ): React.ReactNode => {
+    const valueClass = `tb-value${opts.wrap2 ? ' wrap2' : ''}${opts.kind === 'note' ? ' clamp1' : ''}`
+    return (
+      <div className={`tb-cell${opts.grow ? ' grow' : ''}${opts.kind !== undefined ? ` ${opts.kind}` : ''}`}>
+        <span className="tb-label">{label}</span>
+        {opts.onActivate !== undefined ? (
+          <button
+            type="button"
+            className={`${valueClass} tb-value-action`}
+            title={opts.title ?? value}
+            aria-label={opts.actionLabel}
+            onClick={opts.onActivate}
+          >
+            {value}
+          </button>
+        ) : (
+          <span className={valueClass} title={opts.title ?? value}>
+            {value}
+          </span>
+        )}
+      </div>
+    )
+  }
 
   return (
     <footer className="titleblock" aria-label={t('titleblock.title')}>
@@ -103,7 +129,11 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
       {cell(t('titleblock.auth'), fields.authLabel)}
       {cell(t('titleblock.fingerprint'), fields.fingerprint, {
         kind: 'fingerprint',
-        title: fields.fingerprintFull ?? fields.fingerprint,
+        title: fields.fingerprintTitle ?? fields.fingerprintFull ?? fields.fingerprint,
+        onActivate: fingerprintInteractive === true && onFingerprintActivate !== undefined
+          ? onFingerprintActivate
+          : undefined,
+        actionLabel: t('titleblock.fingerprintOpen'),
       })}
       {cell(t('titleblock.lastSession'), fields.lastSession, { kind: 'last' })}
       <div className={`tb-cell status${flash ? ' flash' : ''}`}>

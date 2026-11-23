@@ -50,16 +50,20 @@ import {
   deleteCredential,
   deleteCredentialWithCleanup,
   deleteGroup as apiDeleteGroup,
+  forgetKnownHost,
   listBookmarks,
   listCredentials,
   listGroups,
+  listKnownHosts,
   reparentChildrenOnDelete,
+  resetKnownHosts,
   updateCredential,
   upsertBookmark,
   upsertGroup,
   type Bookmark,
   type CredentialSummary,
   type Group,
+  type KnownHostRecord,
 } from './features/connections/store'
 import {
   assertConnectable,
@@ -80,6 +84,7 @@ import {
 import { useWorkspace, type PaneInit } from './stores/workspace'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
+import { writeClipboardText } from './features/terminal/clipboard'
 import {
   FAVORITES_FILTER_ID,
   UNGROUPED_FILTER_ID,
@@ -111,8 +116,43 @@ type Overlay =
   | { type: 'newGroup'; parentId: string | null }
   | { type: 'editGroup'; group: Group }
   | { type: 'credentials' }
+  | { type: 'knownHosts' }
   | { type: 'newCredential' }
   | { type: 'editCredential'; credential: CredentialSummary }
+
+/** 指纹详情目标（S5）：host:port + 完整指纹（会话当前值或已记录值）。 */
+interface FingerprintTarget {
+  host: string
+  port: number
+  fingerprint: string
+}
+
+/** 图签指纹格展示形态（S5）：值 + 完整 title + 可打开详情的目标。 */
+interface FingerprintView {
+  value: string
+  full?: string
+  title?: string
+  target: FingerprintTarget | null
+}
+
+/** known_hosts 缓存键（与记录文件 `<host>:<port>` 语义一致）。 */
+function knownHostKey(host: string, port: number): string {
+  return `${host}:${port}`
+}
+
+/** 从图签 host:port 文本解析地址（仅失败/断开 pane 无书签时的兜底）。 */
+function parseHostPortValue(value: string): { host: string; port: number } | null {
+  const index = value.lastIndexOf(':')
+  if (index <= 0) return null
+  const port = Number(value.slice(index + 1))
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null
+  return { host: value.slice(0, index), port }
+}
+
+/** 指纹短形态（Round 10）：`SHA256:…<尾段>`，完整值走 title。 */
+function shortFingerprint(fingerprint: string): string {
+  return `SHA256:…${fingerprint.slice(-10)}`
+}
 
 /** Tauri 命令错误规整为文案（AppError 序列化字符串 / Error / 其他）。 */
 function describeError(error: unknown): string {
@@ -166,6 +206,20 @@ function AppShell() {
   const [groups, setGroups] = useState<Group[]>([])
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([])
   const [credentials, setCredentials] = useState<CredentialSummary[]>([])
+  // 主机指纹缓存（S5）：解锁后随书签一起加载；读取失败不阻塞书签，指纹格/
+  // 列表显示"读取失败"（错误保留为独立状态）。
+  const [knownHosts, setKnownHosts] = useState<KnownHostRecord[]>([])
+  const [knownHostsError, setKnownHostsError] = useState<string | null>(null)
+  // 清除/重建失败（S5 恢复路径）：在详情/列表覆盖层内显示，不静默关闭。
+  const [knownHostsActionError, setKnownHostsActionError] = useState<string | null>(null)
+  // 指纹详情（图签指纹格 Enter/Space）与待确认清除目标。
+  const [fingerprintDetail, setFingerprintDetail] = useState<FingerprintTarget | null>(null)
+  const [pendingFingerprintForget, setPendingFingerprintForget] = useState<FingerprintTarget | null>(
+    null,
+  )
+  // 重建记录文件（损坏文件的恢复入口，danger 确认）。
+  const [pendingKnownHostsReset, setPendingKnownHostsReset] = useState(false)
+  const [fingerprintCopied, setFingerprintCopied] = useState(false)
   // 凭证引用计数（S1 显示“N 台主机”与共享凭证警告；引用完整性归 S2）。
   const credentialUsage = useMemo(() => {
     const counts: Record<string, number> = {}
@@ -258,6 +312,28 @@ function AppShell() {
     setCredentials(nextCredentials)
   }, [])
 
+  /** 主机指纹缓存（S5）：读取失败不抛出（书签/凭证加载不受影响），错误
+   * 保留供指纹格与列表显示"读取失败"。 */
+  const refreshKnownHosts = useCallback(async (): Promise<void> => {
+    try {
+      const records = await listKnownHosts()
+      setKnownHosts(Array.isArray(records) ? records : [])
+      setKnownHostsError(null)
+    } catch (error) {
+      setKnownHosts([])
+      setKnownHostsError(describeError(error))
+    }
+  }, [])
+
+  /** host:port → 记录（图签指纹格与详情共用）。 */
+  const knownHostsByHostPort = useMemo(() => {
+    const map = new Map<string, KnownHostRecord>()
+    for (const record of knownHosts) {
+      map.set(knownHostKey(record.host, record.port), record)
+    }
+    return map
+  }, [knownHosts])
+
   useEffect(() => {
     void fetchVaultStatus()
       .then(setVaultStatus)
@@ -265,8 +341,30 @@ function AppShell() {
   }, [])
 
   useEffect(() => {
-    if (vaultStatus === 'unlocked') void refresh().catch(() => {})
-  }, [vaultStatus, refresh])
+    if (vaultStatus === 'unlocked') {
+      void refresh().catch(() => {})
+      // 指纹缓存独立加载：失败不阻塞书签/凭证（错误由指纹格显示）。
+      void refreshKnownHosts()
+    }
+  }, [vaultStatus, refresh, refreshKnownHosts])
+
+  // 指纹详情 / 记录列表覆盖层的 Esc 关闭（S5）：确认对话框打开时不接管
+  // （Esc 归 ConfirmDialog 取消，避免同时关闭下层覆盖层）。
+  useEffect(() => {
+    if (fingerprintDetail === null && overlay?.type !== 'knownHosts') return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      if (document.querySelector('[role="alertdialog"]') !== null) return
+      if (fingerprintDetail !== null) {
+        setFingerprintDetail(null)
+        setKnownHostsActionError(null)
+      } else {
+        setOverlay(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [fingerprintDetail, overlay])
 
   // —— 会话流（App 层统一簿记会话 id；workspace store 只记账状态） ——
 
@@ -355,9 +453,6 @@ function AppShell() {
     [],
   )
 
-  /** 指纹短形态（Round 10）：`SHA256:…<尾段>`，完整值走 title。 */
-  const shortFingerprint = (fingerprint: string): string => `SHA256:…${fingerprint.slice(-10)}`
-
   // 本机 shell 探测（解锁后一次）：openLocal 用它填图签 hostPort。
   useEffect(() => {
     if (vaultStatus !== 'unlocked') return
@@ -409,6 +504,9 @@ function AppShell() {
           // 列表令台账"上次连接"列与图签"上次会话"即时更新（本地会话无戳记，
           // 刷新为幂等无害）。
           void refresh().catch(() => {})
+          // S5：连接建立即可能新增/更新 known_hosts 记录（首连接受/变更
+          // 接受）——同步刷新指纹缓存，未连接选中行与详情显示最新记录。
+          void refreshKnownHosts()
           // PSReadLine 预测注入（本机 PowerShell）；pane 随后关闭时
           // session_write 失败被捕获为无操作。
           schedulePredictionInjection(id, kind)
@@ -446,7 +544,7 @@ function AppShell() {
           }
         })
     },
-    [bookmarks, enqueueHostkeyPrompt, paneExists, refresh, removeHostkeyPrompts, schedulePredictionInjection, t],
+    [bookmarks, enqueueHostkeyPrompt, paneExists, refresh, refreshKnownHosts, removeHostkeyPrompts, schedulePredictionInjection, t],
   )
 
   /** 接通/新开统一入口：新建页签（协商中）→ session_open → 落位。 */
@@ -747,6 +845,125 @@ function AppShell() {
     [activeTab],
   )
 
+  // 图签指纹格语义（S5，§2.4）：
+  // - 活动会话已建立 = 会话指纹（既有回报）；协商中未确认 = "待确认"；
+  //   本地会话 = "—"；失败/断开 pane = 按书签 host:port 查缓存；
+  // - 未连接选中主机 = 按 host:port 查缓存：有→短指纹（title 全值）、
+  //   无→"未记录"、读取失败→"读取失败"；
+  // - 有可展示指纹时 target 供详情面板（[复制]/[清除记录]）。
+  const fingerprintView = useMemo<FingerprintView>(() => {
+    const lookup = (host: string, port: number): FingerprintView => {
+      if (knownHostsError !== null) {
+        return { value: t('knownHosts.readFailed'), title: knownHostsError, target: null }
+      }
+      const record = knownHostsByHostPort.get(knownHostKey(host, port))
+      if (record === undefined) return { value: t('knownHosts.unrecorded'), target: null }
+      return {
+        value: shortFingerprint(record.fingerprint),
+        full: record.fingerprint,
+        target: { host: record.host, port: record.port, fingerprint: record.fingerprint },
+      }
+    }
+    /** pane 对应的 SSH 地址：优先书签原值，书签已删除时按 hostPort 文本兜底。 */
+    const paneTarget = (): { host: string; port: number } | null => {
+      if (activePane === null || 'Local' in activePane.kind) return null
+      const bookmark =
+        activePane.bookmarkId !== null
+          ? bookmarks.find((b) => b.id === activePane.bookmarkId)
+          : undefined
+      if (bookmark !== undefined) return { host: bookmark.host, port: bookmark.port }
+      return parseHostPortValue(activePane.hostPort)
+    }
+
+    if (activePane !== null) {
+      if ('Local' in activePane.kind) return { value: '—', target: null }
+      if (activePane.status === 'negotiating') {
+        return { value: t('knownHosts.pendingConfirm'), target: null }
+      }
+      if (activePane.status === 'established') {
+        if (activePane.fingerprint === null) return { value: '—', target: null }
+        const address = paneTarget()
+        return {
+          value: shortFingerprint(activePane.fingerprint),
+          full: activePane.fingerprint,
+          target:
+            address === null
+              ? null
+              : { ...address, fingerprint: activePane.fingerprint },
+        }
+      }
+      // 失败/断开：会话未建立，按缓存显示（未记录/读取失败语义同上）。
+      const address = paneTarget()
+      if (address === null) return { value: '—', target: null }
+      return lookup(address.host, address.port)
+    }
+    if (selected !== null) return lookup(selected.host, selected.port)
+    return { value: '—', target: null }
+  }, [
+    activePane,
+    bookmarks,
+    knownHostsByHostPort,
+    knownHostsError,
+    selected,
+    t,
+  ])
+
+  /** 图签指纹格激活：打开详情小面板（无目标时不可聚焦）。 */
+  const openFingerprintDetail = useCallback((): void => {
+    if (fingerprintView.target === null) return
+    setKnownHostsActionError(null)
+    setFingerprintCopied(false)
+    setFingerprintDetail(fingerprintView.target)
+  }, [fingerprintView])
+
+  /** 打开主机指纹记录列表（S5 全局入口）：真实刷新缓存，错误在列表内显示。 */
+  const openKnownHosts = useCallback((): void => {
+    setKnownHostsActionError(null)
+    setOverlay({ type: 'knownHosts' })
+    void refreshKnownHosts()
+  }, [refreshKnownHosts])
+
+  /** 复制完整指纹（插件优先，浏览器回退；失败保留"复制"文案）。 */
+  const copyFingerprint = useCallback((fingerprint: string): void => {
+    void writeClipboardText(fingerprint).then((ok) => setFingerprintCopied(ok))
+  }, [])
+
+  /** 请求清除单条记录（详情/列表共用）：danger ConfirmDialog 确认后执行。 */
+  const requestFingerprintForget = useCallback((target: FingerprintTarget): void => {
+    setKnownHostsActionError(null)
+    setPendingFingerprintForget(target)
+  }, [])
+
+  /** 清除单条记录：成功后刷新缓存并关闭详情；失败保留详情/记录与恢复错误。 */
+  const performFingerprintForget = useCallback(
+    async (target: FingerprintTarget): Promise<void> => {
+      setKnownHostsActionError(null)
+      try {
+        await forgetKnownHost(target.host, target.port)
+        await refreshKnownHosts()
+        setFingerprintDetail(null)
+      } catch (error) {
+        setKnownHostsActionError(
+          t('knownHosts.clearFailed', { reason: describeError(error) }),
+        )
+      }
+    },
+    [refreshKnownHosts, t],
+  )
+
+  /** 重建记录文件（损坏文件恢复入口）：清空全部记录并刷新缓存。 */
+  const performKnownHostsReset = useCallback(async (): Promise<void> => {
+    setKnownHostsActionError(null)
+    try {
+      await resetKnownHosts()
+      await refreshKnownHosts()
+    } catch (error) {
+      setKnownHostsActionError(
+        t('knownHosts.resetFailed', { reason: describeError(error) }),
+      )
+    }
+  }, [refreshKnownHosts, t])
+
   // 图签字段填充（§3 两态；fix wave B3）：失败态与断线态同构——状态格只放
   // 短词（"失败"/"断开"），完整原因写备注格（验收截图 03 旧形态"失败 · 长
   // 原因"挤在状态格截断，对齐 05 屏的正确落位）。
@@ -756,9 +973,9 @@ function AppShell() {
           name: activePane.title,
           hostPort: activePane.hostPort,
           authLabel: activePane.authLabel,
-          fingerprint:
-            activePane.fingerprint !== null ? shortFingerprint(activePane.fingerprint) : '—',
-          fingerprintFull: activePane.fingerprint ?? undefined,
+          fingerprint: fingerprintView.value,
+          fingerprintFull: fingerprintView.full,
+          fingerprintTitle: fingerprintView.title,
           lastSession:
             activePane.startedAt !== null
               ? new Date(activePane.startedAt).toLocaleTimeString('zh-CN', { hour12: false })
@@ -773,7 +990,9 @@ function AppShell() {
             name: selected.name,
             hostPort: `${selected.host}:${selected.port}`,
             authLabel: authLabelOf(selected),
-            fingerprint: '—',
+            fingerprint: fingerprintView.value,
+            fingerprintFull: fingerprintView.full,
+            fingerprintTitle: fingerprintView.title,
             lastSession: formatLastConnected(selected.last_connected_at),
             note: '—',
           }
@@ -1143,6 +1362,7 @@ function AppShell() {
           onSelectBookmark={(bookmark) => setSelectedId(bookmark.id)}
           onOpenLocal={openLocal}
           onOpenCredentials={openCredentials}
+          onOpenKnownHosts={openKnownHosts}
           onNewBookmark={(groupId) => setOverlay({ type: 'newBookmark', groupId })}
           onNewGroup={(parentId) => setOverlay({ type: 'newGroup', parentId })}
           onEditGroup={(group) => setOverlay({ type: 'editGroup', group })}
@@ -1209,6 +1429,8 @@ function AppShell() {
         phase={titlePhase}
         statusText={titleStatusText}
         onAction={runTitleAction}
+        fingerprintInteractive={fingerprintView.target !== null}
+        onFingerprintActivate={openFingerprintDetail}
         actionDisabled={
           activePane !== null
             ? activePane.status === 'negotiating' ||
@@ -1326,6 +1548,152 @@ function AppShell() {
           </div>
         </OverlayBackdrop>
       )}
+      {overlay?.type === 'knownHosts' && (
+        <OverlayBackdrop onCancel={() => setOverlay(null)}>
+          <div
+            className="overlay-panel knownhost-panel"
+            role="dialog"
+            aria-label={t('knownHosts.title')}
+            style={{ minWidth: 520 }}
+            onKeyDown={(e) => {
+              // 覆盖层打开期间全局 Enter（图签动作位）不穿透。
+              if (e.key === 'Enter' || e.ctrlKey || e.metaKey || e.altKey) e.stopPropagation()
+            }}
+          >
+            <h2 className="overlay-title">{t('knownHosts.title')}</h2>
+            {knownHostsError !== null ? (
+              <>
+                {/* 读取失败（损坏文件）：错误摘要 + 重试 + 重建记录文件恢复入口。 */}
+                <div
+                  className="overlay-error"
+                  role="alert"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
+                >
+                  <span>{t('knownHosts.loadFailed', { reason: knownHostsError })}</span>
+                  <button type="button" className="row-btn" onClick={() => void refreshKnownHosts()}>
+                    {t('knownHosts.retry')}
+                  </button>
+                </div>
+                <div className="overlay-actions">
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => setPendingKnownHostsReset(true)}
+                  >
+                    {t('knownHosts.resetAction')}
+                  </button>
+                </div>
+              </>
+            ) : knownHosts.length === 0 ? (
+              <div className="cred-empty">{t('knownHosts.empty')}</div>
+            ) : (
+              <div className="knownhost-list">
+                <div className="knownhost-row knownhost-header" aria-hidden="true">
+                  <span>{t('knownHosts.colTarget')}</span>
+                  <span>{t('knownHosts.colFingerprint')}</span>
+                  <span />
+                </div>
+                {knownHosts.map((record) => (
+                  <div
+                    key={knownHostKey(record.host, record.port)}
+                    className="knownhost-row"
+                  >
+                    <span className="knownhost-target" title={`${record.host}:${record.port}`}>
+                      {record.host}:{record.port}
+                    </span>
+                    <span className="knownhost-fingerprint" title={record.fingerprint}>
+                      {shortFingerprint(record.fingerprint)}
+                    </span>
+                    <button
+                      type="button"
+                      className="row-btn knownhost-clear"
+                      aria-label={t('knownHosts.clearRow')}
+                      onClick={() => requestFingerprintForget({ ...record })}
+                    >
+                      {t('knownHosts.clearRow')}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {/* 清除/重建失败恢复状态（成功后随缓存刷新消失）。 */}
+            {knownHostsActionError !== null && (
+              <p className="overlay-error" role="alert">
+                {knownHostsActionError}
+              </p>
+            )}
+            <div className="overlay-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                autoFocus
+                onClick={() => setOverlay(null)}
+              >
+                {t('knownHosts.close')}
+              </button>
+            </div>
+          </div>
+        </OverlayBackdrop>
+      )}
+      {/* 指纹详情小面板（S5）：host:port、完整指纹（可复制）、共用说明；
+       * [清除记录] 走 danger ConfirmDialog；背板/关闭按钮退出。 */}
+      {fingerprintDetail !== null && (
+        <OverlayBackdrop
+          onCancel={() => {
+            setFingerprintDetail(null)
+            setKnownHostsActionError(null)
+          }}
+        >
+          <div
+            className="overlay-panel fingerprint-detail"
+            role="dialog"
+            aria-label={t('knownHosts.detailTitle')}
+            style={{ minWidth: 440 }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.ctrlKey || e.metaKey || e.altKey) e.stopPropagation()
+            }}
+          >
+            <h2 className="overlay-title">{t('knownHosts.detailTitle')}</h2>
+            <div className="hostkey-target">{`${fingerprintDetail.host}:${fingerprintDetail.port}`}</div>
+            <div className="hostkey-fingerprint" title={fingerprintDetail.fingerprint}>
+              {fingerprintDetail.fingerprint}
+            </div>
+            <p className="overlay-hint">{t('knownHosts.sharedNote')}</p>
+            {knownHostsActionError !== null && (
+              <p className="overlay-error" role="alert">
+                {knownHostsActionError}
+              </p>
+            )}
+            <div className="overlay-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => copyFingerprint(fingerprintDetail.fingerprint)}
+              >
+                {fingerprintCopied ? t('knownHosts.copied') : t('knownHosts.copy')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => requestFingerprintForget(fingerprintDetail)}
+              >
+                {t('knownHosts.clear')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                autoFocus
+                onClick={() => {
+                  setFingerprintDetail(null)
+                  setKnownHostsActionError(null)
+                }}
+              >
+                {t('knownHosts.close')}
+              </button>
+            </div>
+          </div>
+        </OverlayBackdrop>
+      )}
       {overlay?.type === 'newCredential' && (
         <CredentialForm onSave={(input) => saveCredential(input)} onCancel={() => setOverlay({ type: 'credentials' })} />
       )}
@@ -1410,6 +1778,41 @@ function AppShell() {
           if (target !== null) setOverlay({ type: 'editBookmark', bookmark: target.bookmark })
         }}
         onCancel={() => setPendingConnectBlock(null)}
+      />
+      {/* 清除单条指纹记录确认（S5）：danger、初始焦点取消；正文说明下次
+       * 接通将重新按首次连接确认。活动会话指纹不受影响（会话值来自 pane）。 */}
+      <ConfirmDialog
+        open={pendingFingerprintForget !== null}
+        title={t('knownHosts.clearConfirmTitle')}
+        message={
+          pendingFingerprintForget === null
+            ? ''
+            : t('knownHosts.clearConfirmMessage', {
+                target: `${pendingFingerprintForget.host}:${pendingFingerprintForget.port}`,
+              })
+        }
+        danger
+        confirmLabel={t('knownHosts.clearConfirmAction')}
+        onConfirm={() => {
+          const target = pendingFingerprintForget
+          setPendingFingerprintForget(null)
+          if (target !== null) void performFingerprintForget(target)
+        }}
+        onCancel={() => setPendingFingerprintForget(null)}
+      />
+      {/* 重建记录文件（损坏文件恢复入口，S5）：danger、初始焦点取消；
+       * 成功后缓存为空，错误摘要消失。 */}
+      <ConfirmDialog
+        open={pendingKnownHostsReset}
+        title={t('knownHosts.resetConfirmTitle')}
+        message={t('knownHosts.resetConfirmMessage')}
+        danger
+        confirmLabel={t('knownHosts.resetConfirmAction')}
+        onConfirm={() => {
+          setPendingKnownHostsReset(false)
+          void performKnownHostsReset()
+        }}
+        onCancel={() => setPendingKnownHostsReset(false)}
       />
     </div>
   )

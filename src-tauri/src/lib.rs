@@ -43,6 +43,10 @@ pub fn run() {
       commands::vault_status,
       commands::vault_unlock,
       commands::vault_create,
+      // 主机指纹记录（S5 展示/清除/损坏文件重建）
+      commands::known_hosts_list,
+      commands::known_hosts_forget,
+      commands::known_hosts_reset,
       // 测试连接（Round 4：表单内联连通性验证）
       commands::connection_test,
       // 传输队列与 SFTP 浏览（M2a Task 4）

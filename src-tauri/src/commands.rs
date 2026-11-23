@@ -40,8 +40,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tk_core::credentials::{CredError, Credential, CredentialKind, CredentialStore};
 use tk_core::ssh::{
-    HostKeyConfirm, KnownHosts, RemoteEntry, SftpSession, SshAuth, SshConfig, SshError, SshSession,
-    TransferFingerprint,
+    HostKeyConfirm, KnownHostEntry, KnownHosts, RemoteEntry, SftpSession, SshAuth, SshConfig,
+    SshError, SshSession, TransferFingerprint,
 };
 use tk_core::model::Bookmark;
 use tk_core::store::{BookmarkStore, GroupStore};
@@ -633,6 +633,29 @@ impl AppState {
             })
             .collect())
     }
+
+    /// known_hosts 存取器（与会话层共用同一路径与进程内串行化锁）。
+    fn known_hosts(&self) -> KnownHosts {
+        KnownHosts::new(self.data_dir.join("known_hosts"))
+    }
+
+    /// 主机指纹记录列表（S5）：按文件顺序返回 host/port/fingerprint。
+    /// 文件损坏时返回错误而非空集合——空集合会被界面误报为"尚无记录"。
+    pub fn known_hosts_list(&self) -> Result<Vec<KnownHostEntry>, AppError> {
+        Ok(self.known_hosts().list()?)
+    }
+
+    /// 清除单条主机指纹记录（S5）：仅删目标，其余记录与注释头保留；
+    /// 返回是否实际删除。损坏文件按读取失败处理（fail closed）。
+    pub fn known_hosts_forget(&self, host: &str, port: u16) -> Result<bool, AppError> {
+        Ok(self.known_hosts().forget(host, port)?)
+    }
+
+    /// 重建记录文件（S5 损坏文件的显式恢复入口）：清空全部记录并保留
+    /// 注释头；成功后所有主机回到"未记录"，下次接通重新按首连确认。
+    pub fn known_hosts_reset(&self) -> Result<(), AppError> {
+        Ok(self.known_hosts().reset()?)
+    }
 }
 
 /// 凭证列表项：名称 + 认证类别名（图签/台账"认证"列展示），无秘密字段。
@@ -675,6 +698,30 @@ pub fn vault_unlock(password: Zeroizing<String>, state: State<'_, AppState>) -> 
 #[tauri::command]
 pub fn vault_create(password: Zeroizing<String>, state: State<'_, AppState>) -> Result<(), AppError> {
     state.vault_create(password.as_str())
+}
+
+// —— 主机指纹记录（S5：展示/清除/损坏文件重建） ——
+
+/// 全部 known_hosts 记录（`{host, port, fingerprint}`）；文件损坏返回错误。
+#[tauri::command]
+pub fn known_hosts_list(state: State<'_, AppState>) -> Result<Vec<KnownHostEntry>, AppError> {
+    state.known_hosts_list()
+}
+
+/// 清除单条主机指纹记录；返回是否实际删除（幂等）。
+#[tauri::command]
+pub fn known_hosts_forget(
+    host: String,
+    port: u16,
+    state: State<'_, AppState>,
+) -> Result<bool, AppError> {
+    state.known_hosts_forget(&host, port)
+}
+
+/// 重建记录文件（清空全部指纹记录，保留注释头；危险操作，调用方须确认）。
+#[tauri::command]
+pub fn known_hosts_reset(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.known_hosts_reset()
 }
 
 // —— vault 文件级助手（age 落盘格式契约与 tk_core credentials 一致） ——
@@ -2907,5 +2954,61 @@ mod unlock_tests {
             build_hostkey_reporter(Arc::new(|_| Ok(())), "token-display".into(), Arc::clone(&pending));
         assert!(reporter(hostkey_info(false)).await);
         assert!(pending.lock().expect("pending lock").is_empty());
+    }
+
+    // —— S5：known_hosts 读取/清除/重建（损坏文件的显式恢复入口） ——
+
+    /// 命令层动作：list 返回完整记录；forget 仅删目标并保留其余；文件损坏时
+    /// list/forget 均报错（不返回空集合）；reset 重建为可用的空记录文件。
+    #[test]
+    fn known_hosts_commands_list_forget_and_reset_recover_corrupt_file() {
+        let dir = temp_dir("known-hosts-s5");
+        let state = AppState::init(&dir).expect("init");
+        let path = dir.join("known_hosts");
+        std::fs::write(
+            &path,
+            "# keep\nhost1:22 SHA256:AAAA\nhost2:2200 SHA256:BBBB\n",
+        )
+        .expect("seed known_hosts");
+
+        let entries = state.known_hosts_list().expect("list records");
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].host.as_str(), entries[0].port), ("host1", 22));
+        assert_eq!(entries[1].fingerprint, "SHA256:BBBB");
+
+        assert!(
+            state.known_hosts_forget("host1", 22).expect("forget existing"),
+            "existing record removed"
+        );
+        assert!(
+            !state.known_hosts_forget("host1", 22).expect("idempotent forget"),
+            "absent record reports false"
+        );
+        let remaining = state.known_hosts_list().expect("list after forget");
+        assert_eq!(remaining.len(), 1, "other records preserved");
+        assert_eq!(remaining[0].host, "host2");
+
+        // 损坏文件：读取与清除均失败关闭（不得显示"尚无记录"）。
+        std::fs::write(&path, "broken-line-without-separator\n").expect("corrupt file");
+        let list_err = state.known_hosts_list().expect_err("corrupt list errors");
+        assert!(
+            list_err.to_string().contains("malformed known_hosts line"),
+            "error carries parse detail: {list_err}"
+        );
+        let forget_err = state
+            .known_hosts_forget("host2", 2200)
+            .expect_err("corrupt forget errors");
+        assert!(
+            forget_err.to_string().contains("malformed known_hosts line"),
+            "forget fails closed on corrupt file: {forget_err}"
+        );
+
+        // 显式恢复入口：reset 清空记录并保留注释头；随后列表与写入恢复可用。
+        state.known_hosts_reset().expect("reset corrupt store");
+        assert!(state.known_hosts_list().expect("list after reset").is_empty());
+        let text = std::fs::read_to_string(&path).expect("read rebuilt store");
+        assert!(text.starts_with("# TKtermial known hosts:"), "comment header kept");
+        assert_eq!(text.lines().count(), 1, "no records remain");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

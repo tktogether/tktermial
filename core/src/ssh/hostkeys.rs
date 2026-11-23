@@ -216,7 +216,25 @@ impl KnownHosts {
             return Ok(false);
         }
         self.write_entries(&entries)?;
+        // 审计：用户显式清除信任记录（下次接通重新首连确认）。
+        log::info!(
+            "known_hosts_forget host={host} port={port} at_unix_ms={}",
+            now_unix_millis()
+        );
         Ok(true)
+    }
+
+    /// 重建记录文件：原子写回仅含注释头的空文件（不解析原内容）。
+    ///
+    /// 损坏文件使 [`list`](Self::list)/[`lookup`](Self::lookup) 失败关闭，
+    /// 本方法是显式恢复入口——调用方须在 UI 中确认后执行。成功后所有主机
+    /// 均回到"未记录"状态，下次接通重新按首连确认。
+    pub fn reset(&self) -> io::Result<()> {
+        let _guard = KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_entries(&[])?;
+        // 审计：重建记录文件（清空全部指纹记录）。
+        log::info!("known_hosts_reset at_unix_ms={}", now_unix_millis());
+        Ok(())
     }
 
     /// 锁内版本：把 `(键, 指纹)` 集合按文件契约原子落盘。
@@ -844,6 +862,104 @@ mod tests {
             "timeout must not update known_hosts"
         );
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// S5：`list` 按文件顺序返回完整记录（host/port/fingerprint）；损坏文件
+    /// 返回 `InvalidData` 错误而不是空集合（空集合会被界面误报为"尚无记录"）。
+    #[test]
+    fn list_returns_entries_and_errors_on_corrupt_file() {
+        let path = temp_path("s5-list");
+        std::fs::write(
+            &path,
+            "# comment\n\nhost1:22 SHA256:AAAA\n10.0.0.8:2200 SHA256:BBBB\n",
+        )
+        .unwrap();
+        let entries = KnownHosts::new(&path).list().expect("valid file lists");
+        assert_eq!(entries.len(), 2, "all records listed");
+        assert_eq!(entries[0].host, "host1");
+        assert_eq!(entries[0].port, 22);
+        assert_eq!(entries[0].fingerprint, "SHA256:AAAA");
+        assert_eq!(entries[1].host, "10.0.0.8");
+        assert_eq!(entries[1].port, 2200);
+        assert_eq!(entries[1].fingerprint, "SHA256:BBBB");
+        std::fs::remove_file(&path).unwrap();
+
+        let corrupt = temp_path("s5-list-corrupt");
+        std::fs::write(&corrupt, "broken-line-without-separator\n").unwrap();
+        let err = KnownHosts::new(&corrupt).list().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(
+            !std::fs::read_to_string(&corrupt)
+                .unwrap()
+                .is_empty(),
+            "corrupt file preserved for recovery"
+        );
+        std::fs::remove_file(&corrupt).unwrap();
+    }
+
+    /// S5：`forget` 只删除目标主机记录，其余记录与注释头保留；无记录幂等返回
+    /// false 且不重写文件。损坏文件不得被当作"无记录"静默成功——返回错误。
+    #[test]
+    fn forget_removes_single_entry_and_fails_closed_on_corrupt_file() {
+        let path = temp_path("s5-forget");
+        std::fs::write(
+            &path,
+            "# keep\nhost1:22 SHA256:AAAA\nhost2:2200 SHA256:BBBB\n",
+        )
+        .unwrap();
+        let hosts = KnownHosts::new(&path);
+        assert!(hosts.forget("host1", 22).expect("forget existing"), "removed");
+        assert_eq!(hosts.lookup("host1", 22).unwrap(), None, "target removed");
+        assert_eq!(
+            hosts.lookup("host2", 2200).unwrap().as_deref(),
+            Some("SHA256:BBBB"),
+            "other record preserved"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# TKtermial known hosts:"), "comment header kept");
+        assert!(!hosts.forget("host1", 22).expect("idempotent forget"), "nothing to remove");
+        std::fs::remove_file(&path).unwrap();
+
+        let corrupt = temp_path("s5-forget-corrupt");
+        std::fs::write(&corrupt, "broken-line-without-separator\n").unwrap();
+        let before = std::fs::read(&corrupt).unwrap();
+        let err = KnownHosts::new(&corrupt)
+            .forget("host1", 22)
+            .expect_err("corrupt file must not be silently treated as empty");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&corrupt).unwrap(), before, "corrupt file untouched");
+        std::fs::remove_file(&corrupt).unwrap();
+    }
+
+    /// S5：`reset` 是损坏文件的显式恢复入口——不解析原内容，原子重写为
+    /// 仅含注释头的空文件；随后 list 为空、record 可继续工作。文件不存在时
+    /// reset 同样建立空记录文件。
+    #[test]
+    fn reset_rebuilds_corrupt_file_and_restores_usable_empty_store() {
+        let path = temp_path("s5-reset");
+        std::fs::write(&path, "broken-line-without-separator\n").unwrap();
+        let hosts = KnownHosts::new(&path);
+        assert!(hosts.list().is_err(), "corrupt file unreadable before reset");
+        hosts.reset().expect("reset rewrites file without parsing");
+        assert_eq!(hosts.list().expect("list after reset"), Vec::new(), "reset empties records");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# TKtermial known hosts:"), "empty file keeps comment header");
+        assert_eq!(text.lines().count(), 1, "only the comment header line remains");
+        hosts
+            .record("host1", 22, "SHA256:AAAA")
+            .expect("record works after reset");
+        assert_eq!(
+            hosts.lookup("host1", 22).unwrap().as_deref(),
+            Some("SHA256:AAAA"),
+            "store usable after reset"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        let missing = temp_path("s5-reset-missing");
+        KnownHosts::new(&missing).reset().expect("reset creates empty store");
+        assert!(missing.exists(), "reset creates the record file");
+        assert_eq!(KnownHosts::new(&missing).list().unwrap(), Vec::new());
+        std::fs::remove_file(&missing).unwrap();
     }
 
     /// 最小 async 驱动（测试环境无 tokio feature 依赖时用）：轮询阻塞等待。

@@ -962,6 +962,25 @@ tr:hover .host-cell .copy-btn,
   text-overflow: ellipsis;
 }
 .tb-cell.grow { flex: 1; }
+/* 指纹格可操作态（S5）：值行渲染为按钮——复位按钮默认外观，保留 .tb-value
+ * 的等宽/省略语法；悬停提亮、聚焦 1px accent 描边（与 row-btn 同语言）。 */
+.tb-value-action {
+  display: block;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  font: 13px/1.2 var(--font-mono);
+  color: var(--dim-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tb-value-action:hover { color: var(--text); }
+.tb-value-action:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
 /* 窄窗图签压缩优先级（Round 10 F）：备注最先（1 行 ellipsis）→ 上次会话
  * 可收缩单行 ellipsis → 状态格永不截断（flex-shrink 0 + nowrap）。 */
 .tb-cell.status { flex-shrink: 0; }
@@ -1100,6 +1119,34 @@ tr:hover .host-cell .copy-btn,
 .cred-row .row-actions { visibility: hidden; display: inline-flex; margin-left: 8px; }
 .cred-row:hover .row-actions { visibility: visible; }
 .cred-empty { font: 13px/1.5 var(--font-ui); color: var(--dim); padding: 12px 0; }
+
+/* 主机指纹记录列表（S5）：三列对齐（主机:端口 / 指纹 / 清除），行分隔线
+ * 沿用 .cred-row 的密度语法；指纹等宽 + title 承载完整值。 */
+.knownhost-list { display: flex; flex-direction: column; }
+.knownhost-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(140px, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+  font: 12px/1.5 var(--font-mono);
+  color: var(--dim-strong);
+}
+.knownhost-header {
+  padding-bottom: 5px;
+  color: var(--dim);
+  font: 12px/1.3 var(--font-note);
+}
+.knownhost-row:last-child { border-bottom: none; }
+.knownhost-target,
+.knownhost-fingerprint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.knownhost-fingerprint { color: var(--text); }
+.knownhost-clear { flex-shrink: 0; width: auto; padding: 0 8px; height: 24px; font: 12px var(--font-ui); }
 
 /* ===== 单选组（认证方式） ===== */
 
