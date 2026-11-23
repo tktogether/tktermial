@@ -427,11 +427,14 @@ function AppShell() {
   )
 
   /** 解决队首提示（接受/拒绝），队列推进到下一提示。拒绝按类别暂存结构化
-   * 失败，待该 pane 的 session_open 拒绝到达后补 detail 并落为 pane.failure。 */
+   * 失败，待该 pane 的 session_open 拒绝到达后补 detail 并落为 pane.failure。
+   * `token` 由激活来源声明所操作的提示：队列已推进后的迟到/重复激活（按住
+   * Enter 的自动重复 click、双击、旧渲染闭包）不得答复下一条提示。 */
   const resolveHostkeyPrompt = useCallback(
-    (accept: boolean): void => {
+    (accept: boolean, token?: string): void => {
       const current = hostkeyQueueRef.current[0]
       if (current === undefined) return
+      if (token !== undefined && current.token !== token) return
       commitHostkeyQueue(hostkeyQueueRef.current.slice(1))
       if (accept) {
         hostkeyNoteRef.current.delete(current.paneId)
@@ -1852,8 +1855,8 @@ function AppShell() {
         port={hostkeyPrompt?.port ?? 22}
         fingerprint={hostkeyPrompt?.fingerprint ?? ''}
         storedFingerprint={hostkeyPrompt?.stored_fingerprint ?? null}
-        onAccept={() => resolveHostkeyPrompt(true)}
-        onReject={() => resolveHostkeyPrompt(false)}
+        onAccept={() => resolveHostkeyPrompt(true, hostkeyPrompt?.token)}
+        onReject={() => resolveHostkeyPrompt(false, hostkeyPrompt?.token)}
       />
       {/* 凭证删除确认（S2）：未引用=普通确认；被 N 台引用=danger 确认
        *（正文含 N 与后果、按钮"解除引用并删除"、初始焦点取消由

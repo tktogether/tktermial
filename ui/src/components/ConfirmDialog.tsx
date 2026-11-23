@@ -12,6 +12,7 @@
 
 import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAlertDialogLayer } from './alertDialogStack'
 
 export interface ConfirmDialogProps {
   open: boolean
@@ -36,24 +37,29 @@ export default function ConfirmDialog({
   onCancel,
 }: ConfirmDialogProps) {
   const { t } = useTranslation()
+  // 顶层仲裁（最终评审 R2）：与 HostKeyDialog 共用登记栈；只有最顶层处理
+  // 初始焦点与 Esc，层级同时用于背板 z-index。
+  const { isTop, zIndex } = useAlertDialogLayer(open)
   const cancelRef = useRef<HTMLButtonElement>(null)
 
-  // 打开期间：初始焦点落取消按钮（破坏性动作默认安全侧）；Esc = 取消。
+  // 打开且位于顶层期间：初始焦点落取消按钮（破坏性动作默认安全侧）；
+  // Esc = 取消。被上层覆盖时不抢焦点、不响应 Esc。
   useEffect(() => {
-    if (!open) return
+    if (!open || !isTop) return
     cancelRef.current?.focus()
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') onCancel()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onCancel])
+  }, [open, onCancel, isTop])
 
   if (!open) return null
 
   return (
     <div
       className="overlay-backdrop"
+      style={{ zIndex }}
       // 点击背板不转移焦点（焦点保持在对话框按钮上，Enter 语义稳定）。
       onMouseDown={(e) => e.preventDefault()}
     >
@@ -63,6 +69,13 @@ export default function ConfirmDialog({
         aria-label={title}
         className="overlay-panel confirm-dialog"
         onKeyDown={(e) => {
+          // 非顶层不参与键盘动作：阻断 Enter/Space 的原生按钮激活与全局
+          // 快捷键冒泡（最终评审 R2）。
+          if (!isTop) {
+            if (e.key === 'Enter' || e.key === ' ') e.preventDefault()
+            if (e.key === 'Enter' || e.ctrlKey || e.metaKey || e.altKey) e.stopPropagation()
+            return
+          }
           // 阻断冒泡至 window 全局键位（App Enter=图签动作/Ctrl+N 等），
           // 对话框打开期间全局快捷键不接管；Enter 交给聚焦按钮原生激活。
           // Esc 不在此拦截：走 window 级监听器统一取消（上方 onKey）。

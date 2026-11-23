@@ -11,6 +11,7 @@
 
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAlertDialogLayer } from './alertDialogStack'
 
 export interface HostKeyDialogProps {
   open: boolean
@@ -41,6 +42,9 @@ export default function HostKeyDialog({
   onReject,
 }: HostKeyDialogProps) {
   const { t } = useTranslation()
+  // 顶层仲裁（最终评审 R2）：只有最顶层处理初始焦点与 Esc；层级同时用于
+  // 背板 z-index，保证后到的指纹确认覆盖先开的确认框。
+  const { isTop, zIndex } = useAlertDialogLayer(open)
   const cancelRef = useRef<HTMLButtonElement>(null)
   // onReject 经 ref 转发：回调身份变化不触发重新聚焦/重复监听。
   const onRejectRef = useRef(onReject)
@@ -66,18 +70,44 @@ export default function HostKeyDialog({
   useEffect(() => {
     pressTokenRef.current = null
   }, [promptToken])
+  // 键盘手势归属（最终评审 R2）：Enter/Space keydown 记下起始提示 token，
+  // 松开按键前该手势只作用于这一条；队列推进后残余 click（按住 Enter 的
+  // 自动重复）不得答复下一条。
+  const keyGestureTokenRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!open) {
+      keyGestureTokenRef.current = null
+      return
+    }
+    const reset = (): void => {
+      keyGestureTokenRef.current = null
+    }
+    const onKeyUp = (e: KeyboardEvent): void => {
+      if (e.key === 'Enter' || e.key === ' ') reset()
+    }
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', reset)
+    return () => {
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', reset)
+      keyGestureTokenRef.current = null
+    }
+  }, [open])
   const allowAction = (e: ReactMouseEvent<HTMLButtonElement>): boolean => {
     if (e.detail > 1) return false
-    if (e.detail > 0 && pressTokenRef.current !== promptToken) return false
-    return true
+    if (e.detail > 0) return pressTokenRef.current === promptToken
+    // 键盘/辅助技术激活（detail=0）：手势起始于另一条提示时丢弃；没有
+    // 按键手势的辅助技术激活照常放行。
+    return keyGestureTokenRef.current === null || keyGestureTokenRef.current === promptToken
   }
   const recordPress = (): void => {
     pressTokenRef.current = promptToken
   }
 
   useEffect(() => {
-    if (!open) return
-    // 队列推进到下一提示时焦点回到[取消]（初始焦点契约，S4）。
+    if (!open || !isTop) return
+    // 队列推进到下一提示时焦点回到[取消]（初始焦点契约，S4）；非顶层
+    // 不抢焦点（最终评审 R2）。
     cancelRef.current?.focus()
     const onKey = (e: KeyboardEvent): void => {
       // Esc 长按的自动重复不得连续拒绝多条提示（S4 评审 E-1）。
@@ -85,7 +115,7 @@ export default function HostKeyDialog({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, promptToken])
+  }, [open, promptToken, isTop])
 
   if (!open) return null
 
@@ -94,14 +124,40 @@ export default function HostKeyDialog({
 
   return (
     // 背板 mousedown 阻断默认焦点转移：焦点保持在对话框按钮（Enter 语义稳定）。
-    <div className="overlay-backdrop" onMouseDown={(e) => e.preventDefault()}>
+    // zIndex 由顶层仲裁按登记顺序分配（最终评审 R2）。
+    <div
+      className="overlay-backdrop"
+      style={{ zIndex }}
+      onMouseDown={(e) => e.preventDefault()}
+    >
       <div
         role="alertdialog"
         aria-modal="true"
         aria-label={title}
         className={`overlay-panel confirm-dialog hostkey-dialog${changed ? ' hostkey-dialog-changed' : ''}`}
         onKeyDown={(e) => {
+          // 非顶层不参与键盘动作：阻断 Enter/Space 的原生按钮激活与全局
+          // 快捷键冒泡，避免焦点残留时触发被遮盖的按钮（最终评审 R2）。
+          if (!isTop) {
+            if (e.key === 'Enter' || e.key === ' ') e.preventDefault()
+            if (e.key === 'Enter' || e.ctrlKey || e.metaKey || e.altKey) e.stopPropagation()
+            return
+          }
+          // 按住 Enter 的自动重复：阻断原生重复 click（否则队列推进后同一
+          // 按键手势会继续激活下一条提示的按钮）。
+          if (e.key === 'Enter' && e.repeat) {
+            e.preventDefault()
+            e.stopPropagation()
+            return
+          }
+          // 记录本次按键手势所属提示：detail=0 的激活只作用于当前条。
+          if (e.key === 'Enter' || e.key === ' ') {
+            keyGestureTokenRef.current = promptToken
+          }
           if (e.key === 'Enter' || e.ctrlKey || e.metaKey || e.altKey) e.stopPropagation()
+        }}
+        onKeyUp={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') keyGestureTokenRef.current = null
         }}
       >
         <h2 className="overlay-title">{title}</h2>

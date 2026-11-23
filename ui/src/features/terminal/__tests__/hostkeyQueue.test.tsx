@@ -453,6 +453,52 @@ describe('S4 评审 E-1：队列推进与输入手势绑定', () => {
     expect(hostkeyRespondCalls()).toHaveLength(1)
   })
 
+  it('按住 Enter 的自动重复只拒绝当前条，不答复下一条（无第二条 hostkey_decision）', async () => {
+    const state: BackendState = { bookmarks: [bookmark()], credentials: [credential()], sessionOpens: [] }
+    installBackend(state)
+    render(<App />)
+    await connect(state, 2)
+    const events = await waitForHostkeyEvents(2)
+    act(() => emitEvent(events[0], firstPayload('SHA256:RepeatA', '10.0.0.8')))
+    act(() => emitEvent(events[1], firstPayload('SHA256:RepeatB', '10.0.0.9')))
+    await screen.findByRole('alertdialog')
+
+    // 初始焦点在[取消]。Enter 首击：keydown 后浏览器默认动作派发 click
+    // （detail=0，键盘激活）；只拒绝队首 A。
+    const cancelA = screen.getByRole('button', { name: '取消' })
+    expect(document.activeElement).toBe(cancelA)
+    fireEvent.keyDown(cancelA, { key: 'Enter' })
+    fireEvent.click(cancelA)
+    expect(hostkeyRespondCalls()).toEqual([{ token: tokenOf(events[0]), accept: false }])
+    await waitFor(() => expect(screen.getByText('SHA256:RepeatB')).toBeTruthy())
+
+    // 按住不放：浏览器连续派发 repeat keydown，焦点/按钮已被新提示复用。
+    // 对话框必须阻断默认动作；万一仍有 click 漏过，按键手势归属守卫也应
+    // 将其判为旧提示的残余手势，不得答复 B。
+    const cancelB = screen.getByRole('button', { name: '取消' })
+    for (let i = 0; i < 3; i += 1) {
+      expect(fireEvent.keyDown(cancelB, { key: 'Enter', repeat: true })).toBe(false)
+      fireEvent.click(cancelB)
+    }
+    expect(hostkeyRespondCalls()).toHaveLength(1)
+    expect(screen.getByText('SHA256:RepeatB')).toBeTruthy()
+    expect(document.activeElement).toBe(cancelB)
+
+    // 松开 Enter 结束本次手势；下一次显式激活可正常拒绝 B。
+    fireEvent.keyUp(cancelB, { key: 'Enter' })
+    fireEvent.mouseDown(cancelB)
+    fireEvent.click(cancelB)
+    expect(hostkeyRespondCalls()).toEqual([
+      { token: tokenOf(events[0]), accept: false },
+      { token: tokenOf(events[1]), accept: false },
+    ])
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    act(() => {
+      state.sessionOpens[0].reject('ssh error: ssh host key rejected')
+      state.sessionOpens[1].reject('ssh error: ssh host key rejected')
+    })
+  })
+
   it('旧提示按下、超时推进后在新提示上松开不得答复新提示', async () => {
     const state: BackendState = { bookmarks: [bookmark()], credentials: [credential()], sessionOpens: [] }
     installBackend(state)
