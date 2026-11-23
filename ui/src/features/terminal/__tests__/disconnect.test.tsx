@@ -276,6 +276,38 @@ describe('TerminalView 断线横幅', () => {
     ).toBe(false)
   })
 
+  // Task 14：用户主动断开必须先通知上层标记 sessionId（closed 事件到达时
+  // 依赖该标记抑制自动重连），再发 session_close。
+  it('右键断开连接：先回调 onUserDisconnect(sessionId)，再关闭会话', async () => {
+    const onUserDisconnect = vi.fn()
+    render(
+      <TerminalView
+        sessionId="7"
+        kind={SSH_KIND}
+        onClose={vi.fn()}
+        onUserDisconnect={onUserDisconnect}
+      />,
+    )
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
+    })
+
+    const host = document.querySelector('.terminal-host') as HTMLElement
+    fireEvent.contextMenu(host)
+    const menu = document.querySelector('.ctx-menu') as HTMLElement
+    expect(menu).toBeTruthy()
+    fireEvent.click(within(menu).getByRole('button', { name: '断开连接' }))
+
+    expect(onUserDisconnect).toHaveBeenCalledWith('7')
+    const closeIndex = invokeMock.mock.calls.findIndex(([command]) => command === 'session_close')
+    expect(closeIndex).toBeGreaterThanOrEqual(0)
+    expect(invokeMock).toHaveBeenCalledWith('session_close', { id: 7 })
+    // 顺序契约：标记回调先于 session_close 发出。
+    expect(onUserDisconnect.mock.invocationCallOrder[0]).toBeLessThan(
+      invokeMock.mock.invocationCallOrder[closeIndex],
+    )
+  })
+
   it('onReconnect 提供时：右键菜单重连同样走上层回调，不直接 session_open', async () => {
     const onReconnect = vi.fn()
     render(

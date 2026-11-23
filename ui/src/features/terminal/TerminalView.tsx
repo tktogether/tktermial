@@ -78,6 +78,9 @@ export interface TerminalViewProps {
    * 上层执行凭证预检与统一连接流（不在本组件直接 session_open）；缺省时
    * 保持组件内重连（既有行为，供独立冒烟）。 */
   onReconnect?: () => void
+  /** 用户主动"断开连接"（右键菜单）：会话 close 前先上抛当前 sessionId，
+   * 供上层标记该会话为用户主动断开（避免被误判为意外断线而自动重连）。 */
+  onUserDisconnect?: (sessionId: string) => void
 }
 
 export default function TerminalView({
@@ -86,6 +89,7 @@ export default function TerminalView({
   onClose,
   onSessionReplaced,
   onReconnect,
+  onUserDisconnect,
 }: TerminalViewProps) {
   const { t } = useTranslation()
   // 主题（ThemeProvider 缺省回退暗色）：变化时热更新终端 theme 项（§8 即时生效）。
@@ -357,7 +361,9 @@ export default function TerminalView({
     setCtxMenu(null)
   }
   const ctxDisconnect = (): void => {
-    // 幂等（close 对不存在/已关闭会话为无操作）；断开语义 = 关会话保 pane。
+    // Task 14：先标记用户主动断开（上层不得自动重连该会话），再关会话；
+    // close 幂等（对不存在/已关闭会话为无操作）；断开语义 = 关会话保 pane。
+    onUserDisconnect?.(activeId)
     void closeSession(activeId).catch(() => {})
     setCtxMenu(null)
   }

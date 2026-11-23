@@ -195,6 +195,16 @@ interface HostKeyPromptEntry extends SessionHostKeyInfo {
   paneId: string
 }
 
+/** 意外断线自动重连（Task 14）：延迟窗口（先留出断线横幅的可见时间）。 */
+const AUTO_RECONNECT_DELAY_MS = 1_500
+/** 每 pane 连续自动重连上限（成功后 60s 稳定窗口重置计数）。 */
+const AUTO_RECONNECT_MAX_ATTEMPTS = 2
+/** 自动重连成功后的稳定窗口：窗口内无再次断线才清零连续计数。 */
+const AUTO_RECONNECT_STABLE_WINDOW_MS = 60_000
+/** 可触发自动重连的失败码（仅传输类意外通道关闭；hostkey/凭证/认证类
+ * 一律不自动，超时/连接失败也不纳入——避免把配置错误变成静默重试）。 */
+const AUTO_RECONNECT_CODES: ReadonlySet<string> = new Set(['remote_channel_closed'])
+
 function App() {
   // 主题 Provider 包裹全应用（含解锁前的 vault 覆盖层）：暗色默认，
   // 状态持久化（tk-theme），切换零动效（design-spec §4/§8）。
@@ -282,6 +292,15 @@ function AppShell() {
   useTransferEvents()
   // 在途 open 的代际守卫（按 pane 计）：pane 已关闭/被取代时晚到 resolve 回收。
   const openGenRef = useRef(new Map<string, number>())
+  // 意外断线自动重连（Task 14）按 pane 记账：pending 定时器、连续尝试次数、
+  // 稳定窗口定时器、进行中的自动尝试标记。关闭 pane/页签、手动重连与
+  // 组件卸载时清理，避免泄漏与对已消失 pane 的迟到连接。
+  const autoReconnectTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  const autoReconnectStableTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  const autoReconnectCountsRef = useRef(new Map<string, number>())
+  const autoReconnectAttemptRef = useRef(new Set<string>())
+  // 用户主动"断开连接"的 sessionId：closed 事件到达时识别并抑制自动重连。
+  const deliberateDisconnectRef = useRef(new Set<string>())
   // 启动恢复只执行一次（StrictMode 双 effect 下由 ref 挡住；store 自身也
   // 只在本进程队列为空时载入，不覆盖已在跑任务）。
   const transferRestoreStartedRef = useRef(false)
@@ -502,6 +521,36 @@ function AppShell() {
       .catch(() => {})
   }, [vaultStatus])
 
+  /** 取消某 pane 的 pending 自动重连与全部自动重连记账（定时器/连续计数/
+   * 进行中标记/稳定窗口）。用于 pane/页签关闭、手动重连、卸载——保证不会
+   * 对已关闭 pane 发起迟到连接，也保证手动重连从零计数。 */
+  const cancelAutoReconnect = useCallback((paneId: string): void => {
+    const timer = autoReconnectTimersRef.current.get(paneId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      autoReconnectTimersRef.current.delete(paneId)
+    }
+    const stableTimer = autoReconnectStableTimersRef.current.get(paneId)
+    if (stableTimer !== undefined) {
+      clearTimeout(stableTimer)
+      autoReconnectStableTimersRef.current.delete(paneId)
+    }
+    autoReconnectCountsRef.current.delete(paneId)
+    autoReconnectAttemptRef.current.delete(paneId)
+  }, [])
+
+  /** 自动重连成功：启动 60s 稳定窗口；窗口届满且无再次断线才清零连续计数
+   *（窗口内再次断线累计计数，受每 pane 上限约束）。 */
+  const startAutoReconnectStableWindow = useCallback((paneId: string): void => {
+    const existing = autoReconnectStableTimersRef.current.get(paneId)
+    if (existing !== undefined) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      autoReconnectStableTimersRef.current.delete(paneId)
+      autoReconnectCountsRef.current.delete(paneId)
+    }, AUTO_RECONNECT_STABLE_WINDOW_MS)
+    autoReconnectStableTimersRef.current.set(paneId, timer)
+  }, [])
+
   /** 为 pane 发起 session_open：代际守卫丢弃晚到 resolve（T10 minor③/T11
    * 模式）——pane 已被关闭时晚到的 sessionId 立即 close 回收。
    * Round 4-3：SSH 连接各阶段标记实时写入 pane.progress（过程条渲染；
@@ -548,6 +597,11 @@ function AppShell() {
             return
           }
           useWorkspace.getState().setPaneSession(tabId, paneId, id)
+          // Task 14：本次连接来自自动重连 → 进入 60s 稳定窗口（窗口内再次
+          // 断线继续计数，届满才清零）。
+          if (autoReconnectAttemptRef.current.delete(paneId)) {
+            startAutoReconnectStableWindow(paneId)
+          }
           // Task 11：SSH 会话登记 hostId → sessionId（传输恢复门控）；
           // 本地会话无书签，不参与恢复。
           if ('Ssh' in kind) registerTransferHostSession(kind.Ssh.bookmark_id, id)
@@ -568,6 +622,9 @@ function AppShell() {
           // 保证失败 pane 的指纹格与磁盘信任状态一致。
           void refreshKnownHosts()
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) return
+          // Task 14：自动重连尝试以失败收场（hostkey/凭证/传输等）——清除
+          // 进行中标记，不再自动循环重试（回落失败态/手动重连）。
+          autoReconnectAttemptRef.current.delete(paneId)
           // 连接已结束：撤销该 pane 仍在队列/显示的确认提示（后端待答复项
           // 已随连接结束清理，答复不再有效；失败路径不逐条答复）。
           removeHostkeyPrompts((entry) => entry.paneId === paneId, false)
@@ -601,7 +658,16 @@ function AppShell() {
           }
         })
     },
-    [bookmarks, enqueueHostkeyPrompt, paneExists, refresh, refreshKnownHosts, removeHostkeyPrompts, schedulePredictionInjection],
+    [
+      bookmarks,
+      enqueueHostkeyPrompt,
+      paneExists,
+      refresh,
+      refreshKnownHosts,
+      removeHostkeyPrompts,
+      schedulePredictionInjection,
+      startAutoReconnectStableWindow,
+    ],
   )
 
   /** 接通/新开统一入口：新建页签（协商中）→ session_open → 落位。 */
@@ -671,22 +737,76 @@ function AppShell() {
     [credentials, guardCredential, openConnection, t],
   )
 
-  /** 重连/重试：原 pane 原位换绑（页签保留，TerminalView 以新 sessionId 重绑）。
-   * 接通前同样做凭证预检：悬空/未配置时弹编辑入口，不发起新会话。 */
-  const reconnectPane = useCallback(
-    (tabId: string, paneId: string): void => {
+  /** 原 pane 原位换绑的统一连接流（重连/重试/自动重连共用）：接通前同样做
+   * 凭证预检（悬空/未配置时弹编辑入口，不发起新会话），hostkey 队列与确认
+   * 流程照常（绝不自动信任）。返回 false = 预检拦截，未发起连接。 */
+  const startPaneReconnect = useCallback(
+    (tabId: string, paneId: string): boolean => {
       const pane = useWorkspace
         .getState()
         .tabs.find((tab) => tab.id === tabId)
         ?.panes.find((p) => p.id === paneId)
-      if (pane === undefined) return
+      if (pane === undefined) return false
       const bookmark =
         pane.bookmarkId !== null ? bookmarks.find((b) => b.id === pane.bookmarkId) : undefined
-      if (bookmark !== undefined && !guardCredential(bookmark)) return
+      if (bookmark !== undefined && !guardCredential(bookmark)) return false
       useWorkspace.getState().setPaneNegotiating(tabId, paneId)
       beginOpen(tabId, paneId, pane.kind)
+      return true
     },
     [beginOpen, bookmarks, guardCredential],
+  )
+
+  // 自动重连定时器在 1.5s 后使用最新一次渲染的连接流闭包：延迟窗口内
+  // 书签/凭证快照可能已刷新（如列表刷新），预检必须按最新数据执行。
+  const startPaneReconnectRef = useRef(startPaneReconnect)
+  useEffect(() => {
+    startPaneReconnectRef.current = startPaneReconnect
+  }, [startPaneReconnect])
+
+  /** 手动重连/重试（图签动作位、终端横幅/右键菜单）：先取消 pending 自动
+   * 重连并重置连续计数，再走上层统一连接流。 */
+  const reconnectPane = useCallback(
+    (tabId: string, paneId: string): void => {
+      cancelAutoReconnect(paneId)
+      startPaneReconnect(tabId, paneId)
+    },
+    [cancelAutoReconnect, startPaneReconnect],
+  )
+
+  /** 安排一次延迟自动重连（仅由 handleSessionClosed 的传输类断线调用）：
+   * - 已有 pending/尝试进行中 → 不重复安排；
+   * - 已达每 pane 连续上限 → 不安排（回落普通断开态，由用户手动重连）；
+   * - pane 在延迟窗口内关闭 → 定时器已由关闭路径清理；pane 已不存在时
+   *   回调自然无操作。 */
+  const scheduleAutoReconnect = useCallback(
+    (tabId: string, paneId: string): void => {
+      if (
+        autoReconnectTimersRef.current.has(paneId) ||
+        autoReconnectAttemptRef.current.has(paneId)
+      ) {
+        return
+      }
+      const attempts = autoReconnectCountsRef.current.get(paneId) ?? 0
+      if (attempts >= AUTO_RECONNECT_MAX_ATTEMPTS) return
+      if (!paneExists(paneId)) return
+      const timer = setTimeout(() => {
+        autoReconnectTimersRef.current.delete(paneId)
+        // pane/页签已关闭：关闭路径已清理；此处再兜底一次，不发起连接。
+        if (!paneExists(paneId)) return
+        // 触发时重读计数（稳定窗口可能已届满清零），仍受连续上限约束。
+        const next = (autoReconnectCountsRef.current.get(paneId) ?? 0) + 1
+        if (next > AUTO_RECONNECT_MAX_ATTEMPTS) return
+        autoReconnectCountsRef.current.set(paneId, next)
+        autoReconnectAttemptRef.current.add(paneId)
+        if (!startPaneReconnectRef.current(tabId, paneId)) {
+          // 凭证预检拦截（不绕过 S2）：本次尝试未发起，清除进行中标记。
+          autoReconnectAttemptRef.current.delete(paneId)
+        }
+      }, AUTO_RECONNECT_DELAY_MS)
+      autoReconnectTimersRef.current.set(paneId, timer)
+    },
+    [paneExists],
   )
 
   /** 修复动作成功后恢复当前活动失败 pane（I1）：匹配 predicate 才清除失败
@@ -700,10 +820,12 @@ function AppShell() {
       const pane = tab.panes.find((p) => p.id === tab.activePaneId)
       if (pane === undefined || pane.status !== 'failed' || pane.failure === null) return
       if (!matches(pane, pane.failure)) return
+      // Task 14：修复后的重新接通等价手动重连——取消自动重连残留并重置计数。
+      cancelAutoReconnect(pane.id)
       state.setPaneNegotiating(tab.id, pane.id)
       beginOpen(tab.id, pane.id, pane.kind)
     },
-    [beginOpen],
+    [beginOpen, cancelAutoReconnect],
   )
 
   /** 分屏（§3 主区纵向二分）：新 pane 继承活动 pane 元数据并独立开会话。
@@ -729,6 +851,14 @@ function AppShell() {
       // PSReadLine 注入定时器全部清除（Round 4-8）。
       for (const timer of injectionTimersRef.current) clearTimeout(timer)
       injectionTimersRef.current.clear()
+      // Task 14：自动重连 pending/稳定窗口定时器全部清除，不留迟到连接。
+      for (const timer of autoReconnectTimersRef.current.values()) clearTimeout(timer)
+      autoReconnectTimersRef.current.clear()
+      for (const timer of autoReconnectStableTimersRef.current.values()) clearTimeout(timer)
+      autoReconnectStableTimersRef.current.clear()
+      autoReconnectCountsRef.current.clear()
+      autoReconnectAttemptRef.current.clear()
+      deliberateDisconnectRef.current.clear()
       for (const tab of useWorkspace.getState().tabs) {
         for (const pane of tab.panes) {
           if (pane.sessionId !== null) void closeSession(pane.sessionId).catch(() => {})
@@ -761,6 +891,9 @@ function AppShell() {
     if (tab !== undefined) {
       for (const pane of tab.panes) {
         openGenRef.current.delete(pane.id)
+        // Task 14：关闭页签清理该 pane 的自动重连定时器与主动断开标记。
+        cancelAutoReconnect(pane.id)
+        if (pane.sessionId !== null) deliberateDisconnectRef.current.delete(pane.sessionId)
         // 关闭页签统一清空该页签 pane 的指纹备注：提示虽已解决，但
         // session_open 的拒绝可能尚未到达，避免迟到的备注残留（S4 评审 Minor①）。
         hostkeyNoteRef.current.delete(pane.id)
@@ -773,13 +906,16 @@ function AppShell() {
       notifyTransferSessionClosed(id)
       void closeSession(id).catch(() => {})
     }
-  }, [removeHostkeyPrompts])
+  }, [cancelAutoReconnect, removeHostkeyPrompts])
 
   /** 关闭分屏 pane：另一 pane 的会话不受影响。S4：该 pane 的全部指纹确认
    * 逐条答复拒绝并移除（队列中其它 pane 的提示继续显示）。 */
   const handleClosePane = useCallback((tabId: string, paneId: string): void => {
     const sessionId = useWorkspace.getState().closePane(tabId, paneId)
     openGenRef.current.delete(paneId)
+    // Task 14：关闭 pane 清理自动重连定时器与主动断开标记。
+    cancelAutoReconnect(paneId)
+    if (sessionId !== null) deliberateDisconnectRef.current.delete(sessionId)
     // 即便该 pane 的提示已解决（备注尚待 session_open 拒绝落位），关闭时
     // 一并清空，防止迟到备注残留（S4 评审 Minor①）。
     hostkeyNoteRef.current.delete(paneId)
@@ -789,23 +925,46 @@ function AppShell() {
       notifyTransferSessionClosed(sessionId)
       void closeSession(sessionId).catch(() => {})
     }
-  }, [removeHostkeyPrompts])
+  }, [cancelAutoReconnect, removeHostkeyPrompts])
 
   /** pane 会话退出（session://closed）：established → 断开（页签状态点熄灭）；
    * 其余状态忽略（重连窗口期旧会话的 closed 不回退新流程）。Task 11：无论
    * 状态如何，closed 都要解除该会话的传输登记并暂停其任务（closed 载荷为
-   * S6 结构化失败，不做字符串分类；重复调用幂等）。 */
-  const handleSessionClosed = useCallback((tabId: string, paneId: string, failure: SessionFailure): void => {
-    const pane = useWorkspace
-      .getState()
-      .tabs.find((tab) => tab.id === tabId)
-      ?.panes.find((p) => p.id === paneId)
-    // pane 已移除时 sessionId 由关闭页签/pane 的返回队列路径处理。
-    notifyTransferSessionClosed(pane?.sessionId)
-    if (pane !== undefined && pane.status === 'established') {
+   * S6 结构化失败，不做字符串分类；重复调用幂等）。
+   *
+   * Task 14：已建立 SSH pane 的意外传输类断开（remote_channel_closed）→
+   * 安排一次延迟自动重连。抑制：用户主动断开（sessionId 已标记）、本地
+   * 会话、hostkey/凭证/认证等非传输失败、超限或已有 pending 尝试。 */
+  const handleSessionClosed = useCallback(
+    (tabId: string, paneId: string, failure: SessionFailure): void => {
+      const pane = useWorkspace
+        .getState()
+        .tabs.find((tab) => tab.id === tabId)
+        ?.panes.find((p) => p.id === paneId)
+      // pane 已移除时 sessionId 由关闭页签/pane 的返回队列路径处理。
+      notifyTransferSessionClosed(pane?.sessionId)
+      if (pane === undefined || pane.status !== 'established') return
       useWorkspace.getState().setPaneDisconnected(tabId, paneId, failure)
-    }
-  }, [])
+      const sessionId = pane.sessionId
+      const deliberate = sessionId !== null && deliberateDisconnectRef.current.has(sessionId)
+      // 本次会话已结束：主动断开标记用后即弃（防集合无限增长）。
+      if (sessionId !== null) deliberateDisconnectRef.current.delete(sessionId)
+      if (deliberate || !('Ssh' in pane.kind)) return
+      if (!AUTO_RECONNECT_CODES.has(failure.code)) return
+      scheduleAutoReconnect(tabId, paneId)
+    },
+    [scheduleAutoReconnect],
+  )
+
+  /** 用户主动断开（TerminalView 右键"断开连接"）：关闭前标记该 sessionId，
+   * 并取消该 pane 可能残留的自动重连；其后的 closed 事件不再自动重连。 */
+  const handleUserDisconnect = useCallback(
+    (_tabId: string, paneId: string, sessionId: string): void => {
+      deliberateDisconnectRef.current.add(sessionId)
+      cancelAutoReconnect(paneId)
+    },
+    [cancelAutoReconnect],
+  )
 
   /** 终端内重连成功：新 sessionId 回写 pane（status → established），
    * 文件栏按新 sessionId 重挂载并重新拉取目录。Task 11：先对旧 sessionId
@@ -1559,6 +1718,7 @@ function AppShell() {
               onRatioChange={(tabId, ratio) => useWorkspace.getState().setSplitRatio(tabId, ratio)}
               onSessionReplaced={handleSessionReplaced}
               onReconnectPane={reconnectPane}
+              onUserDisconnect={handleUserDisconnect}
             />
           ) : (
             <LedgerTable

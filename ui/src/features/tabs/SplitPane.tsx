@@ -36,6 +36,8 @@ export interface SplitPaneProps {
   /** 终端内"重连"统一入口（R1 C3）：由上层做凭证预检并重开，禁止终端
    * 组件绕过预检直接 session_open。 */
   onReconnectPane?: (tabId: string, paneId: string) => void
+  /** 用户主动"断开连接"（Task 14）：上层按 sessionId 标记，避免自动重连。 */
+  onUserDisconnect?: (tabId: string, paneId: string, sessionId: string) => void
 }
 
 export default function SplitPane({
@@ -47,6 +49,7 @@ export default function SplitPane({
   onRatioChange,
   onSessionReplaced,
   onReconnectPane,
+  onUserDisconnect,
 }: SplitPaneProps) {
   const { t } = useTranslation()
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
@@ -148,6 +151,11 @@ export default function SplitPane({
                           onReconnectPane === undefined
                             ? undefined
                             : () => onReconnectPane(tab.id, pane.id)
+                        }
+                        onUserDisconnect={
+                          onUserDisconnect === undefined
+                            ? undefined
+                            : (sessionId) => onUserDisconnect(tab.id, pane.id, sessionId)
                         }
                       />
                     </div>

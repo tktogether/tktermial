@@ -105,16 +105,32 @@ impl From<russh::Error> for SshError {
     }
 }
 
-/// russh 客户端配置：默认值 + keepalive（30 秒间隔 × 连续 3 次无应答即判死，
-/// 静默断网约 90 秒内转为连接关闭，上层据此收到 Closed 事件而非无限悬挂）。
+/// russh 客户端配置：默认值 + keepalive（15 秒间隔 × 连续 4 次无应答即判死，
+/// 静默断网约 60 秒内转为连接关闭，上层据此收到 Closed 事件而非无限悬挂）。
 /// 字段名对齐 russh 0.65.2 `client::Config`（`keepalive_interval: Option<Duration>` /
 /// `keepalive_max: usize`），其余字段保持 russh 默认。
 fn client_config() -> client::Config {
     client::Config {
-        keepalive_interval: Some(std::time::Duration::from_secs(30)),
-        keepalive_max: 3,
+        keepalive_interval: Some(std::time::Duration::from_secs(15)),
+        keepalive_max: 4,
         ..client::Config::default()
     }
+}
+
+/// TCP keepalive 空闲起点（秒）：与协议层 keepalive 同起点，网络层先行探测。
+const TCP_KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
+/// TCP keepalive 探测间隔（秒）。
+const TCP_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 对已建立的 TCP 连接启用 socket keepalive（idle=15s、interval=5s）。
+///
+/// 平台差异：部分平台不支持 interval/retries 选项（socket2 对应 API 本身按
+/// 平台裁剪）；设置失败由调用方降级为 warn 日志，不阻断 SSH 连接。
+fn apply_tcp_keepalive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
 /// russh 客户端回调：主机指纹校验走 [`hostkeys`] 策略。
@@ -233,6 +249,15 @@ impl SshSession {
                 SshError::Connect(format!("dial {}:{} failed: {e}", cfg.host, cfg.port))
             })?;
         let _ = stream.set_nodelay(true);
+        // Task 14：socket keepalive 与协议层 keepalive 并行兜底；平台不支持
+        // 或设置失败仅 warn，不阻断连接（传输层已有 15s×4 判死）。
+        if let Err(error) = apply_tcp_keepalive(&stream) {
+            log::warn!(
+                "failed to enable TCP keepalive for {}:{}: {error}",
+                cfg.host,
+                cfg.port
+            );
+        }
         if let Some(progress) = progress {
             progress(ConnectStage::Dial, start.elapsed().as_millis() as u64);
         }
@@ -277,6 +302,14 @@ impl SshSession {
                 SshError::Connect(format!("dial {}:{} failed: {e}", cfg.host, cfg.port))
             })?;
         let _ = stream.set_nodelay(true);
+        // 与 connect_with_progress 同一 TCP keepalive 策略。
+        if let Err(error) = apply_tcp_keepalive(&stream) {
+            log::warn!(
+                "failed to enable TCP keepalive for {}:{}: {error}",
+                cfg.host,
+                cfg.port
+            );
+        }
         let verified_fingerprint = Arc::new(Mutex::new(None));
         let handler = SessionHandler {
             host: cfg.host.clone(),
@@ -403,19 +436,48 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// keepalive 配置（A1 修复）：30 秒间隔 × 3 次上限，静默断网约 90 秒内
+    /// keepalive 配置（Task 14）：15 秒间隔 × 4 次上限，静默断网约 60 秒内
     /// 判死；其余字段保持 russh 默认（不引入计划外行为变化）。
     #[test]
-    fn client_config_enables_keepalive_30s_x3() {
+    fn client_config_enables_keepalive_15s_x4() {
         let cfg = client_config();
-        assert_eq!(cfg.keepalive_interval, Some(Duration::from_secs(30)));
-        assert_eq!(cfg.keepalive_max, 3);
+        assert_eq!(cfg.keepalive_interval, Some(Duration::from_secs(15)));
+        assert_eq!(cfg.keepalive_max, 4);
         let default = russh::client::Config::default();
         assert_eq!(cfg.inactivity_timeout, default.inactivity_timeout);
         assert_eq!(cfg.window_size, default.window_size);
         assert_eq!(cfg.maximum_packet_size, default.maximum_packet_size);
         assert_eq!(cfg.anonymous, default.anonymous);
         assert_eq!(cfg.nodelay, default.nodelay);
+    }
+
+    /// TCP keepalive 参数（Task 14）：idle 15 秒、probe interval 5 秒。
+    /// 平台不提供可读回的 sockopt（Windows 无 keepalive time getter）时以
+    /// 常量断言保证配置未被改回。
+    #[test]
+    fn tcp_keepalive_settings_match_idle_15s_interval_5s() {
+        assert_eq!(super::TCP_KEEPALIVE_IDLE, Duration::from_secs(15));
+        assert_eq!(super::TCP_KEEPALIVE_INTERVAL, Duration::from_secs(5));
+    }
+
+    /// TCP keepalive 应用于已建立连接：设置成功并实际启用 SO_KEEPALIVE；
+    /// 用本机回环 socket 避免平台差异（真实拨号路径调用同一函数）。
+    #[tokio::test]
+    async fn tcp_keepalive_applies_to_established_stream() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let accept = tokio::spawn(async move { listener.accept().await.map(|_| ()) });
+        let stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect loopback");
+        super::apply_tcp_keepalive(&stream).expect("set TCP keepalive on loopback socket");
+        let enabled = socket2::SockRef::from(&stream)
+            .keepalive()
+            .expect("read SO_KEEPALIVE");
+        assert!(enabled, "SO_KEEPALIVE should be enabled");
+        accept.await.expect("accept task").expect("accept connection");
     }
 
     /// Round 4 连接阶段名：snake_case 且覆盖五阶段（事件载荷契约）。
