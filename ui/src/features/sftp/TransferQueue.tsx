@@ -209,9 +209,10 @@ export default function TransferQueue() {
   const retry = useTransferStore((state) => state.retry)
   const restore = useTransferStore((state) => state.restore)
   const [expanded, setExpanded] = useState(false)
-  const [actionError, setActionError] = useState<{ message: string; detail: string } | null>(
-    null,
-  )
+  const [actionError, setActionError] = useState<{
+    message: string
+    detail?: string
+  } | null>(null)
   const listId = useId()
 
   const running = items.filter((item) => item.state === 'running').length
@@ -223,16 +224,33 @@ export default function TransferQueue() {
     void useTransferStore.getState().reconcile()
   }, [expanded])
 
+  /** 动作拒绝：错误条展示 i18n 文案，title 保存原始错误。 */
+  const reportFailure = (reason: unknown): void => {
+    const detail = errorText(reason)
+    setActionError({
+      message: t('transfer.actionFailed', { reason: detail }),
+      detail,
+    })
+  }
+
   /** 执行队列动作：失败以可恢复提示条展示（不阻断其余行操作）。 */
   const perform = (action: TransferAction, id: number): void => {
     setActionError(null)
-    void Promise.resolve(action(id)).catch((reason: unknown) => {
-      const detail = errorText(reason)
-      setActionError({
-        message: t('transfer.actionFailed', { reason: detail }),
-        detail,
-      })
-    })
+    void Promise.resolve(action(id)).catch(reportFailure)
+  }
+
+  /**
+   * 恢复动作（评审 I2）：store.restore 在目标冲突/状态变化时返回 null 而
+   * 不抛错；必须给用户可操作提示，避免待恢复行“点了没反应”。
+   * 完整冲突策略（恢复目标已存在时三选一）由 Task 11 承接。
+   */
+  const performRestore = (id: number): void => {
+    setActionError(null)
+    void Promise.resolve(restore(id)).then((newId) => {
+      if (newId === null) {
+        setActionError({ message: t('transfer.restoreConflict') })
+      }
+    }, reportFailure)
   }
 
   return (
@@ -284,7 +302,7 @@ export default function TransferQueue() {
                 onResume={() => perform(resume, item.id)}
                 onCancel={() => perform(cancel, item.id)}
                 onRetry={() => perform(retry, item.id)}
-                onRestore={() => perform(restore, item.id)}
+                onRestore={() => performRestore(item.id)}
               />
             ))
           )}

@@ -133,6 +133,13 @@ export type EnqueueOutcome =
   | 'conflict-unhandled'
   | 'invalid-result'
 
+/** 入队解析结果：`results` 仅在 `queued` 时存在，供调用方登记 store。 */
+export interface EnqueueResolution {
+  outcome: EnqueueOutcome
+  /** 成功入队时最终一次 `transfer_add` 的逐项结果（含 id/rename_candidate）。 */
+  results?: TransferAddResult[]
+}
+
 /** `transfer_add` 成功入队必须返回后端任务 id（u64 正整数）。 */
 function hasTransferId(result: TransferAddResult | undefined): boolean {
   return (
@@ -148,23 +155,30 @@ function hasTransferId(result: TransferAddResult | undefined): boolean {
  * 决定策略后带 `conflict` 字段重入队。skip 不入队；未注入回调时返回
  * `conflict-unhandled`（调用方必须提示，不得静默覆盖/跳过）；回调拒绝
  * 原样上抛（调用方提示后可继续操作）；空/缺 id 结果返回
- * `invalid-result`，不得当作成功。
+ * `invalid-result`，不得当作成功。成功时 `results` 携带后端最终结果，
+ * 供调用方以 `trackEnqueued` 登记队列（Task 10 评审 I1）。
  */
 export async function enqueueTransferWithConflict(
   job: TransferJob,
   onConflict?: ConflictHandler,
-): Promise<EnqueueOutcome> {
+): Promise<EnqueueResolution> {
   const first = (await addTransfers([job]))[0]
   if (first !== undefined && first.conflict === true) {
-    if (onConflict === undefined) return 'conflict-unhandled'
+    if (onConflict === undefined) return { outcome: 'conflict-unhandled' }
     const strategy = await onConflict(job, first.rename_candidate)
-    if (strategy === 'skip') return 'skipped'
+    if (strategy === 'skip') return { outcome: 'skipped' }
     // overwrite/rename 由后端在指定策略下选目标（rename 用后端空闲候选名）。
     const confirmed = (await addTransfers([{ ...job, conflict: strategy }]))[0]
-    if (confirmed !== undefined && confirmed.conflict === true) return 'conflict-unhandled'
-    return hasTransferId(confirmed) ? 'queued' : 'invalid-result'
+    if (confirmed !== undefined && confirmed.conflict === true) {
+      return { outcome: 'conflict-unhandled' }
+    }
+    return hasTransferId(confirmed)
+      ? { outcome: 'queued', results: [confirmed] }
+      : { outcome: 'invalid-result' }
   }
-  return hasTransferId(first) ? 'queued' : 'invalid-result'
+  return hasTransferId(first)
+    ? { outcome: 'queued', results: [first] }
+    : { outcome: 'invalid-result' }
 }
 
 /** 队列快照（按任务 id 升序）。 */

@@ -35,6 +35,7 @@ export default function DualPane({ hostId, sessionId, onConflict }: DualPaneProp
         aria-label={t('sftp.localPane')}
       >
         <LocalBrowser
+          hostId={hostId}
           sessionId={sessionId}
           onConflict={onConflict}
           onDragOverChange={(over) => setDragOver((state) => ({ ...state, local: over }))}

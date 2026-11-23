@@ -11,7 +11,7 @@
 //! - 状态：loading 骨架、empty、error（分类 i18n 原因 + 原始错误 title +
 //!   重试 + 工具栏跳转路径）；动作失败可经工具栏刷新对账；
 //! - 拖拽源：文件行 draggable 且 `application/x-tk-remote` 携带
-//!   `{path,name,is_dir}`；目录行 v1 禁止拖拽并以 title 提示。
+//!   `{path,name,is_dir,size}`；目录行 v1 禁止拖拽并以 title 提示。
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -492,7 +492,12 @@ describe('拖拽源（Task 9 交接）', () => {
     expect(setData).toHaveBeenCalledTimes(1)
     const [type, payload] = setData.mock.calls[0] as [string, string]
     expect(type).toBe('application/x-tk-remote')
-    expect(JSON.parse(payload)).toEqual({ path: '/a.txt', name: 'a.txt', is_dir: false })
+    expect(JSON.parse(payload)).toEqual({
+      path: '/a.txt',
+      name: 'a.txt',
+      is_dir: false,
+      size: 10,
+    })
 
     const dirRow = rowOf('docs')
     expect(dirRow.getAttribute('draggable')).toBe('false')

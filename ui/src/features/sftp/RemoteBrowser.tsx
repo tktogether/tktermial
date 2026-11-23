@@ -18,8 +18,8 @@
 //!   其他分类的 i18n 原因 + 原始错误 title + 重试）；工具栏显式刷新用于
 //!   动作结果不确定后的对账，刷新不复位动作错误条；
 //! - 拖拽源：文件行 draggable，dataTransfer 的 `application/x-tk-remote`
-//!   携带 JSON `{path, name, is_dir}`；目录行 v1 不可拖拽（draggable=false，
-//!   title 提示）；
+//!   携带 JSON `{path, name, is_dir, size}`；目录行 v1 不可拖拽
+//!   （draggable=false，title 提示）；
 //! - drop 目标（Task 9）：接受本地源的 `application/x-tk-local`，按 Upload
 //!   入队；目标目录为 drop 所在目录行路径，文件行/空白区取当前远端路径；
 //!   入栏高亮经 `data-drag-over` 由 DualPane 呈现。
@@ -38,6 +38,7 @@ import {
 import ConfirmDialog from '../../components/ConfirmDialog'
 import TextPromptDialog from '../../components/TextPromptDialog'
 import { formatBytes, formatRemoteMtime } from './format'
+import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
   LOCAL_DRAG_MIME,
   REMOTE_DRAG_MIME,
@@ -406,11 +407,24 @@ export default function RemoteBrowser({
       local_path: payload.path,
       remote_path: joinRemotePath(targetDir, payload.name),
     }
+    // 入队登记的 UI 已知元数据（hostId 供重启恢复门控；size 仅展示用）。
+    const request: EnqueueRequest = {
+      hostId,
+      sessionId,
+      direction: 'upload',
+      localPath: job.local_path,
+      remotePath: job.remote_path,
+      size:
+        Number.isFinite(payload.size) && payload.size > 0 ? payload.size : 0,
+    }
     void enqueueTransferWithConflict(job, onConflict).then(
-      (outcome) => {
-        if (outcome === 'conflict-unhandled') {
+      (resolution) => {
+        if (resolution.outcome === 'queued' && resolution.results !== undefined) {
+          // 成功入队登记 store（rename 由 trackEnqueued 按后端候选名落位）。
+          void useTransferStore.getState().trackEnqueued([request], resolution.results)
+        } else if (resolution.outcome === 'conflict-unhandled') {
           setDropNotice({ message: t('sftp.dropConflictUnavailable') })
-        } else if (outcome === 'invalid-result') {
+        } else if (resolution.outcome === 'invalid-result') {
           setDropNotice({ message: t('sftp.dropEnqueueInvalid') })
         }
       },
@@ -421,7 +435,7 @@ export default function RemoteBrowser({
     )
   }
 
-  /** 文件行拖拽源：dataTransfer 携带远端路径/名称/类型（本地侧下载消费）。 */
+  /** 文件行拖拽源：dataTransfer 携带远端路径/名称/大小/类型（下载侧消费）。 */
   const startDrag = (entry: RemoteEntry) => (event: DragEvent<HTMLDivElement>): void => {
     setDropNotice(null)
     // 目录行 v1 不可拖拽（draggable=false）；此处防御性阻止外部误触发。
@@ -432,7 +446,12 @@ export default function RemoteBrowser({
     }
     event.dataTransfer?.setData(
       REMOTE_DRAG_MIME,
-      JSON.stringify({ path: entry.path, name: entry.name, is_dir: false }),
+      JSON.stringify({
+        path: entry.path,
+        name: entry.name,
+        is_dir: false,
+        size: entry.size,
+      }),
     )
   }
 

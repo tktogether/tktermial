@@ -38,6 +38,8 @@ export interface RemoteDragPayload {
   path: string
   name: string
   is_dir: boolean
+  /** 文件大小（Task 10 入队登记用；旧载荷缺省按 0）。 */
+  size?: number
 }
 
 /** 入栏高亮信号：compatible 由调用方按 MIME 判定后传入。 */

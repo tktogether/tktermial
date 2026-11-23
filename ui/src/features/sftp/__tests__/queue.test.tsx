@@ -9,14 +9,18 @@
 //! - ConflictDialog：覆盖/跳过/重命名三策略、目标路径与 rename_candidate
 //!   展示、覆盖 danger、Esc 与背板取消返回 skip；
 //! - SftpPanel 真实接线：onConflict 注入 DualPane，连续两个冲突按请求
-//!   顺序逐条弹窗并 resolve（不丢请求、不悬挂 Promise）。
+//!   顺序逐条弹窗并 resolve（不丢请求、不悬挂 Promise）；新实例输入闸门
+//!   防止同一坐标快速双击把上一条选择施加到下一条；卸载时未决请求以
+//!   skip 收尾；
+//! - 入队闭环（评审 I1）：拖拽成功后经 trackEnqueued 登记 store（hostId/
+//!   size/方向/路径），聚合头计数与持久化恢复门控可用；失败/未决冲突不登记。
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { homeDir } from '@tauri-apps/api/path'
 import TransferQueue from '../TransferQueue'
-import ConflictDialog from '../ConflictDialog'
+import ConflictDialog, { CONFLICT_ARM_WINDOW_MS } from '../ConflictDialog'
 import SftpPanel from '../SftpPanel'
 import { useWorkspace, type PaneInit } from '../../../stores/workspace'
 import {
@@ -31,6 +35,13 @@ vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
 
 const invokeMock = vi.mocked(invoke)
 const homeMock = vi.mocked(homeDir)
+
+/** 等待冲突对话框输入闸门解除（新实例挂载后 armWindow 内忽略指针）。 */
+async function armConflictDialog(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, CONFLICT_ARM_WINDOW_MS + 60))
+  })
+}
 
 /** 原始动作引用（部分用例以 spy 替换 action，用例间复位）。 */
 const ORIGINAL_ACTIONS = {
@@ -112,6 +123,12 @@ function makeDataTransfer(types: string[] = []): DataTransfer {
 function dragLocalFile(name: string): DataTransfer {
   const dataTransfer = makeDataTransfer()
   fireEvent.dragStart(screen.getByTestId(`local-entry-${name}`), { dataTransfer })
+  return dataTransfer
+}
+
+function dragRemoteFile(name: string): DataTransfer {
+  const dataTransfer = makeDataTransfer()
+  fireEvent.dragStart(screen.getByTestId(`remote-entry-${name}`), { dataTransfer })
   return dataTransfer
 }
 
@@ -354,6 +371,45 @@ describe('传输队列抽屉：按状态分派操作', () => {
     fireEvent.click(within(rowEl(-1)).getByRole('button', { name: '取消' }))
     expect(cancel).toHaveBeenCalledWith(-1)
   })
+
+  it('store 动作拒绝：显示错误条与原始错误 title', async () => {
+    const retry = vi.fn(async () => {
+      throw new Error('retry failed')
+    })
+    useTransferStore.setState({ retry })
+    seed([viewItem({ id: 4, state: 'failed', error: 'boom' })])
+    render(<TransferQueue />)
+    openDrawer()
+
+    fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
+    const error = await screen.findByTestId('transfer-queue-error')
+    expect(error.textContent).toContain('操作失败：retry failed')
+    expect(error.getAttribute('title')).toBe('retry failed')
+  })
+
+  it('restore 返回 null（目标冲突/状态变化）：显示恢复未完成的可操作提示', async () => {
+    const restore = vi.fn(async () => null)
+    useTransferStore.setState({ restore })
+    seed(
+      [
+        viewItem({
+          id: -1,
+          hostId: 'host-a',
+          state: 'restore-pending',
+          bytesDone: 100,
+          size: 500,
+        }),
+      ],
+      { 'host-a': [7] },
+    )
+    render(<TransferQueue />)
+    openDrawer()
+
+    fireEvent.click(within(rowEl(-1)).getByRole('button', { name: '恢复' }))
+    const error = await screen.findByTestId('transfer-queue-error')
+    expect(error.textContent).toContain('恢复未完成')
+    expect(error.textContent).toContain('取消该行后重新拖拽')
+  })
 })
 
 describe('ConflictDialog：三种策略与安全取消', () => {
@@ -369,6 +425,8 @@ describe('ConflictDialog：三种策略与安全取消', () => {
         targetPath={TARGET}
         renameCandidate={CANDIDATE}
         onResolve={onResolve}
+        // 单实例策略语义用 0ms 闸门；跨请求闸门由 SftpPanel 集成用例覆盖。
+        armWindowMs={0}
       />,
     )
     return onResolve
@@ -382,6 +440,7 @@ describe('ConflictDialog：三种策略与安全取消', () => {
         targetPath={TARGET}
         renameCandidate={CANDIDATE}
         onResolve={onResolve}
+        armWindowMs={0}
       />,
     )
 
@@ -427,15 +486,19 @@ describe('ConflictDialog：三种策略与安全取消', () => {
   })
 })
 
-describe('SftpPanel 真实接线：onConflict → ConflictDialog', () => {
+describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记', () => {
   const SSH_KIND: PaneInit['kind'] = { Ssh: { bookmark_id: 'bm-1' } }
   const sessionId = 7
-  const addResponses: TransferAddResult[][] = []
+  type TransferResponse = TransferAddResult[] | Error
+  const addResponses: TransferResponse[] = []
   const localEntries = [
     { name: 'a.txt', path: '/home/user/a.txt', is_dir: false, size: 10 },
     { name: 'b.txt', path: '/home/user/b.txt', is_dir: false, size: 20 },
   ]
-  const remoteEntries = [{ name: 'archive', path: '/archive', is_dir: true, size: 0 }]
+  const remoteEntries = [
+    { name: 'archive', path: '/archive', is_dir: true, size: 0 },
+    { name: 'r.txt', path: '/r.txt', is_dir: false, size: 34 },
+  ]
 
   type AddCallArgs = { jobs: Array<Record<string, unknown>> }
 
@@ -445,7 +508,7 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog', () => {
       .map(([, args]) => args as AddCallArgs)
   }
 
-  function openPanel(): { tabId: string; paneId: string } {
+  function openPanel(): ReturnType<typeof render> {
     const ws = useWorkspace.getState()
     const { tabId, paneId } = ws.openTab({
       title: 'web-01',
@@ -455,9 +518,14 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog', () => {
       kind: SSH_KIND,
     })
     ws.setPaneSession(tabId, paneId, String(sessionId))
-    render(<SftpPanel tabId={tabId} activePaneId={paneId} />)
+    const view = render(<SftpPanel tabId={tabId} activePaneId={paneId} />)
     fireEvent.keyDown(window, { key: 'F', ctrlKey: true, shiftKey: true })
-    return { tabId, paneId }
+    return view
+  }
+
+  async function waitForEntries(): Promise<void> {
+    await screen.findByTestId('local-entry-a.txt')
+    await screen.findByTestId('remote-entry-archive')
   }
 
   beforeEach(() => {
@@ -468,13 +536,124 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog', () => {
       if (command === 'transfer_list') return []
       if (command === 'transfer_add') {
         const next = addResponses.shift()
+        if (next instanceof Error) throw next
         return next ?? [{ id: 1 }]
       }
       throw new Error(`unexpected command: ${command}`)
     })
   })
 
-  it('连续两个冲突按到达顺序弹窗：首个覆盖、第二个跳过，逐条 resolve', async () => {
+  it('上传成功 → store 立即登记 hostId/size/路径与计数，持久化后恢复门控可用', async () => {
+    addResponses.push([{ id: 5 }])
+    openPanel()
+    expect(screen.getByTestId('transfer-queue')).toBeTruthy()
+    await waitForEntries()
+
+    fireEvent.drop(screen.getByTestId('remote-list'), {
+      dataTransfer: dragLocalFile('a.txt'),
+    })
+    await waitFor(() => expect(useTransferStore.getState().items).toHaveLength(1))
+    const item = useTransferStore.getState().items[0]
+    expect(item.id).toBe(5)
+    expect(item.hostId).toBe('bm-1')
+    expect(item.sessionId).toBe(sessionId)
+    expect(item.direction).toBe('upload')
+    expect(item.localPath).toBe('/home/user/a.txt')
+    expect(item.remotePath).toBe('/a.txt')
+    expect(item.size).toBe(10)
+    expect(item.state).toBe('queued')
+    expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+      '传输中 0 / 排队 1',
+    )
+
+    // 持久化 roundtrip：重启后 restore-pending 保留 hostId，主机会话打开后
+    // canRestore 才为真（恢复按钮门控数据链路可用）。
+    act(() => {
+      useTransferStore.setState({
+        items: [],
+        activeHostSessions: {},
+        pendingProgress: {},
+        pendingDone: {},
+      })
+    })
+    expect(useTransferStore.getState().restoreFromStorage()).toBe(1)
+    const restored = useTransferStore.getState().items[0]
+    expect(restored.state).toBe('restore-pending')
+    expect(restored.hostId).toBe('bm-1')
+    expect(restored.size).toBe(10)
+    expect(useTransferStore.getState().canRestore(restored.id)).toBe(false)
+    act(() => {
+      useTransferStore.getState().registerHostSession('bm-1', 99)
+    })
+    expect(useTransferStore.getState().canRestore(restored.id)).toBe(true)
+  })
+
+  it('下载成功 → size 来自远端条目，hostId/方向/路径登记', async () => {
+    addResponses.push([{ id: 6 }])
+    openPanel()
+    await waitForEntries()
+    await screen.findByTestId('remote-entry-r.txt')
+
+    fireEvent.drop(screen.getByTestId('local-list'), {
+      dataTransfer: dragRemoteFile('r.txt'),
+    })
+    await waitFor(() => expect(useTransferStore.getState().items).toHaveLength(1))
+    const item = useTransferStore.getState().items[0]
+    expect(item.id).toBe(6)
+    expect(item.hostId).toBe('bm-1')
+    expect(item.direction).toBe('download')
+    expect(item.localPath).toBe('/home/user/r.txt')
+    expect(item.remotePath).toBe('/r.txt')
+    expect(item.size).toBe(34)
+    expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+      '传输中 0 / 排队 1',
+    )
+  })
+
+  it('入队失败：不登记 store，聚合头保持 0', async () => {
+    addResponses.push(new Error('upload failed'))
+    openPanel()
+    await waitForEntries()
+
+    fireEvent.drop(screen.getByTestId('remote-list'), {
+      dataTransfer: dragLocalFile('a.txt'),
+    })
+    const notice = await screen.findByTestId('remote-drop-notice')
+    expect(notice.textContent).toContain('加入传输队列失败：upload failed')
+    expect(useTransferStore.getState().items).toHaveLength(0)
+    expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+      '传输中 0 / 排队 0',
+    )
+  })
+
+  it('冲突选择重命名：按后端 rename_candidate 结果登记最终目标路径', async () => {
+    addResponses.push(
+      [{ conflict: true, rename_candidate: '/a (1).txt' }],
+      [{ id: 13, rename_candidate: '/a (1).txt' }],
+    )
+    openPanel()
+    await waitForEntries()
+
+    fireEvent.drop(screen.getByTestId('remote-list'), {
+      dataTransfer: dragLocalFile('a.txt'),
+    })
+    await screen.findByTestId('conflict-dialog')
+    await armConflictDialog()
+    fireEvent.click(
+      within(screen.getByTestId('conflict-dialog')).getByRole('button', { name: /重命名/ }),
+    )
+
+    await waitFor(() => expect(addCalls()).toHaveLength(2))
+    expect(addCalls()[1].jobs[0].conflict).toBe('rename')
+    await waitFor(() => expect(useTransferStore.getState().items).toHaveLength(1))
+    const item = useTransferStore.getState().items[0]
+    expect(item.id).toBe(13)
+    expect(item.remotePath).toBe('/a (1).txt')
+    expect(item.hostId).toBe('bm-1')
+    expect(item.size).toBe(10)
+  })
+
+  it('连续两个冲突按到达顺序弹窗：首个覆盖、第二个跳过，逐条 resolve 且仅登记已入队项', async () => {
     addResponses.push(
       [{ conflict: true, rename_candidate: '/a (1).txt' }],
       [{ conflict: true, rename_candidate: '/b (1).txt' }],
@@ -482,8 +661,7 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog', () => {
     )
     openPanel()
     expect(screen.getByTestId('transfer-queue')).toBeTruthy()
-    await screen.findByTestId('local-entry-a.txt')
-    await screen.findByTestId('remote-entry-archive')
+    await waitForEntries()
 
     // 第一个冲突：对话框显示目标 /a.txt 与候选名。
     fireEvent.drop(screen.getByTestId('remote-list'), {
@@ -500,19 +678,98 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog', () => {
     await waitFor(() => expect(addCalls()).toHaveLength(2))
     expect(screen.getAllByTestId('conflict-dialog')).toHaveLength(1)
     expect(screen.getByTestId('conflict-target').textContent).toBe('/a.txt')
+    // 冲突未决不入账。
+    expect(useTransferStore.getState().items).toHaveLength(0)
 
-    // 选择覆盖 → 重新入队，队首切换到第二个冲突。
+    // 输入闸门解除后选择覆盖 → 重新入队并登记 A，队首切换到第二个冲突。
+    await armConflictDialog()
     fireEvent.click(screen.getByRole('button', { name: '覆盖' }))
     await waitFor(() => expect(screen.getByTestId('conflict-target').textContent).toBe('/b.txt'))
     expect(screen.getByTestId('conflict-candidate').textContent).toContain('/b (1).txt')
     await waitFor(() => expect(addCalls()).toHaveLength(3))
     expect(addCalls()[2].jobs[0].conflict).toBe('overwrite')
     expect(addCalls()[2].jobs[0].remote_path).toBe('/a.txt')
+    await waitFor(() => expect(useTransferStore.getState().items).toHaveLength(1))
+    expect(useTransferStore.getState().items[0].remotePath).toBe('/a.txt')
+    expect(useTransferStore.getState().items[0].hostId).toBe('bm-1')
 
-    // 第二个选择跳过 → 不入队、对话框关闭、无悬挂请求。
+    // 第二个选择跳过 → 不入队、不登记、对话框关闭、无悬挂请求。
+    await armConflictDialog()
     fireEvent.click(screen.getByRole('button', { name: '跳过' }))
     await waitFor(() => expect(screen.queryByTestId('conflict-dialog')).toBeNull())
     expect(addCalls()).toHaveLength(3)
-    expect(addCalls()[2].jobs[0].remote_path).toBe('/a.txt')
+    expect(useTransferStore.getState().items).toHaveLength(1)
+  })
+
+  it('跨请求双击覆盖：闸门内第二击不作用于下一条冲突，解除后可正常选择', async () => {
+    addResponses.push(
+      [{ conflict: true, rename_candidate: '/a (1).txt' }],
+      [{ conflict: true, rename_candidate: '/b (1).txt' }],
+      [{ id: 11 }],
+      [{ id: 12 }],
+    )
+    openPanel()
+    await waitForEntries()
+
+    fireEvent.drop(screen.getByTestId('remote-list'), {
+      dataTransfer: dragLocalFile('a.txt'),
+    })
+    await screen.findByTestId('conflict-dialog')
+    fireEvent.drop(screen.getByTestId('remote-list'), {
+      dataTransfer: dragLocalFile('b.txt'),
+    })
+    await waitFor(() => expect(addCalls()).toHaveLength(2))
+    await armConflictDialog()
+
+    // 第一击（覆盖）解决 A；B 在同一坐标的对话框立刻挂载。
+    fireEvent.click(screen.getByRole('button', { name: '覆盖' }))
+    await waitFor(() => expect(screen.getByTestId('conflict-target').textContent).toBe('/b.txt'))
+    expect(addCalls()).toHaveLength(3)
+
+    // 第二击落在新实例输入闸门内：B 不得被解决（不重入队、对话框仍在）。
+    fireEvent.click(screen.getByRole('button', { name: '覆盖' }))
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80))
+    })
+    expect(screen.getByTestId('conflict-target').textContent).toBe('/b.txt')
+    expect(addCalls()).toHaveLength(3)
+    expect(useTransferStore.getState().items).toHaveLength(1)
+
+    // 闸门解除后可正常选择 B。
+    await armConflictDialog()
+    fireEvent.click(screen.getByRole('button', { name: '覆盖' }))
+    await waitFor(() => expect(addCalls()).toHaveLength(4))
+    expect(addCalls()[3].jobs[0].conflict).toBe('overwrite')
+    expect(addCalls()[3].jobs[0].remote_path).toBe('/b.txt')
+    await waitFor(() => expect(screen.queryByTestId('conflict-dialog')).toBeNull())
+    await waitFor(() => expect(useTransferStore.getState().items).toHaveLength(2))
+    expect(useTransferStore.getState().items[1].remotePath).toBe('/b.txt')
+  })
+
+  it('两个冲突未决时卸载面板：Promise 以 skip 收尾且不重入队', async () => {
+    addResponses.push(
+      [{ conflict: true, rename_candidate: '/a (1).txt' }],
+      [{ conflict: true, rename_candidate: '/b (1).txt' }],
+    )
+    const view = openPanel()
+    await waitForEntries()
+
+    fireEvent.drop(screen.getByTestId('remote-list'), {
+      dataTransfer: dragLocalFile('a.txt'),
+    })
+    await screen.findByTestId('conflict-dialog')
+    fireEvent.drop(screen.getByTestId('remote-list'), {
+      dataTransfer: dragLocalFile('b.txt'),
+    })
+    await waitFor(() => expect(addCalls()).toHaveLength(2))
+
+    view.unmount()
+    await act(async () => {
+      await Promise.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    })
+    // 若未按 skip 收尾（例如按覆盖/重命名推进），会对 A/B 再次 transfer_add。
+    expect(addCalls()).toHaveLength(2)
+    expect(useTransferStore.getState().items).toHaveLength(0)
   })
 })

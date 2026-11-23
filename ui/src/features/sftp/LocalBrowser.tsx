@@ -19,6 +19,7 @@ import { useTranslation } from 'react-i18next'
 import { homeDir } from '@tauri-apps/api/path'
 import { File as FileIcon, Folder } from 'lucide-react'
 import { formatBytes } from './format'
+import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
   LOCAL_DRAG_MIME,
   REMOTE_DRAG_MIME,
@@ -44,6 +45,8 @@ import {
 export { LOCAL_DRAG_MIME } from './dragDrop'
 
 export interface LocalBrowserProps {
+  /** 传输 store 的主机身份（DualPane 传入；入队登记与恢复门控用）。 */
+  hostId?: string | null
   /** 后端 u64 会话号（下载入队用；与远端栏同一会话）。 */
   sessionId: number
   /** 冲突处理回调（T10 以 ConflictDialog 注入；缺省时提示且不入队）。 */
@@ -60,7 +63,11 @@ function isRemoteDragPayload(value: unknown): value is RemoteDragPayload {
     typeof record.path === 'string' &&
     typeof record.name === 'string' &&
     isSafeEntryName(record.name) &&
-    typeof record.is_dir === 'boolean'
+    typeof record.is_dir === 'boolean' &&
+    (record.size === undefined ||
+      (typeof record.size === 'number' &&
+        Number.isFinite(record.size) &&
+        record.size >= 0))
   )
 }
 
@@ -139,6 +146,7 @@ function errorText(reason: unknown): string {
 }
 
 export default function LocalBrowser({
+  hostId = null,
   sessionId,
   onConflict,
   onDragOverChange,
@@ -270,11 +278,28 @@ export default function LocalBrowser({
       local_path: joinLocalPath(targetDir, payload.name),
       remote_path: payload.path,
     }
+    // 入队登记的 UI 已知元数据（size 来自远端拖拽载荷；旧载荷缺省 0）。
+    const request: EnqueueRequest = {
+      hostId,
+      sessionId,
+      direction: 'download',
+      localPath: job.local_path,
+      remotePath: job.remote_path,
+      size:
+        typeof payload.size === 'number' &&
+        Number.isFinite(payload.size) &&
+        payload.size > 0
+          ? payload.size
+          : 0,
+    }
     void enqueueTransferWithConflict(job, onConflict).then(
-      (outcome) => {
-        if (outcome === 'conflict-unhandled') {
+      (resolution) => {
+        if (resolution.outcome === 'queued' && resolution.results !== undefined) {
+          // 成功入队登记 store（rename 由 trackEnqueued 按后端候选名落位）。
+          void useTransferStore.getState().trackEnqueued([request], resolution.results)
+        } else if (resolution.outcome === 'conflict-unhandled') {
           setDropNotice({ message: t('sftp.dropConflictUnavailable') })
-        } else if (outcome === 'invalid-result') {
+        } else if (resolution.outcome === 'invalid-result') {
           setDropNotice({ message: t('sftp.dropEnqueueInvalid') })
         }
       },

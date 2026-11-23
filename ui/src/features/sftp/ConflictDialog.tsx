@@ -4,6 +4,9 @@
 //! - 展示目标路径与候选名（完整路径、等宽、可选中）；
 //! - 覆盖为破坏性动作：`btn-danger` 底 + `--on-danger` 文字；
 //! - Esc 与背板取消一律按 `skip` 返回（安全、不覆盖）；初始焦点落跳过；
+//! - 跨请求输入闸门（评审 C1）：新实例挂载后的 ARM 窗口内忽略指针/Enter
+//!   激活（含背板），防止同一坐标快速双击把上一条选择施加到下一条；Esc
+//!   始终立即按 skip；
 //! - 与 ConfirmDialog 同一 overlay 语法与 alertdialog 顶层栈（后开者唯一
 //!   顶层，只有顶层响应 Esc/初始焦点；表单键盘动作不冒泡至全局快捷键）。
 
@@ -11,6 +14,9 @@ import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlertDialogLayer } from '../../components/alertDialogStack'
 import type { ConflictStrategy } from './transferApi'
+
+/** 新冲突实例输入闸门时长（C1：350-500ms 区间）。 */
+export const CONFLICT_ARM_WINDOW_MS = 400
 
 export interface ConflictDialogProps {
   open: boolean
@@ -20,6 +26,8 @@ export interface ConflictDialogProps {
   renameCandidate?: string
   /** 用户选择（Esc/背板 → skip）；调用方负责关闭并推进下一个冲突请求。 */
   onResolve: (strategy: ConflictStrategy) => void
+  /** 输入闸门时长（默认 `CONFLICT_ARM_WINDOW_MS`；测试传 0 关闭）。 */
+  armWindowMs?: number
 }
 
 /** basename（兼容 `/` 与 `\`；按钮文案只显示末段候选名）。 */
@@ -36,6 +44,7 @@ export default function ConflictDialog({
   targetPath,
   renameCandidate,
   onResolve,
+  armWindowMs = CONFLICT_ARM_WINDOW_MS,
 }: ConflictDialogProps) {
   const { t } = useTranslation()
   // 顶层仲裁：与 ConfirmDialog/HostKeyDialog 共用登记栈。
@@ -45,6 +54,9 @@ export default function ConflictDialog({
   const resolveRef = useRef(onResolve)
   // 单次打开只接受一个选择（防双击/快捷键重复 resolve 推进下一条请求）。
   const settledRef = useRef(false)
+  // 输入闸门截止时间：新实例（或目标切换）后的 ARM 窗口内忽略激活。
+  // 初始值 0，挂载 effect 设置截止时间（渲染期间不调用 Date.now）。
+  const armedAtRef = useRef(0)
 
   useEffect(() => {
     resolveRef.current = onResolve
@@ -52,22 +64,26 @@ export default function ConflictDialog({
 
   useEffect(() => {
     settledRef.current = false
-  }, [open, targetPath, renameCandidate])
+    armedAtRef.current = Date.now() + armWindowMs
+  }, [open, targetPath, renameCandidate, armWindowMs])
 
-  const choose = (strategy: ConflictStrategy): void => {
+  /** 激活（指针/Enter/Space）在闸门窗口内忽略；Esc 取消不受闸门限制。 */
+  const choose = (strategy: ConflictStrategy, immediate = false): void => {
     if (settledRef.current) return
+    if (!immediate && Date.now() < armedAtRef.current) return
     settledRef.current = true
     resolveRef.current(strategy)
   }
 
-  // 顶层：初始焦点在跳过（安全侧）；Esc = 跳过。被上层覆盖时不响应。
+  // 顶层：初始焦点在跳过（安全侧）；Esc = 跳过（立即生效）。被上层覆盖
+  // 时不响应。
   useEffect(() => {
     if (!open || !isTop) return
     skipRef.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         event.preventDefault()
-        choose('skip')
+        choose('skip', true)
       }
     }
     window.addEventListener('keydown', onKey)
