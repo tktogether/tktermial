@@ -592,3 +592,64 @@ async fn attach_unknown_session_is_noop() {
     let service = make_service(&dir);
     service.attach(999_999);
 }
+
+// ---------------------------------------------------------------------------
+// ⑦ 本地会话关闭回收：ConPTY conhost 与 shell 孙进程不得遗留
+//    （Windows conhost 孤儿空转 100% CPU 的回归测试）
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[tokio::test]
+async fn local_close_reaps_conpty_conhost_and_grandchildren() {
+    use tktermial_lib::pty_job::conhost_children_of_self;
+
+    let dir = test_dir("conhost-reap");
+    let service = make_service(&dir);
+    let (id, _rx) = open_shell(&service).await;
+
+    // 以围栏实际登记的 PID 为准（而不是测试自采快照）：并行测试会同时
+    // 创建多个 ConPTY，按快照差分可能把其他会话的 conhost 计入本条。
+    let session_conhosts: Vec<u32> = service
+        .local_conhost_pids(id)
+        .expect("local session exposes job conhost pids");
+    assert!(
+        !session_conhosts.is_empty(),
+        "ConPTY must create a conhost.exe child of the app process \
+         and it must be assigned to the session job"
+    );
+
+    // 让 shell 拉起一个长期孙进程（ping -t）并占住伪控制台：旧实现只
+    // TerminateProcess 直接 shell，ping 存活使 conhost 无法退出。
+    service
+        .write(id, b"ping -t 127.0.0.1\r\n".to_vec())
+        .await
+        .expect("write ping");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    service.close(id).await.expect("close local session");
+
+    // Job 围栏回收是异步的：轮询至多 10 秒，新建 conhost 必须全部消失。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = conhost_children_of_self();
+        let leftovers: Vec<u32> = session_conhosts
+            .iter()
+            .filter(|pid| now.contains(pid))
+            .copied()
+            .collect();
+        if leftovers.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            // 失败也要清场：否则回归测试自身会把 conhost 留在本机。
+            for pid in &leftovers {
+                std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/F"])
+                    .output()
+                    .ok();
+            }
+            panic!("orphan conhost after local close: {leftovers:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}

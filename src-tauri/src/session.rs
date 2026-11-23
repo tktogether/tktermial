@@ -36,6 +36,10 @@ pub const OUTPUT_CHUNK_MAX: usize = 256 * 1024;
 /// 事件通道容量：64 块（brief 固定背压窗口，64 × 256 KiB = 16 MiB 在途上限）。
 pub const CHANNEL_BLOCKS: usize = 64;
 
+/// 本地会话创建锁：ConPTY conhost 的快照与差分必须串行，否则并发打开
+/// 会话时可能把别的会话新建的 conhost 收进本会话围栏（错误回收他人进程）。
+static LOCAL_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
 /// 会话标识：打开时自增分配（从 1 起）。
 pub type SessionId = u64;
 
@@ -306,6 +310,9 @@ struct LocalIo {
     killer: Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>>,
     /// 输入写入端（只能取一次）；close 时置空（丢弃写入端向从端发 EOF）。
     writer: Arc<Mutex<Option<Box<dyn std::io::Write + Send>>>>,
+    /// Windows ConPTY Job 围栏（非 Windows 为空实现）：shell 退出或会话关闭时
+    /// 终止 shell、孙进程与 conhost 整棵进程树；应用退出时句柄关闭亦兜底终止。
+    job: Option<Arc<crate::pty_job::PtyJob>>,
 }
 
 /// SSH 会话的 IO 句柄。
@@ -494,6 +501,12 @@ impl SessionService {
         let Some(io) = io else { return Ok(()) };
         match &io.kind {
             SessionIoKind::Local(local) => {
+                // 先终止 Job 围栏：shell 的孙进程与 ConPTY conhost 一并回收，
+                // 避免 `TerminateProcess` 只杀 shell 后 conhost 空转成孤儿
+                // （随后 ClosePseudoConsole 也可能因未回收的进程长时间阻塞）。
+                if let Some(job) = &local.job {
+                    job.terminate();
+                }
                 // 用独立终止句柄 kill（不与退出监视线程的 `wait` 锁竞争）；
                 // 已退出的进程 kill 会失败，忽略。随后丢弃写入端；退出监视线程
                 // 取走主端后读取端 EOF，泵发送 Closed。
@@ -528,11 +541,40 @@ impl SessionService {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// 本地会话围栏内的 conhost PID（诊断/回归测试用；非本地会话为 None）。
+    #[doc(hidden)]
+    pub fn local_conhost_pids(&self, id: SessionId) -> Option<Vec<u32>> {
+        let io = self
+            .sessions
+            .lock()
+            .expect("session map poisoned")
+            .get(&id)
+            .cloned()?;
+        match &io.kind {
+            SessionIoKind::Local(local) => local.job.as_ref().map(|job| job.conhost_pids()),
+            SessionIoKind::Ssh(_) => None,
+        }
+    }
+
     /// 打开本地 PTY 会话。
     async fn open_local(
         &self,
         shell: Option<String>,
     ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
+        // ConPTY 围栏：openpty 前快照本进程的 conhost 子进程，spawn 后差分把
+        // 新 conhost 与 shell 一起收入 Job Object。创建锁覆盖整个快照/差分窗口。
+        let _spawn_guard = LOCAL_SPAWN_LOCK.lock().expect("local spawn lock poisoned");
+        let conhost_before = crate::pty_job::conhost_children_of_self();
+        let mut job = match crate::pty_job::PtyJob::create() {
+            Ok(job) => Some(job),
+            Err(err) => {
+                // 围栏不可用时仍允许打开本地终端（降级），但孤儿风险回归，
+                // 必须留痕便于诊断。
+                log::warn!("local pty job unavailable, orphan conhost containment disabled: {err}");
+                None
+            }
+        };
+
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize::default())
@@ -546,6 +588,26 @@ impl SessionService {
             .slave
             .spawn_command(cmd)
             .map_err(|e| AppError::Pty(e.to_string()))?;
+        if let Some(job) = &mut job {
+            match child.process_id() {
+                Some(pid) => {
+                    if let Err(err) = job.assign_child(pid) {
+                        log::warn!("local pty job: assign shell pid={pid} failed: {err}");
+                    }
+                }
+                None => log::warn!("local pty job: shell process id unavailable"),
+            }
+            // ConPTY 的 `conhost.exe --headless` 是应用进程的直接子进程，
+            // 不属于 shell 的后代，必须单独收入围栏。
+            let assigned = job.assign_new_conhosts(&conhost_before);
+            if assigned == 0 {
+                log::warn!(
+                    "local pty job: no conpty conhost observed after spawn; \
+                     close may block on ClosePseudoConsole"
+                );
+            }
+        }
+        drop(_spawn_guard);
         // 丢弃自身的从端句柄：从端全部关闭后主端才能感知 EOF。
         drop(pair.slave);
         let reader = pair
@@ -560,17 +622,24 @@ impl SessionService {
             child.lock().expect("pty child lock poisoned").clone_killer(),
         ));
         let master_cell = Arc::new(Mutex::new(Some(pair.master)));
+        let job = job.map(Arc::new);
 
-        // 退出监视线程：阻塞等待子进程退出；退出后取走并丢弃主端，读取端
-        // 随之 EOF（ConPTY 下客户进程退出不会自行关闭输出管道）。
+        // 退出监视线程：阻塞等待子进程退出；退出后终止 Job 围栏（回收残留
+        // 孙进程与 conhost，保证 ClosePseudoConsole 不被未回收进程阻塞），
+        // 再取走并丢弃主端，读取端随之 EOF（ConPTY 下客户进程退出不会自行
+        // 关闭输出管道）。
         let (status_tx, status_rx) = std::sync::mpsc::channel();
         {
             let child = Arc::clone(&child);
             let master_cell = Arc::clone(&master_cell);
+            let job_for_exit = job.clone();
             std::thread::Builder::new()
                 .name("tktermial-pty-exit".into())
                 .spawn(move || {
                     let status = child.lock().expect("pty child lock poisoned").wait();
+                    if let Some(job) = &job_for_exit {
+                        job.terminate();
+                    }
                     drop(master_cell.lock().expect("pty master lock poisoned").take());
                     let _ = status_tx.send(status);
                 })
@@ -599,6 +668,7 @@ impl SessionService {
                     master: master_cell,
                     killer,
                     writer: Arc::new(Mutex::new(Some(writer))),
+                    job,
                 }),
                 gate_tx,
             }),

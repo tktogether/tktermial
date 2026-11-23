@@ -38,6 +38,16 @@ thiserror = "2"
 age = "0.11"
 zeroize = { version = "1", features = ["serde"] }
 
+# 本地 PTY 会话的 Windows Job Object 围栏（见 src/pty_job.rs）：把 shell
+# 子进程与 ConPTY conhost 收入 kill-on-close 围栏，避免孤儿 conhost 空转。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_ToolHelp",
+] }
+
 [dev-dependencies]
 # Task 3：进度节流边界测试需要虚拟时钟（tokio::test start_paused）。
 tokio = { version = "1", features = ["test-util"] }

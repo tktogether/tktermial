@@ -3,6 +3,7 @@ use tauri::Manager;
 
 pub mod commands;
 pub mod local_fs;
+pub mod pty_job;
 pub mod session;
 pub mod store_commands;
 pub mod transfers;
