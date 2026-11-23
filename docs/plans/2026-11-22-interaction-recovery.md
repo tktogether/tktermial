@@ -18,7 +18,7 @@
 - 术语=主机；文案过 spec §10；全 i18n；显示完整第一。
 - UI 任务派发须显式加载 ui-polish（实现模式）；组件复用 ConfirmDialog/TextPromptDialog/overlay-panel，禁止 window.confirm/prompt。
 - 兼容：书签/凭证/VaultDoc 结构不变、无迁移；known_hosts 文本格式不变；既有 221 前端用例与全部 Rust 套件不回归。
-- 自动化与环境：隔离实例、PID 定向；收尾按 本机进程卫生标准 清理。
+- 自动化与环境：隔离实例、PID 定向；收尾按本机进程卫生标准清理（该标准本地维护，不入库）。
 
 ## Review Focus
 
