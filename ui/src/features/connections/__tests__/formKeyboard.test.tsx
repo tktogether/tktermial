@@ -1,0 +1,507 @@
+//! Task 8（S7）表单键盘与焦点：
+//! - 打开连接/凭证表单聚焦首个名称字段（新建与编辑一致）；
+//! - Esc 关闭当前表单；保存中 Esc 不关闭、不提交、不外传；
+//! - 单行输入 Enter 走既有 onSubmit（含防重入），textarea Enter 保持换行；
+//! - 覆盖层打开/保存中全局快捷键（Ctrl+N/T/W/\）不穿透（App 既有守卫锁定）。
+//!
+//! App 级渲染以 invoke/listen 桩取代 IPC；xterm 以类桩隔离（jsdom 无 canvas）。
+
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { invoke } from '@tauri-apps/api/core'
+import App from '../../../App'
+import ConnectionForm from '../ConnectionForm'
+import CredentialForm from '../CredentialForm'
+import type { Bookmark, CredentialSummary } from '../store'
+import { useWorkspace, type Pane, type Tab } from '../../../stores/workspace'
+import '../../../i18n'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown> = {}
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class {
+    onContextLoss = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+
+const invokeMock = vi.mocked(invoke)
+
+const GROUPS = [{ id: 'g1', name: '生产机', parent_id: null }]
+const CREDENTIALS: CredentialSummary[] = [
+  { id: 'c1', name: '跳板机口令', kind: 'password' as const },
+]
+
+const BOUND_BOOKMARK: Bookmark = {
+  id: 'b1',
+  name: 'db-01',
+  group_id: null,
+  host: '10.0.0.9',
+  port: 22,
+  username: 'root',
+  credential_id: 'c1',
+  color: null,
+  favorite: false,
+  last_connected_at: null,
+}
+
+/** 一次性填写 ConnectionForm 必填字段（端口保持默认 22）。 */
+function fillConnectionBasics(): void {
+  fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'web-01' } })
+  fireEvent.change(screen.getByLabelText('主机'), { target: { value: '10.0.0.8' } })
+  fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'ops' } })
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  invokeMock.mockResolvedValue(undefined)
+  useWorkspace.setState({ tabs: [], activeTabId: null })
+  window.localStorage.clear()
+  vi.stubGlobal('crypto', {
+    ...globalThis.crypto,
+    randomUUID: () => '11111111-2222-3333-4444-555555555555',
+  })
+  // afterEach 统一撤销桩；每个用例重新提供（App 级用例会挂载 TerminalView）。
+  if (typeof globalThis.ResizeObserver === 'undefined') {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe(): void {}
+        unobserve(): void {}
+        disconnect(): void {}
+      },
+    )
+  }
+})
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
+
+beforeAll(() => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+})
+
+afterAll(() => {
+  vi.restoreAllMocks()
+})
+
+describe('S7 ConnectionForm 焦点与键盘', () => {
+  it('新建打开聚焦首字段（名称），编辑态同样聚焦名称', () => {
+    render(
+      <ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={() => {}} />,
+    )
+    expect(document.activeElement).toBe(screen.getByLabelText('名称'))
+
+    cleanup()
+    render(
+      <ConnectionForm
+        bookmark={BOUND_BOOKMARK}
+        groups={GROUPS}
+        credentials={CREDENTIALS}
+        onSave={vi.fn()}
+        onCancel={() => {}}
+      />,
+    )
+    expect(document.activeElement).toBe(screen.getByLabelText('名称'))
+  })
+
+  it('挂载后不抢走表单内用户已有焦点（重渲染不改焦点）', () => {
+    const { rerender } = render(
+      <ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={() => {}} />,
+    )
+    const host = screen.getByLabelText('主机')
+    host.focus()
+    expect(document.activeElement).toBe(host)
+
+    rerender(
+      <ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={() => {}} />,
+    )
+    expect(document.activeElement).toBe(host)
+  })
+
+  it('Esc 关闭表单，且不冒泡到 window 层', () => {
+    const onCancel = vi.fn()
+    render(
+      <ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={onCancel} />,
+    )
+    const windowKey = vi.fn()
+    window.addEventListener('keydown', windowKey)
+    fireEvent.keyDown(screen.getByLabelText('名称'), { key: 'Escape' })
+    window.removeEventListener('keydown', windowKey)
+
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(windowKey).not.toHaveBeenCalled()
+  })
+
+  it('存在 alertdialog 时 Esc 不关闭表单（交给对话框层）', () => {
+    const onCancel = vi.fn()
+    render(
+      <ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={vi.fn()} onCancel={onCancel} />,
+    )
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'alertdialog')
+    document.body.appendChild(dialog)
+    fireEvent.keyDown(screen.getByLabelText('名称'), { key: 'Escape' })
+    dialog.remove()
+
+    expect(onCancel).not.toHaveBeenCalled()
+  })
+
+  it('保存中 Esc 不关闭、不提交、不外传', async () => {
+    let resolveSave!: () => void
+    const onSave = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve
+        }),
+    )
+    const onCancel = vi.fn()
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={onSave} onCancel={onCancel} />)
+
+    fillConnectionBasics()
+    fireEvent.keyDown(screen.getByLabelText('名称'), { key: 'Enter' })
+    await screen.findByRole('button', { name: '保存中…' })
+
+    const windowKey = vi.fn()
+    window.addEventListener('keydown', windowKey)
+    fireEvent.keyDown(screen.getByLabelText('主机'), { key: 'Escape' })
+    window.removeEventListener('keydown', windowKey)
+
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(windowKey).not.toHaveBeenCalled()
+    await act(async () => resolveSave())
+  })
+
+  it('单行输入 Enter 触发现有 onSubmit（防重入）', async () => {
+    const onSave = vi.fn()
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={onSave} onCancel={() => {}} />)
+
+    fillConnectionBasics()
+    fireEvent.keyDown(screen.getByLabelText('名称'), { key: 'Enter' })
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+  })
+
+  it('保存中 Enter 不重复提交', async () => {
+    let resolveSave!: () => void
+    const onSave = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve
+        }),
+    )
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={onSave} onCancel={() => {}} />)
+
+    fillConnectionBasics()
+    const name = screen.getByLabelText('名称')
+    fireEvent.keyDown(name, { key: 'Enter' })
+    fireEvent.keyDown(name, { key: 'Enter' })
+    await screen.findByRole('button', { name: '保存中…' })
+
+    expect(onSave).toHaveBeenCalledTimes(1)
+    await act(async () => resolveSave())
+  })
+
+  it('textarea 内 Enter 保持换行，不提交', () => {
+    const onSave = vi.fn()
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={onSave} onCancel={() => {}} />)
+
+    fillConnectionBasics()
+    fireEvent.click(screen.getByRole('radio', { name: '密钥认证（保存到凭证库）' }))
+    fireEvent.change(screen.getByLabelText('私钥（OpenSSH PEM）'), {
+      target: { value: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----' },
+    })
+
+    // 返回 true = 未被 preventDefault（浏览器默认换行保留）。
+    expect(fireEvent.keyDown(screen.getByLabelText('私钥（OpenSSH PEM）'), { key: 'Enter' })).toBe(true)
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it('测试连接中 Enter 不提交', async () => {
+    let resolveTest!: (value: unknown) => void
+    invokeMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveTest = resolve
+      }),
+    )
+    const onSave = vi.fn()
+    render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={onSave} onCancel={() => {}} />)
+
+    fillConnectionBasics()
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+    fireEvent.keyDown(screen.getByLabelText('名称'), { key: 'Enter' })
+
+    expect(onSave).not.toHaveBeenCalled()
+    await act(async () => resolveTest({ ok: true, elapsed_ms: 100, error: null }))
+  })
+})
+
+describe('S7 CredentialForm 焦点与键盘', () => {
+  it('新建/编辑打开聚焦名称字段', () => {
+    render(<CredentialForm onSave={vi.fn()} onCancel={() => {}} />)
+    expect(document.activeElement).toBe(screen.getByLabelText('凭证名称'))
+
+    cleanup()
+    render(
+      <CredentialForm
+        credential={{ id: 'c1', name: '跳板机口令', kind: 'password' }}
+        onSave={vi.fn()}
+        onCancel={() => {}}
+      />,
+    )
+    expect(document.activeElement).toBe(screen.getByLabelText('凭证名称'))
+  })
+
+  it('Esc 关闭表单，且不冒泡到 window 层', () => {
+    const onCancel = vi.fn()
+    render(<CredentialForm onSave={vi.fn()} onCancel={onCancel} />)
+    const windowKey = vi.fn()
+    window.addEventListener('keydown', windowKey)
+    fireEvent.keyDown(screen.getByLabelText('凭证名称'), { key: 'Escape' })
+    window.removeEventListener('keydown', windowKey)
+
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(windowKey).not.toHaveBeenCalled()
+  })
+
+  it('保存中 Esc 不关闭、不外传', async () => {
+    let resolveSave!: () => void
+    const onSave = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve
+        }),
+    )
+    const onCancel = vi.fn()
+    render(<CredentialForm onSave={onSave} onCancel={onCancel} />)
+
+    fireEvent.change(screen.getByLabelText('凭证名称'), { target: { value: '备份机口令' } })
+    fireEvent.change(screen.getByLabelText('口令'), { target: { value: 'p@ss' } })
+    fireEvent.keyDown(screen.getByLabelText('凭证名称'), { key: 'Enter' })
+    await screen.findByRole('button', { name: '保存中…' })
+
+    const windowKey = vi.fn()
+    window.addEventListener('keydown', windowKey)
+    fireEvent.keyDown(screen.getByLabelText('凭证名称'), { key: 'Escape' })
+    window.removeEventListener('keydown', windowKey)
+
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(windowKey).not.toHaveBeenCalled()
+    await act(async () => resolveSave())
+  })
+
+  it('单行输入 Enter 提交；保存中 Enter 不重复提交', async () => {
+    let resolveSave!: () => void
+    const onSave = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve
+        }),
+    )
+    render(<CredentialForm onSave={onSave} onCancel={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('凭证名称'), { target: { value: '备份机口令' } })
+    fireEvent.change(screen.getByLabelText('口令'), { target: { value: 'p@ss' } })
+    const name = screen.getByLabelText('凭证名称')
+    fireEvent.keyDown(name, { key: 'Enter' })
+    fireEvent.keyDown(name, { key: 'Enter' })
+    await screen.findByRole('button', { name: '保存中…' })
+
+    expect(onSave).toHaveBeenCalledTimes(1)
+    await act(async () => resolveSave())
+  })
+
+  it('textarea 内 Enter 保持换行，不提交', () => {
+    const onSave = vi.fn()
+    render(<CredentialForm onSave={onSave} onCancel={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('凭证名称'), { target: { value: '跳板密钥' } })
+    fireEvent.click(screen.getByRole('radio', { name: '密钥认证' }))
+    fireEvent.change(screen.getByLabelText('私钥（OpenSSH PEM）'), {
+      target: { value: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----' },
+    })
+
+    expect(fireEvent.keyDown(screen.getByLabelText('私钥（OpenSSH PEM）'), { key: 'Enter' })).toBe(true)
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it('共享凭证确认对话框打开时 Esc 只取消对话框，不关闭表单', async () => {
+    const onSave = vi.fn()
+    const onCancel = vi.fn()
+    render(
+      <CredentialForm
+        credential={{ id: 'c1', name: '共享口令', kind: 'password' }}
+        usageCount={2}
+        onSave={onSave}
+        onCancel={onCancel}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.keyDown(within(dialog).getByRole('button', { name: '取消' }), { key: 'Escape' })
+
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(screen.getByRole('form', { name: '编辑凭证' })).toBeTruthy()
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(onSave).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(screen.getByLabelText('凭证名称'), { key: 'Escape' })
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+})
+
+// —— App 级：全局快捷键不穿透（锁定既有 overlay 守卫，不改语义） ——
+
+interface BackendOptions {
+  bookmarks?: Bookmark[]
+  credentials?: CredentialSummary[]
+  /** bookmarks_upsert 的进行中句柄（保存中场景）。 */
+  upsert?: Promise<void>
+}
+
+function installBackend({ bookmarks = [], credentials = [], upsert }: BackendOptions = {}): void {
+  invokeMock.mockImplementation((command: string) => {
+    switch (command) {
+      case 'vault_status':
+        return Promise.resolve({ status: 'unlocked' })
+      case 'bookmarks_list':
+        return Promise.resolve(bookmarks)
+      case 'groups_list':
+        return Promise.resolve([])
+      case 'credentials_list':
+        return Promise.resolve(credentials)
+      case 'known_hosts_list':
+        return Promise.resolve([])
+      case 'shell_probe':
+        return Promise.resolve('pwsh')
+      case 'bookmarks_upsert':
+        return upsert ?? Promise.resolve()
+      default:
+        return Promise.resolve(undefined)
+    }
+  })
+}
+
+/** 预置一个已断线的活动页签（Ctrl+W / Ctrl+\ 是否穿透可直接观测）。 */
+function presetDisconnectedPane(): void {
+  const pane: Pane = {
+    id: 'p1',
+    sessionId: '7',
+    bookmarkId: 'b1',
+    kind: { Ssh: { bookmark_id: 'b1' } },
+    title: 'db-01',
+    hostPort: '10.0.0.9:22',
+    authLabel: '口令',
+    status: 'disconnected',
+    failure: null,
+    startedAt: null,
+    fingerprint: null,
+    progress: [],
+  }
+  const tab: Tab = {
+    id: 't1',
+    panes: [pane],
+    activePaneId: 'p1',
+    splitDir: null,
+    splitRatio: 0.5,
+  }
+  useWorkspace.setState({ tabs: [tab], activeTabId: 't1' })
+}
+
+describe('S7 全局快捷键不穿透（App 守卫）', () => {
+  it('无覆盖层时 Ctrl+N 打开新建主机表单（守卫路径基线）', async () => {
+    installBackend()
+    render(<App />)
+    // 等数据装载完成（vault_status → 列表刷新）再触发全局键位。
+    await screen.findAllByRole('button', { name: '凭证库' })
+    fireEvent.keyDown(document.body, { key: 'n', ctrlKey: true })
+    expect(await screen.findByRole('form', { name: '新建主机' })).toBeTruthy()
+  })
+
+  it('表单打开时 Ctrl+N/T/W/\\ 均不穿透：覆盖层、页签与分屏不变', async () => {
+    installBackend({ bookmarks: [BOUND_BOOKMARK], credentials: CREDENTIALS })
+    render(<App />)
+
+    const row = await screen.findByTestId('ledger-b1')
+    fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
+    const form = await screen.findByRole('form', { name: '编辑主机' })
+
+    // 覆盖层打开期间挂上线上的页签（用于观测 Ctrl+T/W/\ 是否泄漏）。
+    act(() => presetDisconnectedPane())
+    const name = within(form).getByLabelText('名称')
+    for (const key of ['n', 't', 'w', '\\']) {
+      fireEvent.keyDown(name, { key, ctrlKey: true })
+    }
+
+    expect(screen.getByRole('form', { name: '编辑主机' })).toBeTruthy()
+    expect(screen.queryByRole('form', { name: '新建主机' })).toBeNull()
+    const tabs = useWorkspace.getState().tabs
+    expect(tabs).toHaveLength(1)
+    expect(tabs[0].panes).toHaveLength(1)
+  })
+
+  it('表单打开时 Enter 不触发图签动作：不建立会话', async () => {
+    installBackend({ bookmarks: [BOUND_BOOKMARK], credentials: CREDENTIALS })
+    render(<App />)
+
+    const row = await screen.findByTestId('ledger-b1')
+    fireEvent.click(row)
+    fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
+    await screen.findByRole('form', { name: '编辑主机' })
+
+    // 焦点离开输入框后，全局 Enter 不得落到图签动作位（覆盖层优先）。
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    fireEvent.keyDown(document.body, { key: 'Enter' })
+
+    expect(useWorkspace.getState().tabs).toHaveLength(0)
+    expect(invokeMock.mock.calls.some(([command]) => command === 'session_open')).toBe(false)
+  })
+
+  it('保存中 Ctrl+N 不穿透：编辑表单不被替换为新建表单', async () => {
+    let resolveUpsert!: () => void
+    const upsert = new Promise<void>((resolve) => {
+      resolveUpsert = resolve
+    })
+    installBackend({ bookmarks: [BOUND_BOOKMARK], credentials: CREDENTIALS, upsert })
+    render(<App />)
+
+    const row = await screen.findByTestId('ledger-b1')
+    fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
+    await screen.findByRole('form', { name: '编辑主机' })
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await screen.findByRole('button', { name: '保存中…' })
+
+    fireEvent.keyDown(screen.getByLabelText('名称'), { key: 'n', ctrlKey: true })
+    expect(screen.getByRole('form', { name: '编辑主机' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '保存中…' })).toBeTruthy()
+    expect(screen.queryByRole('form', { name: '新建主机' })).toBeNull()
+
+    await act(async () => resolveUpsert())
+  })
+})

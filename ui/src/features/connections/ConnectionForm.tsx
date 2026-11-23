@@ -101,6 +101,13 @@ function describeError(error: unknown): string {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
 }
 
+/** 单行文本类输入（Enter = 提交表单）；textarea 不在其列，保持换行。 */
+const TEXT_INPUT_TYPES = new Set(['text', 'search', 'email', 'url', 'tel', 'password', 'number'])
+
+function isTextInput(element: EventTarget | null): element is HTMLInputElement {
+  return element instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(element.type)
+}
+
 export default function ConnectionForm({
   bookmark,
   groups,
@@ -260,6 +267,36 @@ export default function ConnectionForm({
     return key === undefined ? null : t(`form.${key}`)
   }
 
+  /** 表单层键盘（S7）：Esc 关闭当前层；单行输入 Enter 走既有提交路径。 */
+  const handleFormKeyDown = (e: React.KeyboardEvent<HTMLFormElement>): void => {
+    if (e.key === 'Escape') {
+      // 顶层确认/指纹对话框打开时 Esc 归对话框（本层不拦截、不关闭）。
+      if (document.querySelector('[role="alertdialog"]') !== null) return
+      // 保存中 Esc 不关闭、不提交，也不外传给全局键位。
+      if (savingRef.current) {
+        e.stopPropagation()
+        return
+      }
+      if (e.repeat) return
+      e.preventDefault()
+      e.stopPropagation()
+      onCancel()
+      return
+    }
+    if (
+      e.key === 'Enter' &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !e.nativeEvent.isComposing &&
+      isTextInput(e.target)
+    ) {
+      // 显式提交（部分环境不派发隐式提交）；textarea 保持默认换行。
+      e.preventDefault()
+      e.currentTarget.requestSubmit()
+    }
+  }
+
   const handleSubmit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
     // 防重入：state 更新前的双击也由 ref 拦截。
@@ -354,13 +391,13 @@ export default function ConnectionForm({
     // 才关闭——框内全选/文本选择拖拽划出面板外不再误关。
     <OverlayBackdrop onCancel={onCancel}>
       {/* noValidate：校验统一由 zod 承载（min/max 仅作输入辅助），避免原生校验拦截 submit */}
-      <form noValidate className="overlay-panel" role="form" aria-label={t(bookmark === null ? 'form.newTitle' : 'form.editTitle')} onSubmit={handleSubmit}>
+      <form noValidate className="overlay-panel" role="form" aria-label={t(bookmark === null ? 'form.newTitle' : 'form.editTitle')} onSubmit={handleSubmit} onKeyDown={handleFormKeyDown}>
         <h2 className="overlay-title">{t(bookmark === null ? 'form.newTitle' : 'form.editTitle')}</h2>
 
         {renderField(
           'name',
           labeled('form-name', t('form.name'), (
-            <input id="form-name" className="input" value={name} onChange={(e) => setName(e.target.value)} />
+            <input id="form-name" className="input" autoFocus value={name} onChange={(e) => setName(e.target.value)} />
           )),
         )}
         {renderField(
