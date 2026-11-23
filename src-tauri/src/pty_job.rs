@@ -166,8 +166,10 @@ pub fn conhost_children_of_self() -> Vec<u32> {
             if snapshot == INVALID_HANDLE_VALUE {
                 return pids;
             }
-            let mut entry = PROCESSENTRY32W::default();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
             let self_pid = GetCurrentProcessId();
             let mut has_entry = Process32FirstW(snapshot, &mut entry) != 0;
             while has_entry {
