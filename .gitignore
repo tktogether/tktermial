@@ -14,3 +14,5 @@ target/
 .env.*
 .oil-ui/
 .smoke/
+# 本机构建目录/缓存布局（不入库）
+.cargo/config.toml
