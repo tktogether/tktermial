@@ -21,7 +21,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { homeDir } from '@tauri-apps/api/path'
 import DualPane from '../DualPane'
 import LocalBrowser, { LOCAL_DRAG_MIME } from '../LocalBrowser'
-import { listLocalDirectory, listRemoteDirectory, type LocalEntry } from '../transferApi'
+import {
+  listLocalDirectory,
+  listLocalRoots,
+  listRemoteDirectory,
+  type LocalEntry,
+} from '../transferApi'
 import { deleteLocalParts, protectedPartPaths, scanLocalParts } from '../partCleanup'
 import { useSftpViewContextStore } from '../sftpViewContext'
 import '../../../i18n'
@@ -32,6 +37,7 @@ vi.mock('../transferApi', async (importOriginal) => {
   return {
     ...actual,
     listLocalDirectory: vi.fn(),
+    listLocalRoots: vi.fn(),
     listRemoteDirectory: vi.fn(),
   }
 })
@@ -46,6 +52,7 @@ vi.mock('../partCleanup', () => ({
 
 const homeMock = vi.mocked(homeDir)
 const localListMock = vi.mocked(listLocalDirectory)
+const localRootsMock = vi.mocked(listLocalRoots)
 const remoteListMock = vi.mocked(listRemoteDirectory)
 const scanPartsMock = vi.mocked(scanLocalParts)
 const deletePartsMock = vi.mocked(deleteLocalParts)
@@ -87,6 +94,22 @@ function renderLocal() {
   return render(<LocalBrowser sessionId={7} />)
 }
 
+function pathInput(): HTMLInputElement {
+  return screen.getByTestId('local-path-input') as HTMLInputElement
+}
+
+/** 聚焦路径输入、写入值并按 Enter（F5 Task 0 的提交路径）。 */
+function submitLocalPath(value: string): void {
+  const input = pathInput()
+  fireEvent.focus(input)
+  fireEvent.change(input, { target: { value } })
+  fireEvent.keyDown(input, { key: 'Enter' })
+}
+
+function rootButton(): HTMLButtonElement {
+  return screen.getByRole('button', { name: '选择盘符（此电脑）' }) as HTMLButtonElement
+}
+
 function rowOf(name: string): HTMLElement {
   return screen.getByTestId(`local-entry-${name}`)
 }
@@ -125,6 +148,11 @@ beforeEach(() => {
   homeMock.mockResolvedValue(HOME)
   localListMock.mockReset()
   localListMock.mockResolvedValue([])
+  localRootsMock.mockReset()
+  localRootsMock.mockResolvedValue([
+    { name: 'C:', path: 'C:\\' },
+    { name: 'D:', path: 'D:\\' },
+  ])
   remoteListMock.mockReset()
   remoteListMock.mockResolvedValue([])
   scanPartsMock.mockReset()
@@ -844,5 +872,251 @@ describe('临时文件清理入口（F2b Task 2）', () => {
     const button = screen.getByRole('button', { name: '清理临时文件' }) as HTMLButtonElement
     expect(button.disabled).toBe(true)
     expect(button.title).toBe('当前目录尚未就绪，无法清理临时文件')
+  })
+})
+
+describe('盘符菜单与路径输入（F5 Task 0）', () => {
+  it('盘符入口打开时拉取 roots；选择 D: 导航到根；根级上级禁用；重开标记当前盘并可刷新', async () => {
+    localListMock.mockImplementation(async (path) => {
+      if (path === 'D:\\') {
+        return [fileEntry('d.txt', 5, 'D:\\d.txt')]
+      }
+      return []
+    })
+    renderLocal()
+    await screen.findByTestId('local-empty')
+
+    fireEvent.click(rootButton())
+    const menu = await screen.findByTestId('local-root-menu')
+    expect(within(menu).getByText('此电脑')).toBeTruthy()
+    expect(localRootsMock).toHaveBeenCalledTimes(1)
+    expect(within(menu).getByTestId('local-root-item-C:')).toBeTruthy()
+    expect(within(menu).getByTestId('local-root-item-D:')).toBeTruthy()
+
+    fireEvent.click(within(menu).getByTestId('local-root-item-D:'))
+    expect(await screen.findByTestId('local-entry-d.txt')).toBeTruthy()
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe('D:\\')
+    expect(pathInput().value).toBe('D:\\')
+    expect(screen.queryByTestId('local-root-menu')).toBeNull()
+    // 盘符根：上级按钮禁用（根级不再向上）。
+    expect(
+      (screen.getByRole('button', { name: '上级目录' }) as HTMLButtonElement).disabled,
+    ).toBe(true)
+
+    // 再次打开即刷新；当前盘条目标记 aria-current。
+    fireEvent.click(rootButton())
+    const reopened = await screen.findByTestId('local-root-menu')
+    expect(localRootsMock).toHaveBeenCalledTimes(2)
+    await waitFor(() =>
+      expect(
+        within(reopened).getByTestId('local-root-item-D:').getAttribute('aria-current'),
+      ).toBe('true'),
+    )
+    fireEvent.click(within(reopened).getByTestId('local-roots-refresh'))
+    await waitFor(() => expect(localRootsMock).toHaveBeenCalledTimes(3))
+  })
+
+  it('路径输入合法：D:/Work/ 归一化后 Enter 导航，写回当前上下文，并清空错误', async () => {
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    expect(pathInput().value).toBe(HOME)
+
+    submitLocalPath('D:/Work/')
+    await waitFor(() =>
+      expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(
+        'D:/Work',
+      ),
+    )
+    // 预检列表成功后直接采用该结果，不重复拉取一次。
+    expect(localListMock.mock.calls).toEqual([[HOME], ['D:/Work']])
+    expect(pathInput().value).toBe('D:/Work')
+    expect(screen.queryByTestId('local-path-error')).toBeNull()
+    expect(useSftpViewContextStore.getState().contexts.default?.localPath).toBe(
+      'D:/Work',
+    )
+    // 面包屑按输入路径重建：D:/ 根 + Work 段。
+    expect(breadcrumbText()).toBe('D:/Work')
+  })
+
+  it('空/盘符相对/相对路径：行内错误、目录与选择均保持不变', async () => {
+    localListMock.mockResolvedValue([fileEntry('a.txt', 3)])
+    renderLocal()
+    await screen.findByTestId('local-entry-a.txt')
+
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择文件 a.txt' }))
+    expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 1 项')
+    const callCount = localListMock.mock.calls.length
+
+    submitLocalPath('   ')
+    expect((await screen.findByTestId('local-path-error')).textContent).toBe(
+      '路径不能为空',
+    )
+
+    submitLocalPath('D:foo')
+    await waitFor(() =>
+      expect(screen.getByTestId('local-path-error').textContent).toContain(
+        '盘符相对路径不受支持',
+      ),
+    )
+
+    submitLocalPath('relative\\dir')
+    await waitFor(() =>
+      expect(screen.getByTestId('local-path-error').textContent).toContain(
+        '请输入绝对路径',
+      ),
+    )
+
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+    expect(screen.getByTestId('local-entry-a.txt')).toBeTruthy()
+    expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 1 项')
+    expect(
+      (screen.getByRole('checkbox', { name: '选择文件 a.txt' }) as HTMLInputElement)
+        .checked,
+    ).toBe(true)
+    // 纯校验失败不触发后端读取，也不改写上下文路径。
+    expect(localListMock.mock.calls.length).toBe(callCount)
+    expect(useSftpViewContextStore.getState().contexts.default?.localPath).toBe(HOME)
+  })
+
+  it('不可读路径：先列出失败再提示，保留当前目录/列表/选择；Esc 恢复当前路径并清除错误', async () => {
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return [fileEntry('a.txt', 3)]
+      throw new Error('access denied')
+    })
+    renderLocal()
+    await screen.findByTestId('local-entry-a.txt')
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择文件 a.txt' }))
+
+    submitLocalPath('D:\\missing')
+    const error = await screen.findByTestId('local-path-error')
+    expect(error.textContent).toBe('无法打开此路径：access denied')
+    expect(error.getAttribute('title')).toBe('无法打开此路径：access denied')
+    expect(localListMock.mock.calls.at(-1)).toEqual(['D:\\missing'])
+    // 失败不切换路径、不清空列表、不丢选择；输入保留用户刚提交的值。
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+    expect(screen.getByTestId('local-entry-a.txt')).toBeTruthy()
+    expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 1 项')
+    expect(pathInput().value).toBe('D:\\missing')
+
+    fireEvent.keyDown(pathInput(), { key: 'Escape' })
+    expect(pathInput().value).toBe(HOME)
+    expect(screen.queryByTestId('local-path-error')).toBeNull()
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+    expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 1 项')
+  })
+
+  it('UNC：合法 \\\\server\\share 读取失败时保留当前目录；缺 share 的路径直接拒绝且不发起读取', async () => {
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return [fileEntry('a.txt', 3)]
+      throw new Error('unreachable')
+    })
+    renderLocal()
+    await screen.findByTestId('local-entry-a.txt')
+
+    submitLocalPath('\\\\server\\share')
+    const error = await screen.findByTestId('local-path-error')
+    expect(error.textContent).toBe('无法打开此路径：unreachable')
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+    expect(localListMock.mock.calls.at(-1)).toEqual(['\\\\server\\share'])
+
+    const callCount = localListMock.mock.calls.length
+    submitLocalPath('\\\\server')
+    await waitFor(() =>
+      expect(screen.getByTestId('local-path-error').textContent).toContain(
+        '网络路径格式无效',
+      ),
+    )
+    expect(localListMock.mock.calls.length).toBe(callCount)
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+  })
+
+  it('UNC 成功：共享根为面包屑根、上级禁用，可进入子目录并逐级返回', async () => {
+    const share = '\\\\server\\share'
+    const sub = `${share}\\docs`
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return []
+      if (path === share) return [dirEntry('docs', sub)]
+      return []
+    })
+    renderLocal()
+    await screen.findByTestId('local-empty')
+
+    submitLocalPath(share)
+    expect(await screen.findByTestId('local-entry-docs')).toBeTruthy()
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(share)
+    expect(breadcrumbText()).toBe(share)
+    const nav = screen.getByRole('navigation', { name: '本地路径' })
+    expect(
+      within(nav).getByRole('button', { name: share }).getAttribute('aria-current'),
+    ).toBe('page')
+    expect(
+      (within(nav).getByRole('button', { name: '上级目录' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+
+    fireEvent.click(rowOf('docs'))
+    await waitFor(() =>
+      expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(sub),
+    )
+    expect(breadcrumbText()).toBe(sub)
+    fireEvent.click(within(nav).getByRole('button', { name: '上级目录' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(share),
+    )
+    expect(
+      (within(nav).getByRole('button', { name: '上级目录' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+  })
+
+  it('盘符列表加载失败：菜单内显示原因与重试，当前列表不被阻塞；重试成功后列出 roots', async () => {
+    localListMock.mockResolvedValue([fileEntry('a.txt', 3)])
+    localRootsMock.mockRejectedValueOnce(new Error('enum failed'))
+    localRootsMock.mockResolvedValueOnce([
+      { name: 'C:', path: 'C:\\' },
+      { name: 'D:', path: 'D:\\' },
+    ])
+    renderLocal()
+    await screen.findByTestId('local-entry-a.txt')
+
+    fireEvent.click(rootButton())
+    const menu = await screen.findByTestId('local-root-menu')
+    expect((await screen.findByTestId('local-roots-error')).textContent).toContain(
+      '盘符列表读取失败：enum failed',
+    )
+    // 当前列表仍在，不被盘符枚举失败清空。
+    expect(screen.getByTestId('local-entry-a.txt')).toBeTruthy()
+
+    fireEvent.click(within(menu).getByRole('button', { name: '重试' }))
+    expect(await screen.findByTestId('local-root-item-D:')).toBeTruthy()
+    expect(localRootsMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('输入路径按 contextKey 隔离：另一上下文保持 home，切回后恢复已输入路径', async () => {
+    const first = render(<LocalBrowser sessionId={7} contextKey="tab-a:1" />)
+    await screen.findByTestId('local-empty')
+    submitLocalPath('D:/Work')
+    await waitFor(() =>
+      expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(
+        'D:/Work',
+      ),
+    )
+    first.unmount()
+
+    const second = render(<LocalBrowser sessionId={7} contextKey="tab-b:1" />)
+    await screen.findByTestId('local-empty')
+    expect(pathInput().value).toBe(HOME)
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+    second.unmount()
+
+    render(<LocalBrowser sessionId={7} contextKey="tab-a:1" />)
+    await screen.findByTestId('local-empty')
+    expect(pathInput().value).toBe('D:/Work')
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe('D:/Work')
+    // 有保存路径直接加载，不再解析 homeDir。
+    expect(homeMock).toHaveBeenCalledTimes(2)
+    expect(localListMock.mock.calls.at(-1)).toEqual(['D:/Work'])
   })
 })

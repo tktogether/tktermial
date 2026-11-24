@@ -12,6 +12,7 @@ import {
   doneEventName,
   enqueueTransferWithConflict,
   listLocalDirectory,
+  listLocalRoots,
   listRemoteDirectory,
   listTransfers,
   mkdirRemote,
@@ -265,6 +266,19 @@ describe('SFTP 浏览命令', () => {
     expect(invokeMock).toHaveBeenNthCalledWith(4, 'local_create_dir', {
       path: 'C:/tmp/新建 目录/deep',
     })
+  })
+
+  it('本地根枚举绑定 local_list_roots（F5 Task 0）', async () => {
+    invokeMock.mockResolvedValueOnce([
+      { name: 'C:', path: 'C:\\' },
+      { name: 'D:', path: 'D:\\' },
+    ])
+    const roots = await listLocalRoots()
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'local_list_roots')
+    expect(roots).toEqual([
+      { name: 'C:', path: 'C:\\' },
+      { name: 'D:', path: 'D:\\' },
+    ])
   })
 })
 

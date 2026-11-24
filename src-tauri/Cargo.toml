@@ -43,6 +43,8 @@ zeroize = { version = "1", features = ["serde"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  # F5 Task 0：GetLogicalDrives 枚举本地盘符（不按 A-Z exists 探测）。
+  "Win32_Storage_FileSystem",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
   "Win32_System_Diagnostics_ToolHelp",

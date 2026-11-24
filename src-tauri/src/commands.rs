@@ -48,7 +48,7 @@ use tk_core::store::{BookmarkStore, GroupStore};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::local_fs::LocalEntryDto;
+use crate::local_fs::{LocalEntryDto, LocalRootDto};
 use crate::session::{
     AppError, ConnectProgressMark, HostKeyInfo, HostKeyPromptKind, HostKeyReporter, SessionEvent,
     SessionId, SessionKind, SessionService,
@@ -2175,6 +2175,16 @@ pub async fn remote_remove(
 #[tauri::command]
 pub fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
     crate::local_fs::list_dir(&path).map_err(AppError::Io)
+}
+
+/// 枚举本地根（F5 Task 0：盘符切换/“此电脑”入口的数据源）。
+///
+/// Windows 返回 `GetLogicalDrives` 已分配的盘符（`C:\` 形态），非 Windows
+/// 返回 `/`；失败映射为 `AppError::Io`，前端在盘符菜单内展示原因并可重试。
+/// 只枚举盘符，不读取任何盘符内容，也不影响当前目录列表。
+#[tauri::command]
+pub fn local_list_roots() -> Result<Vec<LocalRootDto>, AppError> {
+    crate::local_fs::list_roots().map_err(AppError::Io)
 }
 
 /// 创建本地目录（F4 Task 2 递归下载用）：递归创建父目录，已存在视为成功；
@@ -4584,5 +4594,35 @@ mod local_create_dir_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// —— F5 Task 0：本地根（盘符）枚举命令 ——
+
+#[cfg(test)]
+mod local_list_roots_tests {
+    use super::*;
+
+    #[test]
+    fn local_list_roots_command_returns_platform_roots() {
+        let roots = local_list_roots().expect("enumerate local roots");
+        assert!(!roots.is_empty(), "platform always exposes a root");
+        #[cfg(windows)]
+        {
+            for root in &roots {
+                assert_eq!(root.path.len(), 3, "drive-root form: {root:?}");
+                let bytes = root.path.as_bytes();
+                assert!(bytes[0].is_ascii_uppercase(), "drive letter: {root:?}");
+                assert_eq!(bytes[1], b':');
+                assert_eq!(bytes[2], b'\\');
+                assert_eq!(root.name, root.path[..2].to_string());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].name, "/");
+            assert_eq!(roots[0].path, "/");
+        }
     }
 }

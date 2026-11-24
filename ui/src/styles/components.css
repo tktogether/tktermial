@@ -1409,6 +1409,122 @@ tr:hover .host-cell .copy-btn,
 .sftp-crumb:disabled:hover { background: transparent; }
 .sftp-new-folder { flex-shrink: 0; }
 
+/* ===== 本地盘符与路径输入（F5 Task 0） =====
+ * 独立 36px 行：盘符/“此电脑”入口 + 可编辑路径。盘符菜单浮在入口下方
+ * （token 背景/1px 描边/阴影，同 .ctx-menu 语言），不推挤列表；错误行
+ * 独立一行，输入框由 1px accent（聚焦）/ --danger（非法）描边反馈。
+ * 窄栏下盘符入口不收缩、路径输入占满剩余宽度。 */
+.sftp-pathbar {
+  height: 36px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px 0 6px;
+  border-bottom: 1px solid var(--line);
+}
+.sftp-root-select { position: relative; flex-shrink: 0; }
+.sftp-root-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 104px;
+  min-height: 26px;
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 12px/1 var(--font-ui);
+  cursor: pointer;
+}
+.sftp-root-btn:hover { background: var(--cell); color: var(--text); }
+.sftp-root-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-root-btn[aria-expanded='true'] { background: var(--cell); color: var(--text); }
+.sftp-root-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sftp-root-menu {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  z-index: 30;
+  width: 240px;
+  max-width: calc(100vw - 24px);
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--cell);
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 12px var(--shadow-color);
+  padding: 4px 0;
+}
+.sftp-root-menu-title {
+  padding: 6px 10px 4px;
+  color: var(--dim);
+  font: 11px/1.3 var(--font-ui);
+  letter-spacing: 0.04em;
+}
+.sftp-root-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 10px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--text);
+  font: 12px/1 var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+.sftp-root-item:hover { background: var(--sel); }
+.sftp-root-item:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-root-item[aria-current='true'] { color: var(--text); }
+.sftp-root-item-name { flex-shrink: 0; font: 12px/1 var(--font-mono); }
+.sftp-root-item-path {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--dim);
+  font: 11px/1 var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sftp-root-menu-state {
+  padding: 6px 10px;
+  color: var(--dim-strong);
+  font: 12px/1.5 var(--font-note);
+  word-break: break-all;
+}
+.sftp-root-menu-state.error { color: var(--danger-text); }
+.sftp-root-menu-actions { display: flex; justify-content: flex-end; padding: 4px 6px 2px; }
+.sftp-path-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  font: 12px/1 var(--font-mono);
+}
+.sftp-path-input:focus { outline: none; border-color: var(--accent); }
+.sftp-path-input.invalid { border-color: var(--danger); }
+.sftp-path-error {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--cell);
+  color: var(--danger-text);
+  font: 12px/1.5 var(--font-note);
+  word-break: break-all;
+}
+
 /* 排序栏（Task 15）：独立 28px 行，名称/修改时间双按钮；不挤压路径
  * 工具行。当前键以 aria-pressed 高亮，箭头显示方向（图标对读屏隐藏，
  * 完整状态由按钮 aria-label/title 承载）。窄栏可横向滚动。 */

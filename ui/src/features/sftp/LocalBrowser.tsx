@@ -22,6 +22,12 @@
 //! - 视图上下文（F3 Task 1）：按 contextKey 恢复/写回 localPath、localSort
 //!   与 `.sftp-list` 滚动位置；有保存路径直接加载，否则 homeDir；读取
 //!   失败保留该路径供重试；contextKey 变化由外层 key 重挂载，不串用。
+//! - 盘符与路径输入（F5 Task 0）：盘符入口（“此电脑”）打开时拉取
+//!   `local_list_roots`，选择盘符/“刷新”不阻塞当前列表；路径输入支持
+//!   `D:\dir`、`D:/dir`、UNC `\\server\share` 与 POSIX 绝对路径，Enter 先
+//!   列出成功再导航（失败保留当前目录/列表/选择并显示行内错误），Esc
+//!   恢复当前路径。盘符相对路径 `D:foo` 明确拒绝；UNC 共享根视为根
+//!   （上级禁用、面包屑根即共享根）。
 //! - 多选与批量上传（F4 Task 1/2）：选择模式显示逐行复选框（文件与目录
 //!   均可勾选）；工具栏全选/清空/已选数量；“上传选中”对文件逐项
 //!   enqueueTransferWithConflict（沿用 onConflict），对目录递归收集后先建
@@ -44,7 +50,14 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { homeDir } from '@tauri-apps/api/path'
-import { Eraser, File as FileIcon, Folder } from 'lucide-react'
+import {
+  Check,
+  ChevronDown,
+  Eraser,
+  File as FileIcon,
+  Folder,
+  HardDrive,
+} from 'lucide-react'
 import SortControls from './SortControls'
 import PartCleanupDialog from './PartCleanupDialog'
 import { protectedPartPaths, type PartDeleteFailure } from './partCleanup'
@@ -75,10 +88,12 @@ import {
   createBatchConflictHandler,
   enqueueTransferWithConflict,
   listLocalDirectory,
+  listLocalRoots,
   mkdirRemote,
   remotePathExists,
   type ConflictHandler,
   type LocalEntry,
+  type LocalRoot,
   type TransferAddResult,
   type TransferJob,
 } from './transferApi'
@@ -138,13 +153,36 @@ function isRemoteDragPayload(value: unknown): value is RemoteDragPayload {
   )
 }
 
-/** 路径是否根（POSIX `/`、Windows 盘符根 `C:\` / `C:/`）。 */
-function isLocalRoot(path: string): boolean {
-  return path === '/' || path === '\\' || /^[A-Za-z]:[\\/]$/.test(path)
+/**
+ * UNC 共享根（`\\server\share`）匹配；不匹配返回 null。
+ * 只识别两个前导反斜杠 + 服务器 + 共享名，不读取任何网络内容。
+ */
+function uncShareRoot(path: string): string | null {
+  const match = /^\\\\[^\\/]+[\\/][^\\/]+/.exec(path)
+  return match === null ? null : match[0]
 }
 
-/** 去掉末尾重复分隔符；根保持原样。 */
+/** 路径是否 UNC 共享根本身（允许尾分隔符）。 */
+function isUncShareRoot(path: string): boolean {
+  const root = uncShareRoot(path)
+  if (root === null) return false
+  const rest = path.slice(root.length)
+  return rest === '' || /^[\\/]+$/.test(rest)
+}
+
+/** 路径是否根（POSIX `/`、Windows 盘符根 `C:\` / `C:/`、UNC 共享根）。 */
+function isLocalRoot(path: string): boolean {
+  return (
+    path === '/' ||
+    path === '\\' ||
+    /^[A-Za-z]:[\\/]$/.test(path) ||
+    isUncShareRoot(path)
+  )
+}
+
+/** 去掉末尾重复分隔符；根保持原样（UNC 共享根去掉尾分隔符）。 */
 function trimTrailingSeparators(path: string): string {
+  if (isUncShareRoot(path)) return uncShareRoot(path) ?? path
   if (isLocalRoot(path)) return path
   return path.replace(/[\\/]+$/, '')
 }
@@ -193,6 +231,21 @@ function localPathCrumbs(path: string): {
       })
     return { root, separator, crumbs }
   }
+  const uncRoot = uncShareRoot(trimmed)
+  if (uncRoot !== null) {
+    // 分隔符取共享根后的实际字符（`\\server\share/dir` 保留 `/`）。
+    const separator = trimmed[uncRoot.length] === '/' ? '/' : '\\'
+    let prefix = uncRoot
+    const crumbs = trimmed
+      .slice(uncRoot.length)
+      .split(/[\\/]+/)
+      .filter((name) => name !== '')
+      .map((name) => {
+        prefix = `${prefix}${separator}${name}`
+        return { name, path: prefix }
+      })
+    return { root: uncRoot, separator, crumbs }
+  }
   if (trimmed === '/' || trimmed === '\\') {
     return { root: trimmed, separator: trimmed, crumbs: [] }
   }
@@ -205,6 +258,79 @@ function localPathCrumbs(path: string): {
       return { name, path: prefix }
     })
   return { root: '/', separator: '/', crumbs }
+}
+
+/**
+ * 路径输入的语法校验（F5 Task 0）：只判断“是否绝对/是否可交给后端”，
+ * 不访问文件系统。可读性由提交时的目录预检决定（失败保留当前目录）。
+ *
+ * - `D:\dir` / `D:/dir`：Windows 绝对路径；
+ * - `\\server\share...`：UNC 共享路径（必须包含服务器与共享名）；
+ * - `/...`：POSIX 绝对路径（Windows 下也交给系统按当前盘根解释）；
+ * - `D:foo` / `D:`：盘符相对路径明确拒绝，不按当前盘目录猜测；
+ * - 其余相对路径拒绝。
+ */
+type LocalPathValidation =
+  | { ok: true; path: string }
+  | { ok: false; reason: 'empty' | 'absolute' | 'driveRelative' | 'uncInvalid' }
+
+const PATH_ERROR_KEYS = {
+  empty: 'sftp.localPathEmpty',
+  absolute: 'sftp.localPathAbsolute',
+  driveRelative: 'sftp.localPathDriveRelative',
+  uncInvalid: 'sftp.localPathUncInvalid',
+} as const
+
+function validateLocalPathInput(raw: string): LocalPathValidation {
+  const value = raw.trim()
+  if (value === '') return { ok: false, reason: 'empty' }
+  if (/^[A-Za-z]:[\\/]/.test(value)) {
+    return { ok: true, path: normalizeLocalPath(value) }
+  }
+  // `D:foo` 与裸 `D:` 均为盘符相对路径（Windows 语义依赖每盘当前目录）。
+  if (/^[A-Za-z]:/.test(value)) return { ok: false, reason: 'driveRelative' }
+  if (value.startsWith('\\\\')) {
+    // 设备命名空间 `\\?\` / `\\.\` 不是用户可浏览的共享路径。
+    if (/^\\\\[?.][\\/]/.test(value)) return { ok: false, reason: 'uncInvalid' }
+    if (uncShareRoot(value) === null) return { ok: false, reason: 'uncInvalid' }
+    return { ok: true, path: normalizeLocalPath(value) }
+  }
+  if (value.startsWith('/')) {
+    return { ok: true, path: normalizeLocalPath(value) }
+  }
+  return { ok: false, reason: 'absolute' }
+}
+
+/** 根标识（盘符统一大写；UNC 共享根大小写不敏感；POSIX 统一 `/`）。 */
+function localRootKey(path: string | null): string | null {
+  if (path === null) return null
+  const drive = /^([A-Za-z]):[\\/]/.exec(path)
+  if (drive !== null) return `${drive[1].toUpperCase()}:`
+  const unc = uncShareRoot(path)
+  if (unc !== null) return unc.toLowerCase()
+  return '/'
+}
+
+/** 根短名（盘符 `C:`、UNC 共享根、POSIX `/`）；路径未就绪返回 null。 */
+function localRootLabel(path: string | null): string | null {
+  if (path === null) return null
+  const drive = /^([A-Za-z]):[\\/]/.exec(path)
+  if (drive !== null) return `${drive[1].toUpperCase()}:`
+  const unc = uncShareRoot(path)
+  if (unc !== null) return unc
+  return '/'
+}
+
+/** `local_list_roots` 行守卫：名称与路径均为非空字符串。 */
+function isLocalRootEntry(value: unknown): value is LocalRoot {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.name === 'string' &&
+    record.name !== '' &&
+    typeof record.path === 'string' &&
+    record.path !== ''
+  )
 }
 
 /** IPC 错误 → 文本（Tauri 拒绝值为字符串，前端 Error 取 message）。 */
@@ -259,6 +385,29 @@ function LocalBrowserView({
   )
   const [batchBusy, setBatchBusy] = useState(false)
   const [batchNotice, setBatchNotice] = useState<BatchNotice | null>(null)
+  // —— 盘符与路径输入（F5 Task 0）——
+  // 输入框草稿与当前 path 分离：聚焦编辑期间不被异步 homeDir/导航覆盖；
+  // 提交失败只写 pathError，不动 path/entries/选择。
+  const [pathDraft, setPathDraft] = useState(path ?? '')
+  // 聚焦期间不从异步路径解析覆盖草稿（用 ref 读取最新值，避免额外渲染）。
+  const pathFocusedRef = useRef(false)
+  const [pathError, setPathError] = useState<string | null>(null)
+  const [pathBusy, setPathBusy] = useState(false)
+  const [rootsOpen, setRootsOpen] = useState(false)
+  const [roots, setRoots] = useState<LocalRoot[]>([])
+  const [rootsLoading, setRootsLoading] = useState(false)
+  const [rootsError, setRootsError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  // 路径提交序号：任何导航/新提交都会使旧预检结果失效（不覆盖新目录）。
+  const pathSubmitSeqRef = useRef(0)
+  // 盘符读取序号：关闭菜单/重新打开/刷新后丢弃晚到结果。
+  const rootsSeqRef = useRef(0)
+  // 路径输入预检成功后的目录列表：navigate 直接消费，避免重复拉取。
+  const prefetchedRef = useRef<{ target: string; entries: LocalEntry[] } | null>(
+    null,
+  )
+  const rootButtonRef = useRef<HTMLButtonElement | null>(null)
+  const rootMenuRef = useRef<HTMLDivElement | null>(null)
   // 选择只存路径；订阅当前 contextKey 的选择数组（滚动/列表更新不换引用）。
   const selectedPaths = useSftpViewContextStore(
     (state) =>
@@ -290,6 +439,38 @@ function LocalBrowserView({
   useEffect(() => {
     pathRef.current = path
   }, [path])
+  // 卸载后不再写状态（路径预检/盘符读取可能在组件销毁后才返回）。
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  // 盘符菜单打开期间：外部点击 / Esc 关闭，并丢弃晚到的盘符结果。
+  useEffect(() => {
+    if (!rootsOpen) return
+    const close = (): void => {
+      rootsSeqRef.current += 1
+      setRootsOpen(false)
+      setRootsLoading(false)
+    }
+    const onPointerDown = (event: MouseEvent): void => {
+      const target = event.target
+      if (!(target instanceof Node)) return
+      if (rootMenuRef.current?.contains(target) === true) return
+      if (rootButtonRef.current?.contains(target) === true) return
+      close()
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') close()
+    }
+    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [rootsOpen])
   const batchHintId = useId()
   const sessionValid = Number.isSafeInteger(sessionId) && sessionId > 0
 
@@ -306,6 +487,8 @@ function LocalBrowserView({
           const resolved = normalizeLocalPath(home)
           // 解析结果写回当前上下文：重挂载/切回时无需再次解析 homeDir。
           updateSftpViewContext(contextKey, { localPath: resolved })
+          // 用户已开始编辑路径时不覆盖草稿；否则输入框跟随当前路径。
+          if (!pathFocusedRef.current) setPathDraft(resolved)
           setPath(resolved)
         },
         (reason: unknown) => {
@@ -314,6 +497,17 @@ function LocalBrowserView({
           setLoading(false)
         },
       )
+      return () => {
+        active = false
+      }
+    }
+    // 路径输入已预检成功：直接采用同一份列表，避免重复读取目录。
+    const prefetched = prefetchedRef.current
+    if (prefetched !== null && prefetched.target === path) {
+      prefetchedRef.current = null
+      setEntries(prefetched.entries)
+      setError(null)
+      setLoading(false)
       return () => {
         active = false
       }
@@ -632,21 +826,118 @@ function LocalBrowserView({
     onBatchUploaded?.()
   }
 
-  /** 切换目录（清空旧列表与错误；同路径点击不重复拉取）。 */
-  const navigate = (next: string): void => {
+  /** 切换目录（清空旧列表与错误；同路径点击不重复拉取）。
+   * `preloaded` 为路径输入预检成功的列表（复用结果，避免二次读取）。
+   * 任何导航都会使进行中的路径预检失效，防止晚到结果覆盖新目录。 */
+  const navigate = (next: string, preloaded?: LocalEntry[]): void => {
+    pathSubmitSeqRef.current += 1
+    setPathBusy(false)
     const target = normalizeLocalPath(next)
-    if (target === path) return
+    if (target === path) {
+      setPathError(null)
+      setPathDraft(target)
+      return
+    }
+    prefetchedRef.current =
+      preloaded === undefined ? null : { target, entries: preloaded }
     // 路径写回当前上下文；新目录从顶部开始，旧滚动不再恢复。
     updateSftpViewContext(contextKey, { localPath: target, localScrollTop: 0 })
     scrollRestoreRef.current = null
     setLoading(true)
     setError(null)
     setHomeError(null)
+    setPathError(null)
+    setPathDraft(target)
+    setRootsOpen(false)
     setDropNotice(null)
     setCleanupNotice(null)
     setBatchNotice(null)
     setEntries([])
     setPath(target)
+  }
+
+  /** 路径输入提交：先语法校验，再以目录读取预检可读性。
+   * 只有预检成功才切换路径（列表直接复用）；空/非法/不可读均在行内提示，
+   * 保留当前目录、列表与选择。Esc 由输入框处理（恢复当前路径）。 */
+  const submitPathInput = async (raw: string): Promise<void> => {
+    const validation = validateLocalPathInput(raw)
+    if (!validation.ok) {
+      setPathError(t(PATH_ERROR_KEYS[validation.reason]))
+      return
+    }
+    const target = validation.path
+    setPathError(null)
+    if (target === path) {
+      setPathDraft(target)
+      return
+    }
+    const seq = pathSubmitSeqRef.current + 1
+    pathSubmitSeqRef.current = seq
+    setPathBusy(true)
+    try {
+      const list = await listLocalDirectory(target)
+      if (!mountedRef.current || seq !== pathSubmitSeqRef.current) return
+      // 线格式异常同样不切换目录；沿用目录列表的 i18n 文案。
+      if (!Array.isArray(list)) {
+        setPathError(t('sftp.invalidResponse'))
+        return
+      }
+      setPathBusy(false)
+      setPathDraft(target)
+      navigate(target, list)
+    } catch (reason) {
+      if (!mountedRef.current || seq !== pathSubmitSeqRef.current) return
+      setPathError(
+        t('sftp.localPathUnreadable', { reason: errorText(reason) }),
+      )
+    } finally {
+      if (mountedRef.current && seq === pathSubmitSeqRef.current) {
+        setPathBusy(false)
+      }
+    }
+  }
+
+  /** 盘符菜单读取/刷新：失败只写菜单错误，不阻塞当前目录列表。 */
+  const refreshRoots = async (): Promise<void> => {
+    const seq = rootsSeqRef.current + 1
+    rootsSeqRef.current = seq
+    setRootsLoading(true)
+    setRootsError(null)
+    try {
+      const list = await listLocalRoots()
+      if (!mountedRef.current || seq !== rootsSeqRef.current) return
+      if (!Array.isArray(list) || !list.every(isLocalRootEntry)) {
+        setRoots([])
+        setRootsError(t('sftp.invalidResponse'))
+        return
+      }
+      setRoots(list)
+    } catch (reason) {
+      if (!mountedRef.current || seq !== rootsSeqRef.current) return
+      setRoots([])
+      setRootsError(errorText(reason))
+    } finally {
+      if (mountedRef.current && seq === rootsSeqRef.current) {
+        setRootsLoading(false)
+      }
+    }
+  }
+
+  /** 关闭盘符菜单：作废进行中的读取，避免晚到结果写回已关闭菜单。 */
+  const closeRoots = (): void => {
+    rootsSeqRef.current += 1
+    setRootsOpen(false)
+    setRootsLoading(false)
+  }
+
+  /** 盘符入口：每次打开都刷新（盘符可插拔/映射变化），关闭不写任何设置。 */
+  const toggleRoots = (): void => {
+    if (rootsOpen) {
+      closeRoots()
+      return
+    }
+    setRootsOpen(true)
+    void refreshRoots()
   }
 
   /** 排序变化：组件状态 + 当前上下文写回（两侧独立）。 */
@@ -878,6 +1169,9 @@ function LocalBrowserView({
   const breadcrumb = path === null ? null : localPathCrumbs(path)
   const parent = path === null ? null : parentLocalPath(path)
   const failure = homeError ?? error
+  const currentRootKey = localRootKey(path)
+  const currentRootLabel =
+    localRootLabel(path) ?? t('sftp.localThisComputer')
   // 上传选中门控：会话有效 → 对侧路径可用 → 有选中文件 → 非批量进行中。
   const uploadDisabledReason = !sessionValid
     ? t('sftp.batchSessionUploadUnavailable')
@@ -930,8 +1224,10 @@ function LocalBrowserView({
               </button>
               {breadcrumb.crumbs.map((segment, index) => (
                 <span key={segment.path} className="sftp-crumb-group">
-                  {/* 根字符串已含尾分隔符：仅段间渲染分隔符（同 RemoteBrowser）。 */}
-                  {index > 0 && (
+                  {/* 根字符串通常已含尾分隔符（`/`、`C:\`）：仅段间渲染
+                   * 分隔符；UNC 共享根不带尾分隔符，首段前需补一个。 */}
+                  {(index > 0 ||
+                    !breadcrumb.root.endsWith(breadcrumb.separator)) && (
                     <span className="sftp-crumb-sep" aria-hidden="true">
                       {breadcrumb.separator}
                     </span>
@@ -963,6 +1259,166 @@ function LocalBrowserView({
           <Eraser size={14} strokeWidth={1.5} />
         </button>
       </div>
+
+      {/* 盘符/“此电脑”入口 + 可编辑路径（F5 Task 0）：独立一行，与面包屑
+       * 同密度；盘符菜单浮在路径栏下方，不挤压列表；错误行独立展示。 */}
+      <div className="sftp-pathbar">
+        <div className="sftp-root-select">
+          <button
+            ref={rootButtonRef}
+            type="button"
+            className="sftp-root-btn"
+            aria-label={t('sftp.localRootsLabel')}
+            title={t('sftp.localRootsLabel')}
+            aria-haspopup="menu"
+            aria-expanded={rootsOpen}
+            onClick={toggleRoots}
+          >
+            <HardDrive size={13} strokeWidth={1.5} aria-hidden="true" />
+            <span className="sftp-root-label">{currentRootLabel}</span>
+            <ChevronDown size={12} strokeWidth={1.5} aria-hidden="true" />
+          </button>
+          {rootsOpen && (
+            <div
+              ref={rootMenuRef}
+              className="sftp-root-menu"
+              data-testid="local-root-menu"
+              role="menu"
+              aria-label={t('sftp.localRootsLabel')}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className="sftp-root-menu-title">
+                {t('sftp.localThisComputer')}
+              </div>
+              {rootsLoading ? (
+                <div
+                  className="sftp-root-menu-state"
+                  data-testid="local-roots-loading"
+                >
+                  {t('sftp.localRootsLoading')}
+                </div>
+              ) : rootsError !== null ? (
+                <div
+                  className="sftp-root-menu-state error"
+                  data-testid="local-roots-error"
+                  role="alert"
+                  title={rootsError}
+                >
+                  {t('sftp.localRootsError', { reason: rootsError })}
+                  <div className="sftp-root-menu-actions">
+                    <button
+                      type="button"
+                      className="sftp-select-btn"
+                      onClick={() => {
+                        void refreshRoots()
+                      }}
+                    >
+                      {t('sftp.retry')}
+                    </button>
+                  </div>
+                </div>
+              ) : roots.length === 0 ? (
+                <div
+                  className="sftp-root-menu-state"
+                  data-testid="local-roots-empty"
+                >
+                  {t('sftp.localRootsEmpty')}
+                </div>
+              ) : (
+                roots.map((root) => {
+                  const isCurrent = localRootKey(root.path) === currentRootKey
+                  return (
+                    <button
+                      key={root.path}
+                      type="button"
+                      role="menuitem"
+                      className="sftp-root-item"
+                      data-testid={`local-root-item-${root.name}`}
+                      aria-current={isCurrent ? 'true' : undefined}
+                      title={root.path}
+                      onClick={() => {
+                        closeRoots()
+                        void submitPathInput(root.path)
+                      }}
+                    >
+                      <HardDrive
+                        size={12}
+                        strokeWidth={1.5}
+                        aria-hidden="true"
+                      />
+                      <span className="sftp-root-item-name">{root.name}</span>
+                      <span className="sftp-root-item-path">{root.path}</span>
+                      {isCurrent && (
+                        <Check size={12} strokeWidth={1.5} aria-hidden="true" />
+                      )}
+                    </button>
+                  )
+                })
+              )}
+              <div className="sftp-root-menu-actions">
+                <button
+                  type="button"
+                  className="sftp-select-btn"
+                  data-testid="local-roots-refresh"
+                  disabled={rootsLoading}
+                  onClick={() => {
+                    void refreshRoots()
+                  }}
+                >
+                  {t('sftp.localRootsRefresh')}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+        <input
+          type="text"
+          className={`sftp-path-input${pathError !== null ? ' invalid' : ''}`}
+          data-testid="local-path-input"
+          aria-label={t('sftp.localPathInput')}
+          aria-invalid={pathError !== null}
+          aria-busy={pathBusy}
+          spellCheck={false}
+          autoComplete="off"
+          value={pathDraft}
+          onChange={(event) => {
+            setPathDraft(event.target.value)
+            if (pathError !== null) setPathError(null)
+          }}
+          onFocus={() => {
+            pathFocusedRef.current = true
+          }}
+          onBlur={() => {
+            pathFocusedRef.current = false
+            // 未提交的编辑在失焦后回落当前路径；行内错误存在时保留输入，
+            // 便于按原值修正后再次 Enter。
+            if (pathError === null) setPathDraft(path ?? '')
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              void submitPathInput(event.currentTarget.value)
+            } else if (event.key === 'Escape') {
+              // Esc 取消编辑：恢复当前路径并清除错误，不触发导航。
+              event.preventDefault()
+              event.stopPropagation()
+              setPathError(null)
+              setPathDraft(path ?? '')
+            }
+          }}
+        />
+      </div>
+
+      {pathError !== null && (
+        <div
+          className="sftp-path-error"
+          data-testid="local-path-error"
+          role="alert"
+          title={pathError}
+        >
+          {pathError}
+        </div>
+      )}
 
       <SortControls sort={sort} onChange={changeSort} testIdPrefix="local" />
 

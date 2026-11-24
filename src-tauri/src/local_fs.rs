@@ -1,4 +1,5 @@
-//! 本地目录读取（M2a Task 4）：`local_list_dir` 命令的数据源。
+//! 本地目录读取（M2a Task 4）：`local_list_dir` 命令的数据源；F5 Task 0
+//! 增加本地根枚举（`local_list_roots`，Windows 盘符 / 非 Windows `/`）。
 //!
 //! 只做文件系统枚举与排序，不触碰传输队列；不存在/无权限等错误原样以
 //! `std::io::Error` 上抛，由命令层映射为 `AppError::Io`。
@@ -30,6 +31,18 @@ pub struct LocalEntryDto {
     pub is_symlink: bool,
 }
 
+/// 本地根（F5 Task 0）：Windows 盘符或 POSIX 文件系统根。
+///
+/// `name` 是工具栏展示用的短名（`C:` / `/`），`path` 是可直接导航的根
+/// 路径（`C:\` / `/`）。前端以 `path` 发起目录读取，不做二次拼接。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalRootDto {
+    /// 根短名（Windows `C:`；POSIX `/`）。
+    pub name: String,
+    /// 根路径（Windows `C:\`；POSIX `/`）。
+    pub path: String,
+}
+
 /// 系统时间 → Unix 秒；早于纪元（或平台无法表示）时 None。
 fn system_time_to_secs(time: SystemTime) -> Option<u64> {
     time.duration_since(UNIX_EPOCH)
@@ -54,6 +67,52 @@ fn is_link_like(metadata: &std::fs::Metadata) -> bool {
         }
     }
     metadata.file_type().is_symlink()
+}
+
+/// 枚举本地根（F5 Task 0）。
+///
+/// Windows 用 `GetLogicalDrives` 读取当前进程可见的逻辑盘位图，只返回已
+/// 分配盘符（含固定盘与已映射网络盘），不逐盘 `exists()` 猜测、不读取任何
+/// 盘符内容；返回 0 视为枚举失败并保留系统错误。非 Windows 返回 `/`。
+///
+/// 这是前端盘符选择的数据源；目录读取仍走 [`list_dir`]，根枚举失败不会
+/// 影响当前已打开的目录列表（前端可在盘符菜单内重试）。
+pub fn list_roots() -> std::io::Result<Vec<LocalRootDto>> {
+    #[cfg(windows)]
+    {
+        // SAFETY: GetLogicalDrives 无参数、无指针/生命周期约束，只读取当前
+        // 进程的驱动器位图；失败返回 0，随后用 last_os_error 取原因。
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        if mask == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(roots_from_mask(mask))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(vec![LocalRootDto {
+            name: String::from("/"),
+            path: String::from("/"),
+        }])
+    }
+}
+
+/// 位图 → 盘符根列表（Windows）：位 0 表示 A，位 25 表示 Z。
+///
+/// 纯函数，便于在任意测试环境验证“不存在的盘不返回”的边界；调用方只传
+/// `GetLogicalDrives` 的返回值，不在此探测盘符是否存在。
+#[cfg(windows)]
+fn roots_from_mask(mask: u32) -> Vec<LocalRootDto> {
+    (0..26u32)
+        .filter(|bit| mask & (1u32 << bit) != 0)
+        .map(|bit| {
+            let letter = char::from(b'A' + bit as u8);
+            LocalRootDto {
+                name: format!("{letter}:"),
+                path: format!("{letter}:\\"),
+            }
+        })
+        .collect()
 }
 
 /// 列出本地目录内容：目录优先，其后按名称大小写不敏感升序（稳定排序，
@@ -372,5 +431,73 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— F5 Task 0：本地根（盘符）枚举 ——
+
+    #[cfg(windows)]
+    #[test]
+    fn roots_from_mask_maps_only_present_drives() {
+        // 位 0/2/3/25 = A/C/D/Z：未置位的 B、E 等盘不得出现。
+        let mask = 1 | (1 << 2) | (1 << 3) | (1 << 25);
+        let roots = roots_from_mask(mask);
+        let paths: Vec<&str> = roots.iter().map(|root| root.path.as_str()).collect();
+        assert_eq!(paths, vec!["A:\\", "C:\\", "D:\\", "Z:\\"]);
+        let names: Vec<&str> = roots.iter().map(|root| root.name.as_str()).collect();
+        assert_eq!(names, vec!["A:", "C:", "D:", "Z:"]);
+        assert!(
+            !roots.iter().any(|root| root.path.starts_with('B')),
+            "absent drives are not returned"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn roots_from_mask_omits_absent_drives() {
+        // 只有 C 盘可用时不得为其他盘符生成条目（不按 A-Z exists 猜测）。
+        let roots = roots_from_mask(1 << 2);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, "C:\\");
+        assert_eq!(roots[0].name, "C:");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_roots_reports_available_windows_drives() {
+        let roots = list_roots().expect("enumerate logical drives");
+        // 运行中的 Windows 至少有一个系统盘。
+        assert!(!roots.is_empty(), "at least one logical drive is available");
+        for root in &roots {
+            assert_eq!(root.path.len(), 3, "path is drive-root form: {root:?}");
+            let bytes = root.path.as_bytes();
+            assert!(bytes[0].is_ascii_uppercase(), "drive letter A-Z: {root:?}");
+            assert_eq!(bytes[1], b':', "colon after drive letter: {root:?}");
+            assert_eq!(bytes[2], b'\\', "trailing backslash: {root:?}");
+            assert_eq!(
+                root.name,
+                root.path[..2].to_string(),
+                "name matches drive letter: {root:?}"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn list_roots_returns_posix_root() {
+        let roots = list_roots().expect("posix root");
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].name, "/");
+        assert_eq!(roots[0].path, "/");
+    }
+
+    #[test]
+    fn local_root_dto_serializes_name_and_path() {
+        let root = LocalRootDto {
+            name: String::from("C:"),
+            path: String::from("C:\\"),
+        };
+        let value = serde_json::to_value(root).expect("serialize root");
+        assert_eq!(value["name"], "C:");
+        assert_eq!(value["path"], "C:\\");
     }
 }

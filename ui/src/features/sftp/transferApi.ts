@@ -100,6 +100,14 @@ export interface LocalEntry {
   is_symlink?: boolean
 }
 
+/** 本地根（`local_list_roots` 行）：Windows 盘符或 POSIX `/`。 */
+export interface LocalRoot {
+  /** 根短名（Windows `C:`；POSIX `/`）。 */
+  name: string
+  /** 根路径（Windows `C:\`；POSIX `/`）。 */
+  path: string
+}
+
 /** `transfer://progress/{id}` 载荷。 */
 export interface TransferProgressPayload {
   bytes_done: number
@@ -331,6 +339,16 @@ export async function removeRemote(
 /** 列出本地目录（不存在/不可读以错误返回，不当作空目录）。 */
 export async function listLocalDirectory(path: string): Promise<LocalEntry[]> {
   return invoke<LocalEntry[]>('local_list_dir', { path })
+}
+
+/**
+ * 枚举本地根（Windows `GetLogicalDrives` 已分配盘符；非 Windows `/`）。
+ *
+ * 失败时由盘符菜单展示原因并提供重试；只枚举盘符，不读取任何盘符内容，
+ * 也不影响当前目录列表。
+ */
+export async function listLocalRoots(): Promise<LocalRoot[]> {
+  return invoke<LocalRoot[]>('local_list_roots')
 }
 
 /** 创建本地目录（递归创建父目录；已存在视为成功）。 */
