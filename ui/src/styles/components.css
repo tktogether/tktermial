@@ -383,6 +383,9 @@
 }
 .row-btn:hover { background: var(--cell); color: var(--text); }
 .row-btn:focus-visible { outline: 1px solid var(--accent); }
+/* 禁用图标按钮（M6）：保持禁用文字色，不响应悬停底色。 */
+.row-btn:disabled { color: var(--disabled); cursor: default; }
+.row-btn:disabled:hover { background: transparent; }
 .tree-footer {
   flex-shrink: 0;
   display: flex;
@@ -1322,6 +1325,11 @@ tr:hover .host-cell .copy-btn,
   box-sizing: border-box;
   overflow: hidden;
 }
+/* M4：对话框主按钮聚焦可见（与 ConfirmDialog 同语法）。 */
+.part-cleanup-dialog .btn:focus {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
 .part-cleanup-hint { word-break: break-all; }
 .part-cleanup-warning {
   margin: 0;
@@ -1329,6 +1337,11 @@ tr:hover .host-cell .copy-btn,
   border: 1px solid var(--line);
   background: var(--bg);
   color: var(--dim-strong);
+  font: 12px/1.5 var(--font-note);
+}
+.part-cleanup-limit {
+  margin: 0;
+  color: var(--warn);
   font: 12px/1.5 var(--font-note);
 }
 .part-cleanup-body {

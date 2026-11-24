@@ -14,6 +14,12 @@ import { useTransferStore } from './transferStore'
 /** 清理对话框所属侧（本地/远端；仅影响调用哪组命令）。 */
 export type PartCleanupSide = 'local' | 'remote'
 
+/**
+ * 单次删除的 basename 上限，与后端 `MAX_PART_DELETE_NAMES` 一致。
+ * 前端只用于候选默认选择与提交保护；后端仍会独立校验。
+ */
+export const PART_DELETE_BATCH_LIMIT = 2000
+
 /** 扫描候选：应用创建的 `.part` 文件（名称、完整路径、字节大小）。 */
 export interface PartFile {
   name: string

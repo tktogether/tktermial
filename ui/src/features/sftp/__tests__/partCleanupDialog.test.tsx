@@ -8,7 +8,15 @@
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import PartCleanupDialog from '../PartCleanupDialog'
 import {
@@ -16,10 +24,12 @@ import {
   deleteRemoteParts,
   scanLocalParts,
   scanRemoteParts,
+  type PartDeleteReport,
 } from '../partCleanup'
 import '../../../i18n'
 
 vi.mock('../partCleanup', () => ({
+  PART_DELETE_BATCH_LIMIT: 2000,
   scanLocalParts: vi.fn(),
   deleteLocalParts: vi.fn(),
   scanRemoteParts: vi.fn(),
@@ -33,6 +43,17 @@ const deleteRemoteMock = vi.mocked(deleteRemoteParts)
 
 const DIR = '/tmp'
 const PROTECTED = ['/tmp/busy.1.part']
+
+/** 手动控制 promise 的 resolve/reject（删除在途锁定断言用）。 */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
 
 function renderDialog(
   overrides: Partial<React.ComponentProps<typeof PartCleanupDialog>> = {},
@@ -97,10 +118,21 @@ describe('扫描与候选展示', () => {
     expect(checkboxes).toHaveLength(2)
     expect(checkboxes.every((box) => box.checked)).toBe(true)
     expect(screen.getByText('已选 2 / 共 2 个 · 合计 3 KB')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '删除选中 2 项' })).toBeTruthy()
     expect(
       screen.getByText('仅删除本应用生成的 .part；使用中的临时文件已排除；不可恢复。'),
     ).toBeTruthy()
-    expect(screen.getByText(/目录：\/tmp$/)).toBeTruthy()
+    const hint = screen.getByText(/目录：\/tmp$/)
+    expect(hint).toBeTruthy()
+
+    // M3：说明与警告都进入 aria-describedby。
+    const dialog = screen.getByRole('dialog', { name: '清理临时文件' })
+    const describedBy = (dialog.getAttribute('aria-describedby') ?? '').split(/\s+/)
+    expect(describedBy).toContain(hint.id)
+    const warning = screen.getByText(
+      '仅删除本应用生成的 .part；使用中的临时文件已排除；不可恢复。',
+    )
+    expect(describedBy).toContain(warning.id)
   })
 
   it('全选/取消全选与逐项选择；确认只删除选中项', async () => {
@@ -120,7 +152,7 @@ describe('扫描与候选展示', () => {
     // 逐项取消：只保留 b.3.part。
     fireEvent.click(screen.getAllByRole('checkbox')[0])
     expect(screen.getByText('已选 1 / 共 2 个 · 合计 2 KB')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: '删除选中' }))
+    fireEvent.click(screen.getByRole('button', { name: '删除选中 1 项' }))
 
     await waitFor(() => expect(deleteLocalMock).toHaveBeenCalledTimes(1))
     expect(deleteLocalMock).toHaveBeenCalledWith(DIR, ['b.3.part'], PROTECTED)
@@ -131,7 +163,7 @@ describe('扫描与候选展示', () => {
     renderDialog()
 
     expect(await screen.findByText('当前目录无临时文件')).toBeTruthy()
-    const confirm = screen.getByRole('button', { name: '删除选中' }) as HTMLButtonElement
+    const confirm = screen.getByRole('button', { name: '删除选中 0 项' }) as HTMLButtonElement
     expect(confirm.disabled).toBe(true)
   })
 
@@ -153,6 +185,10 @@ describe('错误与部分失败', () => {
     expect(
       await screen.findByText('扫描临时文件失败：permission denied'),
     ).toBeTruthy()
+    // M3：扫描错误进入 live region（role=alert）。
+    expect(screen.getByRole('alert').textContent).toContain(
+      '扫描临时文件失败：permission denied',
+    )
     expect(screen.queryByText('/tmp/a.2.part')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
@@ -165,11 +201,15 @@ describe('错误与部分失败', () => {
     const { onDeleted } = renderDialog()
     await screen.findByText('/tmp/a.2.part')
 
-    fireEvent.click(screen.getByRole('button', { name: '删除选中' }))
+    fireEvent.click(screen.getByRole('button', { name: /删除选中/ }))
 
     expect(
       await screen.findByText('删除临时文件失败：delete denied'),
     ).toBeTruthy()
+    // M3：整体删除错误进入 live region（role=alert）。
+    expect(screen.getByRole('alert').textContent).toContain(
+      '删除临时文件失败：delete denied',
+    )
     expect(onDeleted).not.toHaveBeenCalled()
     expect(screen.getByRole('dialog', { name: '清理临时文件' })).toBeTruthy()
     expect(
@@ -190,7 +230,7 @@ describe('错误与部分失败', () => {
     const { onClose, onDeleted } = renderDialog()
     await screen.findByText('/tmp/a.2.part')
 
-    fireEvent.click(screen.getByRole('button', { name: '删除选中' }))
+    fireEvent.click(screen.getByRole('button', { name: /删除选中/ }))
 
     await waitFor(() => expect(onDeleted).toHaveBeenCalledTimes(1))
     expect(onDeleted).toHaveBeenCalledWith(1, [
@@ -218,9 +258,167 @@ describe('错误与部分失败', () => {
     const { onClose, onDeleted } = renderDialog()
     await screen.findByText('/tmp/a.2.part')
 
-    fireEvent.click(screen.getByRole('button', { name: '删除选中' }))
+    fireEvent.click(screen.getByRole('button', { name: /删除选中/ }))
     await waitFor(() => expect(onDeleted).toHaveBeenCalledWith(2, []))
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('评审轮次 1：I1 / M2 / M3 / M5 / M7 / M8', () => {
+  it('I1 删除在途：选择控件禁用、固定显示已提交数量、Esc/取消不关闭；返回后按失败项收敛', async () => {
+    const pending = deferred<PartDeleteReport>()
+    deleteLocalMock.mockReturnValueOnce(pending.promise)
+    const { onClose, onDeleted } = renderDialog()
+    await screen.findByText('/tmp/a.2.part')
+
+    fireEvent.click(screen.getByRole('button', { name: '删除选中 2 项' }))
+    await waitFor(() =>
+      expect(deleteLocalMock).toHaveBeenCalledWith(
+        DIR,
+        ['a.2.part', 'b.3.part'],
+        PROTECTED,
+      ),
+    )
+    // 固定展示已提交数量，不随任何交互改变。
+    expect(screen.getByText('正在删除已提交的 2 项…')).toBeTruthy()
+    expect(
+      (screen.getByRole('button', { name: '全选' }) as HTMLButtonElement).disabled,
+    ).toBe(true)
+    expect(
+      (screen.getByRole('button', { name: '取消全选' }) as HTMLButtonElement).disabled,
+    ).toBe(true)
+    const checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(checkboxes.every((box) => box.disabled)).toBe(true)
+
+    // 点击/键盘改选不改变已提交集合（已提交 2 项、仅发起一次请求）。
+    fireEvent.click(checkboxes[0])
+    fireEvent.keyDown(checkboxes[0], { key: ' ', code: 'Space' })
+    expect(screen.getByText('正在删除已提交的 2 项…')).toBeTruthy()
+    expect(deleteLocalMock).toHaveBeenCalledTimes(1)
+
+    // 取消在途禁用；Esc 忽略。
+    const cancel = screen.getByRole('button', { name: '取消' }) as HTMLButtonElement
+    expect(cancel.disabled).toBe(true)
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onClose).not.toHaveBeenCalled()
+
+    await act(async () => {
+      pending.resolve({
+        deleted: ['a.2.part'],
+        failed: [
+          {
+            name: 'b.3.part',
+            error: 'protected: part file is still referenced by a transfer',
+          },
+        ],
+      })
+      await pending.promise
+    })
+
+    await waitFor(() =>
+      expect(onDeleted).toHaveBeenCalledWith(1, [
+        {
+          name: 'b.3.part',
+          error: 'protected: part file is still referenced by a transfer',
+        },
+      ]),
+    )
+    expect(screen.getByText('已选 1 / 共 1 个 · 合计 2 KB')).toBeTruthy()
+    const remaining = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(remaining).toHaveLength(1)
+    expect(remaining[0].checked).toBe(true)
+    expect(cancel.disabled).toBe(false)
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('M7 删除应答格式异常：显示错误、复位删除中状态并保留选择，不回调', async () => {
+    deleteLocalMock.mockResolvedValueOnce(null as unknown as PartDeleteReport)
+    const { onClose, onDeleted } = renderDialog()
+    await screen.findByText('/tmp/a.2.part')
+
+    fireEvent.click(screen.getByRole('button', { name: /删除选中/ }))
+
+    expect(await screen.findByText('删除结果返回格式异常')).toBeTruthy()
+    expect(onDeleted).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+    const cancel = screen.getByRole('button', { name: '取消' }) as HTMLButtonElement
+    expect(cancel.disabled).toBe(false)
+    expect(
+      (screen.getByRole('button', { name: '取消全选' }) as HTMLButtonElement).disabled,
+    ).toBe(false)
+    expect(
+      (screen.getByRole('button', { name: '删除选中 2 项' }) as HTMLButtonElement).disabled,
+    ).toBe(false)
+    expect(screen.getByText('已选 2 / 共 2 个 · 合计 3 KB')).toBeTruthy()
+  })
+
+  it('全部失败：保留全部候选与勾选，展示全部原因，不关闭', async () => {
+    const failed = [
+      { name: 'a.2.part', error: 'protected: a is still referenced' },
+      { name: 'b.3.part', error: 'not found in the listed directory' },
+    ]
+    deleteLocalMock.mockResolvedValueOnce({ deleted: [], failed })
+    const { onClose, onDeleted } = renderDialog()
+    await screen.findByText('/tmp/a.2.part')
+
+    fireEvent.click(screen.getByRole('button', { name: /删除选中/ }))
+
+    await waitFor(() => expect(onDeleted).toHaveBeenCalledWith(0, failed))
+    expect(screen.getByTestId('part-cleanup-failures')).toBeTruthy()
+    expect(screen.getByText('protected: a is still referenced')).toBeTruthy()
+    expect(screen.getByText('not found in the listed directory')).toBeTruthy()
+    const checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(checkboxes).toHaveLength(2)
+    expect(checkboxes.every((box) => box.checked)).toBe(true)
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('M5 候选超过单批上限：默认只选前 2000 项、提示上限，确认文案含数量且提交不超过 2000', async () => {
+    const many = Array.from({ length: 2001 }, (_, index) => ({
+      name: `p${index}.1.part`,
+      path: `/tmp/p${index}.1.part`,
+      size: 10,
+    }))
+    scanLocalMock.mockResolvedValueOnce(many)
+    deleteLocalMock.mockResolvedValueOnce({
+      deleted: many.slice(0, 2000).map((file) => file.name),
+      failed: [],
+    })
+    renderDialog()
+
+    const limitNotice = await screen.findByTestId('part-cleanup-batch-limit')
+    expect(limitNotice.textContent).toContain('候选共 2001 个')
+    expect(limitNotice.textContent).toContain('单次最多删除 2000 个')
+    expect(screen.getByText(/已选 2000 \/ 共 2001 个/)).toBeTruthy()
+    expect(
+      screen.getByRole('button', { name: '删除选中 2000 项' }),
+    ).toBeTruthy()
+
+    const checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(checkboxes).toHaveLength(2001)
+    expect(checkboxes[2000].checked).toBe(false)
+    expect(checkboxes[2000].disabled).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: /删除选中/ }))
+    await waitFor(() => expect(deleteLocalMock).toHaveBeenCalledTimes(1))
+    const submitted = deleteLocalMock.mock.calls[0][1]
+    expect(submitted).toHaveLength(2000)
+    expect(submitted).toEqual(many.slice(0, 2000).map((file) => file.name))
+  })
+
+  it('M2 背板 mousedown 仅自身阻止默认；子元素不阻止且点背板不关闭', async () => {
+    const { onClose } = renderDialog()
+    await screen.findByText('/tmp/a.2.part')
+    const dialog = screen.getByRole('dialog', { name: '清理临时文件' })
+    const backdrop = dialog.parentElement as HTMLElement
+
+    expect(fireEvent.mouseDown(backdrop)).toBe(false)
+    expect(onClose).not.toHaveBeenCalled()
+    // 子元素（标题）上的 mousedown 不被 preventDefault，允许焦点/选择行为。
+    expect(fireEvent.mouseDown(within(dialog).getByText('清理临时文件'))).toBe(true)
+
+    fireEvent.click(backdrop)
+    expect(onClose).not.toHaveBeenCalled()
   })
 })
 
@@ -230,7 +428,7 @@ describe('远端模式与键盘/aria', () => {
     await screen.findByText('/tmp/a.2.part')
 
     expect(scanRemoteMock).toHaveBeenCalledWith(9, '/srv', [])
-    fireEvent.click(screen.getByRole('button', { name: '删除选中' }))
+    fireEvent.click(screen.getByRole('button', { name: /删除选中/ }))
     await waitFor(() => expect(deleteRemoteMock).toHaveBeenCalledTimes(1))
     expect(deleteRemoteMock).toHaveBeenCalledWith(
       9,
@@ -271,5 +469,16 @@ describe('远端模式与键盘/aria', () => {
     expect(styles).toMatch(/\.part-cleanup-item\s*\{[^}]*min-height:\s*44px/)
     expect(styles).toMatch(/\.part-cleanup-select\s*\{[^}]*min-height:\s*44px/)
     expect(styles).toMatch(/\.part-cleanup-failure-reason\s*\{[^}]*var\(--danger-text\)/)
+    // M4：对话框主按钮聚焦可见（与 ConfirmDialog 同语法）。
+    expect(styles).toMatch(
+      /\.part-cleanup-dialog \.btn:focus\s*\{[^}]*outline:\s*1px solid var\(--accent\)/,
+    )
+    // M6：禁用图标按钮不保留悬停底色。
+    expect(styles).toMatch(
+      /\.row-btn:disabled\s*\{[^}]*color:\s*var\(--disabled\)[^}]*cursor:\s*default/,
+    )
+    expect(styles).toMatch(
+      /\.row-btn:disabled:hover\s*\{[^}]*background:\s*transparent/,
+    )
   })
 })

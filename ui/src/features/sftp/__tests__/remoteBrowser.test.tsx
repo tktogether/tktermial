@@ -39,6 +39,7 @@ vi.mock('../transferApi', () => ({
   remotePathExists: vi.fn(),
 }))
 vi.mock('../partCleanup', () => ({
+  PART_DELETE_BATCH_LIMIT: 2000,
   scanLocalParts: vi.fn(),
   deleteLocalParts: vi.fn(),
   scanRemoteParts: vi.fn(),
@@ -716,7 +717,7 @@ describe('临时文件清理入口（F2b Task 2）', () => {
     expect(protectedPathsMock).toHaveBeenCalledTimes(1)
     expect(scanPartsMock).toHaveBeenCalledWith(SESSION_ID, '/', ['/busy.1.part'])
 
-    fireEvent.click(within(dialog).getByRole('button', { name: '删除选中' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: /删除选中/ }))
     await waitFor(() =>
       expect(deletePartsMock).toHaveBeenCalledWith(
         SESSION_ID,

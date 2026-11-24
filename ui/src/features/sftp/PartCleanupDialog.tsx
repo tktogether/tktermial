@@ -1,10 +1,13 @@
 //! 临时文件（.part）清理对话框（F2b Task 2）。
 //!
 //! - 打开即扫描当前目录（本地/远端各一组命令）；候选只含后端返回的应用
-//!   `.part`（保护项已由后端排除）；候选默认全选，可全选/取消全选/逐项
-//!   取消；显示路径、格式化大小、已选数量与合计大小；
-//! - 确认只删除勾选项；取消关闭且不改动；删除部分失败保留失败项并展示
-//!   `名称 + 原因`，全部成功回调 `onDeleted` 后关闭；
+//!   `.part`（保护项已由后端排除）；候选默认全选（超过单批 2000 时只选
+//!   前 2000 并提示上限），可全选/取消全选/逐项取消；显示路径、格式化
+//!   大小、已选数量与合计大小；
+//! - 确认只删除勾选项；取消关闭且不改动；删除在途锁定所有选择控件并
+//!   固定展示已提交数量；删除部分失败保留失败项并展示 `名称 + 原因`，
+//!   全部成功回调 `onDeleted` 后关闭；删除应答先做运行时形状校验，异常
+//!   返回显示行内错误并复位删除中状态；
 //! - 应用内对话框（复用 .overlay-backdrop/.overlay-panel）：role=dialog、
 //!   aria-modal、标题关联；初始焦点在取消按钮、Esc 关闭、Tab 可达；
 //!   无原生 confirm/alert；
@@ -18,10 +21,12 @@ import { formatBytes } from './format'
 import {
   deleteLocalParts,
   deleteRemoteParts,
+  PART_DELETE_BATCH_LIMIT,
   scanLocalParts,
   scanRemoteParts,
   type PartCleanupSide,
   type PartDeleteFailure,
+  type PartDeleteReport,
   type PartFile,
 } from './partCleanup'
 
@@ -47,6 +52,39 @@ function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * 删除应答运行时校验（M7）：对象且 `deleted`/`failed` 均为合法数组，
+ * 失败项为 `{name:string,error:string}`；异常返回 null，由对话框显示
+ * 行内错误且不误当作成功/部分成功处理。
+ */
+function parseDeleteReport(value: unknown): PartDeleteReport | null {
+  if (!isRecord(value)) return null
+  const deletedValue = value.deleted
+  const failedValue = value.failed
+  if (!Array.isArray(deletedValue) || !Array.isArray(failedValue)) return null
+  if (!deletedValue.every((name) => typeof name === 'string')) return null
+  const failed: PartDeleteFailure[] = []
+  for (const failure of failedValue) {
+    if (!isRecord(failure)) return null
+    if (typeof failure.name !== 'string' || typeof failure.error !== 'string') {
+      return null
+    }
+    failed.push({ name: failure.name, error: failure.error })
+  }
+  return { deleted: deletedValue as string[], failed }
+}
+
+/** 默认选择：候选按后端顺序，最多选中单批上限内的前 N 项。 */
+function defaultSelection(files: PartFile[]): Set<string> {
+  return new Set(
+    files.slice(0, PART_DELETE_BATCH_LIMIT).map((file) => file.name),
+  )
+}
+
 /** 关闭即卸载正文：每次打开都重新扫描并回到默认全选状态。 */
 export default function PartCleanupDialog(props: PartCleanupDialogProps) {
   if (!props.open) return null
@@ -65,6 +103,7 @@ function CleanupBody({
   const { isTop, zIndex } = useAlertDialogLayer(true)
   const titleId = useId()
   const hintId = useId()
+  const warningId = useId()
   const cancelRef = useRef<HTMLButtonElement>(null)
   // 打开时的目录/会话/保护路径快照：对话框打开期间父组件重渲染不改变目标。
   // 用 state 初始化器保存（每次打开都是全新挂载），避免渲染期读取 ref。
@@ -76,6 +115,8 @@ function CleanupBody({
   const [files, setFiles] = useState<PartFile[]>([])
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [deleting, setDeleting] = useState(false)
+  // 本次已提交的条数（删除在途期间固定展示，不随改选/重渲染变化）。
+  const [submittedCount, setSubmittedCount] = useState<number | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [failures, setFailures] = useState<PartDeleteFailure[]>([])
   const [reloadToken, setReloadToken] = useState(0)
@@ -118,7 +159,7 @@ function CleanupBody({
           return
         }
         setFiles(list)
-        setSelected(new Set(list.map((file) => file.name)))
+        setSelected(defaultSelection(list))
         setLoading(false)
       },
       (reason: unknown) => {
@@ -142,6 +183,7 @@ function CleanupBody({
     setScanError(null)
     setDeleteError(null)
     setFailures([])
+    setSubmittedCount(null)
     setReloadToken((token) => token + 1)
   }
 
@@ -161,7 +203,10 @@ function CleanupBody({
     [files, selected],
   )
   const selectedSize = selectedFiles.reduce((sum, file) => sum + file.size, 0)
-  const allSelected = files.length > 0 && selectedFiles.length === files.length
+  const selectableCount = Math.min(files.length, PART_DELETE_BATCH_LIMIT)
+  const allSelected = selectableCount > 0 && selectedFiles.length >= selectableCount
+  const limitReached = selectedFiles.length >= PART_DELETE_BATCH_LIMIT
+  const batchLimited = files.length > PART_DELETE_BATCH_LIMIT
   // 无有效远端会话：不发扫描 IPC，直接以错误态呈现原因（防御性；入口按钮
   // 在会话无效时已禁用）。
   const scanFailure = sessionValid
@@ -169,6 +214,13 @@ function CleanupBody({
     : t('sftp.partCleanupRemoteUnavailable')
 
   const toggleFile = (name: string, checked: boolean): void => {
+    if (
+      checked &&
+      selectedFiles.length >= PART_DELETE_BATCH_LIMIT &&
+      !selected.has(name)
+    ) {
+      return
+    }
     setSelected((current) => {
       const next = new Set(current)
       if (checked) next.add(name)
@@ -181,7 +233,14 @@ function CleanupBody({
   const confirmDelete = (): void => {
     if (!sessionValid || deleting || selectedFiles.length === 0) return
     const names = selectedFiles.map((file) => file.name)
+    if (names.length > PART_DELETE_BATCH_LIMIT) {
+      setDeleteError(
+        t('sftp.partCleanupBatchLimitError', { limit: PART_DELETE_BATCH_LIMIT }),
+      )
+      return
+    }
     setDeleting(true)
+    setSubmittedCount(names.length)
     setDeleteError(null)
     setFailures([])
     const request =
@@ -193,26 +252,33 @@ function CleanupBody({
             protectedSnapshot,
           )
         : deleteLocalParts(target.dir, names, protectedSnapshot)
-    request.then(
-      (report) => {
-        const deleted = Array.isArray(report.deleted) ? report.deleted : []
-        const failed = Array.isArray(report.failed) ? report.failed : []
-        const deletedNames = new Set(deleted)
-        // 已删除项移出候选；失败项保留并保持选中，便于直接重试。
-        setFiles((current) => current.filter((file) => !deletedNames.has(file.name)))
-        setSelected(new Set(failed.map((failure) => failure.name)))
-        setFailures(failed)
-        setDeleting(false)
-        onDeleted(deleted.length, failed)
-        if (failed.length === 0) onClose()
-      },
-      (reason: unknown) => {
-        setDeleting(false)
+    void (async () => {
+      let report: PartDeleteReport | null = null
+      try {
+        const raw: unknown = await request
+        report = parseDeleteReport(raw)
+      } catch (reason) {
         setDeleteError(
           t('sftp.partCleanupDeleteError', { reason: errorText(reason) }),
         )
-      },
-    )
+        return
+      } finally {
+        // 无论成功/失败/异常返回都退出删除中状态，避免控件永久锁定。
+        setDeleting(false)
+        setSubmittedCount(null)
+      }
+      if (report === null) {
+        setDeleteError(t('sftp.partCleanupDeleteInvalid'))
+        return
+      }
+      const deletedNames = new Set(report.deleted)
+      // 已删除项移出候选；失败项保留并保持选中，便于直接重试。
+      setFiles((current) => current.filter((file) => !deletedNames.has(file.name)))
+      setSelected(new Set(report.failed.map((failure) => failure.name)))
+      setFailures(report.failed)
+      onDeleted(report.deleted.length, report.failed)
+      if (report.failed.length === 0) onClose()
+    })()
   }
 
   const requestClose = (): void => {
@@ -223,14 +289,17 @@ function CleanupBody({
     <div
       className="overlay-backdrop"
       style={{ zIndex }}
-      // 点击背板不关闭（显式按钮/Esc 两种关闭路径，防误关）。
-      onMouseDown={(e) => e.preventDefault()}
+      // 仅点击背板自身时阻止焦点转移；子元素（文本/按钮/复选框）的
+      // mousedown 保持默认，允许选择与焦点行为。点背板不关闭。
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) e.preventDefault()
+      }}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        aria-describedby={hintId}
+        aria-describedby={`${hintId} ${warningId}`}
         aria-busy={deleting || (sessionValid && loading)}
         className="overlay-panel part-cleanup-dialog"
         onKeyDown={(e) => {
@@ -255,7 +324,22 @@ function CleanupBody({
         <p id={hintId} className="overlay-hint part-cleanup-hint">
           {t('sftp.partCleanupHint', { dir: target.dir })}
         </p>
-        <p className="part-cleanup-warning">{t('sftp.partCleanupWarning')}</p>
+        <p id={warningId} className="part-cleanup-warning">
+          {t('sftp.partCleanupWarning')}
+        </p>
+
+        {batchLimited && (
+          <p
+            className="part-cleanup-limit"
+            data-testid="part-cleanup-batch-limit"
+            role="status"
+          >
+            {t('sftp.partCleanupBatchNotice', {
+              total: files.length,
+              limit: PART_DELETE_BATCH_LIMIT,
+            })}
+          </p>
+        )}
 
         <div className="part-cleanup-body">
           {sessionValid && loading ? (
@@ -264,7 +348,7 @@ function CleanupBody({
             </div>
           ) : scanFailure !== null ? (
             <div className="part-cleanup-state" data-testid="part-cleanup-scan-error">
-              <span className="part-cleanup-error" title={scanFailure}>
+              <span className="part-cleanup-error" role="alert" title={scanFailure}>
                 {scanFailure}
               </span>
               {sessionValid && (
@@ -287,25 +371,29 @@ function CleanupBody({
                 <button
                   type="button"
                   className="part-cleanup-select"
-                  disabled={allSelected}
-                  onClick={() => setSelected(new Set(files.map((file) => file.name)))}
+                  disabled={deleting || allSelected}
+                  onClick={() => setSelected(defaultSelection(files))}
                 >
                   {t('sftp.partCleanupSelectAll')}
                 </button>
                 <button
                   type="button"
                   className="part-cleanup-select"
-                  disabled={selected.size === 0}
+                  disabled={deleting || selected.size === 0}
                   onClick={() => setSelected(new Set())}
                 >
                   {t('sftp.partCleanupDeselectAll')}
                 </button>
                 <span className="part-cleanup-summary" data-testid="part-cleanup-summary">
-                  {t('sftp.partCleanupSummary', {
-                    selected: selectedFiles.length,
-                    total: files.length,
-                    size: formatBytes(selectedSize),
-                  })}
+                  {deleting && submittedCount !== null
+                    ? t('sftp.partCleanupDeletingCount', {
+                        count: submittedCount,
+                      })
+                    : t('sftp.partCleanupSummary', {
+                        selected: selectedFiles.length,
+                        total: files.length,
+                        size: formatBytes(selectedSize),
+                      })}
                 </span>
               </div>
               <div className="part-cleanup-list" data-testid="part-cleanup-list">
@@ -318,6 +406,9 @@ function CleanupBody({
                     <input
                       type="checkbox"
                       checked={selected.has(file.name)}
+                      disabled={
+                        deleting || (!selected.has(file.name) && limitReached)
+                      }
                       aria-label={file.path}
                       onChange={(e) => toggleFile(file.name, e.target.checked)}
                     />
@@ -333,6 +424,7 @@ function CleanupBody({
             <p
               className="part-cleanup-error"
               data-testid="part-cleanup-delete-error"
+              role="alert"
               title={deleteError}
             >
               {deleteError}
@@ -384,7 +476,11 @@ function CleanupBody({
             }
             onClick={confirmDelete}
           >
-            {deleting ? t('sftp.partCleanupDeleting') : t('sftp.partCleanupConfirm')}
+            {deleting
+              ? t('sftp.partCleanupDeleting')
+              : t('sftp.partCleanupConfirm', {
+                  count: selectedFiles.length,
+                })}
           </button>
         </div>
       </div>

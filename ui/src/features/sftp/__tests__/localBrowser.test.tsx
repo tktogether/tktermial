@@ -31,6 +31,7 @@ vi.mock('../transferApi', () => ({
   listRemoteDirectory: vi.fn(),
 }))
 vi.mock('../partCleanup', () => ({
+  PART_DELETE_BATCH_LIMIT: 2000,
   scanLocalParts: vi.fn(),
   deleteLocalParts: vi.fn(),
   scanRemoteParts: vi.fn(),
@@ -726,7 +727,7 @@ describe('临时文件清理入口（F2b Task 2）', () => {
     expect(protectedPathsMock).toHaveBeenCalledTimes(1)
     expect(scanPartsMock).toHaveBeenCalledWith(HOME, [`${HOME}/busy.1.part`])
 
-    fireEvent.click(within(dialog).getByRole('button', { name: '删除选中' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: /删除选中/ }))
     await waitFor(() =>
       expect(deletePartsMock).toHaveBeenCalledWith(
         HOME,
@@ -740,6 +741,59 @@ describe('临时文件清理入口（F2b Task 2）', () => {
     expect(screen.getByTestId('local-cleanup-notice').textContent).toContain(
       '已清理 1 个临时文件',
     )
+  })
+
+  it('部分失败：对话框保留失败项，浏览器提示已清理与未删除数量', async () => {
+    localListMock.mockResolvedValue([
+      fileEntry('a.2.part', 1024),
+      fileEntry('b.3.part', 2048),
+    ])
+    protectedPathsMock.mockReturnValue([])
+    scanPartsMock.mockResolvedValueOnce([
+      { name: 'a.2.part', path: `${HOME}/a.2.part`, size: 1024 },
+      { name: 'b.3.part', path: `${HOME}/b.3.part`, size: 2048 },
+    ])
+    deletePartsMock.mockResolvedValueOnce({
+      deleted: ['a.2.part'],
+      failed: [{ name: 'b.3.part', error: 'protected: busy.1.part' }],
+    })
+    renderLocal()
+
+    await screen.findByTestId('local-entry-a.2.part')
+    fireEvent.click(screen.getByRole('button', { name: '清理临时文件' }))
+    const dialog = await screen.findByRole('dialog', { name: '清理临时文件' })
+    fireEvent.click(within(dialog).getByRole('button', { name: /删除选中/ }))
+
+    const notice = await screen.findByTestId('local-cleanup-notice')
+    expect(notice.textContent).toContain('已清理 1 个，1 个未删除')
+    expect(notice.className).toContain('partial')
+    expect(notice.getAttribute('role')).toBe('alert')
+    // 部分失败保留对话框与失败原因。
+    expect(screen.getByRole('dialog', { name: '清理临时文件' })).toBeTruthy()
+    expect(within(dialog).getByText('protected: busy.1.part')).toBeTruthy()
+  })
+
+  it('全部失败：浏览器提示未删除数量，对话框保留失败项', async () => {
+    localListMock.mockResolvedValue([fileEntry('a.2.part', 1024)])
+    protectedPathsMock.mockReturnValue([])
+    scanPartsMock.mockResolvedValueOnce([
+      { name: 'a.2.part', path: `${HOME}/a.2.part`, size: 1024 },
+    ])
+    deletePartsMock.mockResolvedValueOnce({
+      deleted: [],
+      failed: [{ name: 'a.2.part', error: 'protected: busy.1.part' }],
+    })
+    renderLocal()
+
+    await screen.findByTestId('local-entry-a.2.part')
+    fireEvent.click(screen.getByRole('button', { name: '清理临时文件' }))
+    const dialog = await screen.findByRole('dialog', { name: '清理临时文件' })
+    fireEvent.click(within(dialog).getByRole('button', { name: /删除选中/ }))
+
+    const notice = await screen.findByTestId('local-cleanup-notice')
+    expect(notice.textContent).toContain('清理未完成：1 个临时文件未删除')
+    expect(notice.className).toContain('partial')
+    expect(screen.getByRole('dialog', { name: '清理临时文件' })).toBeTruthy()
   })
 
   it('homeDir 失败（当前路径未就绪）：清理按钮禁用并提供原因 title', async () => {
