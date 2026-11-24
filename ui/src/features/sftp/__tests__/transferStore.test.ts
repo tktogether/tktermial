@@ -123,6 +123,9 @@ beforeEach(() => {
   useTransferHistoryStore.setState({
     records: [],
     settings: { ...DEFAULT_TRANSFER_HISTORY_SETTINGS },
+    tombstones: [],
+    clearedAt: null,
+    processKeys: {},
     persistenceEnabled: true,
   })
   useTransferStore.setState({
@@ -212,6 +215,7 @@ describe('终态时间戳与历史归档（F2 Task 1）', () => {
     expect(item).toMatchObject({ state: 'done', finishedAt: NOW })
     expect(readStorage()).toEqual([])
     const expectedRecord = {
+      historyKey: expect.any(String),
       id: 1,
       sessionId: 7,
       hostId: 'host-a',
@@ -446,6 +450,121 @@ describe('终态时间戳与历史归档（F2 Task 1）', () => {
     await useTransferStore.getState().reconcile()
     const created = useTransferStore.getState().items.find((item) => item.id === 6)
     expect(created?.createdAt).toBe(NOW)
+  })
+
+  it('remove 单条后再次 reconcile 不复活（墓碑抑制、不再写历史键）', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 9,
+            session_id: 7,
+            direction: 'download',
+            local_path: 'C:/tmp/d.bin',
+            remote_path: '/srv/d.bin',
+            size: 50,
+            bytes_done: 50,
+            state: 'done',
+            part_path: '',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await useTransferStore.getState().reconcile()
+    const archived = useTransferHistoryStore.getState().records[0]
+    expect(archived).toBeDefined()
+    useTransferHistoryStore.getState().remove(archived.historyKey)
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+
+    const setItemSpy = vi.spyOn(window.localStorage, 'setItem')
+    await useTransferStore.getState().reconcile()
+
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+    expect(
+      setItemSpy.mock.calls.some(([key]) => key === TRANSFER_HISTORY_STORAGE_KEY),
+    ).toBe(false)
+    // done 行仍留在 items（Task 2 过滤），历史不复活。
+    expect(useTransferStore.getState().items[0]).toMatchObject({ id: 9, state: 'done' })
+  })
+
+  it('clear 后再次 reconcile 不复活已清空历史', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 9,
+            session_id: 7,
+            direction: 'upload',
+            local_path: 'C:/tmp/a.bin',
+            remote_path: '/home/user/a.bin',
+            size: 100,
+            bytes_done: 100,
+            state: 'done',
+            part_path: '',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await useTransferStore.getState().reconcile()
+    expect(useTransferHistoryStore.getState().records).toHaveLength(1)
+    useTransferHistoryStore.getState().clear()
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+
+    await useTransferStore.getState().reconcile()
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+  })
+
+  it('clear 后新完成的 done 正常归档（finishedAt 晚于清空线）', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 9,
+            session_id: 7,
+            direction: 'upload',
+            local_path: 'C:/tmp/old.bin',
+            remote_path: '/srv/old.bin',
+            size: 10,
+            bytes_done: 10,
+            state: 'done',
+            part_path: '',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+    await useTransferStore.getState().reconcile()
+    useTransferHistoryStore.getState().clear()
+
+    seed([viewItem({ id: 10, state: 'done', finishedAt: NOW + 1000 })])
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 10,
+            session_id: 7,
+            direction: 'download',
+            local_path: 'C:/tmp/new.bin',
+            remote_path: '/srv/new.bin',
+            size: 20,
+            bytes_done: 20,
+            state: 'done',
+            part_path: '',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await useTransferStore.getState().reconcile()
+
+    expect(useTransferHistoryStore.getState().records).toEqual([
+      expect.objectContaining({ id: 10, finishedAt: NOW + 1000 }),
+    ])
   })
 })
 

@@ -169,6 +169,9 @@ beforeEach(() => {
   useTransferHistoryStore.setState({
     records: [],
     settings: { ...DEFAULT_TRANSFER_HISTORY_SETTINGS },
+    tombstones: [],
+    clearedAt: null,
+    processKeys: {},
     persistenceEnabled: true,
   })
   reconcileMock.mockClear()

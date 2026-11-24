@@ -1,21 +1,25 @@
-//! 传输历史 store 测试（F2 Task 1，TDD）：
+//! 传输历史 store 测试（F2 Task 1 + 评审轮次 1）：
 //!
 //! - 只归档 done 行（failed/queued/running/restore-pending 不进入历史）；
-//! - 同 id upsert（重试成功覆盖旧记录）；记录只含路径/大小/时间/主机/
-//!   会话/方向/结果，不含 error/指纹/partPath 等秘密或临时元数据；
-//! - 持久化键 `tk-transfer-history` / `tk-transfer-history-settings`；
-//!   坏 JSON、非法条目、非法设置降级丢弃，不崩溃；
-//! - 加载与设置变更均裁剪：先按 retentionDays（默认 30 天，边界保留），
-//!   再按 retentionCount（默认 200 条，取最近 N 条）；
-//! - remove/clear 只作用于历史键，绝不改动 `tk-transfers` 的 failed/
-//!   paused/restore-pending 行；
+//! - 稳定 `historyKey`：同进程同后端 id 复用同一 key；重启（进程 key 缓存
+//!   清空）后同 id 新任务生成新 key，与旧历史共存；
+//! - 记录只含路径/大小/时间/主机/会话/方向/结果，不含 error/指纹/partPath；
+//! - 单条删除写墓碑、clear 写清空线；recordDone 跳过被覆盖的 done，避免
+//!   reconcile 复活已删除/已清空记录；clear 后新完成记录仍归档；
+//! - 墓碑/清空线持久化，重启后仍生效；旧记录无 historyKey 时迁移生成 key；
+//! - 加载与设置变更均裁剪：先 retentionDays（默认 30 天，边界保留），再
+//!   retentionCount（默认 200 条）；加载裁剪后回写一次历史键；
+//! - 完全相同的 done 归档不重复写盘；
+//! - remove/clear 只作用于历史键，绝不改动 `tk-transfers`；
 //! - persistenceEnabled=false（popout 单写者）时只改内存不写 localStorage。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_TRANSFER_HISTORY_SETTINGS,
+  TRANSFER_HISTORY_CLEARED_AT_KEY,
   TRANSFER_HISTORY_SETTINGS_KEY,
   TRANSFER_HISTORY_STORAGE_KEY,
+  TRANSFER_HISTORY_TOMBSTONES_KEY,
   useTransferHistoryStore,
   type TransferHistoryRecord,
 } from '../transferHistory'
@@ -41,8 +45,10 @@ function doneItem(patch: Partial<TransferItemView> = {}): TransferItemView {
 }
 
 function record(patch: Partial<TransferHistoryRecord> = {}): TransferHistoryRecord {
+  const id = patch.id ?? 7
   return {
-    id: 7,
+    historyKey: `key-${id}`,
+    id,
     sessionId: 3,
     hostId: 'host-a',
     direction: 'download',
@@ -64,12 +70,23 @@ function seedSettings(settings: unknown): void {
 }
 
 function storedHistory(): unknown {
-  const raw = window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)
-  return raw === null ? null : JSON.parse(raw)
+  return parseStored(TRANSFER_HISTORY_STORAGE_KEY)
 }
 
 function storedSettings(): unknown {
-  const raw = window.localStorage.getItem(TRANSFER_HISTORY_SETTINGS_KEY)
+  return parseStored(TRANSFER_HISTORY_SETTINGS_KEY)
+}
+
+function storedTombstones(): unknown {
+  return parseStored(TRANSFER_HISTORY_TOMBSTONES_KEY)
+}
+
+function storedClearedAt(): unknown {
+  return parseStored(TRANSFER_HISTORY_CLEARED_AT_KEY)
+}
+
+function parseStored(key: string): unknown {
+  const raw = window.localStorage.getItem(key)
   return raw === null ? null : JSON.parse(raw)
 }
 
@@ -77,41 +94,69 @@ function ids(): number[] {
   return useTransferHistoryStore.getState().records.map((entry) => entry.id)
 }
 
-beforeEach(() => {
-  window.localStorage.clear()
-  vi.spyOn(Date, 'now').mockReturnValue(NOW)
+/** 历史键写入次数（排除 tk-transfers/settings 等其它键）。 */
+function historyWrites(spy: { mock: { calls: unknown[][] } }): number {
+  return spy.mock.calls.filter(([key]) => key === TRANSFER_HISTORY_STORAGE_KEY).length
+}
+
+/** 模拟进程重启：清空全部内存状态（含进程内 id→historyKey 缓存）。 */
+function simulateRestart(): void {
   useTransferHistoryStore.setState({
     records: [],
     settings: { ...DEFAULT_TRANSFER_HISTORY_SETTINGS },
+    tombstones: [],
+    clearedAt: null,
+    processKeys: {},
     persistenceEnabled: true,
   })
+}
+
+beforeEach(() => {
+  window.localStorage.clear()
+  vi.spyOn(Date, 'now').mockReturnValue(NOW)
+  simulateRestart()
 })
 
 afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('recordDone 归档', () => {
-  it('done 行归档为历史记录并按 id upsert（同 id 覆盖）', () => {
+describe('recordDone 归档与稳定 historyKey', () => {
+  it('done 行归档为历史记录并按 historyKey upsert（同 id 覆盖）', () => {
     const store = useTransferHistoryStore.getState()
     store.recordDone(doneItem(), NOW - 1000)
 
-    expect(useTransferHistoryStore.getState().records).toEqual([
-      record({ finishedAt: NOW - 1000 }),
-    ])
-    expect(storedHistory()).toEqual(useTransferHistoryStore.getState().records)
+    let records = useTransferHistoryStore.getState().records
+    expect(records).toHaveLength(1)
+    const historyKey = records[0].historyKey
+    expect(historyKey).toEqual(expect.any(String))
+    expect(historyKey.length).toBeGreaterThan(0)
+    expect(records[0]).toEqual(record({ historyKey, finishedAt: NOW - 1000 }))
+    expect(storedHistory()).toEqual(records)
 
-    // 同 id 重试成功后 done 覆盖旧记录（不产生重复行）。
+    // 同进程同 id 再次完成：复用同一 key 覆盖，不产生重复行。
     store.recordDone(doneItem({ size: 2048, localPath: 'C:\\tmp\\b.bin' }), NOW)
-    const records = useTransferHistoryStore.getState().records
+    records = useTransferHistoryStore.getState().records
     expect(records).toHaveLength(1)
     expect(records[0]).toMatchObject({
+      historyKey,
       id: 7,
       size: 2048,
       localPath: 'C:\\tmp\\b.bin',
       finishedAt: NOW,
     })
     expect(storedHistory()).toEqual(records)
+  })
+
+  it('同进程同 id 重复 done 事件不新增记录且完全相同时不重复写盘', () => {
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    const store = useTransferHistoryStore.getState()
+
+    store.recordDone(doneItem(), NOW)
+    store.recordDone(doneItem(), NOW)
+
+    expect(useTransferHistoryStore.getState().records).toHaveLength(1)
+    expect(historyWrites(setItemSpy)).toBe(1)
   })
 
   it('非 done 行不归档（failed/queued/running/restore-pending）', () => {
@@ -141,6 +186,7 @@ describe('recordDone 归档', () => {
       [
         'direction',
         'finishedAt',
+        'historyKey',
         'hostId',
         'id',
         'localPath',
@@ -151,6 +197,36 @@ describe('recordDone 归档', () => {
       ].sort(),
     )
     expect(JSON.stringify(entry)).not.toMatch(/secret|fingerprint|partPath|error/i)
+  })
+
+  it('重启后同 id 新任务生成新 key，与旧历史共存', () => {
+    // 旧进程留下的历史：id=1 已存在（旧 key）。
+    seedHistory([record({ id: 1, historyKey: 'old-key', finishedAt: NOW - 5000 })])
+    useTransferHistoryStore.getState().load()
+
+    // 模拟重启：进程内 id→key 缓存清空，随后新任务复用后端 id=1 完成。
+    simulateRestart()
+    useTransferHistoryStore.getState().load()
+    useTransferHistoryStore.getState().recordDone(doneItem({ id: 1 }), NOW)
+
+    const records = useTransferHistoryStore.getState().records
+    expect(records).toHaveLength(2)
+    expect(records.map((entry) => entry.historyKey)).toContain('old-key')
+    const fresh = records.find((entry) => entry.historyKey !== 'old-key')
+    expect(fresh).toMatchObject({ id: 1, finishedAt: NOW })
+  })
+
+  it('同 id 旧历史不被新记录误抑制（旧记录未删除）', () => {
+    seedHistory([
+      record({ id: 1, historyKey: 'old-key', finishedAt: NOW - 5000 }),
+    ])
+    useTransferHistoryStore.getState().load()
+
+    useTransferHistoryStore.getState().recordDone(doneItem({ id: 1 }), NOW)
+
+    const records = useTransferHistoryStore.getState().records
+    expect(records.map((entry) => entry.historyKey)).toContain('old-key')
+    expect(records).toHaveLength(2)
   })
 })
 
@@ -175,7 +251,33 @@ describe('load 与跨重启加载', () => {
     )
   })
 
-  it('坏 JSON / 非数组 / 非法 settings 降级为空与默认值，不抛错', () => {
+  it('旧记录无 historyKey 时迁移生成 key 并回写历史键一次', () => {
+    seedHistory([
+      {
+        id: 3,
+        sessionId: 7,
+        hostId: 'host-a',
+        direction: 'download',
+        localPath: 'C:\\tmp\\legacy.bin',
+        remotePath: '/legacy.bin',
+        size: 12,
+        result: 'done',
+        finishedAt: NOW,
+      },
+    ])
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+
+    useTransferHistoryStore.getState().load()
+
+    const [entry] = useTransferHistoryStore.getState().records
+    expect(entry.historyKey).toEqual(expect.any(String))
+    expect(entry.historyKey.length).toBeGreaterThan(0)
+    const stored = storedHistory() as Array<Record<string, unknown>>
+    expect(stored).toEqual([entry])
+    expect(historyWrites(setItemSpy)).toBe(1)
+  })
+
+  it('坏 JSON / 非数组 / 非法 settings 降级为空与默认值，并清理坏历史键', () => {
     window.localStorage.setItem(TRANSFER_HISTORY_STORAGE_KEY, 'not-json{')
     window.localStorage.setItem(TRANSFER_HISTORY_SETTINGS_KEY, 'not-json{')
 
@@ -184,6 +286,7 @@ describe('load 与跨重启加载', () => {
     expect(useTransferHistoryStore.getState().settings).toEqual(
       DEFAULT_TRANSFER_HISTORY_SETTINGS,
     )
+    expect(storedHistory()).toEqual([])
 
     window.localStorage.setItem(TRANSFER_HISTORY_STORAGE_KEY, JSON.stringify({ records: [] }))
     useTransferHistoryStore.getState().load()
@@ -240,7 +343,7 @@ describe('保留策略裁剪', () => {
     expect(records.some((entry) => entry.id > 200)).toBe(false)
   })
 
-  it('先按时间再按数量裁剪', () => {
+  it('先按时间再按数量裁剪，裁剪后回写一次历史键', () => {
     seedSettings({ retentionDays: 30, retentionCount: 2 })
     seedHistory([
       record({ id: 1, finishedAt: NOW - 31 * DAY_MS }),
@@ -249,9 +352,16 @@ describe('保留策略裁剪', () => {
       record({ id: 4, finishedAt: NOW }),
     ])
 
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
     useTransferHistoryStore.getState().load()
 
     expect(ids()).toEqual([4, 2])
+    expect(storedHistory()).toEqual(useTransferHistoryStore.getState().records)
+    // 裁剪后只回写一次；再 load 内容已规范，不再重复写盘。
+    expect(historyWrites(setItemSpy)).toBe(1)
+    setItemSpy.mockClear()
+    useTransferHistoryStore.getState().load()
+    expect(historyWrites(setItemSpy)).toBe(0)
   })
 
   it('setSettings 变更立即裁剪并持久化 settings 与 records', () => {
@@ -299,19 +409,128 @@ describe('保留策略裁剪', () => {
   })
 })
 
-describe('remove / clear / 单写者', () => {
-  it('remove 单条删除、clear 清空并写回空数组', () => {
+describe('remove 墓碑与 clear 清空线', () => {
+  it('remove 按 historyKey 删除并持久化墓碑；其它记录不受影响', () => {
     const store = useTransferHistoryStore.getState()
     store.recordDone(doneItem({ id: 1 }), NOW - 1000)
     store.recordDone(doneItem({ id: 2 }), NOW)
+    const first = useTransferHistoryStore.getState().records.find((entry) => entry.id === 1)
+    expect(first).toBeDefined()
 
-    store.remove(1)
+    store.remove(first!.historyKey)
+
     expect(ids()).toEqual([2])
-    expect(storedHistory()).toEqual([record({ id: 2 })])
+    const records = useTransferHistoryStore.getState().records
+    expect(storedHistory()).toEqual(records)
+    const tombstones = useTransferHistoryStore.getState().tombstones
+    expect(tombstones).toEqual([
+      { historyKey: first!.historyKey, id: 1, finishedAt: NOW - 1000 },
+    ])
+    expect(storedTombstones()).toEqual(tombstones)
+  })
 
-    store.clear()
+  it('remove 后再次 recordDone 同 id 同完成时间不复活（墓碑抑制）', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1 }), NOW)
+    const key = useTransferHistoryStore.getState().records[0].historyKey
+    store.remove(key)
+
+    store.recordDone(doneItem({ id: 1 }), NOW)
+
     expect(useTransferHistoryStore.getState().records).toEqual([])
     expect(storedHistory()).toEqual([])
+  })
+
+  it('remove 后同 id 新完成任务（重启新 key）可重新归档', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1 }), NOW)
+    const key = useTransferHistoryStore.getState().records[0].historyKey
+    store.remove(key)
+
+    // 重启后同 id 新任务：进程 key 缓存清空，finishedAt 更晚。
+    useTransferHistoryStore.setState({ processKeys: {} })
+    store.recordDone(doneItem({ id: 1 }), NOW + 5000)
+
+    const records = useTransferHistoryStore.getState().records
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatchObject({ id: 1, finishedAt: NOW + 5000 })
+    expect(records[0].historyKey).not.toBe(key)
+  })
+
+  it('remove 后同 id 更晚完成（同 key）不被墓碑误抑制', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1 }), NOW)
+    const key = useTransferHistoryStore.getState().records[0].historyKey
+    store.remove(key)
+
+    // 不模拟重启（进程 key 缓存保留）：更晚的完成属于新记录，正常归档。
+    store.recordDone(doneItem({ id: 1 }), NOW + 5000)
+
+    const records = useTransferHistoryStore.getState().records
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatchObject({
+      historyKey: key,
+      id: 1,
+      finishedAt: NOW + 5000,
+    })
+  })
+
+  it('重启后墓碑仍生效（清空进程 key 缓存后同 id 同完成时间不复活）', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1 }), NOW)
+    const key = useTransferHistoryStore.getState().records[0].historyKey
+    store.remove(key)
+
+    simulateRestart()
+    useTransferHistoryStore.getState().load()
+    expect(useTransferHistoryStore.getState().tombstones).toHaveLength(1)
+
+    useTransferHistoryStore.getState().recordDone(doneItem({ id: 1 }), NOW)
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+  })
+
+  it('clear 清空记录、墓碑与清空线并持久化', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1 }), NOW - 1000)
+    store.recordDone(doneItem({ id: 2 }), NOW)
+    store.remove(useTransferHistoryStore.getState().records[0].historyKey)
+
+    store.clear()
+
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+    expect(useTransferHistoryStore.getState().tombstones).toEqual([])
+    expect(useTransferHistoryStore.getState().clearedAt).toBe(NOW)
+    expect(storedHistory()).toEqual([])
+    expect(storedTombstones()).toEqual([])
+    expect(storedClearedAt()).toBe(NOW)
+  })
+
+  it('clear 后旧 done（finishedAt <= clearedAt）被抑制，新 done 正常归档', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1 }), NOW - 1000)
+
+    store.clear()
+    store.recordDone(doneItem({ id: 1 }), NOW - 1000)
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+
+    store.recordDone(doneItem({ id: 2 }), NOW + 1000)
+    expect(ids()).toEqual([2])
+  })
+
+  it('重启后清空线仍生效：旧完成抑制、晚于清空线的新完成归档', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1 }), NOW - 1000)
+    store.clear()
+
+    simulateRestart()
+    useTransferHistoryStore.getState().load()
+    expect(useTransferHistoryStore.getState().clearedAt).toBe(NOW)
+
+    useTransferHistoryStore.getState().recordDone(doneItem({ id: 1 }), NOW - 1000)
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+
+    useTransferHistoryStore.getState().recordDone(doneItem({ id: 3 }), NOW + 1000)
+    expect(ids()).toEqual([3])
   })
 
   it('remove/clear/setSettings 不改动 tk-transfers（failed/paused/restore-pending 保留）', () => {
@@ -343,15 +562,16 @@ describe('remove / clear / 单写者', () => {
     window.localStorage.setItem(TRANSFER_STORAGE_KEY, transfers)
     const store = useTransferHistoryStore.getState()
     store.recordDone(doneItem({ id: 1 }), NOW)
+    const key = useTransferHistoryStore.getState().records[0].historyKey
 
-    store.remove(1)
+    store.remove(key)
     store.clear()
     store.setSettings({ retentionCount: 10 })
 
     expect(window.localStorage.getItem(TRANSFER_STORAGE_KEY)).toBe(transfers)
   })
 
-  it('persistenceEnabled=false 时只改内存、不写历史键（popout 单写者）', () => {
+  it('persistenceEnabled=false 时只改内存、不写任何历史键（popout 单写者）', () => {
     const sentinel = '[{"sentinel":true}]'
     window.localStorage.setItem(TRANSFER_HISTORY_STORAGE_KEY, sentinel)
     const store = useTransferHistoryStore.getState()
@@ -361,10 +581,13 @@ describe('remove / clear / 单写者', () => {
     expect(useTransferHistoryStore.getState().records).toHaveLength(1)
     expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBe(sentinel)
 
-    store.remove(7)
+    const key = useTransferHistoryStore.getState().records[0].historyKey
+    store.remove(key)
     store.clear()
     store.setSettings({ retentionCount: 10 })
     expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBe(sentinel)
     expect(window.localStorage.getItem(TRANSFER_HISTORY_SETTINGS_KEY)).toBeNull()
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_TOMBSTONES_KEY)).toBeNull()
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_CLEARED_AT_KEY)).toBeNull()
   })
 })
