@@ -264,6 +264,12 @@ function addJobs(): TransferJob[] {
     .map(([, args]) => (args as { jobs: TransferJob[] }).jobs[0])
 }
 
+/** 展开抽屉并切到历史视图（failed 行在 F2 Task 2 后只出现在历史）。 */
+function openHistoryView(): void {
+  fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
+  fireEvent.click(screen.getByTestId('transfer-view-tab-history'))
+}
+
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === 'undefined') {
     vi.stubGlobal(
@@ -925,7 +931,7 @@ describe('断线行的动作门控', () => {
       busyIds: [],
     })
     render(<TransferQueue />)
-    fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
+    openHistoryView()
     const row = screen.getByTestId('transfer-row-6')
     const retryButton = within(row).getByRole('button', { name: '重试' }) as HTMLButtonElement
     expect(retryButton.disabled).toBe(true)
@@ -970,7 +976,7 @@ describe('断线行的动作门控', () => {
       return Promise.resolve(undefined)
     })
     render(<TransferQueue />)
-    fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
+    openHistoryView()
     fireEvent.click(within(screen.getByTestId('transfer-row-4')).getByRole('button', { name: '重试' }))
 
     await waitFor(() => {
@@ -982,6 +988,8 @@ describe('断线行的动作门控', () => {
     })
 
     resolveAdd?.([{ id: 41 }])
+    // 重绑成功的行落位 queued：回到活动视图验证新行可取消。
+    fireEvent.click(screen.getByTestId('transfer-view-tab-activity'))
     await waitFor(() => {
       expect(useTransferStore.getState().items[0]?.id).toBe(41)
       const cancel = within(screen.getByTestId('transfer-row-41')).getByRole('button', {

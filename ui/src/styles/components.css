@@ -872,10 +872,9 @@ tr:hover .host-cell .copy-btn,
   color: var(--dim-strong);
 }
 
-/* ===== 传输队列抽屉（SFTP 面板底部，M2a Task 10） =====
- * 收起态只显示聚合头（running/queued 计数）；展开最多 200px 内滚动。
- * 行两段式：主行（方向图标/文件名/操作）+ 元信息行（进度条/百分比/
- * 状态/速度）；failed 追加错误摘要行。全部直角、1px、token 色。 */
+/* ===== 传输队列抽屉（SFTP 面板底部，M2a Task 10；F2 Task 2 活动/历史） =====
+ * 收起态只显示聚合头（running/queued 计数）；展开后 tab 固定、列表内滚动，
+ * 避免历史筛选/设置挤压活动行。全部直角、1px、token 色。 */
 
 .transfer-queue {
   flex-shrink: 0;
@@ -909,9 +908,63 @@ tr:hover .host-cell .copy-btn,
 }
 .transfer-queue-toggle svg { flex-shrink: 0; color: var(--dim); }
 .transfer-queue-body {
-  max-height: 200px;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  max-height: 280px;
+  overflow: hidden;
   border-top: 1px solid var(--line);
+}
+.transfer-queue-tabs {
+  display: flex;
+  flex-shrink: 0;
+  align-items: stretch;
+  border-bottom: 1px solid var(--line);
+}
+.transfer-view-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 12px/1 var(--font-ui);
+  cursor: pointer;
+}
+.transfer-view-tab:hover { background: var(--cell); color: var(--text); }
+.transfer-view-tab[aria-selected="true"] {
+  background: var(--sel);
+  color: var(--text);
+  box-shadow: inset 0 -1px 0 var(--accent);
+}
+.transfer-view-tab:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-queue-tabs .transfer-view-tab:last-child { border-right: none; }
+.transfer-tab-count {
+  min-width: 16px;
+  padding: 0 4px;
+  background: var(--cell);
+  color: var(--dim-strong);
+  font: 10px/16px var(--font-mono);
+  text-align: center;
+}
+.transfer-view-tab[aria-selected="true"] .transfer-tab-count {
+  background: var(--line);
+  color: var(--text);
+}
+.transfer-queue-list,
+.transfer-queue-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+.transfer-queue-history {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
 }
 .transfer-queue-empty {
   padding: 12px 10px;
@@ -919,12 +972,120 @@ tr:hover .host-cell .copy-btn,
   color: var(--dim-strong);
 }
 .transfer-queue-error {
+  flex-shrink: 0;
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--cell);
   color: var(--danger);
   font: 12px/1.5 var(--font-note);
   word-break: break-all;
+}
+.transfer-history-toolbar {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.transfer-filter-group { display: inline-flex; min-width: 0; }
+.transfer-filter-button {
+  height: 22px;
+  padding: 0 6px;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 11px/1 var(--font-ui);
+  cursor: pointer;
+}
+.transfer-filter-button + .transfer-filter-button { margin-left: -1px; }
+.transfer-filter-button:hover { background: var(--cell); color: var(--text); }
+.transfer-filter-button[aria-pressed="true"] {
+  position: relative;
+  z-index: 1;
+  border-color: var(--accent);
+  background: var(--sel);
+  color: var(--text);
+}
+.transfer-filter-button:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+}
+.transfer-history-command {
+  height: 22px;
+  padding: 0 8px;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 11px/1 var(--font-ui);
+  cursor: pointer;
+}
+.transfer-history-command:hover { background: var(--cell); color: var(--text); }
+.transfer-history-command:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-history-command.danger { color: var(--danger); }
+.transfer-history-command.danger:hover { border-color: var(--danger); }
+.transfer-history-command:disabled {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--disabled);
+  cursor: default;
+}
+.transfer-history-readonly {
+  margin: 0;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  color: var(--dim-strong);
+  font: 11px/1.5 var(--font-note);
+}
+.transfer-history-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.transfer-history-field {
+  display: flex;
+  flex: 1 1 96px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 96px;
+}
+.transfer-history-field label { font: 11px var(--font-note); color: var(--dim-strong); }
+.transfer-history-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 24px;
+  padding: 0 6px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  font: 11px var(--font-mono);
+}
+.transfer-history-input:focus { outline: none; border-color: var(--accent); }
+.transfer-history-input[aria-invalid="true"] { border-color: var(--danger); }
+.transfer-history-field-error { font: 11px/1.4 var(--font-note); color: var(--danger); }
+.transfer-history-settings-save { flex: 0 0 auto; height: 24px; }
+.transfer-history-size {
+  flex-shrink: 0;
+  font: 11px/1 var(--font-mono);
+  color: var(--dim-strong);
+}
+.transfer-history-time {
+  flex-shrink: 0;
+  margin-left: auto;
+  font: 11px/1 var(--font-mono);
+  color: var(--dim);
 }
 .transfer-row {
   display: flex;

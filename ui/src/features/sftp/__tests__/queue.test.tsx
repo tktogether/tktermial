@@ -20,13 +20,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { homeDir } from '@tauri-apps/api/path'
 import TransferQueue from '../TransferQueue'
+import { formatFinishedAt } from '../format'
 import ConflictDialog, { CONFLICT_ARM_WINDOW_MS } from '../ConflictDialog'
 import SftpPanel from '../SftpPanel'
 import { useWorkspace, type PaneInit } from '../../../stores/workspace'
 import {
+  TRANSFER_STORAGE_KEY,
   useTransferStore,
   type TransferItemView,
 } from '../transferStore'
+import {
+  DEFAULT_TRANSFER_HISTORY_SETTINGS,
+  TRANSFER_HISTORY_SETTINGS_KEY,
+  TRANSFER_HISTORY_STORAGE_KEY,
+  useTransferHistoryStore,
+  type TransferHistoryRecord,
+} from '../transferHistory'
 import type {
   ConflictHandler,
   ConflictStrategy,
@@ -89,6 +98,50 @@ function seed(
       busyIds: [],
     })
   })
+}
+
+/** 历史视图固定时间（本地时区格式由 formatFinishedAt 统一）。 */
+const HISTORY_NOW = new Date(2026, 4, 20, 10, 30).getTime()
+
+/** 历史记录构造器（默认 host-a / session 7 的已完成上传）。 */
+function historyRecord(
+  patch: Partial<TransferHistoryRecord> = {},
+): TransferHistoryRecord {
+  return {
+    historyKey: 'hk-1',
+    id: 1,
+    sessionId: 7,
+    hostId: 'host-a',
+    direction: 'upload',
+    localPath: 'C:\\tmp\\a.bin',
+    remotePath: '/home/user/a.bin',
+    size: 1024,
+    result: 'done',
+    finishedAt: HISTORY_NOW,
+    ...patch,
+  }
+}
+
+/** 注入历史 store（records/settings；不触发持久化）。 */
+function seedHistory(
+  records: TransferHistoryRecord[] = [],
+  settings = DEFAULT_TRANSFER_HISTORY_SETTINGS,
+): void {
+  act(() => {
+    useTransferHistoryStore.setState({
+      records,
+      settings: { ...settings },
+      tombstones: [],
+      clearedAt: null,
+      processKeys: {},
+      persistenceEnabled: true,
+    })
+  })
+}
+
+function openHistory(): void {
+  openDrawer()
+  fireEvent.click(screen.getByTestId('transfer-view-tab-history'))
 }
 
 function queueEl(): HTMLElement {
@@ -158,6 +211,7 @@ beforeEach(() => {
     busyIds: [],
     ...ORIGINAL_ACTIONS,
   })
+  seedHistory()
 })
 
 afterEach(() => {
@@ -165,16 +219,17 @@ afterEach(() => {
 })
 
 describe('传输队列抽屉：聚合头与展开/收起', () => {
-  it('收起态显示 running/queued 计数；点击展开逐行渲染，再点收起', () => {
+  it('收起态显示 running/queued 计数；展开活动视图只显示活动行，done/failed 在历史视图', () => {
     seed([
       viewItem({ id: 1, state: 'running' }),
       viewItem({ id: 2, state: 'queued' }),
       viewItem({ id: 3, state: 'queued' }),
       viewItem({ id: 4, state: 'paused' }),
-      viewItem({ id: 5, state: 'failed', error: 'connection lost' }),
+      viewItem({ id: 5, state: 'failed', error: 'connection lost', finishedAt: HISTORY_NOW }),
       viewItem({ id: 6, state: 'restore-pending' }),
-      viewItem({ id: 7, state: 'done' }),
+      viewItem({ id: 7, state: 'done', finishedAt: HISTORY_NOW }),
     ])
+    seedHistory([historyRecord({ historyKey: 'hk-7', id: 7 })])
     render(<TransferQueue />)
 
     expect(queueEl().getAttribute('data-open')).toBe('0')
@@ -188,15 +243,29 @@ describe('传输队列抽屉：聚合头与展开/收起', () => {
     expect(screen.getByTestId('transfer-queue-toggle').getAttribute('aria-expanded')).toBe(
       'true',
     )
+    // 活动视图严格排除 done/failed：只保留 queued/running/paused/restore-pending。
     const list = screen.getByTestId('transfer-queue-list')
-    expect(list.children).toHaveLength(7)
-    for (const id of [1, 2, 3, 4, 5, 6, 7]) {
+    expect(list.children).toHaveLength(5)
+    for (const id of [1, 2, 3, 4, 6]) {
       expect(within(list).getByTestId(`transfer-row-${id}`)).toBeTruthy()
     }
+    expect(screen.queryByTestId('transfer-row-5')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-7')).toBeNull()
+    expect(screen.getByTestId('transfer-tab-activity-count').textContent).toBe('5')
+    expect(screen.getByTestId('transfer-tab-history-count').textContent).toBe('2')
+
+    // 历史视图：当前 failed 行沿用原行；done 记录按 historyKey 渲染（不重复
+    // 渲染 store 中的 done item）。
+    fireEvent.click(screen.getByTestId('transfer-view-tab-history'))
+    expect(screen.queryByTestId('transfer-queue-list')).toBeNull()
+    expect(screen.getByTestId('transfer-row-5')).toBeTruthy()
+    expect(screen.getByTestId('transfer-history-row-hk-7')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-7')).toBeNull()
 
     toggleDrawer()
     expect(queueEl().getAttribute('data-open')).toBe('0')
     expect(screen.queryByTestId('transfer-queue-list')).toBeNull()
+    expect(screen.queryByTestId('transfer-history-list')).toBeNull()
     expect(screen.getByTestId('transfer-queue-toggle').getAttribute('aria-expanded')).toBe(
       'false',
     )
@@ -296,18 +365,19 @@ describe('传输队列抽屉：当前主机作用域', () => {
       'host-a': [7],
     })
     render(<TransferQueue hostId="host-a" sessionId={7} />)
-    openDrawer()
+    openHistory()
 
     fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
     const error = await screen.findByTestId('transfer-queue-error')
     expect(error.textContent).toContain('操作失败：retry failed')
 
-    // 队列只剩其他主机行：过滤后为空，错误条不回退、不泄露其他主机行。
+    // 队列只剩其他主机行：切回活动视图为空，错误条保留、不泄露其他主机行。
     act(() => {
       useTransferStore.setState({
         items: [viewItem({ id: 5, hostId: 'host-b', sessionId: 8, state: 'queued' })],
       })
     })
+    fireEvent.click(screen.getByTestId('transfer-view-tab-activity'))
     expect(screen.getByTestId('transfer-queue-error')).toBe(error)
     expect(screen.getByTestId('transfer-queue-empty').textContent).toBe(
       '当前主机暂无传输任务',
@@ -362,7 +432,7 @@ describe('传输队列抽屉：当前主机作用域', () => {
       { 'host-a': [7] },
     )
     const view = render(<TransferQueue hostId="host-a" sessionId={7} />)
-    openDrawer()
+    openHistory()
 
     fireEvent.click(within(rowEl(1)).getByRole('button', { name: '重试' }))
     expect(await screen.findByTestId('transfer-queue-error')).toBeTruthy()
@@ -451,7 +521,8 @@ describe('传输队列抽屉：行渲染', () => {
       within(zero).getByTestId('transfer-progress-3').getAttribute('aria-valuenow'),
     ).toBe('0')
 
-    // failed：状态 + 错误摘要；title 保存原文。
+    // failed 行在历史视图：状态 + 错误摘要；title 保存原文。
+    openHistory()
     const failed = rowEl(4)
     expect(within(failed).getByTestId('transfer-state-4').textContent).toBe('失败')
     const error = within(failed).getByTestId('transfer-error-4')
@@ -463,7 +534,7 @@ describe('传输队列抽屉：行渲染', () => {
     const detail = `source changed: ${'x'.repeat(120)}`
     seed([viewItem({ id: 8, state: 'failed', error: detail })])
     render(<TransferQueue />)
-    openDrawer()
+    openHistory()
 
     const error = within(rowEl(8)).getByTestId('transfer-error-8')
     expect(error.textContent).not.toBe(detail)
@@ -474,7 +545,7 @@ describe('传输队列抽屉：行渲染', () => {
 })
 
 describe('传输队列抽屉：按状态分派操作', () => {
-  it('queued/running→暂停+取消，paused→恢复+取消，failed→重试+取消，done 无操作', () => {
+  it('活动行按状态分派操作；failed 在历史视图重试/取消，done 仅可删除历史', () => {
     const pause = vi.fn(async () => true)
     const resume = vi.fn(async () => 'queued' as const)
     const cancel = vi.fn(async () => 'canceled' as const)
@@ -486,12 +557,13 @@ describe('传输队列抽屉：按状态分派操作', () => {
         viewItem({ id: 1, state: 'queued' }),
         viewItem({ id: 2, state: 'running' }),
         viewItem({ id: 3, state: 'paused' }),
-        viewItem({ id: 4, state: 'failed', error: 'boom' }),
-        viewItem({ id: 5, state: 'done' }),
+        viewItem({ id: 4, state: 'failed', error: 'boom', finishedAt: HISTORY_NOW }),
+        viewItem({ id: 5, state: 'done', finishedAt: HISTORY_NOW }),
       ],
       // paused 行恢复需要其 session 仍活跃（评审 I2 门控）。
       { 'host-a': [7] },
     )
+    seedHistory([historyRecord({ historyKey: 'hk-5', id: 5 })])
     render(<TransferQueue />)
     openDrawer()
 
@@ -510,12 +582,21 @@ describe('传输队列抽屉：按状态分派操作', () => {
     fireEvent.click(within(rowEl(3)).getByRole('button', { name: '取消' }))
     expect(cancel).toHaveBeenCalledWith(3)
 
+    // done/failed 不在活动视图。
+    expect(screen.queryByTestId('transfer-row-4')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-5')).toBeNull()
+
+    openHistory()
     fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
     expect(retry).toHaveBeenCalledWith(4)
     fireEvent.click(within(rowEl(4)).getByRole('button', { name: '取消' }))
     expect(cancel).toHaveBeenCalledWith(4)
-
-    expect(within(rowEl(5)).queryAllByRole('button')).toHaveLength(0)
+    // failed 不提供删除；done 历史无重试/取消，仅有删除入口。
+    expect(within(rowEl(4)).queryByRole('button', { name: '删除' })).toBeNull()
+    const doneRow = screen.getByTestId('transfer-history-row-hk-5')
+    expect(within(doneRow).queryByRole('button', { name: '重试' })).toBeNull()
+    expect(within(doneRow).queryByRole('button', { name: '取消' })).toBeNull()
+    expect(within(doneRow).getByRole('button', { name: '删除' })).toBeTruthy()
   })
 
   it('restore-pending：恢复按钮仅在 canRestore=true 时可用，不可用有 title 说明', () => {
@@ -561,7 +642,7 @@ describe('传输队列抽屉：按状态分派操作', () => {
     useTransferStore.setState({ retry })
     seed([viewItem({ id: 4, state: 'failed', error: 'boom' })], { 'host-a': [7] })
     render(<TransferQueue />)
-    openDrawer()
+    openHistory()
 
     fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
     const error = await screen.findByTestId('transfer-queue-error')
@@ -599,7 +680,7 @@ describe('传输队列抽屉：按状态分派操作', () => {
       return Promise.resolve(undefined)
     })
     render(<TransferQueue />)
-    openDrawer()
+    openHistory()
 
     fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
 
@@ -618,7 +699,7 @@ describe('传输队列抽屉：按状态分派操作', () => {
     useTransferStore.setState({ retry })
     seed([viewItem({ id: 4, state: 'failed', error: 'boom' })], { 'host-a': [7] })
     render(<TransferQueue />)
-    openDrawer()
+    openHistory()
 
     fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
     const error = await screen.findByTestId('transfer-queue-error')
@@ -630,7 +711,7 @@ describe('传输队列抽屉：按状态分派操作', () => {
     useTransferStore.setState({ retry })
     seed([viewItem({ id: 4, state: 'failed', error: 'boom' })], { 'host-a': [7] })
     render(<TransferQueue />)
-    openDrawer()
+    openHistory()
 
     fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
     const error = await screen.findByTestId('transfer-queue-error')
@@ -663,7 +744,7 @@ describe('传输队列抽屉：按状态分派操作', () => {
       return undefined
     })
     render(<TransferQueue onConflict={handler} />)
-    openDrawer()
+    openHistory()
 
     fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
     const error = await screen.findByTestId('transfer-queue-error')
@@ -735,6 +816,439 @@ describe('传输队列抽屉：按状态分派操作', () => {
     fireEvent.click(within(rowEl(-1)).getByRole('button', { name: '恢复' }))
     const error = await screen.findByTestId('transfer-queue-error')
     expect(error.textContent).toBe('跨会话续传凭据缺失，已从头开始传输。')
+  })
+})
+
+describe('传输队列：历史视图与保留设置', () => {
+  it('无历史时展开历史显示空态', () => {
+    render(<TransferQueue />)
+    openHistory()
+    expect(screen.getByTestId('transfer-history-empty').textContent).toBe(
+      '暂无传输历史',
+    )
+  })
+
+  it('历史已完成行：方向/文件名/大小/结果/时间与路径 title', () => {
+    seed([])
+    seedHistory([
+      historyRecord({
+        historyKey: 'hk-done',
+        id: 9,
+        direction: 'download',
+        localPath: 'C:\\Users\\me\\Downloads\\report.txt',
+        remotePath: '/srv/report.txt',
+        size: 2048,
+        finishedAt: HISTORY_NOW,
+      }),
+    ])
+    render(<TransferQueue />)
+    openHistory()
+
+    const row = screen.getByTestId('transfer-history-row-hk-done')
+    expect(row.getAttribute('data-state')).toBe('done')
+    expect(row.getAttribute('data-direction')).toBe('download')
+    expect(within(row).getByLabelText('下载')).toBeTruthy()
+    const name = within(row).getByTestId('history-name-hk-done')
+    expect(name.textContent).toBe('report.txt')
+    expect(name.getAttribute('title')).toBe(
+      'C:\\Users\\me\\Downloads\\report.txt → /srv/report.txt',
+    )
+    expect(within(row).getByTestId('history-size-hk-done').textContent).toBe('2 KB')
+    expect(within(row).getByTestId('history-result-hk-done').textContent).toBe('已完成')
+    expect(within(row).getByTestId('history-time-hk-done').textContent).toBe(
+      formatFinishedAt(HISTORY_NOW),
+    )
+  })
+
+  it('历史失败行沿用动作门禁与失败时间；缺失时间显示 —；不提供删除', () => {
+    seed(
+      [
+        viewItem({
+          id: 4,
+          hostId: 'host-a',
+          sessionId: 7,
+          state: 'failed',
+          error: 'connection lost',
+          finishedAt: HISTORY_NOW,
+        }),
+        viewItem({ id: 5, hostId: 'host-a', sessionId: 7, state: 'failed', error: 'boom' }),
+      ],
+      { 'host-a': [7] },
+    )
+    const retry = vi.fn(async () => 'queued' as const)
+    const cancel = vi.fn(async () => 'canceled' as const)
+    useTransferStore.setState({ retry, cancel })
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openHistory()
+
+    const failed = rowEl(4)
+    expect(within(failed).getByTestId('transfer-error-4').textContent).toBe('connection lost')
+    expect(within(failed).getByTestId('transfer-finished-4').textContent).toBe(
+      formatFinishedAt(HISTORY_NOW),
+    )
+    expect(within(rowEl(5)).getByTestId('transfer-finished-5').textContent).toBe('—')
+
+    fireEvent.click(within(failed).getByRole('button', { name: '重试' }))
+    expect(retry).toHaveBeenCalledWith(4)
+    fireEvent.click(within(failed).getByRole('button', { name: '取消' }))
+    expect(cancel).toHaveBeenCalledWith(4)
+    expect(within(failed).queryByRole('button', { name: '删除' })).toBeNull()
+  })
+
+  it('历史 done 按 hostId 过滤；hostId 缺失记录按当前 sessionId 回退', () => {
+    seed([
+      viewItem({
+        id: 9,
+        hostId: null,
+        sessionId: 7,
+        state: 'failed',
+        error: 'boom',
+        finishedAt: HISTORY_NOW,
+      }),
+    ])
+    seedHistory([
+      historyRecord({ historyKey: 'hk-host', hostId: 'host-a', sessionId: 7 }),
+      historyRecord({ historyKey: 'hk-other', hostId: 'host-b', sessionId: 8, id: 2 }),
+      historyRecord({ historyKey: 'hk-fallback', hostId: null, sessionId: 7, id: 3 }),
+      historyRecord({ historyKey: 'hk-fallback-other', hostId: null, sessionId: 8, id: 4 }),
+    ])
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openHistory()
+
+    expect(screen.getByTestId('transfer-history-row-hk-host')).toBeTruthy()
+    expect(screen.getByTestId('transfer-history-row-hk-fallback')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-history-row-hk-other')).toBeNull()
+    expect(screen.queryByTestId('transfer-history-row-hk-fallback-other')).toBeNull()
+    expect(rowEl(9)).toBeTruthy()
+    expect(screen.getByTestId('transfer-tab-history-count').textContent).toBe('3')
+  })
+
+  it('hostId 为空：历史不显示无法归属的记录并给空态', () => {
+    seed([
+      viewItem({ id: 9, hostId: null, sessionId: 7, state: 'failed', error: 'boom' }),
+    ])
+    seedHistory([historyRecord({ historyKey: 'hk-fallback', hostId: null, sessionId: 7 })])
+    render(<TransferQueue hostId="" sessionId={7} />)
+    openHistory()
+
+    expect(screen.getByTestId('transfer-history-empty').textContent).toBe(
+      '当前主机暂无传输历史',
+    )
+    expect(screen.queryByTestId('transfer-history-row-hk-fallback')).toBeNull()
+  })
+
+  it('结果/方向筛选组合过滤历史 done 与 failed', () => {
+    seed([
+      viewItem({
+        id: 21,
+        hostId: 'host-a',
+        sessionId: 7,
+        direction: 'upload',
+        state: 'failed',
+        error: 'boom',
+        finishedAt: HISTORY_NOW,
+      }),
+      viewItem({
+        id: 22,
+        hostId: 'host-a',
+        sessionId: 7,
+        direction: 'download',
+        state: 'failed',
+        error: 'boom',
+        finishedAt: HISTORY_NOW - 1000,
+      }),
+    ])
+    seedHistory([
+      historyRecord({ historyKey: 'hk-up', direction: 'upload' }),
+      historyRecord({
+        historyKey: 'hk-down',
+        id: 2,
+        direction: 'download',
+        finishedAt: HISTORY_NOW - 2000,
+      }),
+    ])
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openHistory()
+
+    const countRows = (): number =>
+      screen.queryAllByTestId(/^transfer-(history-row|row)-/).length
+    expect(countRows()).toBe(4)
+
+    fireEvent.click(screen.getByTestId('history-filter-result-done'))
+    expect(
+      screen.getByTestId('history-filter-result-done').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(countRows()).toBe(2)
+    expect(screen.queryByTestId('transfer-row-21')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('history-filter-direction-download'))
+    expect(countRows()).toBe(1)
+    expect(screen.getByTestId('transfer-history-row-hk-down')).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId('history-filter-result-failed'))
+    expect(countRows()).toBe(1)
+    expect(rowEl(22)).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId('history-filter-direction-upload'))
+    expect(countRows()).toBe(1)
+    expect(rowEl(21)).toBeTruthy()
+  })
+
+  it('筛选无匹配显示筛选空态', () => {
+    seed([])
+    seedHistory([historyRecord({ historyKey: 'hk-up', direction: 'upload' })])
+    render(<TransferQueue />)
+    openHistory()
+
+    fireEvent.click(screen.getByTestId('history-filter-result-failed'))
+    expect(screen.getByTestId('transfer-history-empty').textContent).toBe(
+      '没有符合筛选条件的历史记录',
+    )
+  })
+
+  it('单条删除已完成：应用内确认后按 historyKey 删除，取消不删', () => {
+    seed([])
+    seedHistory([
+      historyRecord({ historyKey: 'hk-del', id: 11 }),
+      historyRecord({ historyKey: 'hk-keep', id: 12, finishedAt: HISTORY_NOW - 1000 }),
+    ])
+    render(<TransferQueue />)
+    openHistory()
+
+    fireEvent.click(screen.getByTestId('history-delete-hk-del'))
+    const dialog = screen.getByRole('alertdialog', { name: '删除历史记录' })
+    expect(within(dialog).getByText(/a\.bin/)).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(
+      useTransferHistoryStore.getState().records.map((entry) => entry.historyKey),
+    ).toEqual(['hk-del', 'hk-keep'])
+
+    fireEvent.click(screen.getByTestId('history-delete-hk-del'))
+    fireEvent.click(
+      within(
+        screen.getByRole('alertdialog', { name: '删除历史记录' }),
+      ).getByRole('button', { name: '删除' }),
+    )
+    expect(screen.queryByTestId('transfer-history-row-hk-del')).toBeNull()
+    expect(
+      useTransferHistoryStore.getState().records.map((entry) => entry.historyKey),
+    ).toEqual(['hk-keep'])
+    const stored: unknown = JSON.parse(
+      window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY) ?? '[]',
+    )
+    expect(Array.isArray(stored) ? stored.length : -1).toBe(1)
+  })
+
+  it('清空已完成仅删除 done 历史；failed/paused/restore-pending 与 tk-transfers 不受影响', () => {
+    const items = [
+      viewItem({
+        id: 4,
+        hostId: 'host-a',
+        state: 'failed',
+        error: 'boom',
+        finishedAt: HISTORY_NOW,
+      }),
+      viewItem({ id: 5, hostId: 'host-a', state: 'paused' }),
+      viewItem({ id: -1, hostId: 'host-a', state: 'restore-pending' }),
+      viewItem({ id: 6, hostId: 'host-a', state: 'done', finishedAt: HISTORY_NOW }),
+    ]
+    seed(items)
+    seedHistory([
+      historyRecord({ historyKey: 'hk-1', id: 6 }),
+      historyRecord({ historyKey: 'hk-2', id: 7, finishedAt: HISTORY_NOW - 1000 }),
+    ])
+    const stored = JSON.stringify([
+      {
+        id: 4,
+        sessionId: 7,
+        hostId: 'host-a',
+        direction: 'upload',
+        localPath: 'C:\\tmp\\a.bin',
+        remotePath: '/home/user/a.bin',
+        state: 'failed',
+        bytesDone: 0,
+        size: 1000,
+      },
+    ])
+    window.localStorage.setItem(TRANSFER_STORAGE_KEY, stored)
+
+    render(<TransferQueue />)
+    openHistory()
+
+    fireEvent.click(screen.getByTestId('history-clear'))
+    const dialog = screen.getByRole('alertdialog', { name: '清空已完成历史' })
+    expect(within(dialog).getByText(/不影响失败、暂停或待恢复任务/)).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(useTransferHistoryStore.getState().records).toHaveLength(2)
+
+    fireEvent.click(screen.getByTestId('history-clear'))
+    fireEvent.click(
+      within(
+        screen.getByRole('alertdialog', { name: '清空已完成历史' }),
+      ).getByRole('button', { name: '清空' }),
+    )
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+    expect(useTransferStore.getState().items).toEqual(items)
+    expect(window.localStorage.getItem(TRANSFER_STORAGE_KEY)).toBe(stored)
+    expect(screen.queryByTestId('transfer-history-row-hk-1')).toBeNull()
+    // 当前 failed 行仍可重试/取消，未随清空移除。
+    expect(rowEl(4)).toBeTruthy()
+  })
+
+  it('保留设置默认 30/200；非法值行内提示且不保存', () => {
+    seed([])
+    seedHistory()
+    render(<TransferQueue />)
+    openHistory()
+    fireEvent.click(screen.getByTestId('history-settings-toggle'))
+
+    const days = screen.getByTestId('history-days') as HTMLInputElement
+    const count = screen.getByTestId('history-count') as HTMLInputElement
+    expect(days.value).toBe('30')
+    expect(count.value).toBe('200')
+
+    fireEvent.change(days, { target: { value: '0' } })
+    fireEvent.change(count, { target: { value: '5001' } })
+    fireEvent.click(screen.getByTestId('history-settings-save'))
+    expect(screen.getByTestId('history-days-error').textContent).toBe(
+      '请输入 1–3650 之间的整数',
+    )
+    expect(screen.getByTestId('history-count-error').textContent).toBe(
+      '请输入 1–5000 之间的整数',
+    )
+    expect(days.getAttribute('aria-invalid')).toBe('true')
+    expect(count.getAttribute('aria-invalid')).toBe('true')
+    expect(useTransferHistoryStore.getState().settings).toEqual(
+      DEFAULT_TRANSFER_HISTORY_SETTINGS,
+    )
+
+    fireEvent.change(days, { target: { value: '3651' } })
+    fireEvent.change(count, { target: { value: '' } })
+    fireEvent.click(screen.getByTestId('history-settings-save'))
+    expect(screen.getByTestId('history-days-error')).toBeTruthy()
+    expect(screen.getByTestId('history-count-error')).toBeTruthy()
+    expect(useTransferHistoryStore.getState().settings).toEqual(
+      DEFAULT_TRANSFER_HISTORY_SETTINGS,
+    )
+  })
+
+  it('保存合法天数后立即按天裁剪并持久化', () => {
+    const now = Date.now()
+    seedHistory([
+      historyRecord({ historyKey: 'hk-old', id: 1, finishedAt: now - 2 * 86_400_000 }),
+      historyRecord({ historyKey: 'hk-new', id: 2, finishedAt: now }),
+    ])
+    render(<TransferQueue />)
+    openHistory()
+    fireEvent.click(screen.getByTestId('history-settings-toggle'))
+    fireEvent.change(screen.getByTestId('history-days'), { target: { value: '1' } })
+    fireEvent.change(screen.getByTestId('history-count'), { target: { value: '200' } })
+    fireEvent.click(screen.getByTestId('history-settings-save'))
+
+    expect(useTransferHistoryStore.getState().settings).toEqual({
+      retentionDays: 1,
+      retentionCount: 200,
+    })
+    expect(
+      useTransferHistoryStore.getState().records.map((entry) => entry.historyKey),
+    ).toEqual(['hk-new'])
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_SETTINGS_KEY)).toBe(
+      JSON.stringify({ retentionDays: 1, retentionCount: 200 }),
+    )
+    const stored: unknown = JSON.parse(
+      window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY) ?? '[]',
+    )
+    expect(Array.isArray(stored) ? stored.length : -1).toBe(1)
+  })
+
+  it('保存合法条数后立即按条数裁剪', () => {
+    const now = Date.now()
+    seedHistory([
+      historyRecord({ historyKey: 'hk-newer', id: 3, finishedAt: now }),
+      historyRecord({ historyKey: 'hk-older', id: 2, finishedAt: now - 60_000 }),
+    ])
+    render(<TransferQueue />)
+    openHistory()
+    fireEvent.click(screen.getByTestId('history-settings-toggle'))
+    fireEvent.change(screen.getByTestId('history-count'), { target: { value: '1' } })
+    fireEvent.click(screen.getByTestId('history-settings-save'))
+
+    expect(
+      useTransferHistoryStore.getState().records.map((entry) => entry.historyKey),
+    ).toEqual(['hk-newer'])
+  })
+
+  it('readOnlyHistory：历史可查看，隐藏删除/清空/设置且不写历史键', () => {
+    const sentinel = 'sentinel-history'
+    window.localStorage.setItem(TRANSFER_HISTORY_STORAGE_KEY, sentinel)
+    seed([
+      viewItem({
+        id: 4,
+        hostId: 'host-a',
+        sessionId: 7,
+        state: 'failed',
+        error: 'boom',
+        finishedAt: HISTORY_NOW,
+      }),
+    ])
+    seedHistory([historyRecord({ historyKey: 'hk-ro' })])
+    render(<TransferQueue readOnlyHistory hostId="host-a" sessionId={7} />)
+    openHistory()
+
+    expect(screen.getByTestId('transfer-history-row-hk-ro')).toBeTruthy()
+    expect(rowEl(4)).toBeTruthy()
+    expect(screen.getByTestId('history-readonly')).toBeTruthy()
+    expect(screen.queryByTestId('history-clear')).toBeNull()
+    expect(screen.queryByTestId('history-settings-toggle')).toBeNull()
+    expect(screen.queryByRole('button', { name: '删除' })).toBeNull()
+
+    fireEvent.click(screen.getByTestId('history-filter-result-done'))
+    fireEvent.click(screen.getByTestId('history-filter-result-all'))
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBe(sentinel)
+  })
+
+  it('主窗口历史提供清空与保留设置入口', () => {
+    seedHistory([historyRecord({ historyKey: 'hk-1' })])
+    render(<TransferQueue />)
+    openHistory()
+
+    expect(screen.getByTestId('history-clear')).toBeTruthy()
+    expect(screen.getByTestId('history-settings-toggle')).toBeTruthy()
+    expect(screen.queryByTestId('history-readonly')).toBeNull()
+  })
+
+  it('活动/历史 tab：方向键切换、焦点跟随、aria 状态正确', () => {
+    seed([viewItem({ id: 1, state: 'running' })])
+    render(<TransferQueue />)
+    openDrawer()
+
+    const activity = screen.getByTestId('transfer-view-tab-activity')
+    const history = screen.getByTestId('transfer-view-tab-history')
+    expect(activity.getAttribute('role')).toBe('tab')
+    expect(activity.getAttribute('aria-selected')).toBe('true')
+    expect(history.getAttribute('aria-selected')).toBe('false')
+    expect(activity.getAttribute('tabindex')).toBe('0')
+    expect(history.getAttribute('tabindex')).toBe('-1')
+
+    activity.focus()
+    fireEvent.keyDown(activity, { key: 'ArrowRight' })
+    expect(history.getAttribute('aria-selected')).toBe('true')
+    expect(history.getAttribute('tabindex')).toBe('0')
+    expect(document.activeElement).toBe(history)
+    expect(screen.getByTestId('transfer-history-list')).toBeTruthy()
+
+    fireEvent.keyDown(history, { key: 'ArrowLeft' })
+    expect(activity.getAttribute('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(activity)
+    expect(screen.getByTestId('transfer-queue-list')).toBeTruthy()
+
+    fireEvent.keyDown(activity, { key: 'End' })
+    expect(history.getAttribute('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(history)
+    fireEvent.keyDown(history, { key: 'Home' })
+    expect(activity.getAttribute('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(activity)
   })
 })
 

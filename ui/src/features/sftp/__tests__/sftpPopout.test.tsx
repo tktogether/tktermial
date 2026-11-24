@@ -397,9 +397,22 @@ describe('SftpPopout：恢复重绘与单写者持久化', () => {
     })
     expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBe(sentinel)
 
-    // 展开队列再次 reconcile：内存更新，历史键仍不变。
+    // 展开队列再次 reconcile：done 行只在历史视图可见，历史键仍不变。
     fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
-    expect(await screen.findByTestId('transfer-row-8')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-8')).toBeNull()
+    fireEvent.click(screen.getByTestId('transfer-view-tab-history'))
+    const archived = useTransferHistoryStore
+      .getState()
+      .records.find((entry) => entry.id === 8)
+    expect(archived).toBeTruthy()
+    expect(
+      await screen.findByTestId(`transfer-history-row-${archived?.historyKey}`),
+    ).toBeTruthy()
+    // popout 历史只读：无删除/清空/设置，仅显示只读说明。
+    expect(screen.getByTestId('history-readonly')).toBeTruthy()
+    expect(screen.queryByTestId('history-clear')).toBeNull()
+    expect(screen.queryByTestId('history-settings-toggle')).toBeNull()
+    expect(screen.queryByRole('button', { name: '删除' })).toBeNull()
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith('transfer_list')
     })

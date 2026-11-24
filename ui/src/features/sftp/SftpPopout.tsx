@@ -151,6 +151,7 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
           disconnectedText={t('sftp.popoutDisconnected')}
           closeLabel={t('sftp.popoutCloseAction')}
           onClosePane={() => void closeWindow()}
+          readOnlyHistory
         />
       </div>
     </div>

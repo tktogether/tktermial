@@ -1,9 +1,15 @@
-//! 传输数值与远端时间格式化纯函数测试（M2a Task 5/7）：字节与速率文本供
-//! 队列抽屉（Task 10）消费；修改时间为完整日期（同日 MM-DD HH:mm，
-//! 跨年 YYYY-MM-DD HH:mm），边界（0/负数/非数/缺失）全部覆盖。
+//! 传输数值与时间格式化纯函数测试（M2a Task 5/7；F2 Task 2 完成时间）：
+//! 字节与速率文本供队列抽屉（Task 10）消费；修改时间为完整日期（同日
+//! MM-DD HH:mm，跨年 YYYY-MM-DD HH:mm），完成时间为 YYYY-MM-DD HH:mm，
+//! 边界（0/负数/非数/缺失）全部覆盖。
 
 import { describe, expect, it } from 'vitest'
-import { formatBytes, formatRemoteMtime, formatSpeed } from '../format'
+import {
+  formatBytes,
+  formatFinishedAt,
+  formatRemoteMtime,
+  formatSpeed,
+} from '../format'
 
 describe('formatBytes', () => {
   it('0 与非法值显示 0 B', () => {
@@ -70,5 +76,25 @@ describe('formatRemoteMtime', () => {
     expect(formatRemoteMtime(0, now)).toBe('—')
     expect(formatRemoteMtime(Number.NaN, now)).toBe('—')
     expect(formatRemoteMtime(-5, now)).toBe('—')
+  })
+})
+
+describe('formatFinishedAt', () => {
+  it('Unix 毫秒 → 本地时区 YYYY-MM-DD HH:mm', () => {
+    expect(formatFinishedAt(new Date(2026, 4, 20, 10, 30).getTime())).toBe(
+      '2026-05-20 10:30',
+    )
+    expect(formatFinishedAt(new Date(2026, 0, 2, 3, 4).getTime())).toBe(
+      '2026-01-02 03:04',
+    )
+  })
+
+  it('缺失 / 非正 / 非法值 → "—"', () => {
+    expect(formatFinishedAt(undefined)).toBe('—')
+    expect(formatFinishedAt(null)).toBe('—')
+    expect(formatFinishedAt(0)).toBe('—')
+    expect(formatFinishedAt(-1)).toBe('—')
+    expect(formatFinishedAt(Number.NaN)).toBe('—')
+    expect(formatFinishedAt(Number.POSITIVE_INFINITY)).toBe('—')
   })
 })

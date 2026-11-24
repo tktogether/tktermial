@@ -31,6 +31,8 @@ export interface SftpContentProps {
   closeLabel?: string
   /** 断开态关闭入口（缺省时只显示提示）。 */
   onClosePane?: () => void
+  /** F2 Task 2：popout 内历史只读（隐藏删除/清空/设置，不写历史键）。 */
+  readOnlyHistory?: boolean
   /** 测试/集成诊断缝：冲突处理器就绪时回调（生产不传）。 */
   onConflictHandlerReady?: (handler: ConflictHandler) => void
 }
@@ -43,6 +45,7 @@ export default function SftpContent({
   disconnectedText,
   closeLabel,
   onClosePane,
+  readOnlyHistory = false,
   onConflictHandlerReady,
 }: SftpContentProps) {
   const { t } = useTranslation()
@@ -86,11 +89,13 @@ export default function SftpContent({
           </div>
         )}
         {/* 底部传输队列抽屉：按当前主机过滤；restore/retry/resume 目标冲突
-            复用本内容区的 ConflictDialog 队列。 */}
+            复用本内容区的 ConflictDialog 队列。popout 传入只读历史（不写
+            `tk-transfer-history`，隐藏删除/清空/设置）。 */}
         <TransferQueue
           hostId={hostId}
           sessionId={sessionId}
           onConflict={handleConflict}
+          readOnlyHistory={readOnlyHistory}
         />
       </div>
       {conflictCurrent !== null && (

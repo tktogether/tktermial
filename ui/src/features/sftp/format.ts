@@ -1,4 +1,4 @@
-//! 传输数值格式化（M2a Task 5）：队列抽屉（Task 10）展示的字节数与速率。
+//! 传输数值/时间格式化（M2a Task 5；F2 Task 2 增加历史完成时间）。
 //!
 //! 纯函数、无 IPC/i18n 依赖：单位符号（B/KB/MB…）跨语言一致，不做翻译；
 //! 采用 1024 进制；非有限值/负值回退为 0（后端 u64 不会产生负值，防御
@@ -23,6 +23,26 @@ export function formatBytes(bytes: number): string {
 /** 速率（字节/秒）→ 文本（如 "1.5 MB/s"）。 */
 export function formatSpeed(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`
+}
+
+/**
+ * 传输完成时间（Unix 毫秒）→ 本地时区 `YYYY-MM-DD HH:mm`；
+ * 缺失/非法值 → "—"（历史 done 记录与 failed 行共用，F2 Task 2）。
+ */
+export function formatFinishedAt(value: number | null | undefined): string {
+  if (
+    value === null ||
+    value === undefined ||
+    !Number.isFinite(value) ||
+    value <= 0
+  ) {
+    return '—'
+  }
+  const date = new Date(value)
+  const pad = (part: number): string => String(part).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}`
 }
 
 /**
