@@ -36,6 +36,7 @@ fn sample_bookmark(id: Uuid, group_id: Option<Uuid>) -> Bookmark {
         color: None,
         favorite: false,
         last_connected_at: None,
+        tunnels: Vec::new(),
     }
 }
 
@@ -330,6 +331,10 @@ fn bookmark_favorite_field_backward_compatible() {
     assert!(
         bookmarks[0].last_connected_at.is_none(),
         "missing last_connected_at defaults to None"
+    );
+    assert!(
+        bookmarks[0].tunnels.is_empty(),
+        "missing tunnels defaults to empty (M2b legacy bookmarks.json)"
     );
 
     // 2. 新格式 roundtrip：favorite=true 落盘再读回保持。
