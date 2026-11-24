@@ -16,12 +16,17 @@
 //! - drop 目标（Task 9）：接受远端源的 `application/x-tk-remote`，按
 //!   Download 入队；目标目录为 drop 所在目录行路径，文件行/空白区取
 //!   当前本地路径；入栏高亮经 `data-drag-over` 由 DualPane 呈现。
+//! - 临时文件清理（F2b Task 2）：工具栏“清理临时文件”按钮扫描当前目录
+//!   中由本应用生成的 `.part`，候选默认全选；确认后只删除勾选项并刷新
+//!   列表（保护项由传输 store 快照 + 后端复核排除）。
 
 import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { homeDir } from '@tauri-apps/api/path'
-import { File as FileIcon, Folder } from 'lucide-react'
+import { Eraser, File as FileIcon, Folder } from 'lucide-react'
 import SortControls from './SortControls'
+import PartCleanupDialog from './PartCleanupDialog'
+import { protectedPartPaths, type PartDeleteFailure } from './partCleanup'
 import { formatBytes, formatRemoteMtime } from './format'
 import { DEFAULT_SORT, sortDirectoryEntries, type SortState } from './sorting'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
@@ -165,6 +170,15 @@ export default function LocalBrowser({
   const [reloadToken, setReloadToken] = useState(0)
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
   const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
+  // 清理对话框：打开时快照当前目录与传输保护路径，关闭后清空。
+  const [cleanup, setCleanup] = useState<{
+    dir: string
+    protectedPaths: string[]
+  } | null>(null)
+  const [cleanupNotice, setCleanupNotice] = useState<{
+    deleted: number
+    failed: number
+  } | null>(null)
   const dragOver = useDragOverSignal(onDragOverChange)
 
   // 起始路径与列表：path 为 null 时先解析 homeDir；失败落到可重试错误。
@@ -230,6 +244,7 @@ export default function LocalBrowser({
     setError(null)
     setHomeError(null)
     setDropNotice(null)
+    setCleanupNotice(null)
     setEntries([])
     setPath(target)
   }
@@ -240,6 +255,22 @@ export default function LocalBrowser({
     setError(null)
     setHomeError(null)
     setReloadToken((token) => token + 1)
+  }
+
+  /** 打开清理对话框：快照当前目录与传输 store 的非 done partPath。 */
+  const openCleanup = (): void => {
+    if (path === null) return
+    setCleanup({ dir: path, protectedPaths: protectedPartPaths() })
+    setCleanupNotice(null)
+  }
+
+  /** 删除请求完成：刷新当前目录并展示删除/失败数量（部分失败详情在对话框）。 */
+  const handlePartsDeleted = (
+    deleted: number,
+    failed: PartDeleteFailure[],
+  ): void => {
+    setCleanupNotice({ deleted, failed: failed.length })
+    retry()
   }
 
   // —— 本地侧 drop 目标（远端 → 本地 = Download）——
@@ -447,6 +478,18 @@ export default function LocalBrowser({
             </>
           )}
         </nav>
+        <button
+          type="button"
+          className="row-btn sftp-cleanup"
+          aria-label={t('sftp.partCleanup')}
+          title={
+            path === null ? t('sftp.partCleanupUnavailable') : t('sftp.partCleanup')
+          }
+          disabled={path === null}
+          onClick={openCleanup}
+        >
+          <Eraser size={14} strokeWidth={1.5} />
+        </button>
       </div>
 
       <SortControls sort={sort} onChange={setSort} testIdPrefix="local" />
@@ -458,6 +501,23 @@ export default function LocalBrowser({
           title={dropNotice.detail ?? dropNotice.message}
         >
           {dropNotice.message}
+        </div>
+      )}
+
+      {cleanupNotice !== null && cleanupNotice.deleted + cleanupNotice.failed > 0 && (
+        <div
+          className={`sftp-cleanup-notice${cleanupNotice.failed > 0 ? ' partial' : ' success'}`}
+          data-testid="local-cleanup-notice"
+          role={cleanupNotice.failed > 0 ? 'alert' : 'status'}
+        >
+          {cleanupNotice.failed === 0
+            ? t('sftp.partCleanupDone', { count: cleanupNotice.deleted })
+            : cleanupNotice.deleted === 0
+              ? t('sftp.partCleanupFailedNotice', { failed: cleanupNotice.failed })
+              : t('sftp.partCleanupPartialNotice', {
+                  deleted: cleanupNotice.deleted,
+                  failed: cleanupNotice.failed,
+                })}
         </div>
       )}
 
@@ -484,6 +544,17 @@ export default function LocalBrowser({
         <div className="sftp-list" data-testid="local-list">
           {sortedEntries.map(renderRow)}
         </div>
+      )}
+
+      {cleanup !== null && (
+        <PartCleanupDialog
+          open
+          side="local"
+          dir={cleanup.dir}
+          protectedPaths={cleanup.protectedPaths}
+          onClose={() => setCleanup(null)}
+          onDeleted={handlePartsDeleted}
+        />
       )}
     </div>
   )

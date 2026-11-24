@@ -1297,6 +1297,168 @@ tr:hover .host-cell .copy-btn,
   word-break: break-all;
 }
 
+/* ===== 临时文件清理（F2b Task 2） =====
+ * 工具栏图标入口沿用 row-btn 24px 语法；清理结果提示成功绿 / 部分失败
+ * --danger-text；对话框沿用 .overlay-* 覆盖层语法（直角 + 1px 描边 +
+ * token 色），面板 overflow hidden、正文列表独立滚动，窄视口不溢出。 */
+
+.sftp-cleanup { flex-shrink: 0; }
+
+.sftp-cleanup-notice {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--cell);
+  font: 12px/1.5 var(--font-note);
+  word-break: break-all;
+}
+.sftp-cleanup-notice.success { color: var(--green-text); }
+.sftp-cleanup-notice.partial { color: var(--danger-text); }
+
+.part-cleanup-dialog {
+  width: min(560px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: none;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.part-cleanup-hint { word-break: break-all; }
+.part-cleanup-warning {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--dim-strong);
+  font: 12px/1.5 var(--font-note);
+}
+.part-cleanup-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: auto;
+}
+.part-cleanup-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 96px;
+  padding: 12px;
+  text-align: center;
+  color: var(--dim-strong);
+  font: 12px/1.6 var(--font-note);
+}
+.part-cleanup-retry { min-height: 44px; padding: 0 14px; }
+.part-cleanup-error {
+  margin: 0;
+  color: var(--danger-text);
+  font: 12px/1.5 var(--font-note);
+  word-break: break-all;
+}
+.part-cleanup-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.part-cleanup-select {
+  min-height: 44px;
+  padding: 0 8px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 12px/1 var(--font-ui);
+  cursor: pointer;
+}
+.part-cleanup-select:hover { background: var(--cell); color: var(--text); }
+.part-cleanup-select:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.part-cleanup-select:disabled { color: var(--disabled); cursor: default; }
+.part-cleanup-select:disabled:hover { background: transparent; }
+.part-cleanup-summary {
+  margin-left: auto;
+  color: var(--dim-strong);
+  font: 12px/1.4 var(--font-mono);
+  text-align: right;
+}
+.part-cleanup-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.part-cleanup-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  font: 12px/1.4 var(--font-mono);
+  cursor: pointer;
+}
+.part-cleanup-item:last-child { border-bottom: none; }
+.part-cleanup-item:hover { background: var(--sel); }
+.part-cleanup-item:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
+.part-cleanup-item input[type='checkbox'] {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent-strong);
+}
+.part-cleanup-item input[type='checkbox']:focus-visible { outline: 1px solid var(--accent); }
+.part-cleanup-path {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: text;
+}
+.part-cleanup-size {
+  flex-shrink: 0;
+  color: var(--dim);
+  font: 12px/1.4 var(--font-mono);
+}
+.part-cleanup-failures {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.part-cleanup-failure-title {
+  margin: 0;
+  color: var(--danger-text);
+  font: 12px/1.5 var(--font-note);
+}
+.part-cleanup-failure-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.part-cleanup-failure {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font: 12px/1.5 var(--font-note);
+}
+.part-cleanup-failure-name {
+  color: var(--text);
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+.part-cleanup-failure-reason { color: var(--danger-text); word-break: break-all; }
+.part-cleanup-dialog .overlay-actions { flex-wrap: wrap; }
+
 .sftp-list { flex: 1; min-height: 0; overflow: auto; }
 .sftp-row {
   position: relative;

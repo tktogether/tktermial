@@ -25,10 +25,14 @@
 //! - drop 目标（Task 9）：接受本地源的 `application/x-tk-local`，按 Upload
 //!   入队；目标目录为 drop 所在目录行路径，文件行/空白区取当前远端路径；
 //!   入栏高亮经 `data-drag-over` 由 DualPane 呈现。
+//! - 临时文件清理（F2b Task 2）：工具栏“清理临时文件”按钮扫描当前远端
+//!   目录中由本应用生成的 `.part`，候选默认全选；确认后只删除勾选项并
+//!   刷新列表；会话号无效（未建立/断开）时按钮禁用并以 title 说明原因。
 
 import { useEffect, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
+  Eraser,
   File as FileIcon,
   Folder,
   FolderPlus,
@@ -40,6 +44,8 @@ import {
 import ConfirmDialog from '../../components/ConfirmDialog'
 import TextPromptDialog from '../../components/TextPromptDialog'
 import SortControls from './SortControls'
+import PartCleanupDialog from './PartCleanupDialog'
+import { protectedPartPaths, type PartDeleteFailure } from './partCleanup'
 import { formatBytes, formatRemoteMtime } from './format'
 import { DEFAULT_SORT, sortDirectoryEntries, type SortState } from './sorting'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
@@ -179,6 +185,15 @@ export default function RemoteBrowser({
   const [pendingDelete, setPendingDelete] = useState<RemoteEntry | null>(null)
   const [pendingRename, setPendingRename] = useState<PendingRename | null>(null)
   const [menu, setMenu] = useState<CtxMenu | null>(null)
+  // 清理对话框：打开时快照当前目录与传输保护路径，关闭后清空。
+  const [cleanup, setCleanup] = useState<{
+    dir: string
+    protectedPaths: string[]
+  } | null>(null)
+  const [cleanupNotice, setCleanupNotice] = useState<{
+    deleted: number
+    failed: number
+  } | null>(null)
 
   /** 重新拉取当前路径（动作成功后 / error 重试 / 工具栏刷新）：回到 loading
    * 态；不重置动作错误条（显式刷新用于动作结果不确定后的对账）。 */
@@ -195,6 +210,7 @@ export default function RemoteBrowser({
     setError(null)
     setActionError(null)
     setDropNotice(null)
+    setCleanupNotice(null)
     setEntries([])
     setPath(next)
   }
@@ -254,7 +270,25 @@ export default function RemoteBrowser({
 
   const segments = remotePathSegments(path)
   const atRoot = path === '/'
+  // 清理入口门控：会话号必须是正安全整数（断开/未建立时禁用并说明原因）。
+  const sessionValid = Number.isSafeInteger(sessionId) && sessionId > 0
   const loadFailure: LoadFailureKind | null = error === null ? null : classifyLoadFailure(error)
+
+  /** 打开清理对话框：快照当前远端目录与传输 store 的非 done partPath。 */
+  const openCleanup = (): void => {
+    if (!sessionValid) return
+    setCleanup({ dir: path, protectedPaths: protectedPartPaths() })
+    setCleanupNotice(null)
+  }
+
+  /** 删除请求完成：刷新当前目录并展示删除/失败数量（部分失败详情在对话框）。 */
+  const handlePartsDeleted = (
+    deleted: number,
+    failed: PartDeleteFailure[],
+  ): void => {
+    setCleanupNotice({ deleted, failed: failed.length })
+    reload()
+  }
 
   /** 名称校验：非空（trim 后）/ 不含 `/`；文案由 i18n 提供。 */
   const validateName = (value: string): string | null => {
@@ -613,6 +647,20 @@ export default function RemoteBrowser({
         </nav>
         <button
           type="button"
+          className="row-btn sftp-cleanup"
+          aria-label={t('sftp.partCleanup')}
+          title={
+            sessionValid
+              ? t('sftp.partCleanup')
+              : t('sftp.partCleanupRemoteUnavailable')
+          }
+          disabled={!sessionValid}
+          onClick={openCleanup}
+        >
+          <Eraser size={14} strokeWidth={1.5} />
+        </button>
+        <button
+          type="button"
           className="row-btn"
           aria-label={t('sftp.goto')}
           title={t('sftp.goto')}
@@ -655,6 +703,23 @@ export default function RemoteBrowser({
       {actionError !== null && (
         <div className="sftp-action-error" data-testid="remote-action-error" title={actionError}>
           {t('sftp.actionFailed', { reason: actionError })}
+        </div>
+      )}
+
+      {cleanupNotice !== null && cleanupNotice.deleted + cleanupNotice.failed > 0 && (
+        <div
+          className={`sftp-cleanup-notice${cleanupNotice.failed > 0 ? ' partial' : ' success'}`}
+          data-testid="remote-cleanup-notice"
+          role={cleanupNotice.failed > 0 ? 'alert' : 'status'}
+        >
+          {cleanupNotice.failed === 0
+            ? t('sftp.partCleanupDone', { count: cleanupNotice.deleted })
+            : cleanupNotice.deleted === 0
+              ? t('sftp.partCleanupFailedNotice', { failed: cleanupNotice.failed })
+              : t('sftp.partCleanupPartialNotice', {
+                  deleted: cleanupNotice.deleted,
+                  failed: cleanupNotice.failed,
+                })}
         </div>
       )}
 
@@ -737,6 +802,18 @@ export default function RemoteBrowser({
         onConfirm={confirmRenameOverwrite}
         onCancel={() => setPendingRename(null)}
       />
+
+      {cleanup !== null && (
+        <PartCleanupDialog
+          open
+          side="remote"
+          dir={cleanup.dir}
+          sessionId={sessionId}
+          protectedPaths={cleanup.protectedPaths}
+          onClose={() => setCleanup(null)}
+          onDeleted={handlePartsDeleted}
+        />
+      )}
 
       {menu !== null && (
         <div

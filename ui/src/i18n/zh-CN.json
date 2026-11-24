@@ -360,7 +360,26 @@
     "localPane": "本地",
     "remotePane": "远端主机",
     "localLoadError": "本地目录读取失败：{{reason}}",
-    "localHomeError": "无法确定用户主目录：{{reason}}"
+    "localHomeError": "无法确定用户主目录：{{reason}}",
+    "partCleanup": "清理临时文件",
+    "partCleanupTitle": "清理临时文件",
+    "partCleanupHint": "扫描当前目录中由本应用生成的 .part 临时文件。目录：{{dir}}",
+    "partCleanupWarning": "仅删除本应用生成的 .part；使用中的临时文件已排除；不可恢复。",
+    "partCleanupScanning": "正在扫描临时文件…",
+    "partCleanupScanError": "扫描临时文件失败：{{reason}}",
+    "partCleanupEmpty": "当前目录无临时文件",
+    "partCleanupSelectAll": "全选",
+    "partCleanupDeselectAll": "取消全选",
+    "partCleanupSummary": "已选 {{selected}} / 共 {{total}} 个 · 合计 {{size}}",
+    "partCleanupConfirm": "删除选中",
+    "partCleanupDeleting": "正在删除…",
+    "partCleanupDeleteError": "删除临时文件失败：{{reason}}",
+    "partCleanupPartial": "部分临时文件未删除：",
+    "partCleanupDone": "已清理 {{count}} 个临时文件",
+    "partCleanupPartialNotice": "已清理 {{deleted}} 个，{{failed}} 个未删除",
+    "partCleanupFailedNotice": "清理未完成：{{failed}} 个临时文件未删除",
+    "partCleanupUnavailable": "当前目录尚未就绪，无法清理临时文件",
+    "partCleanupRemoteUnavailable": "会话已断开，无法清理临时文件"
   },
   "tabs": {
     "label": "会话页签"

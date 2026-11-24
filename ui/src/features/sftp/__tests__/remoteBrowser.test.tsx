@@ -28,6 +28,7 @@ import {
   renameRemote,
   type RemoteEntry,
 } from '../transferApi'
+import { deleteRemoteParts, protectedPartPaths, scanRemoteParts } from '../partCleanup'
 import '../../../i18n'
 
 vi.mock('../transferApi', () => ({
@@ -37,12 +38,22 @@ vi.mock('../transferApi', () => ({
   removeRemote: vi.fn(),
   remotePathExists: vi.fn(),
 }))
+vi.mock('../partCleanup', () => ({
+  scanLocalParts: vi.fn(),
+  deleteLocalParts: vi.fn(),
+  scanRemoteParts: vi.fn(),
+  deleteRemoteParts: vi.fn(),
+  protectedPartPaths: vi.fn(),
+}))
 
 const listMock = vi.mocked(listRemoteDirectory)
 const mkdirMock = vi.mocked(mkdirRemote)
 const existsMock = vi.mocked(remotePathExists)
 const renameMock = vi.mocked(renameRemote)
 const removeMock = vi.mocked(removeRemote)
+const scanPartsMock = vi.mocked(scanRemoteParts)
+const deletePartsMock = vi.mocked(deleteRemoteParts)
+const protectedPathsMock = vi.mocked(protectedPartPaths)
 
 const SESSION_ID = 7
 
@@ -91,6 +102,12 @@ beforeEach(() => {
   renameMock.mockResolvedValue(undefined)
   removeMock.mockReset()
   removeMock.mockResolvedValue(undefined)
+  scanPartsMock.mockReset()
+  scanPartsMock.mockResolvedValue([])
+  deletePartsMock.mockReset()
+  deletePartsMock.mockResolvedValue({ deleted: [], failed: [] })
+  protectedPathsMock.mockReset()
+  protectedPathsMock.mockReturnValue([])
 })
 
 afterEach(() => {
@@ -676,5 +693,56 @@ describe('拖拽源（Task 9 交接）', () => {
     const dirRow = rowOf('docs')
     expect(dirRow.getAttribute('draggable')).toBe('false')
     expect(dirRow.getAttribute('title')).toBe('目录传输暂不支持')
+  })
+})
+
+describe('临时文件清理入口（F2b Task 2）', () => {
+  it('有效会话按钮可用；打开对话框扫描当前路径（保护快照），删除后刷新列表并显示数量', async () => {
+    listMock.mockResolvedValue([fileEntry('a.2.part', 1024)])
+    protectedPathsMock.mockReturnValue(['/busy.1.part'])
+    scanPartsMock.mockResolvedValueOnce([
+      { name: 'a.2.part', path: '/a.2.part', size: 1024 },
+    ])
+    deletePartsMock.mockResolvedValueOnce({ deleted: ['a.2.part'], failed: [] })
+    renderBrowser()
+
+    await screen.findByTestId('remote-entry-a.2.part')
+    const button = screen.getByRole('button', { name: '清理临时文件' }) as HTMLButtonElement
+    expect(button.disabled).toBe(false)
+    expect(button.title).toBe('清理临时文件')
+
+    fireEvent.click(button)
+    const dialog = await screen.findByRole('dialog', { name: '清理临时文件' })
+    expect(protectedPathsMock).toHaveBeenCalledTimes(1)
+    expect(scanPartsMock).toHaveBeenCalledWith(SESSION_ID, '/', ['/busy.1.part'])
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除选中' }))
+    await waitFor(() =>
+      expect(deletePartsMock).toHaveBeenCalledWith(
+        SESSION_ID,
+        '/',
+        ['a.2.part'],
+        ['/busy.1.part'],
+      ),
+    )
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    // 删除后刷新当前目录。
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2))
+    expect(screen.getByTestId('remote-cleanup-notice').textContent).toContain(
+      '已清理 1 个临时文件',
+    )
+  })
+
+  it('无效会话（无会话）：清理按钮禁用，title 说明会话已断开且不打开对话框', async () => {
+    listMock.mockResolvedValue([])
+    render(<RemoteBrowser hostId="bm-1" sessionId={0} />)
+    await screen.findByTestId('remote-empty')
+
+    const button = screen.getByRole('button', { name: '清理临时文件' }) as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    expect(button.title).toBe('会话已断开，无法清理临时文件')
+    fireEvent.click(button)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(scanPartsMock).not.toHaveBeenCalled()
   })
 })

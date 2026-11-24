@@ -22,6 +22,7 @@ import { homeDir } from '@tauri-apps/api/path'
 import DualPane from '../DualPane'
 import LocalBrowser, { LOCAL_DRAG_MIME } from '../LocalBrowser'
 import { listLocalDirectory, listRemoteDirectory, type LocalEntry } from '../transferApi'
+import { deleteLocalParts, protectedPartPaths, scanLocalParts } from '../partCleanup'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
@@ -29,10 +30,20 @@ vi.mock('../transferApi', () => ({
   listLocalDirectory: vi.fn(),
   listRemoteDirectory: vi.fn(),
 }))
+vi.mock('../partCleanup', () => ({
+  scanLocalParts: vi.fn(),
+  deleteLocalParts: vi.fn(),
+  scanRemoteParts: vi.fn(),
+  deleteRemoteParts: vi.fn(),
+  protectedPartPaths: vi.fn(),
+}))
 
 const homeMock = vi.mocked(homeDir)
 const localListMock = vi.mocked(listLocalDirectory)
 const remoteListMock = vi.mocked(listRemoteDirectory)
+const scanPartsMock = vi.mocked(scanLocalParts)
+const deletePartsMock = vi.mocked(deleteLocalParts)
+const protectedPathsMock = vi.mocked(protectedPartPaths)
 
 const HOME = '/home/user'
 
@@ -108,6 +119,12 @@ beforeEach(() => {
   localListMock.mockResolvedValue([])
   remoteListMock.mockReset()
   remoteListMock.mockResolvedValue([])
+  scanPartsMock.mockReset()
+  scanPartsMock.mockResolvedValue([])
+  deletePartsMock.mockReset()
+  deletePartsMock.mockResolvedValue({ deleted: [], failed: [] })
+  protectedPathsMock.mockReset()
+  protectedPathsMock.mockReturnValue([])
 })
 
 afterEach(() => {
@@ -686,5 +703,52 @@ describe('DualPane（左本地右远端，固定 50/50 v1）', () => {
     expect(styles).toMatch(/\.sftp-row\s*\{[^}]*height:\s*36px/)
     // 排序栏独立一行，路径工具行不被挤压。
     expect(styles).toMatch(/\.sftp-sortbar\s*\{[^}]*display:\s*flex/)
+  })
+})
+
+describe('临时文件清理入口（F2b Task 2）', () => {
+  it('目录就绪后按钮可用；打开对话框扫描当前目录（保护快照），删除后刷新列表并显示数量', async () => {
+    localListMock.mockResolvedValue([fileEntry('a.2.part', 1024)])
+    protectedPathsMock.mockReturnValue([`${HOME}/busy.1.part`])
+    scanPartsMock.mockResolvedValueOnce([
+      { name: 'a.2.part', path: `${HOME}/a.2.part`, size: 1024 },
+    ])
+    deletePartsMock.mockResolvedValueOnce({ deleted: ['a.2.part'], failed: [] })
+    renderLocal()
+
+    await screen.findByTestId('local-entry-a.2.part')
+    const button = screen.getByRole('button', { name: '清理临时文件' }) as HTMLButtonElement
+    expect(button.disabled).toBe(false)
+    expect(button.title).toBe('清理临时文件')
+
+    fireEvent.click(button)
+    const dialog = await screen.findByRole('dialog', { name: '清理临时文件' })
+    expect(protectedPathsMock).toHaveBeenCalledTimes(1)
+    expect(scanPartsMock).toHaveBeenCalledWith(HOME, [`${HOME}/busy.1.part`])
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除选中' }))
+    await waitFor(() =>
+      expect(deletePartsMock).toHaveBeenCalledWith(
+        HOME,
+        ['a.2.part'],
+        [`${HOME}/busy.1.part`],
+      ),
+    )
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    // 删除后刷新当前目录。
+    await waitFor(() => expect(localListMock).toHaveBeenCalledTimes(2))
+    expect(screen.getByTestId('local-cleanup-notice').textContent).toContain(
+      '已清理 1 个临时文件',
+    )
+  })
+
+  it('homeDir 失败（当前路径未就绪）：清理按钮禁用并提供原因 title', async () => {
+    homeMock.mockRejectedValueOnce(new Error('home unavailable'))
+    renderLocal()
+
+    await screen.findByTestId('local-error')
+    const button = screen.getByRole('button', { name: '清理临时文件' }) as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    expect(button.title).toBe('当前目录尚未就绪，无法清理临时文件')
   })
 })
