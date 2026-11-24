@@ -1746,7 +1746,11 @@ tr:hover .host-cell .copy-btn,
   background: var(--sel);
   box-shadow: inset 3px 0 0 var(--accent);
 }
-.sftp-tree-node:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+/* 焦点描边只围当前行，不包围展开后的整棵子树。 */
+.sftp-tree-node:focus-visible > .sftp-tree-row {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
 .sftp-tree-toggle {
   display: inline-flex;
   align-items: center;

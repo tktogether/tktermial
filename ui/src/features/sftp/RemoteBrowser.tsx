@@ -1235,6 +1235,7 @@ function RemoteBrowserView({
           data-sftp-tree-trigger=""
           aria-label={t('sftp.tree')}
           title={sessionValid ? t('sftp.tree') : t('sftp.treeUnavailable')}
+          aria-haspopup="dialog"
           aria-expanded={treeOpen}
           aria-controls={treeOpen ? treePanelId : undefined}
           disabled={!sessionValid}

@@ -101,7 +101,20 @@ function css(): string {
   )
 }
 
+// jsdom 不实现 scrollIntoView：目录树 reveal 完成后会滚动选中节点，统一 mock。
+let scrollIntoViewMock: ReturnType<typeof vi.fn>
+const scrollIntoViewTargets: string[] = []
+
 beforeEach(() => {
+  scrollIntoViewTargets.length = 0
+  scrollIntoViewMock = vi.fn(function (this: Element) {
+    scrollIntoViewTargets.push(this.getAttribute('data-tree-path') ?? '')
+  })
+  Object.defineProperty(Element.prototype, 'scrollIntoView', {
+    configurable: true,
+    writable: true,
+    value: scrollIntoViewMock,
+  })
   // 视图上下文为模块级内存状态：测试间复位，避免默认 contextKey 串用。
   useSftpViewContextStore.getState().reset()
   listMock.mockReset()
@@ -823,6 +836,139 @@ describe('远端目录树（F4 Task 3：懒加载、导航与键盘）', () => {
     expect(listMock.mock.calls.filter(([, path]) => path === '/home')).toHaveLength(1)
     expect(listMock.mock.calls.filter(([, path]) => path === '/srv')).toHaveLength(0)
     expect(screen.getByTestId('remote-tree-empty').textContent).toBe('空目录')
+    // reveal 完成后选中节点滚入视口（block: nearest）。
+    await waitFor(() =>
+      expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: 'nearest' }),
+    )
+    expect(scrollIntoViewTargets).toContain('/home/user')
+  })
+
+  it('空态区分：仅含文件的目录显示“无子目录”而非“空目录”', async () => {
+    const listings: Record<string, RemoteEntry[]> = {
+      '/': [dirEntry('filesonly')],
+      '/filesonly': [fileEntry('a.txt', 1, undefined, '/filesonly/a.txt')],
+    }
+    listMock.mockImplementation(async (_sessionId, path) => listings[path] ?? [])
+    renderBrowser()
+    await screen.findByTestId('remote-entry-filesonly')
+
+    await openTree()
+    const filesonly = await screen.findByRole('treeitem', { name: 'filesonly' })
+    fireEvent.click(within(filesonly).getByTitle('展开 filesonly'))
+    const noSubdirs = await screen.findByTestId('remote-tree-no-subdirs')
+    expect(noSubdirs.textContent).toBe('无子目录')
+    expect(noSubdirs.getAttribute('role')).toBe('status')
+    expect(noSubdirs.getAttribute('aria-live')).toBe('polite')
+    expect(within(filesonly).queryByTestId('remote-tree-empty')).toBeNull()
+    expect(screen.queryByRole('treeitem', { name: 'a.txt' })).toBeNull()
+  })
+
+  it('roving tabindex：聚焦子节点后仅该节点 tabIndex=0，根节点 -1；方向键仍可移动', async () => {
+    listMock.mockImplementation(async (_sessionId, path) =>
+      path === '/' ? [dirEntry('docs'), dirEntry('other')] : [],
+    )
+    renderBrowser()
+    await screen.findByTestId('remote-entry-docs')
+    await openTree()
+    await screen.findByRole('treeitem', { name: 'docs' })
+    await waitFor(() => expect(document.activeElement).toBe(treeItem('/')))
+
+    act(() => treeItem('docs').focus())
+    expect(treeItem('docs').tabIndex).toBe(0)
+    expect(treeItem('/').tabIndex).toBe(-1)
+
+    fireEvent.keyDown(treeItem('docs'), { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(treeItem('other'))
+    expect(treeItem('other').tabIndex).toBe(0)
+    expect(treeItem('docs').tabIndex).toBe(-1)
+  })
+
+  it('过滤链接条目与不安全名称：只保留普通目录', async () => {
+    const linkDir: RemoteEntry = { ...dirEntry('linkdir'), is_symlink: true }
+    listMock.mockImplementation(async (_sessionId, path) =>
+      path === '/'
+        ? [
+            dirEntry('normal'),
+            linkDir,
+            dirEntry('.', '/.'),
+            dirEntry('..', '/..'),
+            dirEntry('bad/name', '/bad/name'),
+            dirEntry('bad\\name', '/bad\\name'),
+          ]
+        : [],
+    )
+    renderBrowser()
+    await screen.findByTestId('remote-entry-normal')
+    await openTree()
+    await screen.findByRole('treeitem', { name: 'normal' })
+    expect(
+      screen
+        .getAllByRole('treeitem')
+        .map((item) => item.getAttribute('aria-label')),
+    ).toEqual(['/', 'normal'])
+    expect(screen.queryByRole('treeitem', { name: 'linkdir' })).toBeNull()
+    expect(listMock.mock.calls.filter(([, path]) => path === '/linkdir')).toHaveLength(0)
+  })
+
+  it('路径深度超过上限时停止加入并显示上限提示', async () => {
+    const segments = Array.from({ length: 65 }, (_, index) => `d${index + 1}`)
+    updateSftpViewContext(DEFAULT_CONTEXT_KEY, {
+      remotePath: `/${segments.join('/')}`,
+    })
+    listMock.mockImplementation(async (_sessionId, path) => {
+      const depth = path.split('/').filter((segment) => segment !== '').length
+      const next = `d${depth + 1}`
+      return [dirEntry(next, path === '/' ? `/${next}` : `${path}/${next}`)]
+    })
+    renderBrowser()
+    await screen.findByTestId('remote-entry-d66')
+
+    await openTree()
+    const limit = await screen.findByTestId('remote-tree-limit', undefined, {
+      timeout: 5000,
+    })
+    expect(limit.textContent).toBe('目录树已达展开上限，部分目录未显示')
+    // 根 + 深度 1..64，共 65 个节点；深度 65 的路径未加入。
+    expect(screen.getAllByRole('treeitem')).toHaveLength(65)
+  })
+
+  it('关闭后旧路径链不再继续请求祖先；重开按新会话重新加载', async () => {
+    updateSftpViewContext(DEFAULT_CONTEXT_KEY, { remotePath: '/a/b' })
+    const rootGate = deferred<RemoteEntry[]>()
+    let rootCalls = 0
+    listMock.mockImplementation((_sessionId, path) => {
+      if (path === '/') {
+        rootCalls += 1
+        return rootCalls === 1
+          ? rootGate.promise
+          : Promise.resolve([dirEntry('a', '/a')])
+      }
+      return Promise.resolve([])
+    })
+    renderBrowser()
+    await screen.findByTestId('remote-empty')
+
+    await openTree()
+    const loading = await screen.findByTestId('remote-tree-loading')
+    expect(loading.getAttribute('role')).toBe('status')
+    expect(loading.getAttribute('aria-live')).toBe('polite')
+    expect(listMock.mock.calls.filter(([, path]) => path === '/a')).toHaveLength(0)
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByTestId('remote-tree-panel')).toBeNull())
+
+    await act(async () => {
+      rootGate.resolve([dirEntry('a', '/a')])
+      for (let index = 0; index < 5; index += 1) await Promise.resolve()
+    })
+    // 已取消的旧循环在 await 后停止：关闭期间不得请求祖先 /a。
+    expect(listMock.mock.calls.filter(([, path]) => path === '/a')).toHaveLength(0)
+
+    await openTree()
+    await screen.findByRole('treeitem', { name: 'a' })
+    await waitFor(() =>
+      expect(listMock.mock.calls.filter(([, path]) => path === '/a')).toHaveLength(1),
+    )
   })
 
   it('点击树节点导航当前路径，选中态与面包屑/列表同步', async () => {
@@ -879,6 +1025,8 @@ describe('远端目录树（F4 Task 3：懒加载、导航与键盘）', () => {
     const errorBox = await screen.findByTestId('remote-tree-error')
     expect(errorBox.textContent).toContain('目录读取失败：listing failed')
     expect(errorBox.getAttribute('title')).toBe('listing failed')
+    expect(errorBox.getAttribute('role')).toBe('status')
+    expect(errorBox.getAttribute('aria-live')).toBe('polite')
 
     fireEvent.click(within(errorBox).getByRole('button', { name: '重试' }))
     expect(await screen.findByRole('treeitem', { name: 'fixed' })).toBeTruthy()
@@ -914,6 +1062,7 @@ describe('远端目录树（F4 Task 3：懒加载、导航与键盘）', () => {
     await screen.findByTestId('remote-empty')
     const trigger = screen.getByRole('button', { name: '目录树' })
     expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(trigger.getAttribute('aria-haspopup')).toBe('dialog')
 
     await openTree()
     expect(trigger.getAttribute('aria-expanded')).toBe('true')
@@ -993,6 +1142,11 @@ describe('远端目录树（F4 Task 3：懒加载、导航与键盘）', () => {
       /\.sftp-tree-panel\s*\{[^}]*width:\s*min\(320px,\s*calc\(100%\s*-\s*8px\)\)/,
     )
     expect(styles).toMatch(/\.sftp-tree-panel\s*\{[^}]*border:\s*1px solid var\(--line\)/)
+    expect(styles).toMatch(
+      /\.sftp-tree-node:focus-visible\s*>\s*\.sftp-tree-row\s*\{[^}]*outline:\s*1px solid var\(--accent\)/,
+    )
+    // 焦点描边不得再围住整个 treeitem（展开后会框住整棵子树）。
+    expect(styles).not.toMatch(/\.sftp-tree-node:focus-visible\s*\{/)
     expect(styles).toMatch(/\.sftp-tree-node\[aria-selected="true"\][^{]*\{[^}]*var\(--sel\)/)
   })
 })

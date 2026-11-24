@@ -419,6 +419,7 @@
     "treePanelLabel": "远端目录树",
     "treeClose": "关闭目录树",
     "treeEmpty": "空目录",
+    "treeNoSubdirs": "无子目录",
     "treeLimit": "目录树已达展开上限，部分目录未显示",
     "treeUnavailable": "会话已断开，无法打开目录树",
     "treeExpand": "展开 {{name}}",

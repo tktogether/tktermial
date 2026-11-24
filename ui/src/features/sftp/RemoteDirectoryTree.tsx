@@ -50,6 +50,8 @@ interface TreeNode {
   loaded: boolean
   error: string | null
   children: string[]
+  /** 服务器原始条目数（含文件/链接/被过滤名称）：区分空目录与仅含文件目录。 */
+  rawEntryCount: number
   limitReached: boolean
 }
 
@@ -75,6 +77,7 @@ function createNode(path: string, name: string): TreeNode {
     loaded: false,
     error: null,
     children: [],
+    rawEntryCount: 0,
     limitReached: false,
   }
 }
@@ -137,6 +140,11 @@ export default function RemoteDirectoryTree({
   const inflightRef = useRef(new Map<string, Promise<string[] | null>>())
   // 已计入上限的节点路径（保守计数：删除后不回收）。
   const countedPathsRef = useRef(new Set<string>([ROOT_PATH]))
+  // 当前路径链展开的代际：路径变化/关闭/卸载后旧异步循环在下一个 await
+  // 处停止，不再继续请求旧祖先。
+  const revealGenerationRef = useRef(0)
+  // 每次 revealPath 完成递增，供提交后的副作用把选中节点滚入视口。
+  const [revealDone, setRevealDone] = useState(0)
 
   /** 拉取目录：缓存命中直接返回；失败写 error 并返回 null（可重试）。 */
   const loadNode = useCallback(
@@ -218,6 +226,7 @@ export default function RemoteDirectoryTree({
               loaded: true,
               error: null,
               children,
+              rawEntryCount: list.length,
               limitReached,
             }
             return next
@@ -277,33 +286,63 @@ export default function RemoteDirectoryTree({
   }, [])
 
   // 当前路径链条：根与逐级祖先/当前目录自动展开并加载；兄弟分支不请求。
-  const revealPath = useCallback(async (): Promise<void> => {
-    setNodes((prev) => {
-      const root = prev[ROOT_PATH]
-      if (root === undefined || root.expanded) return prev
-      return { ...prev, [ROOT_PATH]: { ...root, expanded: true } }
-    })
-    let children = await loadNode(ROOT_PATH)
-    let prefix = ''
-    for (const segment of currentPath.split('/')) {
-      if (segment === '') continue
-      prefix = `${prefix}/${segment}`
-      // 捕获本轮路径：异步 updater 不得读取后续迭代会改写的 prefix。
-      const nodePath = prefix
-      if (children === null || !children.includes(nodePath)) return
+  // `generation` 在路径变化/关闭/卸载后失效，旧循环不得继续请求更深祖先。
+  const revealPath = useCallback(
+    async (generation: number): Promise<void> => {
+      const isCurrent = (): boolean =>
+        revealGenerationRef.current === generation
       setNodes((prev) => {
-        const node = prev[nodePath]
-        if (node === undefined || node.expanded) return prev
-        return { ...prev, [nodePath]: { ...node, expanded: true } }
+        const root = prev[ROOT_PATH]
+        if (root === undefined || root.expanded) return prev
+        return { ...prev, [ROOT_PATH]: { ...root, expanded: true } }
       })
-      children = await loadNode(nodePath)
-    }
-  }, [currentPath, loadNode])
+      let children = await loadNode(ROOT_PATH)
+      if (!isCurrent()) return
+      let prefix = ''
+      for (const segment of currentPath.split('/')) {
+        if (segment === '') continue
+        prefix = `${prefix}/${segment}`
+        // 捕获本轮路径：异步 updater 不得读取后续迭代会改写的 prefix。
+        const nodePath = prefix
+        if (
+          children === null ||
+          !isCurrent() ||
+          !children.includes(nodePath)
+        ) {
+          return
+        }
+        setNodes((prev) => {
+          const node = prev[nodePath]
+          if (node === undefined || node.expanded) return prev
+          return { ...prev, [nodePath]: { ...node, expanded: true } }
+        })
+        children = await loadNode(nodePath)
+        if (!isCurrent()) return
+      }
+      setRevealDone((done) => done + 1)
+    },
+    [currentPath, loadNode],
+  )
 
   useEffect(() => {
+    const generation = revealGenerationRef.current + 1
+    revealGenerationRef.current = generation
     // oxlint-disable-next-line react/set-state-in-effect -- 展开当前路径链需先落展开/loading 态再异步拉取
-    void revealPath()
+    void revealPath(generation)
+    return () => {
+      // 新一轮展开或卸载：旧循环在下一个 await 后停止。
+      revealGenerationRef.current += 1
+    }
   }, [revealPath, revealNonce])
+
+  // revealPath 完成（DOM 已提交）后把选中节点滚入视口；jsdom 测试环境需 mock。
+  useEffect(() => {
+    if (revealDone === 0) return
+    const selected = Array.from(
+      panelRef.current?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? [],
+    ).find((item) => item.getAttribute('data-tree-path') === currentPath)
+    selected?.scrollIntoView({ block: 'nearest' })
+  }, [revealDone, currentPath])
 
   /** 重试失败节点；成功后再展开当前路径链条（祖先恢复场景）。 */
   const retryNode = (path: string): void => {
@@ -444,6 +483,8 @@ export default function RemoteDirectoryTree({
         <div
           className="sftp-tree-status"
           data-testid="remote-tree-loading"
+          role="status"
+          aria-live="polite"
           style={{ paddingLeft: indent }}
         >
           {t('sftp.loading')}
@@ -455,6 +496,8 @@ export default function RemoteDirectoryTree({
         <div
           className="sftp-tree-status error"
           data-testid="remote-tree-error"
+          role="status"
+          aria-live="polite"
           title={node.error}
           style={{ paddingLeft: indent }}
           onClick={(event) => event.stopPropagation()}
@@ -470,14 +513,35 @@ export default function RemoteDirectoryTree({
         </div>
       )
     }
-    if (node.children.length === 0) {
+    // 原始列表为空才是“空目录”；仅有文件/被过滤条目时是“无子目录”。
+    if (node.loaded && node.rawEntryCount === 0) {
       return (
         <div
           className="sftp-tree-status"
           data-testid="remote-tree-empty"
+          role="status"
+          aria-live="polite"
           style={{ paddingLeft: indent }}
         >
           {t('sftp.treeEmpty')}
+        </div>
+      )
+    }
+    if (
+      node.loaded &&
+      node.children.length === 0 &&
+      !node.limitReached &&
+      node.rawEntryCount > 0
+    ) {
+      return (
+        <div
+          className="sftp-tree-status"
+          data-testid="remote-tree-no-subdirs"
+          role="status"
+          aria-live="polite"
+          style={{ paddingLeft: indent }}
+        >
+          {t('sftp.treeNoSubdirs')}
         </div>
       )
     }
@@ -504,7 +568,12 @@ export default function RemoteDirectoryTree({
         tabIndex={focusedPath === path ? 0 : -1}
         data-tree-path={path}
         data-tree-parent={path === ROOT_PATH ? undefined : parentPath(path)}
-        onFocus={() => setFocusedPath(path)}
+        onFocus={(event) => {
+          // focus 冒泡：仅被聚焦的 treeitem 自己更新 roving 焦点，避免
+          // 祖先节点依次覆盖 focusedPath（最终总是根节点）。
+          if (event.target !== event.currentTarget) return
+          setFocusedPath(path)
+        }}
         onClick={(event) => handleNodeClick(event, path)}
         onKeyDown={(event) => handleNodeKeyDown(event, path)}
       >
