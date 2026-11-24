@@ -97,6 +97,7 @@ import {
 } from './features/sftp/transferSession'
 import { useTransferEvents } from './features/sftp/useTransferEvents'
 import { useTransferStore } from './features/sftp/transferStore'
+import { useTransferHistoryStore } from './features/sftp/transferHistory'
 import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
 import { readPopoutBootstrap } from './features/sftp/popoutQuery'
 import VaultOverlay from './features/vault/VaultOverlay'
@@ -401,10 +402,13 @@ function AppShell() {
   }, [])
 
   // 重启恢复（Task 11）：上一次进程遗留的未完成传输进入 restore-pending，
-  // 待用户打开对应主机会话后可恢复。StrictMode 下只执行一次。
+  // 待用户打开对应主机会话后可恢复。F2 Task 1：主窗口启动加载传输历史
+  // （只读历史键；popout 不挂载 AppShell，历史持久化由本窗口独占）。
+  // StrictMode 下只执行一次。
   useEffect(() => {
     if (transferRestoreStartedRef.current) return
     transferRestoreStartedRef.current = true
+    useTransferHistoryStore.getState().load()
     useTransferStore.getState().restoreFromStorage()
   }, [])
 

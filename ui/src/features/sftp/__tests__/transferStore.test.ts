@@ -5,7 +5,7 @@
 //! IPC 层 mock 是既有项目缝：store 经 transferApi 调 invoke，测试只 mock
 //! `@tauri-apps/api/core` / `@tauri-apps/api/event`。
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import {
   TRANSFER_STORAGE_KEY,
@@ -13,6 +13,11 @@ import {
   type EnqueueRequest,
   type TransferItemView,
 } from '../transferStore'
+import {
+  DEFAULT_TRANSFER_HISTORY_SETTINGS,
+  TRANSFER_HISTORY_STORAGE_KEY,
+  useTransferHistoryStore,
+} from '../transferHistory'
 import type {
   ConflictHandler,
   TransferItemDto,
@@ -23,6 +28,9 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
 
 const invokeMock = vi.mocked(invoke)
+
+/** 固定时钟（F2 Task 1：终态 finishedAt/createdAt 断言）。 */
+const NOW = 1_800_000_000_000
 
 /** 续传源指纹夹具（size + mtime；与后端 `TransferFingerprint` 线格式一致）。 */
 const TEST_FINGERPRINT = { size: 100, mtime_secs: 1_700_000_000 }
@@ -111,6 +119,12 @@ beforeEach(() => {
     return Promise.resolve(undefined)
   })
   window.localStorage.clear()
+  vi.spyOn(Date, 'now').mockReturnValue(NOW)
+  useTransferHistoryStore.setState({
+    records: [],
+    settings: { ...DEFAULT_TRANSFER_HISTORY_SETTINGS },
+    persistenceEnabled: true,
+  })
   useTransferStore.setState({
     items: [],
     activeHostSessions: {},
@@ -119,6 +133,10 @@ beforeEach(() => {
     pendingProgress: {},
     pendingDone: {},
   })
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 describe('进度/完成事件', () => {
@@ -181,6 +199,253 @@ describe('进度/完成事件', () => {
     expect(item.error).toBe('source changed')
     expect(item.bytesDone).toBe(600)
     expect(item.speedBps).toBe(0)
+  })
+})
+
+describe('终态时间戳与历史归档（F2 Task 1）', () => {
+  it('applyDone 成功：finishedAt=当前时间并归档历史；done 行不落 tk-transfers', () => {
+    seed([viewItem({ id: 1, state: 'running', bytesDone: 600, size: 1000 })])
+
+    useTransferStore.getState().applyDone(1, { ok: true })
+
+    const item = useTransferStore.getState().items[0]
+    expect(item).toMatchObject({ state: 'done', finishedAt: NOW })
+    expect(readStorage()).toEqual([])
+    const expectedRecord = {
+      id: 1,
+      sessionId: 7,
+      hostId: 'host-a',
+      direction: 'upload',
+      localPath: 'C:/tmp/a.bin',
+      remotePath: '/home/user/a.bin',
+      size: 1000,
+      result: 'done',
+      finishedAt: NOW,
+    }
+    expect(useTransferHistoryStore.getState().records).toEqual([expectedRecord])
+    expect(JSON.parse(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY) ?? 'null')).toEqual([
+      expectedRecord,
+    ])
+  })
+
+  it('applyDone 失败：finishedAt 写入行并随 tk-transfers 持久化；不归档历史', () => {
+    seed([viewItem({ id: 1, state: 'running', bytesDone: 600, size: 1000 })])
+
+    useTransferStore.getState().applyDone(1, { ok: false, error: 'source changed' })
+
+    const item = useTransferStore.getState().items[0]
+    expect(item).toMatchObject({ state: 'failed', finishedAt: NOW, error: 'source changed' })
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBeNull()
+    expect(readStorage()).toEqual([
+      expect.objectContaining({ id: 1, state: 'failed', finishedAt: NOW }),
+    ])
+  })
+
+  it('失败行 finishedAt 跨重启保留；旧记录缺 finishedAt 仍合法（显示缺省）', () => {
+    seed([viewItem({ id: 4, state: 'running', bytesDone: 10 })])
+    useTransferStore.getState().applyDone(4, { ok: false, error: 'boom' })
+
+    useTransferStore.setState({
+      items: [],
+      activeHostSessions: {},
+      retiredIds: [],
+      busyIds: [],
+      pendingProgress: {},
+      pendingDone: {},
+    })
+    expect(useTransferStore.getState().restoreFromStorage()).toBe(1)
+    expect(useTransferStore.getState().items[0]?.finishedAt).toBe(NOW)
+
+    // 旧版本失败记录没有 finishedAt：缺省合法（Task 2 显示 —）。
+    writePersisted([
+      {
+        id: 3,
+        sessionId: 7,
+        hostId: 'host-a',
+        direction: 'download',
+        localPath: 'C:/tmp/x.bin',
+        remotePath: '/home/user/x.bin',
+        state: 'failed',
+        bytesDone: 512,
+        size: 2048,
+      },
+    ])
+    useTransferStore.setState({
+      items: [],
+      activeHostSessions: {},
+      retiredIds: [],
+      busyIds: [],
+      pendingProgress: {},
+      pendingDone: {},
+    })
+    expect(useTransferStore.getState().restoreFromStorage()).toBe(1)
+    expect(useTransferStore.getState().items[0]?.finishedAt).toBeUndefined()
+  })
+
+  it('reconcile 新 done 行写入 finishedAt 并归档；重复 reconcile 幂等', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 9,
+            session_id: 7,
+            direction: 'download',
+            local_path: 'C:/tmp/d.bin',
+            remote_path: '/srv/d.bin',
+            size: 50,
+            bytes_done: 50,
+            state: 'done',
+            part_path: '',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await useTransferStore.getState().reconcile()
+    const item = useTransferStore.getState().items[0]
+    expect(item).toMatchObject({ id: 9, state: 'done', finishedAt: NOW })
+    expect(useTransferHistoryStore.getState().records).toEqual([
+      expect.objectContaining({
+        id: 9,
+        sessionId: 7,
+        hostId: null,
+        direction: 'download',
+        localPath: 'C:/tmp/d.bin',
+        remotePath: '/srv/d.bin',
+        size: 50,
+        result: 'done',
+        finishedAt: NOW,
+      }),
+    ])
+
+    await useTransferStore.getState().reconcile()
+    expect(useTransferHistoryStore.getState().records).toHaveLength(1)
+    expect(useTransferHistoryStore.getState().records[0].finishedAt).toBe(NOW)
+  })
+
+  it('reconcile 已知 done 行沿用已有 finishedAt 归档', async () => {
+    seed([viewItem({ id: 5, state: 'done', finishedAt: NOW - 5000, bytesDone: 1000 })])
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 5,
+            session_id: 7,
+            direction: 'upload',
+            local_path: 'C:/tmp/a.bin',
+            remote_path: '/home/user/a.bin',
+            size: 1000,
+            bytes_done: 1000,
+            state: 'done',
+            part_path: '',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+
+    await useTransferStore.getState().reconcile()
+
+    expect(useTransferStore.getState().items[0]?.finishedAt).toBe(NOW - 5000)
+    expect(useTransferHistoryStore.getState().records).toEqual([
+      expect.objectContaining({ id: 5, finishedAt: NOW - 5000 }),
+    ])
+  })
+
+  it('done 事件先于行登记：trackEnqueued 消费缓冲后归档', async () => {
+    useTransferStore.getState().applyDone(3, { ok: true })
+
+    await useTransferStore.getState().trackEnqueued(
+      [
+        {
+          hostId: 'host-a',
+          sessionId: 7,
+          direction: 'upload',
+          localPath: 'C:/tmp/a.bin',
+          remotePath: '/home/user/a.bin',
+          size: 100,
+        },
+      ],
+      [{ id: 3 }],
+    )
+
+    expect(useTransferStore.getState().items[0]).toMatchObject({
+      id: 3,
+      state: 'done',
+      finishedAt: NOW,
+    })
+    expect(useTransferHistoryStore.getState().records).toEqual([
+      expect.objectContaining({ id: 3, finishedAt: NOW }),
+    ])
+  })
+
+  it('失败事件先于行登记：写入 finishedAt、随 tk-transfers 持久化、不归档', async () => {
+    useTransferStore.getState().applyDone(3, { ok: false, error: 'boom' })
+
+    await useTransferStore.getState().trackEnqueued(
+      [
+        {
+          hostId: 'host-a',
+          sessionId: 7,
+          direction: 'upload',
+          localPath: 'C:/tmp/a.bin',
+          remotePath: '/home/user/a.bin',
+          size: 100,
+        },
+      ],
+      [{ id: 3 }],
+    )
+
+    expect(useTransferStore.getState().items[0]).toMatchObject({
+      id: 3,
+      state: 'failed',
+      finishedAt: NOW,
+    })
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+    expect(readStorage()).toEqual([
+      expect.objectContaining({ id: 3, state: 'failed', finishedAt: NOW }),
+    ])
+  })
+
+  it('createdAt 在入队登记与 reconcile 新行上设置（仅展示）', async () => {
+    await useTransferStore.getState().trackEnqueued(
+      [
+        {
+          hostId: 'host-a',
+          sessionId: 7,
+          direction: 'upload',
+          localPath: 'C:/tmp/a.bin',
+          remotePath: '/home/user/a.bin',
+          size: 100,
+        },
+      ],
+      [{ id: 3 }],
+    )
+    expect(useTransferStore.getState().items[0]?.createdAt).toBe(NOW)
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'transfer_list') {
+        return Promise.resolve([
+          {
+            id: 6,
+            session_id: 8,
+            direction: 'download',
+            local_path: 'C:/tmp/e.bin',
+            remote_path: '/srv/e.bin',
+            size: 10,
+            bytes_done: 0,
+            state: 'queued',
+            part_path: '',
+          },
+        ])
+      }
+      return Promise.resolve(undefined)
+    })
+    await useTransferStore.getState().reconcile()
+    const created = useTransferStore.getState().items.find((item) => item.id === 6)
+    expect(created?.createdAt).toBe(NOW)
   })
 })
 

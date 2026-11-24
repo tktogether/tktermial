@@ -22,6 +22,11 @@ import {
   useTransferStore,
   type TransferItemView,
 } from '../transferStore'
+import {
+  DEFAULT_TRANSFER_HISTORY_SETTINGS,
+  TRANSFER_HISTORY_STORAGE_KEY,
+  useTransferHistoryStore,
+} from '../transferHistory'
 import type { SessionFailure } from '../../terminal/session'
 import '../../../i18n'
 
@@ -159,6 +164,11 @@ beforeEach(() => {
     retiredIds: [],
     busyIds: [],
     reconcile: reconcileMock,
+    persistenceEnabled: true,
+  })
+  useTransferHistoryStore.setState({
+    records: [],
+    settings: { ...DEFAULT_TRANSFER_HISTORY_SETTINGS },
     persistenceEnabled: true,
   })
   reconcileMock.mockClear()
@@ -324,6 +334,74 @@ describe('SftpPopout：恢复重绘与单写者持久化', () => {
     })
     expect(window.localStorage.getItem(TRANSFER_STORAGE_KEY)).toBe(stored)
   })
+
+  it('popout 历史持久化关闭：reconcile 的 done 行只进内存，不写 tk-transfer-history', async () => {
+    // 主窗口预置历史（弹窗若写历史键会覆写/裁剪主窗口的数据）。
+    const sentinel = JSON.stringify([
+      {
+        id: 1,
+        sessionId: 9,
+        hostId: 'bm-1',
+        direction: 'download',
+        localPath: 'C:\\tmp\\history.bin',
+        remotePath: '/history.bin',
+        size: 10,
+        result: 'done',
+        finishedAt: 1_700_000_000_000,
+      },
+    ])
+    window.localStorage.setItem(TRANSFER_HISTORY_STORAGE_KEY, sentinel)
+
+    const doneRow = {
+      id: 8,
+      session_id: 42,
+      direction: 'upload',
+      local_path: 'C:\\tmp\\done.bin',
+      remote_path: '/done.bin',
+      size: 20,
+      bytes_done: 20,
+      state: 'done',
+      part_path: '',
+    }
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'transfer_list') return [doneRow]
+      if (command === 'remote_list' || command === 'local_list_dir') return []
+      return undefined
+    })
+    // 使用真实 reconcile（不 stub persist/reconcile 本身）。
+    useTransferStore.setState({
+      items: [],
+      activeHostSessions: {},
+      pendingProgress: {},
+      pendingDone: {},
+      retiredIds: [],
+      busyIds: [],
+      reconcile: ORIGINAL_RECONCILE,
+      persistenceEnabled: true,
+    })
+
+    renderPopout()
+
+    await waitFor(() => {
+      expect(
+        useTransferStore.getState().items.some((item) => item.id === 8 && item.state === 'done'),
+      ).toBe(true)
+    })
+    expect(useTransferHistoryStore.getState().persistenceEnabled).toBe(false)
+    // 内存历史可记录（只读视图可展示），但磁盘由主窗口独占。
+    await waitFor(() => {
+      expect(useTransferHistoryStore.getState().records.some((entry) => entry.id === 8)).toBe(true)
+    })
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBe(sentinel)
+
+    // 展开队列再次 reconcile：内存更新，历史键仍不变。
+    fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
+    expect(await screen.findByTestId('transfer-row-8')).toBeTruthy()
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('transfer_list')
+    })
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBe(sentinel)
+  })
 })
 
 describe('SftpPopout：会话断开', () => {
@@ -390,5 +468,38 @@ describe('App 顶层弹出窗口路由', () => {
       screen.getByRole('button', { name: '关闭此窗口' }).click()
     })
     expect(windowMock.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('主窗口启动加载历史（AppShell 调用 load，记录从 localStorage 恢复）', async () => {
+    const finishedAt = Date.now() - 1000
+    window.localStorage.setItem(
+      TRANSFER_HISTORY_STORAGE_KEY,
+      JSON.stringify([
+        {
+          id: 3,
+          sessionId: 7,
+          hostId: 'bm-1',
+          direction: 'download',
+          localPath: 'C:\\tmp\\h.bin',
+          remotePath: '/h.bin',
+          size: 12,
+          result: 'done',
+          finishedAt,
+        },
+      ]),
+    )
+
+    render(<App />)
+
+    await waitFor(() => {
+      expect(useTransferHistoryStore.getState().records).toHaveLength(1)
+    })
+    expect(useTransferHistoryStore.getState().records[0]).toMatchObject({
+      id: 3,
+      hostId: 'bm-1',
+      result: 'done',
+      finishedAt,
+    })
+    expect(document.querySelector('[data-testid="sftp-popout"]')).toBeNull()
   })
 })

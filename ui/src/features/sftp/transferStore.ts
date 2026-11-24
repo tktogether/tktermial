@@ -45,6 +45,7 @@
 
 import { create } from 'zustand'
 import { joinLocalPath, joinRemotePath } from './dragDrop'
+import { useTransferHistoryStore } from './transferHistory'
 import {
   addTransfers,
   cancelTransfer,
@@ -121,6 +122,10 @@ export interface TransferItemView {
   partPath?: string
   /** 源续传凭据（经 transfer_list 捕获；跨会话重绑/重启恢复时回传复核）。 */
   fingerprint?: TransferFingerprint
+  /** 入队登记时间（ms，仅展示；F2 Task 1）。 */
+  createdAt?: number
+  /** 终态完成时间（ms；done/failed 写入，失败行随 `tk-transfers` 持久化）。 */
+  finishedAt?: number
   error?: string
 }
 
@@ -147,6 +152,8 @@ interface PersistedTransferItem {
   size: number
   partPath?: string
   fingerprint?: TransferFingerprint
+  /** 失败行完成时间（ms）；旧记录缺省合法。 */
+  finishedAt?: number
 }
 
 export interface TransferStoreState {
@@ -331,6 +338,7 @@ function parsePersistedItem(value: unknown): PersistedTransferItem | null {
     size,
     partPath,
     fingerprint,
+    finishedAt,
   } = value
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id === 0) return null
   if (!isPositiveInteger(sessionId)) return null
@@ -341,6 +349,7 @@ function parsePersistedItem(value: unknown): PersistedTransferItem | null {
   if (!isRestorableState(state)) return null
   if (!isNonNegativeInteger(bytesDone) || !isNonNegativeInteger(size)) return null
   if (partPath !== undefined && (typeof partPath !== 'string' || partPath === '')) return null
+  if (finishedAt !== undefined && !isNonNegativeInteger(finishedAt)) return null
   let parsedFingerprint: TransferFingerprint | undefined
   if (fingerprint !== undefined) {
     const parsed = parseFingerprint(fingerprint)
@@ -359,6 +368,7 @@ function parsePersistedItem(value: unknown): PersistedTransferItem | null {
     size,
     ...(partPath === undefined ? {} : { partPath }),
     ...(parsedFingerprint === undefined ? {} : { fingerprint: parsedFingerprint }),
+    ...(finishedAt === undefined ? {} : { finishedAt }),
   }
 }
 
@@ -376,6 +386,7 @@ function toPersistedItem(item: TransferItemView): PersistedTransferItem | null {
     size: item.size,
     ...(item.partPath === undefined ? {} : { partPath: item.partPath }),
     ...(item.fingerprint === undefined ? {} : { fingerprint: item.fingerprint }),
+    ...(item.finishedAt === undefined ? {} : { finishedAt: item.finishedAt }),
   }
 }
 
@@ -421,6 +432,8 @@ function viewFromDto(dto: TransferItemDto): TransferItemView {
     bytesDone: dto.bytes_done,
     size: dto.size,
     speedBps: 0,
+    // 入队/对账发现时间（仅展示；历史记录用 finishedAt）。
+    createdAt: Date.now(),
     ...(dto.part_path === '' ? {} : { partPath: dto.part_path }),
     ...(fingerprint === null || fingerprint === undefined ? {} : { fingerprint }),
     ...(dto.error === undefined ? {} : { error: dto.error }),
@@ -509,8 +522,10 @@ async function settleActionFromBackend(
   if (doneEventRevision(id) > beforeDoneRevision) {
     const event = doneEventRecords.get(id)
     if (event !== undefined) {
-      const next = patchItem(get().items, id, (item) =>
-        applyDonePayload(item, event.payload),
+      const next = archiveDoneItems(
+        patchItem(get().items, id, (item) =>
+          applyDonePayload(item, event.payload, Date.now()),
+        ),
       )
       set({
         items: next,
@@ -560,7 +575,7 @@ async function settleActionFromBackend(
   const next = patchItem(get().items, id, (item) =>
     item.state === 'done'
       ? item
-      : { ...item, state: landing, speedBps: 0, error: undefined },
+      : { ...item, state: landing, speedBps: 0, error: undefined, finishedAt: undefined },
   )
   set({ items: next })
   persist(next)
@@ -589,10 +604,12 @@ function doneEventRevision(id: number): number {
   return doneEventRecords.get(id)?.revision ?? 0
 }
 
-/** 应用 done 事件到视图行（成功置 done 满进度，失败置 failed 并保留原因）。 */
+/** 应用 done 事件到视图行（成功置 done 满进度，失败置 failed 并保留原因；
+ * 终态写入 finishedAt，失败行随 tk-transfers 持久化）。 */
 function applyDonePayload(
   item: TransferItemView,
   payload: TransferDonePayload,
+  finishedAt: number,
 ): TransferItemView {
   return {
     ...item,
@@ -600,7 +617,27 @@ function applyDonePayload(
     bytesDone: payload.ok ? item.size : item.bytesDone,
     speedBps: 0,
     error: payload.ok ? undefined : payload.error,
+    finishedAt,
   }
+}
+
+/**
+ * done 行统一归档（F2 Task 1）：缺失 finishedAt 的行补当前时间，并按后端
+ * 任务 id upsert 历史。重复调用幂等；failed/paused 等行不进入历史。
+ */
+function archiveDoneItems(items: TransferItemView[]): TransferItemView[] {
+  const now = Date.now()
+  const next = items.map((item) =>
+    item.state === 'done' && item.finishedAt === undefined
+      ? { ...item, finishedAt: now }
+      : item,
+  )
+  const history = useTransferHistoryStore.getState()
+  for (const item of next) {
+    if (item.state !== 'done' || item.finishedAt === undefined) continue
+    history.recordDone(item, item.finishedAt)
+  }
+  return next
 }
 
 /** 消费未知 id 缓冲事件（progress 先于 done；done 终态覆盖）。 */
@@ -630,13 +667,9 @@ function consumePendingEvents(
     }
     const doneEvent = done[item.id]
     if (doneEvent !== undefined) {
-      nextItems = patchItem(nextItems, item.id, (current) => ({
-        ...current,
-        state: doneEvent.ok ? 'done' : 'failed',
-        bytesDone: doneEvent.ok ? current.size : current.bytesDone,
-        speedBps: 0,
-        error: doneEvent.ok ? undefined : doneEvent.error,
-      }))
+      nextItems = patchItem(nextItems, item.id, (current) =>
+        applyDonePayload(current, doneEvent, Date.now()),
+      )
       done = omitKey(done, item.id)
     }
   }
@@ -678,6 +711,7 @@ function placeRestoredRow(
                     state: landingState,
                     speedBps: 0,
                     error: undefined,
+                    finishedAt: undefined,
                   }),
               ...(item.partPath === undefined && restored.partPath !== undefined
                 ? { partPath: restored.partPath }
@@ -700,6 +734,7 @@ function placeRestoredRow(
         state: landingState,
         speedBps: 0,
         error: undefined,
+        finishedAt: undefined,
       }
       if (partPath === undefined) delete next.partPath
       else next.partPath = partPath
@@ -715,6 +750,7 @@ function placeRestoredRow(
       state: landingState,
       speedBps: 0,
       error: undefined,
+      finishedAt: undefined,
     },
   ]
 }
@@ -820,12 +856,14 @@ async function rebindAcrossSession(
     get().pendingProgress,
     get().pendingDone,
   )
+  // 乱序到达的 done 事件同样归档历史。
+  const items = archiveDoneItems(consumed.items)
   set({
-    items: consumed.items,
+    items,
     pendingProgress: consumed.pendingProgress,
     pendingDone: consumed.pendingDone,
   })
-  persist(consumed.items)
+  persist(items)
   return discardedProgress ? 'restarted' : 'queued'
 }
 
@@ -913,6 +951,8 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
           bytesDone: 0,
           size: request.size,
           speedBps: 0,
+          // 入队登记时间（仅展示；历史记录用 finishedAt）。
+          createdAt: Date.now(),
         })
         known.add(id)
       }
@@ -924,12 +964,14 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       get().pendingProgress,
       get().pendingDone,
     )
+    // done 缓冲事件同样归档历史（事件可能早于行登记）。
+    const items = archiveDoneItems(consumed.items)
     set({
-      items: consumed.items,
+      items,
       pendingProgress: consumed.pendingProgress,
       pendingDone: consumed.pendingDone,
     })
-    persist(consumed.items)
+    persist(items)
     // 后端在 add 返回前可能已完成：立即对账捕获终态/partPath。
     await get().reconcile()
     return ids
@@ -963,12 +1005,15 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       get().pendingProgress,
       get().pendingDone,
     )
+    // reconcile 新/已知 done 行（含缓冲 done 事件）归档历史并补 finishedAt；
+    // 重复调用按 id 幂等。
+    const items = archiveDoneItems(consumed.items)
     set({
-      items: consumed.items,
+      items,
       pendingProgress: consumed.pendingProgress,
       pendingDone: consumed.pendingDone,
     })
-    persist(consumed.items)
+    persist(items)
     return rows
   },
 
@@ -1010,13 +1055,23 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
       }
       return
     }
-    const next = patchItem(get().items, id, (current) => applyDonePayload(current, payload))
+    const finishedAt = Date.now()
+    const next = patchItem(get().items, id, (current) =>
+      applyDonePayload(current, payload, finishedAt),
+    )
     set({
       items: next,
       pendingProgress: omitKey(get().pendingProgress, id),
       pendingDone: omitKey(get().pendingDone, id),
     })
     persist(next)
+    // 成功终态归档历史（失败由 tk-transfers 的 items 承载，不写历史）。
+    if (payload.ok) {
+      const done = findItem(next, id)
+      if (done !== undefined) {
+        useTransferHistoryStore.getState().recordDone(done, finishedAt)
+      }
+    }
   },
 
   async pause(id) {
@@ -1200,12 +1255,14 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
         get().pendingProgress,
         get().pendingDone,
       )
+      // 乱序到达的 done 事件同样归档历史。
+      const items = archiveDoneItems(consumed.items)
       set({
-        items: consumed.items,
+        items,
         pendingProgress: consumed.pendingProgress,
         pendingDone: consumed.pendingDone,
       })
-      persist(consumed.items)
+      persist(items)
       await get().reconcile()
       // 缺指纹丢弃了旧进度：以明确结果提示用户已从头开始。
       return discardedProgress ? 'restarted' : newId
@@ -1250,6 +1307,8 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
         speedBps: 0,
         ...(record.partPath === undefined ? {} : { partPath: record.partPath }),
         ...(record.fingerprint === undefined ? {} : { fingerprint: record.fingerprint }),
+        // 失败行完成时间随旧记录恢复（旧记录缺省合法，Task 2 显示 —）。
+        ...(record.finishedAt === undefined ? {} : { finishedAt: record.finishedAt }),
       })
     }
     set({ items: restored })

@@ -20,6 +20,7 @@ import SftpContent from './SftpContent'
 import type { SftpPopoutContext } from './popoutQuery'
 import { notifyTransferSessionClosed, registerTransferHostSession } from './transferSession'
 import { useTransferStore } from './transferStore'
+import { useTransferHistoryStore } from './transferHistory'
 import { useTransferEvents } from './useTransferEvents'
 import {
   closeWindow,
@@ -105,6 +106,9 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
     // tk-transfers，丢失 hostId/restore-pending 恢复信息。跨重启恢复由主
     // 窗口/F3 负责，这是 F1 接受边界。
     useTransferStore.getState().setPersistenceEnabled(false)
+    // F2 Task 1：历史同样单写者——popout 不 load/不写 tk-transfer-history，
+    // 只在内存在 reconcile 时记录 done（历史 UI 在 Task 2 只读展示）。
+    useTransferHistoryStore.getState().setPersistenceEnabled(false)
     // 恢复/重试门控需要本窗口登记 host 活跃会话；本地上下文（hostId 空）跳过。
     if (hostId !== null && hostId !== '') {
       registerTransferHostSession(hostId, String(sessionId))
