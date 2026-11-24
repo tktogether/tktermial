@@ -132,6 +132,25 @@ describe('computeVirtualWindow：滚动位置与边界', () => {
     expect(window.paddingBottom).toBe(0)
   })
 
+  it('clamp 生效时按末尾首行计算 start/paddingTop（无 clamp 会多出 9 行占位）', () => {
+    // count=100、视口 10 行、总高 3600、可滚动上限 3240。
+    // clamp → scrollTop=3240 → 首行 90 → start=82、paddingTop=2952；
+    // 若移除 clamp，scrollTop=5000 → 首行被 Math.min(count-1) 夹到 99 →
+    // start=91、paddingTop=3276（该用例将失败）。end 两种情况下都为 100，
+    // 因此必须断言 start/paddingTop，不能只看 end。
+    const window = computeVirtualWindow({
+      count: 100,
+      scrollTop: 5000,
+      viewportHeight: viewportRows(10),
+    })
+    expect(window.totalHeight).toBe(100 * SFTP_ROW_HEIGHT)
+    expect(window.start).toBe(82)
+    expect(window.paddingTop).toBe(82 * SFTP_ROW_HEIGHT)
+    expect(window.paddingTop).toBe(2952)
+    expect(window.paddingBottom).toBe(0)
+    expect(window.end).toBe(100)
+  })
+
   it('负值/NaN/Infinity scrollTop 按 0 处理；非法视口高度回退 50 行', () => {
     for (const scrollTop of [-10, Number.NaN, Number.POSITIVE_INFINITY]) {
       const window = computeVirtualWindow({
