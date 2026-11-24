@@ -27,7 +27,22 @@ pub fn run() {
       // 读取会话槽位，凭证库解锁后即可用。
       state.install_transfers(app.handle().clone());
       app.manage(state);
+      // 弹出窗口槽位（F1 Task 2）：固定标签窗口当前绑定的 sessionId。
+      app.manage(commands::SftpPopoutSlot::default());
       Ok(())
+    })
+    // 生命周期（F1 Task 2）：主窗口关闭 → 应用退出并连带关闭弹出窗口，
+    // 不留下孤立 popout；弹出窗口关闭不触发退出（主会话不受影响）。
+    .on_window_event(|window, event| {
+      if window.label() != "main" {
+        return;
+      }
+      if matches!(
+        event,
+        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+      ) {
+        window.app_handle().exit(0);
+      }
     })
     .invoke_handler(tauri::generate_handler![
       // 会话（Task 8）
@@ -40,6 +55,8 @@ pub fn run() {
       commands::session_hostkey_respond,
       // 本机 shell 探测（Round 10 D）
       commands::shell_probe,
+      // 当前会话弹出大窗口（F1 Task 2）
+      commands::sftp_popout_open,
       // 凭证库口令交互（Task 11）
       commands::vault_status,
       commands::vault_unlock,

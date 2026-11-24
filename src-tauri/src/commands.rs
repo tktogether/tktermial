@@ -37,7 +37,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tk_core::credentials::{CredError, Credential, CredentialKind, CredentialStore};
 use tk_core::ssh::{
     HostKeyConfirm, KnownHostEntry, KnownHosts, RemoteEntry, SftpSession, SshAuth, SshConfig,
@@ -2175,6 +2175,200 @@ pub async fn remote_remove(
 #[tauri::command]
 pub fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
     crate::local_fs::list_dir(&path).map_err(AppError::Io)
+}
+
+// —— 当前会话弹出窗口（F1 Task 2） ——
+
+/// 弹出窗口固定标签（同一时间最多一个；capability/default.json 覆盖）。
+pub const SFTP_POPOUT_WINDOW_LABEL: &str = "sftp-popout";
+/// hostId（书签 uuid）最大字符数；异常/超长参数拒绝创建。
+const SFTP_POPOUT_HOST_ID_MAX_CHARS: usize = 128;
+/// 注入/标题使用的 label 最大字符数（前端解析器同值；超长截断可展示）。
+const SFTP_POPOUT_LABEL_MAX_CHARS: usize = 120;
+/// 默认窗口尺寸（brief 固定）。
+const SFTP_POPOUT_WIDTH: f64 = 1200.0;
+const SFTP_POPOUT_HEIGHT: f64 = 800.0;
+const SFTP_POPOUT_MIN_WIDTH: f64 = 720.0;
+const SFTP_POPOUT_MIN_HEIGHT: f64 = 480.0;
+
+/// 弹出窗口槽位：记录当前窗口绑定的 sessionId，用于同会话聚焦 / 不同会话
+/// 销毁重建（窗口标签固定，不能依赖 label 区分会话）。
+#[derive(Default)]
+pub struct SftpPopoutSlot {
+    session_id: Mutex<Option<u64>>,
+}
+
+/// 标题/label 清洗：控制字符折叠为空格、去首尾空白、空值回退 `SFTP`、
+/// 超长按字符（非字节）截断——主机名中文/emoji 不被截半。
+fn sftp_popout_label(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        return String::from("SFTP");
+    }
+    trimmed.chars().take(SFTP_POPOUT_LABEL_MAX_CHARS).collect()
+}
+
+/// 窗口标题：文件标识 + 主机/会话名（不包含凭证或连接细节）。
+fn sftp_popout_title(label: &str) -> String {
+    format!("文件 · {label} · TKTERMINAL")
+}
+
+/// initialization_script：在文档解析前写入 `window.__TK_SFTP_POPOUT__`，
+/// dev（http://localhost:5173）与生产（tauri://）加载路径一致，无 URL 编码
+/// 分支。JSON 由 serde_json 序列化；另外转义 U+2028/U+2029，避免脚本字符串
+/// 在这些行分隔符处被 JS 解析器截断。
+fn sftp_popout_initialization_script(
+    session_id: u64,
+    host_id: Option<&str>,
+    label: &str,
+) -> String {
+    let payload = serde_json::json!({
+        "sessionId": session_id,
+        "hostId": host_id,
+        "label": label,
+    });
+    let json = payload
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    format!("window.__TK_SFTP_POPOUT__ = {json};")
+}
+
+/// 打开/聚焦当前会话弹出窗口：
+/// - `session_id` 必须为正；
+/// - 同会话重复点击 → 聚焦既有窗口（窗口可能被最小化，先还原）；
+/// - 不同会话 → 销毁旧窗口后按固定标签重建（单实例、不累积窗口）；
+/// - 失败返回可展示错误（前端以 action-error 显示，不用原生弹窗）。
+#[tauri::command]
+pub async fn sftp_popout_open(
+    app: AppHandle,
+    slot: State<'_, SftpPopoutSlot>,
+    session_id: u64,
+    host_id: Option<String>,
+    label: String,
+) -> Result<(), String> {
+    if session_id == 0 {
+        return Err(String::from("session id must be positive"));
+    }
+    let host_id = host_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(host) = host_id.as_deref() {
+        if host.chars().count() > SFTP_POPOUT_HOST_ID_MAX_CHARS {
+            return Err(String::from("host id is too long"));
+        }
+        if host.chars().any(char::is_control) {
+            return Err(String::from("host id contains control characters"));
+        }
+    }
+    let label = sftp_popout_label(&label);
+
+    let mut current = slot
+        .session_id
+        .lock()
+        .map_err(|_| String::from("popout state is unavailable"))?;
+    if let Some(window) = app.get_webview_window(SFTP_POPOUT_WINDOW_LABEL) {
+        if *current == Some(session_id) {
+            let _ = window.unminimize();
+            window
+                .show()
+                .map_err(|error| format!("无法显示弹出窗口：{error}"))?;
+            window
+                .set_focus()
+                .map_err(|error| format!("无法聚焦弹出窗口：{error}"))?;
+            return Ok(());
+        }
+        // 不同会话：固定标签只允许一个窗口，关闭旧窗后重建。
+        window
+            .destroy()
+            .map_err(|error| format!("无法关闭旧弹出窗口：{error}"))?;
+        *current = None;
+    }
+
+    let script = sftp_popout_initialization_script(session_id, host_id.as_deref(), &label);
+    let window = WebviewWindowBuilder::new(
+        &app,
+        SFTP_POPOUT_WINDOW_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title(sftp_popout_title(&label))
+    .inner_size(SFTP_POPOUT_WIDTH, SFTP_POPOUT_HEIGHT)
+    .min_inner_size(SFTP_POPOUT_MIN_WIDTH, SFTP_POPOUT_MIN_HEIGHT)
+    .decorations(false)
+    .resizable(true)
+    .disable_drag_drop_handler()
+    .initialization_script(script)
+    .center()
+    .build()
+    .map_err(|error| format!("无法打开弹出窗口：{error}"))?;
+    let _ = window.set_focus();
+    *current = Some(session_id);
+    Ok(())
+}
+
+#[cfg(test)]
+mod popout_tests {
+    use super::*;
+
+    /// 从 initialization_script 取出 JSON 文本（前缀/后缀契约）。
+    fn script_json(script: &str) -> serde_json::Value {
+        let prefix = "window.__TK_SFTP_POPOUT__ = ";
+        let json = script
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(';'))
+            .expect("initialization script wraps JSON");
+        serde_json::from_str(json).expect("initialization script embeds valid JSON")
+    }
+
+    #[test]
+    fn label_is_single_line_and_bounded() {
+        assert_eq!(sftp_popout_label("  web-01  "), "web-01");
+        assert_eq!(sftp_popout_label("a\nb\tc"), "a b c");
+        assert_eq!(sftp_popout_label("   "), "SFTP");
+        let long = "x".repeat(SFTP_POPOUT_LABEL_MAX_CHARS + 20);
+        assert_eq!(
+            sftp_popout_label(&long).chars().count(),
+            SFTP_POPOUT_LABEL_MAX_CHARS,
+            "label truncates by chars"
+        );
+        let chinese = "主机".repeat(SFTP_POPOUT_LABEL_MAX_CHARS);
+        assert_eq!(
+            sftp_popout_label(&chinese).chars().count(),
+            SFTP_POPOUT_LABEL_MAX_CHARS,
+            "multi-byte label truncates by chars, not bytes"
+        );
+    }
+
+    #[test]
+    fn title_contains_label_without_credentials() {
+        let title = sftp_popout_title("web-01");
+        assert!(title.contains("web-01"), "title carries host/session name");
+        assert!(title.contains("文件"), "title carries module label");
+        assert!(!title.contains("password"), "no credentials in title");
+    }
+
+    #[test]
+    fn initialization_script_embeds_expected_payload() {
+        let script = sftp_popout_initialization_script(42, Some("bm-1"), "web-01");
+        let value = script_json(&script);
+        assert_eq!(value["sessionId"], serde_json::json!(42));
+        assert_eq!(value["hostId"], serde_json::json!("bm-1"));
+        assert_eq!(value["label"], serde_json::json!("web-01"));
+    }
+
+    #[test]
+    fn initialization_script_handles_null_host_and_special_chars() {
+        let script = sftp_popout_initialization_script(7, None, "a\"b\\c\u{2028}d");
+        assert!(script.is_ascii(), "line separator escaped inside script");
+        assert!(script.contains("\\u2028"));
+        let value = script_json(&script);
+        assert!(value["hostId"].is_null());
+        assert_eq!(value["label"], serde_json::json!("a\"b\\c\u{2028}d"));
+    }
 }
 
 // —— 解锁路径测试（Round 4 解锁性能） ——

@@ -1,0 +1,111 @@
+//! SFTP 共享内容区（F1 Task 2 从 SftpPanel 提取）：双栏文件浏览 + 传输队列
+//! + 冲突对话框队列。
+//!
+//! - 主文件栏（SftpPanel）与系统弹出窗口（SftpPopout）复用同一实现；
+//!   主面板保留宽度拖拽/收起/键盘行为，弹出窗口只提供标题栏与本内容区；
+//! - 阶段与既有面板语义一致：local=禁用提示、disconnected=断开态（可选
+//!   关闭入口）、pending=会话未建立、ready=远端双栏；
+//! - 传输队列始终随内容挂载，并按当前 hostId/sessionId 过滤（F1 Task 1）。
+
+import { useTranslation } from 'react-i18next'
+import ConflictDialog from './ConflictDialog'
+import DualPane from './DualPane'
+import TransferQueue from './TransferQueue'
+import { useSftpConflictQueue } from './useSftpConflictQueue'
+import type { ConflictHandler } from './transferApi'
+
+/** 内容区阶段（由面板/弹窗按 pane 状态与 sessionId 推导）。 */
+export type SftpContentPhase = 'local' | 'disconnected' | 'pending' | 'ready'
+
+export interface SftpContentProps {
+  /** 传输 store 的主机身份（书签 uuid；本地/未知为 null）。 */
+  hostId: string | null
+  /** 后端 u64 会话号（无效会话为 null）。 */
+  sessionId: number | null
+  phase: SftpContentPhase
+  /** 断开原因原文（放 title，不替代本地化摘要）。 */
+  disconnectDetail?: string
+  /** 断开态正文（弹窗与主面板措辞不同；缺省用主面板文案）。 */
+  disconnectedText?: string
+  /** 断开态关闭入口文案（主面板=关闭分屏；弹窗=关闭此窗口）。 */
+  closeLabel?: string
+  /** 断开态关闭入口（缺省时只显示提示）。 */
+  onClosePane?: () => void
+  /** 测试/集成诊断缝：冲突处理器就绪时回调（生产不传）。 */
+  onConflictHandlerReady?: (handler: ConflictHandler) => void
+}
+
+export default function SftpContent({
+  hostId,
+  sessionId,
+  phase,
+  disconnectDetail,
+  disconnectedText,
+  closeLabel,
+  onClosePane,
+  onConflictHandlerReady,
+}: SftpContentProps) {
+  const { t } = useTranslation()
+  const { conflictCurrent, handleConflict, settleConflict } =
+    useSftpConflictQueue(onConflictHandlerReady)
+
+  return (
+    <>
+      <div className="sftp-panel-body">
+        {phase === 'local' ? (
+          <div className="sftp-panel-note" data-testid="sftp-panel-disabled">
+            {t('sftp.panelLocalDisabled')}
+          </div>
+        ) : phase === 'disconnected' ? (
+          <div
+            className="sftp-panel-note sftp-panel-disconnected"
+            data-testid="sftp-panel-disconnected"
+            title={disconnectDetail}
+          >
+            <span>{disconnectedText ?? t('sftp.panelDisconnected')}</span>
+            {onClosePane !== undefined && (
+              <button type="button" className="btn sftp-close-pane" onClick={onClosePane}>
+                {closeLabel ?? t('session.closePane')}
+              </button>
+            )}
+          </div>
+        ) : phase === 'ready' && sessionId !== null ? (
+          <div className="sftp-panel-content" data-testid="sftp-panel-content">
+            {/* 会话变化以 sessionId 重挂载（两侧路径状态回到起始，不做
+                跨会话猜测）；冲突请求统一由本内容区弹窗解析。 */}
+            <DualPane
+              key={sessionId}
+              hostId={hostId}
+              sessionId={sessionId}
+              onConflict={handleConflict}
+            />
+          </div>
+        ) : (
+          <div className="sftp-panel-note" data-testid="sftp-panel-pending">
+            {t('sftp.panelPending')}
+          </div>
+        )}
+        {/* 底部传输队列抽屉：按当前主机过滤；restore/retry/resume 目标冲突
+            复用本内容区的 ConflictDialog 队列。 */}
+        <TransferQueue
+          hostId={hostId}
+          sessionId={sessionId}
+          onConflict={handleConflict}
+        />
+      </div>
+      {conflictCurrent !== null && (
+        <ConflictDialog
+          key={conflictCurrent.id}
+          open
+          targetPath={
+            conflictCurrent.job.direction === 'upload'
+              ? conflictCurrent.job.remote_path
+              : conflictCurrent.job.local_path
+          }
+          renameCandidate={conflictCurrent.renameCandidate}
+          onResolve={(strategy) => settleConflict(conflictCurrent, strategy)}
+        />
+      )}
+    </>
+  )
+}

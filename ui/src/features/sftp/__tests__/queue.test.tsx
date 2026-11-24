@@ -333,6 +333,52 @@ describe('传输队列抽屉：当前主机作用域', () => {
       expect(within(list).getByTestId(`transfer-row-${id}`)).toBeTruthy()
     }
   })
+
+  it('hostId 非空 + sessionId=null：只显示该主机行，不显示任何无法归属行', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'queued' }),
+      // sessionId 恰好等于行内数字也不得显示：会话作用域已缺失。
+      viewItem({ id: 4, hostId: null, sessionId: 7, state: 'queued' }),
+      viewItem({ id: 5, hostId: 'host-b', sessionId: 8, state: 'queued' }),
+    ])
+    render(<TransferQueue hostId="host-a" sessionId={null} />)
+
+    expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+      '传输中 0 / 排队 1',
+    )
+    openDrawer()
+    expect(rowEl(1)).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-4')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-5')).toBeNull()
+  })
+
+  it('切换 hostId/sessionId 作用域时重置动作错误条', async () => {
+    const retry = vi.fn(async () => {
+      throw new Error('retry failed')
+    })
+    useTransferStore.setState({ retry })
+    seed(
+      [viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'failed', error: 'boom' })],
+      { 'host-a': [7] },
+    )
+    const view = render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openDrawer()
+
+    fireEvent.click(within(rowEl(1)).getByRole('button', { name: '重试' }))
+    expect(await screen.findByTestId('transfer-queue-error')).toBeTruthy()
+
+    // 面板/弹窗切换会话或主机：旧作用域的错误不得带入新上下文。
+    view.rerender(<TransferQueue hostId="host-b" sessionId={8} />)
+    await waitFor(() => {
+      expect(screen.queryByTestId('transfer-queue-error')).toBeNull()
+    })
+
+    // 切回旧作用域同样不复现（真正重置，而非仅按作用域隐藏）。
+    view.rerender(<TransferQueue hostId="host-a" sessionId={7} />)
+    await waitFor(() => {
+      expect(screen.queryByTestId('transfer-queue-error')).toBeNull()
+    })
+  })
 })
 
 describe('传输队列抽屉：行渲染', () => {

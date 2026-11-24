@@ -1,0 +1,168 @@
+//! 当前会话弹出窗口（F1 Task 2）：固定标签 `sftp-popout` 的独立系统窗口。
+//!
+//! - 由 Rust 命令 `sftp_popout_open` 创建（无边框 1200×800、最小 720×480、
+//!   dragDrop 关闭）；启动上下文经 initialization_script 注入，App 顶层
+//!   路由到本组件，不加载主工作区/Vault 覆盖层；
+//! - 独立标题栏：`data-tauri-drag-region` 拖拽区 + 文件标识 + 主机/会话名
+//!   + 最小化/最大化/关闭（复用 windowControls，不显示凭证）；
+//! - 内容复用 SftpContent（双栏 + 冲突队列 + 按当前主机过滤的传输队列）；
+//! - 挂载时订阅传输进度/完成事件、登记 hostId→sessionId、reconcile 后端
+//!   快照；`session://closed/{id}` 只显示断开态与关闭窗口入口，不自动重连
+//!   （重连由主窗口负责，重新弹出由用户再次触发）；
+//! - 两窗口前端 store 独立：关闭本窗口不回写主窗口状态（跨窗口实时同步
+//!   留给 F3 全局总览；本任务只保证后端传输服务为权威）。
+
+import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { listen } from '@tauri-apps/api/event'
+import { Maximize2, Minus, Minimize2, X } from 'lucide-react'
+import SftpContent from './SftpContent'
+import type { SftpPopoutContext } from './popoutQuery'
+import { notifyTransferSessionClosed, registerTransferHostSession } from './transferSession'
+import { useTransferStore } from './transferStore'
+import { useTransferEvents } from './useTransferEvents'
+import {
+  closeWindow,
+  minimizeWindow,
+  toggleMaximizeWindow,
+  useWindowMaximized,
+} from '../../platform/windowControls'
+import type { SessionFailure } from '../terminal/session'
+
+export interface SftpPopoutProps {
+  /** App 顶层解析出的合法启动上下文。 */
+  context: SftpPopoutContext
+}
+
+/** 弹出窗口标题栏（合法弹窗与非法参数错误态共用；label 缺省只显示标识）。 */
+function PopoutHeader({ label }: { label?: string }) {
+  const { t } = useTranslation()
+  const maximized = useWindowMaximized()
+  return (
+    <header className="app-header popout-header" data-tauri-drag-region>
+      <span className="product" data-tauri-drag-region>
+        {t('sftp.panelTitle')}
+      </span>
+      {label !== undefined && (
+        <span className="meta popout-label" data-tauri-drag-region title={label}>
+          {label}
+        </span>
+      )}
+      <span className="titlebar-drag" data-tauri-drag-region />
+      <div className="header-actions">
+        <div className="window-controls">
+          <button
+            type="button"
+            className="win-btn"
+            aria-label={t('app.windowMinimize')}
+            title={t('app.windowMinimize')}
+            onClick={() => void minimizeWindow()}
+          >
+            <Minus size={16} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="win-btn"
+            aria-label={maximized ? t('app.windowRestore') : t('app.windowMaximize')}
+            title={maximized ? t('app.windowRestore') : t('app.windowMaximize')}
+            onClick={() => void toggleMaximizeWindow()}
+          >
+            {maximized ? (
+              <Minimize2 size={16} strokeWidth={1.5} />
+            ) : (
+              <Maximize2 size={16} strokeWidth={1.5} />
+            )}
+          </button>
+          <button
+            type="button"
+            className="win-btn win-btn-close"
+            aria-label={t('app.windowClose')}
+            title={t('app.windowClose')}
+            onClick={() => void closeWindow()}
+          >
+            <X size={16} strokeWidth={1.5} />
+          </button>
+        </div>
+      </div>
+    </header>
+  )
+}
+
+export default function SftpPopout({ context }: SftpPopoutProps) {
+  const { t } = useTranslation()
+  const { sessionId, hostId, label } = context
+  const [disconnected, setDisconnected] = useState<SessionFailure | null>(null)
+
+  // 本窗口独立订阅传输事件：进度/完成落位本窗口 store（与主窗口互不共享）。
+  useTransferEvents()
+
+  useEffect(() => {
+    // 恢复/重试门控需要本窗口登记 host 活跃会话；本地上下文（hostId 空）跳过。
+    if (hostId !== null && hostId !== '') {
+      registerTransferHostSession(hostId, String(sessionId))
+    }
+    // 后端传输服务为权威：挂载即对账，捕获已有任务/终态。
+    void useTransferStore.getState().reconcile()
+
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void listen<SessionFailure>(`session://closed/${sessionId}`, (event) => {
+      // 会话结束：解除登记并把该会话运行中任务本地置暂停；弹窗只进入
+      // 断开态，不自动重连（避免绕过主窗口的凭证预检与 hostkey 流程）。
+      notifyTransferSessionClosed(String(sessionId))
+      setDisconnected(event.payload)
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => {
+        // 监听失败不阻断文件浏览：断开态由主窗口会话状态兜底。
+      })
+
+    return () => {
+      disposed = true
+      unlisten?.()
+      // 关闭弹窗只注销本窗口订阅，不触碰主窗口会话或传输服务。
+    }
+  }, [hostId, sessionId])
+
+  return (
+    <div className="popout-root" data-testid="sftp-popout">
+      <PopoutHeader label={label} />
+      <div className="popout-body">
+        <SftpContent
+          hostId={hostId}
+          sessionId={sessionId}
+          phase={disconnected === null ? 'ready' : 'disconnected'}
+          disconnectDetail={disconnected?.detail ?? undefined}
+          disconnectedText={t('sftp.popoutDisconnected')}
+          closeLabel={t('sftp.popoutCloseAction')}
+          onClosePane={() => void closeWindow()}
+        />
+      </div>
+    </div>
+  )
+}
+
+/**
+ * 非法启动参数错误态：只渲染错误与关闭入口，不挂载文件内容、不发起任何
+ * 文件/传输命令；仍由 ThemeProvider 包裹（App 顶层负责）。
+ */
+export function SftpPopoutInvalid() {
+  const { t } = useTranslation()
+  return (
+    <div className="popout-root" data-testid="sftp-popout-invalid">
+      <PopoutHeader />
+      <div className="popout-error-state">
+        <p className="popout-error-message" role="alert">
+          {t('sftp.popoutInvalid')}
+        </p>
+        <p className="popout-error-hint">{t('sftp.popoutInvalidHint')}</p>
+        <button type="button" className="btn" onClick={() => void closeWindow()}>
+          {t('sftp.popoutCloseAction')}
+        </button>
+      </div>
+    </div>
+  )
+}

@@ -767,6 +767,21 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-panel-collapse:hover { background: var(--cell); color: var(--text); }
 .sftp-panel-collapse:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-panel-collapse:disabled {
+  color: var(--disabled);
+  background: transparent;
+  cursor: default;
+}
+/* 弹出窗口命令失败：应用内错误条（与传输队列错误条同一语法）。 */
+.sftp-panel-error {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--cell);
+  color: var(--danger);
+  font: 12px/1.5 var(--font-note);
+  word-break: break-all;
+}
 .sftp-panel-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .sftp-panel-content { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .sftp-panel-note {
@@ -796,6 +811,54 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-panel-rail:hover { background: var(--cell); color: var(--text); }
 .sftp-panel-rail:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+/* ===== SFTP 弹出大窗口（F1 Task 2） =====
+ * 独立无边框窗口：复用文件头 52px 标题栏语法（拖拽区/标识/主机名/窗口
+ * 控制），内容区复用 SftpContent。直角、1px、全 token，深浅主题一致。 */
+.popout-root {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--bg);
+}
+.popout-header { gap: 12px; }
+.popout-header .popout-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  color: var(--dim-strong);
+}
+.popout-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* 非法启动参数：错误说明 + 关闭入口，不渲染任何文件内容。 */
+.popout-error-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+}
+.popout-error-message {
+  margin: 0;
+  max-width: 560px;
+  font: 13px/1.6 var(--font-note);
+  color: var(--danger);
+}
+.popout-error-hint {
+  margin: 0;
+  max-width: 560px;
+  font: 12px/1.6 var(--font-note);
+  color: var(--dim-strong);
+}
 
 /* ===== 传输队列抽屉（SFTP 面板底部，M2a Task 10） =====
  * 收起态只显示聚合头（running/queued 计数）；展开最多 200px 内滚动。

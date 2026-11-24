@@ -297,6 +297,13 @@ export default function TransferQueue({
   const running = items.filter((item) => item.state === 'running').length
   const queued = items.filter((item) => item.state === 'queued').length
 
+  // 作用域切换（面板活动 pane / 弹窗上下文）：真正清空上一主机/会话的
+  // 动作错误（不仅隐藏——切回旧上下文时也不得复现）。
+  useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- 作用域变化需清空本地错误状态
+    setActionError(null)
+  }, [hostId, sessionId])
+
   // 展开时对账后端快照（捕获 partPath/终态；失败静默由 store 处理）。
   useEffect(() => {
     if (!expanded) return

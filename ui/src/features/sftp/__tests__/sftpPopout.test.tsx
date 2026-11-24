@@ -1,0 +1,314 @@
+//! 当前会话弹出窗口测试（F1 Task 2，TDD）：
+//!
+//! - SftpPopout：独立标题栏（文件标识 + 主机/会话名 + 窗口控制），内容复用
+//!   DualPane/TransferQueue；挂载登记 hostId→sessionId、reconcile、订阅
+//!   `session://closed/{id}`；断开后显示断开态与关闭窗口入口，不自动重连；
+//! - App 顶层路由：注入上下文 → 只渲染 SftpPopout（ThemeProvider 包裹，
+//!   不加载主工作区/Vault 覆盖层）；非法注入 → 错误 + 关闭按钮，不发起
+//!   文件命令；
+//! - 窗口控制经现有 windowControls 封装（jsdom 中 mock Tauri 模块）。
+//!   真实系统窗口行为留给 Task 3 实机门禁。
+
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import App from '../../../App'
+import SftpPopout from '../SftpPopout'
+import type { SftpPopoutContext } from '../popoutQuery'
+import { useTransferStore, type TransferItemView } from '../transferStore'
+import type { SessionFailure } from '../../terminal/session'
+import '../../../i18n'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn().mockResolvedValue('/home/user') }))
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: vi.fn() }))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown> = {}
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+
+const invokeMock = vi.mocked(invoke)
+const listenMock = vi.mocked(listen)
+const getCurrentWindowMock = vi.mocked(getCurrentWindow)
+
+const CONTEXT: SftpPopoutContext = {
+  sessionId: 42,
+  hostId: 'bm-1',
+  label: 'web-01',
+}
+
+type EventHandler = (event: { event: string; id: number; payload: unknown }) => void
+const listeners = new Map<string, EventHandler>()
+
+const reconcileMock = vi.fn(async () => [])
+const windowMock = {
+  minimize: vi.fn(async () => {}),
+  toggleMaximize: vi.fn(async () => {}),
+  isMaximized: vi.fn(async () => false),
+  onResized: vi.fn(async () => () => {}),
+  close: vi.fn(async () => {}),
+}
+
+function setInjected(payload: unknown): void {
+  ;(window as Window & { __TK_SFTP_POPOUT__?: unknown }).__TK_SFTP_POPOUT__ = payload
+}
+
+function clearInjected(): void {
+  delete (window as Window & { __TK_SFTP_POPOUT__?: unknown }).__TK_SFTP_POPOUT__
+}
+
+function emit(name: string, payload: unknown): void {
+  const handler = listeners.get(name)
+  expect(handler, `listener ${name}`).toBeTruthy()
+  act(() => {
+    handler?.({ event: name, id: 1, payload })
+  })
+}
+
+function viewItem(patch: Partial<TransferItemView> = {}): TransferItemView {
+  return {
+    id: 1,
+    sessionId: CONTEXT.sessionId,
+    hostId: CONTEXT.hostId,
+    direction: 'upload',
+    localPath: 'C:\\tmp\\a.bin',
+    remotePath: '/a.bin',
+    state: 'running',
+    bytesDone: 10,
+    size: 100,
+    speedBps: 1024,
+    ...patch,
+  }
+}
+
+function seed(items: TransferItemView[]): void {
+  act(() => {
+    useTransferStore.setState({
+      items,
+      activeHostSessions: {},
+      pendingProgress: {},
+      pendingDone: {},
+      retiredIds: [],
+      busyIds: [],
+    })
+  })
+}
+
+function renderPopout(context: SftpPopoutContext = CONTEXT) {
+  return render(<SftpPopout context={context} />)
+}
+
+beforeAll(() => {
+  if (typeof globalThis.ResizeObserver === 'undefined') {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe(): void {}
+        unobserve(): void {}
+        disconnect(): void {}
+      },
+    )
+  }
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+})
+
+beforeEach(() => {
+  window.localStorage.clear()
+  clearInjected()
+  listeners.clear()
+  // windowControls 在非 Tauri 环境降级为无操作；测试需要窗口控制调用，
+  // 以最小 internals 标记 + 模块 mock 走真实封装路径。
+  ;(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
+  getCurrentWindowMock.mockReturnValue(
+    windowMock as unknown as ReturnType<typeof getCurrentWindow>,
+  )
+  for (const fn of Object.values(windowMock)) fn.mockClear()
+
+  useTransferStore.setState({
+    items: [],
+    activeHostSessions: {},
+    pendingProgress: {},
+    pendingDone: {},
+    retiredIds: [],
+    busyIds: [],
+    reconcile: reconcileMock,
+  })
+  reconcileMock.mockClear()
+
+  invokeMock.mockReset()
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'remote_list' || command === 'local_list_dir') return []
+    if (command === 'transfer_list') return []
+    return undefined
+  })
+  listenMock.mockReset()
+  listenMock.mockImplementation((async (name: string, handler: EventHandler) => {
+    listeners.set(name, handler)
+    return () => {
+      listeners.delete(name)
+    }
+  }) as never)
+})
+
+afterEach(() => {
+  cleanup()
+  clearInjected()
+  delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+})
+
+describe('SftpPopout：标题栏与共享内容', () => {
+  it('显示文件标识与主机/会话名、窗口控制；复用 DualPane 与传输队列', () => {
+    renderPopout()
+
+    expect(screen.getByTestId('sftp-popout')).toBeTruthy()
+    expect(screen.getByText('文件')).toBeTruthy()
+    expect(screen.getByText('web-01')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '最小化' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '最大化' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '关闭窗口' })).toBeTruthy()
+    // 共享内容：双栏（左本地/右远端）与按当前会话过滤的队列。
+    expect(screen.getByTestId('dual-pane')).toBeTruthy()
+    expect(within(screen.getByTestId('dual-pane-remote')).getByTestId('remote-browser')).toBeTruthy()
+    expect(screen.getByTestId('transfer-queue')).toBeTruthy()
+    // 弹出窗口不渲染主工作区/Vault 覆盖层。
+    expect(document.querySelector('.app-main')).toBeNull()
+    expect(document.querySelector('.vault-overlay')).toBeNull()
+  })
+
+  it('窗口控制调用当前窗口（最小化/最大化/关闭），不触碰主窗口 API', async () => {
+    renderPopout()
+
+    await act(async () => {
+      screen.getByRole('button', { name: '最小化' }).click()
+    })
+    expect(windowMock.minimize).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      screen.getByRole('button', { name: '最大化' }).click()
+    })
+    expect(windowMock.toggleMaximize).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      screen.getByRole('button', { name: '关闭窗口' }).click()
+    })
+    expect(windowMock.close).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('SftpPopout：挂载登记与订阅', () => {
+  it('hostId 非空 → 登记 hostId→sessionId、reconcile、监听 session://closed/{id}', async () => {
+    renderPopout()
+
+    await waitFor(() => {
+      expect(useTransferStore.getState().activeHostSessions).toEqual({
+        'bm-1': [CONTEXT.sessionId],
+      })
+    })
+    expect(reconcileMock).toHaveBeenCalledTimes(1)
+    expect(listeners.has(`session://closed/${CONTEXT.sessionId}`)).toBe(true)
+  })
+
+  it('hostId 为空 → 不登记会话（仍 reconcile 与订阅断开事件）', async () => {
+    renderPopout({ ...CONTEXT, hostId: null })
+
+    await waitFor(() => {
+      expect(reconcileMock).toHaveBeenCalledTimes(1)
+    })
+    expect(useTransferStore.getState().activeHostSessions).toEqual({})
+    expect(listeners.has(`session://closed/${CONTEXT.sessionId}`)).toBe(true)
+  })
+
+  it('卸载时注销 session://closed 监听', async () => {
+    const view = renderPopout()
+    await waitFor(() => {
+      expect(listeners.has(`session://closed/${CONTEXT.sessionId}`)).toBe(true)
+    })
+    view.unmount()
+    expect(listeners.has(`session://closed/${CONTEXT.sessionId}`)).toBe(false)
+  })
+})
+
+describe('SftpPopout：会话断开', () => {
+  it('session://closed/{id} → 断开态 + 关闭窗口入口；任务暂停、登记解除、不自动重连', async () => {
+    seed([viewItem()])
+    renderPopout()
+    await waitFor(() => {
+      expect(listeners.has(`session://closed/${CONTEXT.sessionId}`)).toBe(true)
+    })
+
+    const failure: SessionFailure = {
+      code: 'remote_channel_closed',
+      summary: '远端通道已关闭',
+      detail: 'channel closed by peer',
+    }
+    emit(`session://closed/${CONTEXT.sessionId}`, failure)
+
+    expect(screen.getByTestId('sftp-panel-disconnected')).toBeTruthy()
+    expect(
+      screen.getByText('会话已断开，文件列表不可用。关闭此窗口后可在主窗口重新连接。'),
+    ).toBeTruthy()
+    expect(screen.queryByTestId('dual-pane')).toBeNull()
+    expect(screen.queryByTestId('sftp-panel-content')).toBeNull()
+    // 传输登记解除、运行中任务本地置暂停；绝不自动重连。
+    expect(useTransferStore.getState().activeHostSessions).toEqual({})
+    expect(useTransferStore.getState().items[0]?.state).toBe('paused')
+    expect(invokeMock).not.toHaveBeenCalledWith('session_open', expect.anything())
+
+    await act(async () => {
+      screen.getByRole('button', { name: '关闭此窗口' }).click()
+    })
+    expect(windowMock.close).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('App 顶层弹出窗口路由', () => {
+  it('注入合法上下文 → 只渲染 SftpPopout（ThemeProvider 包裹），不加载主工作区', async () => {
+    setInjected({ sessionId: 42, hostId: 'bm-1', label: 'web-01' })
+    render(<App />)
+
+    expect(screen.getByTestId('sftp-popout')).toBeTruthy()
+    expect(screen.getByText('web-01')).toBeTruthy()
+    expect(document.documentElement.dataset.theme).toBe('dark')
+    expect(document.querySelector('.app-main')).toBeNull()
+    expect(document.querySelector('.vault-overlay')).toBeNull()
+    await waitFor(() => {
+      expect(listeners.has('session://closed/42')).toBe(true)
+    })
+  })
+
+  it('注入非法上下文 → 错误 + 关闭按钮，不发起任何文件命令', async () => {
+    setInjected({ sessionId: 0, label: 'web-01' })
+    render(<App />)
+
+    expect(screen.getByTestId('sftp-popout-invalid')).toBeTruthy()
+    expect(
+      screen.getByText('弹出窗口参数无效，无法打开文件浏览。'),
+    ).toBeTruthy()
+    expect(screen.queryByTestId('sftp-popout')).toBeNull()
+    expect(invokeMock).not.toHaveBeenCalledWith('remote_list', expect.anything())
+    expect(invokeMock).not.toHaveBeenCalledWith('transfer_list', expect.anything())
+
+    await act(async () => {
+      screen.getByRole('button', { name: '关闭此窗口' }).click()
+    })
+    expect(windowMock.close).toHaveBeenCalledTimes(1)
+  })
+})

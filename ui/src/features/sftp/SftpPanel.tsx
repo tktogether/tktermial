@@ -12,25 +12,19 @@
 //!   默认收起，折叠态只留右侧窄条按钮；
 //! - 宽度拖拽 280-520px（pointer events + clamp），`tk-sftppanel-width`
 //!   持久化，默认 320；
-//! - 内容区（Task 8）：远端会话挂 DualPane（左本地/右远端固定 50/50）；
-//!   本机会话保持禁用提示；
-//! - 底部传输队列抽屉（Task 10）：始终随展开面板挂载，数据来自传输
-//!   store；冲突请求在面板内维护队列，逐条经 ConflictDialog 解析后回传
-//!   策略给 DualPane 的 onConflict 约定。F1 Task 1 起队列按当前 pane 的
-//!   hostId/sessionId 过滤（本地会话 hostId 为空 → 不显示无法归属的远端行）。
+//! - 内容区（Task 8/F1 Task 2）：共享 SftpContent 挂 DualPane（左本地/右
+//!   远端固定 50/50）、冲突队列与传输队列；本机会话保持禁用提示；
+//! - 弹出大窗口入口（F1 Task 2）：仅远端已建立会话可用，命令失败以应用内
+//!   action-error 展示（i18n，不用原生弹窗）；窗口创建/聚焦由 Rust 负责；
+//! - 主面板保留宽度拖拽/收起/键盘行为；弹出窗口只复用标题栏与内容。
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { PanelRight } from 'lucide-react'
+import { invoke } from '@tauri-apps/api/core'
+import { ExternalLink, PanelRight } from 'lucide-react'
 import { useWorkspace } from '../../stores/workspace'
-import ConflictDialog from './ConflictDialog'
-import DualPane from './DualPane'
-import TransferQueue from './TransferQueue'
-import type {
-  ConflictHandler,
-  ConflictStrategy,
-  TransferJob,
-} from './transferApi'
+import SftpContent, { type SftpContentPhase } from './SftpContent'
+import type { ConflictHandler } from './transferApi'
 
 /** 文件栏宽度边界与默认值（brief 固定：280-520px，默认 320）。 */
 const WIDTH_MIN = 280
@@ -66,14 +60,9 @@ function saveWidth(storage: Storage, width: number): void {
   }
 }
 
-/** 面板内待处理冲突请求（Promise 由 ConflictDialog 选择后 resolve）。 */
-interface PendingConflict {
-  /** 面板内自增请求号（对话框 key：连续冲突逐条重挂载、初始焦点复位）。 */
-  id: number
-  job: TransferJob
-  renameCandidate?: string
-  resolve: (strategy: ConflictStrategy) => void
-  settled: boolean
+/** Tauri 命令错误 → 文本（拒绝值为字符串，前端 Error 取 message）。 */
+function errorText(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason)
 }
 
 export interface SftpPanelProps {
@@ -105,69 +94,22 @@ export default function SftpPanel({
 
   const [open, setOpen] = useState(false)
   const [width, setWidth] = useState(() => loadWidth(window.localStorage))
-
-  // 冲突请求队列：并发多个冲突按到达顺序逐条弹窗（队首展示、resolve 后
-  // 推进到下一条）；Promise 在面板卸载时按 skip 收尾，避免悬挂入队请求。
-  const [conflictCurrent, setConflictCurrent] = useState<PendingConflict | null>(null)
-  const conflictQueueRef = useRef<PendingConflict[]>([])
-  const conflictIdRef = useRef(0)
-  // 卸载守卫（评审 I1）：卸载后到达的冲突（如延迟的恢复探测）没有可展示
-  // 的对话框——必须立即按 skip 结算，否则调用方 await 永久悬挂。
-  const mountedRef = useRef(true)
-
-  useEffect(() => {
-    mountedRef.current = true
-    const queue = conflictQueueRef
-    return () => {
-      mountedRef.current = false
-      for (const request of queue.current) {
-        if (request.settled) continue
-        request.settled = true
-        // 面板关闭/卸载时按安全默认跳过，不静默覆盖目标。
-        request.resolve('skip')
-      }
-      queue.current = []
-    }
-  }, [])
-
-  /** DualPane/恢复共用冲突回调：登记请求并返回等待用户选择的 Promise。
-   * 已卸载时立即返回 skip（不登记、不 setState），保证调用方 Promise 落定。 */
-  const handleConflict: ConflictHandler = (job, renameCandidate) => {
-    if (!mountedRef.current) return Promise.resolve('skip')
-    return new Promise<ConflictStrategy>((resolve) => {
-      conflictIdRef.current += 1
-      const request: PendingConflict = {
-        id: conflictIdRef.current,
-        job,
-        renameCandidate,
-        resolve,
-        settled: false,
-      }
-      conflictQueueRef.current.push(request)
-      // 已有展示中的冲突时不抢占（队首保持）。
-      setConflictCurrent((current) => current ?? request)
-    })
-  }
-
-  /** 用户选择（含 Esc/背板 → skip）：resolve 当前请求并推进队首。 */
-  const settleConflict = (request: PendingConflict, strategy: ConflictStrategy): void => {
-    if (request.settled) return
-    request.settled = true
-    const index = conflictQueueRef.current.indexOf(request)
-    if (index >= 0) conflictQueueRef.current.splice(index, 1)
-    request.resolve(strategy)
-    setConflictCurrent(conflictQueueRef.current[0] ?? null)
-  }
-
-  // 诊断缝：发布当前处理器（每次渲染刷新引用；生产不传则无操作）。
-  useEffect(() => {
-    onConflictHandlerReady?.(handleConflict)
-  })
+  // 弹出窗口命令失败（应用内 action-error；不使用原生弹窗）。
+  const [popoutError, setPopoutError] = useState<{
+    message: string
+    detail?: string
+  } | null>(null)
 
   // 宽度变化即写（单键小值；与侧栏宽度持久化同一模式）。
   useEffect(() => {
     saveWidth(window.localStorage, width)
   }, [width])
+
+  // 切换活动 pane → 上一上下文的弹窗失败错误真正清空（切回也不复现）。
+  useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- 活动 pane 切换需清空上一上下文错误
+    setPopoutError(null)
+  }, [activePaneId])
 
   // Ctrl+Shift+F 全局开关：输入框聚焦时仍生效（与页签快捷键同一纪律）；
   // 覆盖层/对话框打开时不接管（表单优先，与 App 键盘层一致）。
@@ -211,6 +153,33 @@ export default function SftpPanel({
   const sessionId = Number.isSafeInteger(parsedSession) && parsedSession > 0 ? parsedSession : null
   const hostId = pane.bookmarkId
   const title = t('sftp.panelTitle')
+  // 与既有内容渲染条件一致（本机 > 断开 > 有效会话 > 未建立）。
+  const phase: SftpContentPhase = local
+    ? 'local'
+    : disconnected
+      ? 'disconnected'
+      : sessionId !== null
+        ? 'ready'
+        : 'pending'
+  // 弹出大窗口仅远端已建立会话可用（断开/协商中/本机/无效会话禁用）。
+  const popoutAvailable = !local && !disconnected && pane.status === 'established' && sessionId !== null
+
+  /** 弹出当前会话大窗口：Rust 负责单实例（同会话聚焦/不同会话重建）。 */
+  const requestPopout = (): void => {
+    if (!popoutAvailable || sessionId === null) return
+    setPopoutError(null)
+    void invoke('sftp_popout_open', {
+      sessionId,
+      hostId,
+      label: pane.title,
+    }).catch((reason: unknown) => {
+      const detail = errorText(reason)
+      setPopoutError({
+        message: t('sftp.popoutFailed', { reason: detail }),
+        detail,
+      })
+    })
+  }
 
   return (
     <aside
@@ -243,6 +212,18 @@ export default function SftpPanel({
               <button
                 type="button"
                 className="sftp-panel-collapse"
+                aria-label={t('sftp.popoutOpen')}
+                title={
+                  popoutAvailable ? t('sftp.popoutOpen') : t('sftp.popoutUnavailable')
+                }
+                disabled={!popoutAvailable}
+                onClick={requestPopout}
+              >
+                <ExternalLink size={14} strokeWidth={1.5} />
+              </button>
+              <button
+                type="button"
+                className="sftp-panel-collapse"
                 aria-label={t('sftp.panelCollapse')}
                 title={t('sftp.panelCollapse')}
                 onClick={() => setOpen(false)}
@@ -250,69 +231,29 @@ export default function SftpPanel({
                 <PanelRight size={14} strokeWidth={1.5} />
               </button>
             </div>
-            <div className="sftp-panel-body">
-              {local ? (
-                <div className="sftp-panel-note" data-testid="sftp-panel-disabled">
-                  {t('sftp.panelLocalDisabled')}
-                </div>
-              ) : disconnected ? (
-                <div
-                  className="sftp-panel-note sftp-panel-disconnected"
-                  data-testid="sftp-panel-disconnected"
-                  title={pane.failure?.detail ?? undefined}
-                >
-                  <span>{t('sftp.panelDisconnected')}</span>
-                  {onClosePane !== undefined && (
-                    <button
-                      type="button"
-                      className="btn sftp-close-pane"
-                      onClick={() => onClosePane(tabId, activePaneId)}
-                    >
-                      {t('session.closePane')}
-                    </button>
-                  )}
-                </div>
-              ) : sessionId !== null ? (
-                <div className="sftp-panel-content" data-testid="sftp-panel-content">
-                  {/* Task 8：双栏（左本地/右远端）挂入内容区；焦点切到另一
-                      pane 时以 sessionId 重挂载（两侧路径状态回到起始，不做
-                      跨会话猜测）。Task 10：冲突请求统一由本面板弹窗解析。 */}
-                  <DualPane
-                    key={sessionId}
-                    hostId={hostId}
-                    sessionId={sessionId}
-                    onConflict={handleConflict}
-                  />
-                </div>
-              ) : (
-                <div className="sftp-panel-note" data-testid="sftp-panel-pending">
-                  {t('sftp.panelPending')}
-                </div>
-              )}
-              {/* Task 10：底部传输队列抽屉（数据来自传输 store）。Task 11/13：
-                  restore/retry/resume 目标冲突复用本面板的 ConflictDialog 队列。
-                  F1 Task 1：按当前 pane 主机过滤（本地会话 hostId 为空 → 不显示
-                  无法归属的远端任务）。 */}
-              <TransferQueue
-                hostId={hostId}
-                sessionId={sessionId}
-                onConflict={handleConflict}
-              />
-            </div>
-          </div>
-          {conflictCurrent !== null && (
-            <ConflictDialog
-              key={conflictCurrent.id}
-              open
-              targetPath={
-                conflictCurrent.job.direction === 'upload'
-                  ? conflictCurrent.job.remote_path
-                  : conflictCurrent.job.local_path
+            {popoutError !== null && (
+              <div
+                className="sftp-panel-error"
+                data-testid="sftp-popout-error"
+                role="alert"
+                title={popoutError.detail}
+              >
+                {popoutError.message}
+              </div>
+            )}
+            <SftpContent
+              hostId={hostId}
+              sessionId={sessionId}
+              phase={phase}
+              disconnectDetail={pane.failure?.detail ?? undefined}
+              onClosePane={
+                onClosePane === undefined
+                  ? undefined
+                  : () => onClosePane(tabId, activePaneId)
               }
-              renameCandidate={conflictCurrent.renameCandidate}
-              onResolve={(strategy) => settleConflict(conflictCurrent, strategy)}
+              onConflictHandlerReady={onConflictHandlerReady}
             />
-          )}
+          </div>
         </>
       ) : (
         <button

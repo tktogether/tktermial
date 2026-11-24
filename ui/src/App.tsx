@@ -97,6 +97,8 @@ import {
 } from './features/sftp/transferSession'
 import { useTransferEvents } from './features/sftp/useTransferEvents'
 import { useTransferStore } from './features/sftp/transferStore'
+import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
+import { readPopoutBootstrap } from './features/sftp/popoutQuery'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
 import { writeClipboardText } from './features/terminal/clipboard'
@@ -208,11 +210,19 @@ const AUTO_RECONNECT_STABLE_WINDOW_MS = 60_000
 const AUTO_RECONNECT_CODES: ReadonlySet<string> = new Set(['remote_channel_closed'])
 
 function App() {
-  // 主题 Provider 包裹全应用（含解锁前的 vault 覆盖层）：暗色默认，
-  // 状态持久化（tk-theme），切换零动效（design-spec §4/§8）。
+  // 弹出窗口启动路由（F1 Task 2）：Rust initialization_script 注入上下文时
+  // 只渲染 SftpPopout / 非法参数错误态，绕过主工作区与 Vault 覆盖层；主题
+  // Provider 仍然包裹（深浅主题跟随本机持久化）。无注入/无 query → 主窗口。
+  const bootstrap = useMemo(() => readPopoutBootstrap(), [])
   return (
     <ThemeProvider>
-      <AppShell />
+      {bootstrap.kind === 'popout' ? (
+        <SftpPopout context={bootstrap.context} />
+      ) : bootstrap.kind === 'invalid' ? (
+        <SftpPopoutInvalid />
+      ) : (
+        <AppShell />
+      )}
     </ThemeProvider>
   )
 }

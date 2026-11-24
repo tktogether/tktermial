@@ -354,6 +354,8 @@ describe('SftpPanel 传输队列：按活动 pane 主机过滤', () => {
       // hostId 缺失的过渡行：仅同会话匹配时可见。
       queueItem({ id: 3, hostId: null, sessionId: 42 }),
       queueItem({ id: 4, hostId: null, sessionId: 43 }),
+      // bm-2 的额外排队行：两侧计数不同，能区分“切换后未重新过滤”。
+      queueItem({ id: 5, hostId: 'bm-2', sessionId: 43 }),
     ])
 
     const view = renderPanel(tabId, paneId)
@@ -368,13 +370,15 @@ describe('SftpPanel 传输队列：按活动 pane 主机过滤', () => {
     expect(screen.queryByTestId('transfer-row-2')).toBeNull()
     expect(screen.queryByTestId('transfer-row-4')).toBeNull()
 
-    // 活动 pane 切到另一主机：队列只保留该主机行与同会话过渡行。
+    // 活动 pane 切到另一主机：队列只保留该主机行与同会话过渡行；
+    // bm-2 为 3 条、bm-1 为 2 条（计数变化可区分未重新过滤）。
     view.rerender(<SftpPanel tabId={tabId} activePaneId={second} />)
     expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
-      '传输中 0 / 排队 2',
+      '传输中 0 / 排队 3',
     )
     expect(screen.getByTestId('transfer-row-2')).toBeTruthy()
     expect(screen.getByTestId('transfer-row-4')).toBeTruthy()
+    expect(screen.getByTestId('transfer-row-5')).toBeTruthy()
     expect(screen.queryByTestId('transfer-row-1')).toBeNull()
     expect(screen.queryByTestId('transfer-row-3')).toBeNull()
   })
@@ -425,5 +429,72 @@ describe('SftpPanel 宽度拖拽（280-520px 夹取 + tk-sftppanel-width）', ()
     renderPanel(tabId, paneId)
     pressPanelShortcut()
     expect(panelEl().style.width).toBe('280px')
+  })
+})
+
+describe('SftpPanel 弹出大窗口入口', () => {
+  it('远端已建立会话：按钮可用并以 sessionId/hostId/label 调用 sftp_popout_open', () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
+    renderPanel(tabId, paneId)
+    pressPanelShortcut()
+
+    const button = screen.getByRole('button', { name: '弹出大窗口' })
+    expect(button.hasAttribute('disabled')).toBe(false)
+    expect(button.getAttribute('title')).toBe('弹出大窗口')
+
+    fireEvent.click(button)
+    expect(invokeMock).toHaveBeenCalledWith('sftp_popout_open', {
+      sessionId: 101,
+      hostId: 'bm-1',
+      label: 'web-01',
+    })
+  })
+
+  it('命令失败：应用内 action-error（i18n）展示原始原因，不使用原生弹窗', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {})
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'sftp_popout_open') throw new Error('window create failed')
+      return undefined
+    })
+    const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
+    renderPanel(tabId, paneId)
+    pressPanelShortcut()
+
+    fireEvent.click(screen.getByRole('button', { name: '弹出大窗口' }))
+    const error = await screen.findByTestId('sftp-popout-error')
+    expect(error.getAttribute('role')).toBe('alert')
+    expect(error.getAttribute('title')).toBe('window create failed')
+    expect(error.textContent).toContain('打开弹出窗口失败：window create failed')
+    expect(alertSpy).not.toHaveBeenCalled()
+    alertSpy.mockRestore()
+  })
+
+  it('本地会话 / 断开 / 会话未建立：按钮禁用，不发起命令', () => {
+    const local = openEstablishedTab('本机', '303', null, LOCAL_KIND)
+    const localView = renderPanel(local.tabId, local.paneId)
+    pressPanelShortcut()
+    const localButton = screen.getByRole('button', { name: '弹出大窗口' })
+    expect(localButton.hasAttribute('disabled')).toBe(true)
+    expect(localButton.getAttribute('title')).toBe('远端会话建立后可弹出大窗口')
+    fireEvent.click(localButton)
+    expect(invokeMock).not.toHaveBeenCalledWith('sftp_popout_open', expect.anything())
+    localView.unmount()
+
+    const remote = openEstablishedTab('web-02', '202', 'bm-1')
+    act(() => {
+      useWorkspace
+        .getState()
+        .setPaneDisconnected(
+          remote.tabId,
+          remote.paneId,
+          failureForCode('remote_channel_closed', 'remote channel closed'),
+        )
+    })
+    renderPanel(remote.tabId, remote.paneId)
+    pressPanelShortcut()
+    const disconnectedButton = screen.getByRole('button', { name: '弹出大窗口' })
+    expect(disconnectedButton.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(disconnectedButton)
+    expect(invokeMock).not.toHaveBeenCalledWith('sftp_popout_open', expect.anything())
   })
 })
