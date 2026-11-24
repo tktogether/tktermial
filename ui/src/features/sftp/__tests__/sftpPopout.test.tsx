@@ -9,7 +9,7 @@
 //! - 窗口控制经现有 windowControls 封装（jsdom 中 mock Tauri 模块）。
 //!   真实系统窗口行为留给 Task 3 实机门禁。
 
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -17,7 +17,11 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import App from '../../../App'
 import SftpPopout from '../SftpPopout'
 import type { SftpPopoutContext } from '../popoutQuery'
-import { useTransferStore, type TransferItemView } from '../transferStore'
+import {
+  TRANSFER_STORAGE_KEY,
+  useTransferStore,
+  type TransferItemView,
+} from '../transferStore'
 import type { SessionFailure } from '../../terminal/session'
 import '../../../i18n'
 
@@ -61,11 +65,14 @@ type EventHandler = (event: { event: string; id: number; payload: unknown }) => 
 const listeners = new Map<string, EventHandler>()
 
 const reconcileMock = vi.fn(async () => [])
+// 真实 reconcile（I1 持久化守卫测试不能 stub persist/reconcile 本身）。
+const ORIGINAL_RECONCILE = useTransferStore.getState().reconcile
 const windowMock = {
   minimize: vi.fn(async () => {}),
   toggleMaximize: vi.fn(async () => {}),
   isMaximized: vi.fn(async () => false),
   onResized: vi.fn(async () => () => {}),
+  onFocusChanged: vi.fn(async () => () => {}),
   close: vi.fn(async () => {}),
 }
 
@@ -152,6 +159,7 @@ beforeEach(() => {
     retiredIds: [],
     busyIds: [],
     reconcile: reconcileMock,
+    persistenceEnabled: true,
   })
   reconcileMock.mockClear()
 
@@ -243,6 +251,78 @@ describe('SftpPopout：挂载登记与订阅', () => {
     })
     view.unmount()
     expect(listeners.has(`session://closed/${CONTEXT.sessionId}`)).toBe(false)
+  })
+})
+
+describe('SftpPopout：恢复重绘与单写者持久化', () => {
+  it('挂载恢复重绘监听（最小化还原与主窗口一致）', async () => {
+    renderPopout()
+    await waitFor(() => {
+      expect(windowMock.onFocusChanged).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('首次 reconcile 不覆写 tk-transfers，且队列显示后端对账行', async () => {
+    // 主窗口预置：restore-pending + hostId 行（弹窗若持久化会把该文件
+    // 覆写为 hostId=null 的后端快照，导致跨重启恢复信息丢失）。
+    const persisted = [
+      {
+        id: -1,
+        sessionId: 42,
+        hostId: 'bm-1',
+        direction: 'upload',
+        localPath: 'C:\\tmp\\a.bin',
+        remotePath: '/a.bin',
+        state: 'restore-pending',
+        bytesDone: 0,
+        size: 100,
+      },
+    ]
+    const stored = JSON.stringify(persisted)
+    window.localStorage.setItem(TRANSFER_STORAGE_KEY, stored)
+
+    const backendRow = {
+      id: 5,
+      session_id: 42,
+      direction: 'upload',
+      local_path: 'C:\\tmp\\b.bin',
+      remote_path: '/b.bin',
+      size: 200,
+      bytes_done: 0,
+      state: 'queued',
+      part_path: '',
+    }
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'transfer_list') return [backendRow]
+      if (command === 'remote_list' || command === 'local_list_dir') return []
+      return undefined
+    })
+    // 使用真实 reconcile（不 stub persist/reconcile 本身），仅替换 store 动作引用。
+    useTransferStore.setState({
+      items: [],
+      activeHostSessions: {},
+      pendingProgress: {},
+      pendingDone: {},
+      retiredIds: [],
+      busyIds: [],
+      reconcile: ORIGINAL_RECONCILE,
+      persistenceEnabled: true,
+    })
+
+    renderPopout()
+    await waitFor(() => {
+      expect(useTransferStore.getState().items.some((item) => item.id === 5)).toBe(true)
+    })
+    expect(useTransferStore.getState().persistenceEnabled).toBe(false)
+    expect(window.localStorage.getItem(TRANSFER_STORAGE_KEY)).toBe(stored)
+
+    // 队列展开会再次 reconcile：后端行可见、内存更新，但磁盘仍由主窗口独占。
+    fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
+    expect(await screen.findByTestId('transfer-row-5')).toBeTruthy()
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('transfer_list')
+    })
+    expect(window.localStorage.getItem(TRANSFER_STORAGE_KEY)).toBe(stored)
   })
 })
 

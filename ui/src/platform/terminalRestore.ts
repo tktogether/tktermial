@@ -51,7 +51,7 @@ export function repaintAfterRestore(): void {
 }
 
 /** 恢复事件监听（双保险）：document.visibilitychange（visible）+ Tauri 窗口
- * focus（onFocusChanged payload=true）。在 AppShell 挂载一次。 */
+ * focus（onFocusChanged payload=true）。AppShell 与 SFTP 弹出窗口各挂载一次。 */
 export function useRestoreRepaint(): void {
   useEffect(() => {
     if (typeof document === 'undefined') return

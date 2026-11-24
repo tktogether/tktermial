@@ -27,6 +27,7 @@ import {
   toggleMaximizeWindow,
   useWindowMaximized,
 } from '../../platform/windowControls'
+import { useRestoreRepaint } from '../../platform/terminalRestore'
 import type { SessionFailure } from '../terminal/session'
 
 export interface SftpPopoutProps {
@@ -95,8 +96,15 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
 
   // 本窗口独立订阅传输事件：进度/完成落位本窗口 store（与主窗口互不共享）。
   useTransferEvents()
+  // 弹出窗口最小化→还原的首帧重绘防御（与 AppShell 同一钩子）。
+  useRestoreRepaint()
 
   useEffect(() => {
+    // 单写者（评审 I1）：本窗口 store 只改内存，禁用 localStorage 持久化；
+    // 否则首次 reconcile 的后端快照（hostId=null）会覆写主窗口的
+    // tk-transfers，丢失 hostId/restore-pending 恢复信息。跨重启恢复由主
+    // 窗口/F3 负责，这是 F1 接受边界。
+    useTransferStore.getState().setPersistenceEnabled(false)
     // 恢复/重试门控需要本窗口登记 host 活跃会话；本地上下文（hostId 空）跳过。
     if (hostId !== null && hostId !== '') {
       registerTransferHostSession(hostId, String(sessionId))

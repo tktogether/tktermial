@@ -304,6 +304,8 @@
     "panelDisconnected": "会话已断开，远端文件列表不可用。关闭此分屏后可重新连接主机。",
     "popoutOpen": "弹出大窗口",
     "popoutUnavailable": "远端会话建立后可弹出大窗口",
+    "popoutUnavailableLabel": "弹出大窗口（需远端会话已建立）",
+    "popoutUnavailableHint": "远端会话建立后可弹出大窗口。",
     "popoutFailed": "打开弹出窗口失败：{{reason}}",
     "popoutDisconnected": "会话已断开，文件列表不可用。关闭此窗口后可在主窗口重新连接。",
     "popoutInvalid": "弹出窗口参数无效，无法打开文件浏览。",

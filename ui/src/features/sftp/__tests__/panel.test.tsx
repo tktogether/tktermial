@@ -441,6 +441,7 @@ describe('SftpPanel 弹出大窗口入口', () => {
     const button = screen.getByRole('button', { name: '弹出大窗口' })
     expect(button.hasAttribute('disabled')).toBe(false)
     expect(button.getAttribute('title')).toBe('弹出大窗口')
+    expect(button.getAttribute('aria-describedby')).toBeNull()
 
     fireEvent.click(button)
     expect(invokeMock).toHaveBeenCalledWith('sftp_popout_open', {
@@ -473,9 +474,18 @@ describe('SftpPanel 弹出大窗口入口', () => {
     const local = openEstablishedTab('本机', '303', null, LOCAL_KIND)
     const localView = renderPanel(local.tabId, local.paneId)
     pressPanelShortcut()
-    const localButton = screen.getByRole('button', { name: '弹出大窗口' })
+    // M3：不可用原因可读（aria-label 含原因 + aria-describedby 隐藏说明），
+    // 不依赖 disabled title。
+    const localButton = screen.getByRole('button', {
+      name: '弹出大窗口（需远端会话已建立）',
+    })
     expect(localButton.hasAttribute('disabled')).toBe(true)
     expect(localButton.getAttribute('title')).toBe('远端会话建立后可弹出大窗口')
+    const describedBy = localButton.getAttribute('aria-describedby')
+    expect(describedBy).toBeTruthy()
+    expect(document.getElementById(describedBy as string)?.textContent).toBe(
+      '远端会话建立后可弹出大窗口。',
+    )
     fireEvent.click(localButton)
     expect(invokeMock).not.toHaveBeenCalledWith('sftp_popout_open', expect.anything())
     localView.unmount()
@@ -492,8 +502,11 @@ describe('SftpPanel 弹出大窗口入口', () => {
     })
     renderPanel(remote.tabId, remote.paneId)
     pressPanelShortcut()
-    const disconnectedButton = screen.getByRole('button', { name: '弹出大窗口' })
+    const disconnectedButton = screen.getByRole('button', {
+      name: '弹出大窗口（需远端会话已建立）',
+    })
     expect(disconnectedButton.hasAttribute('disabled')).toBe(true)
+    expect(disconnectedButton.getAttribute('aria-describedby')).toBeTruthy()
     fireEvent.click(disconnectedButton)
     expect(invokeMock).not.toHaveBeenCalledWith('sftp_popout_open', expect.anything())
   })

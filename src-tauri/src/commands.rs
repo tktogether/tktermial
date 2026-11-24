@@ -2190,12 +2190,18 @@ const SFTP_POPOUT_WIDTH: f64 = 1200.0;
 const SFTP_POPOUT_HEIGHT: f64 = 800.0;
 const SFTP_POPOUT_MIN_WIDTH: f64 = 720.0;
 const SFTP_POPOUT_MIN_HEIGHT: f64 = 480.0;
+/// 旧窗口销毁后等待固定标签释放的上限（评审 I2：有界轮询，不无限等待）。
+const SFTP_POPOUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 首次退避间隔与最大退避间隔（短轮询，近似事件循环处理延迟）。
+const SFTP_POPOUT_RELEASE_FIRST_DELAY: Duration = Duration::from_millis(20);
+const SFTP_POPOUT_RELEASE_MAX_DELAY: Duration = Duration::from_millis(100);
 
 /// 弹出窗口槽位：记录当前窗口绑定的 sessionId，用于同会话聚焦 / 不同会话
-/// 销毁重建（窗口标签固定，不能依赖 label 区分会话）。
+/// 销毁重建（窗口标签固定，不能依赖 label 区分会话）。tokio Mutex 允许
+/// 命令在等待旧标签释放期间跨 `.await` 持有串行化守卫。
 #[derive(Default)]
 pub struct SftpPopoutSlot {
-    session_id: Mutex<Option<u64>>,
+    session_id: tokio::sync::Mutex<Option<u64>>,
 }
 
 /// 标题/label 清洗：控制字符折叠为空格、去首尾空白、空值回退 `SFTP`、
@@ -2238,6 +2244,33 @@ fn sftp_popout_initialization_script(
     format!("window.__TK_SFTP_POPOUT__ = {json};")
 }
 
+/// 有界轮询固定标签释放（评审 I2）：`destroy()` 由事件循环异步处理，立即
+/// `build()` 可能因标签仍占用而失败。首次 20ms、翻倍至最大 100ms，总上限
+/// 2s；超时返回可展示错误，不无限等待。
+async fn wait_until_popout_released<F>(mut occupied: F) -> Result<(), String>
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + SFTP_POPOUT_RELEASE_TIMEOUT;
+    let mut delay = SFTP_POPOUT_RELEASE_FIRST_DELAY;
+    while occupied() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(String::from("旧弹出窗口未能及时关闭，请稍后重试"));
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(SFTP_POPOUT_RELEASE_MAX_DELAY);
+    }
+    Ok(())
+}
+
+/// 生产入口：固定标签是否仍被窗口管理器占用。
+async fn wait_for_popout_release(app: &AppHandle) -> Result<(), String> {
+    wait_until_popout_released(|| {
+        app.get_webview_window(SFTP_POPOUT_WINDOW_LABEL).is_some()
+    })
+    .await
+}
+
 /// 打开/聚焦当前会话弹出窗口：
 /// - `session_id` 必须为正；
 /// - 同会话重复点击 → 聚焦既有窗口（窗口可能被最小化，先还原）；
@@ -2267,10 +2300,7 @@ pub async fn sftp_popout_open(
     }
     let label = sftp_popout_label(&label);
 
-    let mut current = slot
-        .session_id
-        .lock()
-        .map_err(|_| String::from("popout state is unavailable"))?;
+    let mut current = slot.session_id.lock().await;
     if let Some(window) = app.get_webview_window(SFTP_POPOUT_WINDOW_LABEL) {
         if *current == Some(session_id) {
             let _ = window.unminimize();
@@ -2282,11 +2312,13 @@ pub async fn sftp_popout_open(
                 .map_err(|error| format!("无法聚焦弹出窗口：{error}"))?;
             return Ok(());
         }
-        // 不同会话：固定标签只允许一个窗口，关闭旧窗后重建。
+        // 不同会话：固定标签只允许一个窗口；先销毁并等待管理器释放标签，
+        // 避免立即 rebuild 命中“label already exists”。
         window
             .destroy()
             .map_err(|error| format!("无法关闭旧弹出窗口：{error}"))?;
         *current = None;
+        wait_for_popout_release(&app).await?;
     }
 
     let script = sftp_popout_initialization_script(session_id, host_id.as_deref(), &label);
@@ -2368,6 +2400,32 @@ mod popout_tests {
         let value = script_json(&script);
         assert!(value["hostId"].is_null());
         assert_eq!(value["label"], serde_json::json!("a\"b\\c\u{2028}d"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_wait_polls_until_window_leaves() {
+        let mut checks = 0;
+        let result = wait_until_popout_released(|| {
+            checks += 1;
+            checks <= 3
+        })
+        .await;
+        assert!(result.is_ok(), "window release observed within bound");
+        assert_eq!(checks, 4, "released state is re-checked before build");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_wait_times_out_bounded_with_displayable_error() {
+        let start = tokio::time::Instant::now();
+        let result = wait_until_popout_released(|| true).await;
+        let error = result.expect_err("still-occupied label must time out");
+        assert!(error.contains("旧弹出窗口"), "error is displayable: {error}");
+        assert!(start.elapsed() >= SFTP_POPOUT_RELEASE_TIMEOUT);
+        assert!(
+            start.elapsed() < SFTP_POPOUT_RELEASE_TIMEOUT + Duration::from_secs(1),
+            "bounded wait, not infinite: {:?}",
+            start.elapsed()
+        );
     }
 }
 

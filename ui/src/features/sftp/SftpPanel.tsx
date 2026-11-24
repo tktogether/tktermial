@@ -18,7 +18,7 @@
 //!   action-error 展示（i18n，不用原生弹窗）；窗口创建/聚焦由 Rust 负责；
 //! - 主面板保留宽度拖拽/收起/键盘行为；弹出窗口只复用标题栏与内容。
 
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { invoke } from '@tauri-apps/api/core'
 import { ExternalLink, PanelRight } from 'lucide-react'
@@ -94,6 +94,8 @@ export default function SftpPanel({
 
   const [open, setOpen] = useState(false)
   const [width, setWidth] = useState(() => loadWidth(window.localStorage))
+  // 不可用原因的可访问说明（M3：aria-label + aria-describedby，不只靠 title）。
+  const popoutHintId = useId()
   // 弹出窗口命令失败（应用内 action-error；不使用原生弹窗）。
   const [popoutError, setPopoutError] = useState<{
     message: string
@@ -212,15 +214,29 @@ export default function SftpPanel({
               <button
                 type="button"
                 className="sftp-panel-collapse"
-                aria-label={t('sftp.popoutOpen')}
+                aria-label={
+                  popoutAvailable
+                    ? t('sftp.popoutOpen')
+                    : t('sftp.popoutUnavailableLabel')
+                }
                 title={
                   popoutAvailable ? t('sftp.popoutOpen') : t('sftp.popoutUnavailable')
                 }
+                aria-describedby={popoutAvailable ? undefined : popoutHintId}
                 disabled={!popoutAvailable}
                 onClick={requestPopout}
               >
                 <ExternalLink size={14} strokeWidth={1.5} />
               </button>
+              {!popoutAvailable && (
+                <span
+                  id={popoutHintId}
+                  className="visually-hidden"
+                  data-testid="sftp-popout-unavailable-hint"
+                >
+                  {t('sftp.popoutUnavailableHint')}
+                </span>
+              )}
               <button
                 type="button"
                 className="sftp-panel-collapse"

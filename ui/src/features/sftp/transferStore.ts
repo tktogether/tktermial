@@ -165,6 +165,13 @@ export interface TransferStoreState {
   pendingProgress: Record<number, TransferProgressPayload>
   /** 行登记前到达的未知 id 完成事件。 */
   pendingDone: Record<number, TransferDonePayload>
+  /** localStorage 持久化开关（F1 Task 2 评审 I1 单写者）：默认 true（主
+   * 窗口）；弹出窗口挂载时置 false，reconcile/动作只改内存，避免用独立
+   * store 覆写主窗口的 `tk-transfers`（restore-pending/hostId 记录不得被
+   * 清空或降级为 hostId=null）。 */
+  persistenceEnabled: boolean
+  /** 切换本窗口的持久化开关（弹窗挂载时关闭；测试可显式复位）。 */
+  setPersistenceEnabled(enabled: boolean): void
   /** 登记后端入队结果：有 id 的项进入队列视图（冲突/跳过项忽略），消费
    * 缓冲事件，并立即 `transfer_list` 对账（捕获 partPath/终态）。 */
   trackEnqueued(requests: EnqueueRequest[], results: TransferAddResult[]): Promise<number[]>
@@ -374,6 +381,9 @@ function toPersistedItem(item: TransferItemView): PersistedTransferItem | null {
 
 /** 写入 localStorage（隐私模式等失败静默：内存状态仍然生效）。 */
 function persist(items: TransferItemView[]): void {
+  // 单写者（F1 Task 2 评审 I1）：弹出窗口关闭持久化后，reconcile/动作只改
+  // 内存，绝不用独立视图覆写主窗口拥有的 tk-transfers。
+  if (!useTransferStore.getState().persistenceEnabled) return
   try {
     const records = items.flatMap((item) => {
       const record = toPersistedItem(item)
@@ -854,6 +864,11 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
   busyIds: [],
   pendingProgress: {},
   pendingDone: {},
+  persistenceEnabled: true,
+
+  setPersistenceEnabled(enabled) {
+    set({ persistenceEnabled: enabled })
+  },
 
   async trackEnqueued(requests, results) {
     let next = [...get().items]
