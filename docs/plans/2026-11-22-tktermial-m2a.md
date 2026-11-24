@@ -258,7 +258,7 @@ type TransferItemView = { id: number; sessionId: number; direction: 'upload'|'do
 - Test: `ui/src/features/sftp/__tests__/localBrowser.test.tsx`、`remoteBrowser.test.tsx`；`src-tauri/src/local_fs.rs` 单测
 
 **Interfaces:**
-- 排序键 `name | mtime`，方向 `asc | desc`；对两侧列表同时生效；文件夹与文件一起比较（名称使用大小写不敏感自然序，mtime 缺失排末尾/固定规则），同值以名称升序作稳定次级键。
+- 排序键 `name | mtime`，方向 `asc | desc`；本地与远端两侧都支持，但各自维护排序状态（默认均为名称升序，不要求跨栏联动）；文件夹与文件一起比较（名称使用大小写不敏感自然序，mtime 缺失排末尾/固定规则），同值以名称升序作稳定次级键。
 - UI 使用列头/排序按钮切换键与方向（可访问、可见当前排序状态）；默认名称升序；状态为浏览器会话内状态（本任务不要求持久化，若实现成本低可 localStorage）。
 - 本地 DTO 提供目录 mtime；远端 mtime 继续使用既有 `mtime`（缺失显示 `—` 且排序规则明确）。
 
