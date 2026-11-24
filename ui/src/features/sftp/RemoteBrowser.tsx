@@ -28,8 +28,21 @@
 //! - 临时文件清理（F2b Task 2）：工具栏“清理临时文件”按钮扫描当前远端
 //!   目录中由本应用生成的 `.part`，候选默认全选；确认后只删除勾选项并
 //!   刷新列表；会话号无效（未建立/断开）时按钮禁用并以 title 说明原因。
+//! - 视图上下文（F3 Task 1）：按 contextKey 恢复/写回 remotePath、
+//!   remoteSort 与 `.sftp-list` 滚动位置；有保存路径直接加载，否则 `/`；
+//!   读取失败保留该路径供重试；contextKey/sessionId 变化由外层 key 重挂载。
 
-import { useEffect, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type MouseEvent,
+  type ReactNode,
+  type UIEvent,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Eraser,
@@ -47,7 +60,12 @@ import SortControls from './SortControls'
 import PartCleanupDialog from './PartCleanupDialog'
 import { protectedPartPaths, type PartDeleteFailure } from './partCleanup'
 import { formatBytes, formatRemoteMtime } from './format'
-import { DEFAULT_SORT, sortDirectoryEntries, type SortState } from './sorting'
+import { sortDirectoryEntries, type SortState } from './sorting'
+import {
+  getSftpViewContext,
+  normalizeContextKey,
+  updateSftpViewContext,
+} from './sftpViewContext'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
   LOCAL_DRAG_MIME,
@@ -77,6 +95,8 @@ import {
 export { REMOTE_DRAG_MIME } from './dragDrop'
 
 export interface RemoteBrowserProps {
+  /** 视图上下文键（缺省 default；用于路径/排序/滚动隔离）。 */
+  contextKey?: string
   /** 传输 store 的主机身份（入队登记与重启恢复门控用）。 */
   hostId: string | null
   /** 后端 u64 会话号（SftpPanel 已校验为正安全整数）。 */
@@ -165,21 +185,34 @@ function classifyLoadFailure(reason: string): LoadFailureKind {
   return 'generic'
 }
 
-export default function RemoteBrowser({
+type RemoteBrowserViewProps = RemoteBrowserProps & { contextKey: string }
+
+function RemoteBrowserView({
+  contextKey,
   hostId,
   sessionId,
   onConflict,
   onDragOverChange,
-}: RemoteBrowserProps) {
+}: RemoteBrowserViewProps) {
   const { t } = useTranslation()
-  const [path, setPath] = useState('/')
+  // 当前 contextKey 的初始视图：有保存路径直接加载，否则远端根 `/`。
+  const initialView = getSftpViewContext(contextKey)
+  const [path, setPath] = useState(() => {
+    const savedPath = initialView.remotePath
+    return savedPath === undefined || savedPath === '' ? '/' : savedPath
+  })
   const [entries, setEntries] = useState<RemoteEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
-  const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
+  const [sort, setSort] = useState<SortState>(initialView.remoteSort)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  // 挂载时读取当前 contextKey 的滚动位置；列表加载成功后恢复一次。
+  const scrollRestoreRef = useRef<number | null>(
+    initialView.remoteScrollTop > 0 ? initialView.remoteScrollTop : null,
+  )
   const dragOver = useDragOverSignal(onDragOverChange)
   const [prompt, setPrompt] = useState<PromptState | null>(null)
   const [pendingDelete, setPendingDelete] = useState<RemoteEntry | null>(null)
@@ -206,6 +239,9 @@ export default function RemoteBrowser({
   /** 切换目录（清空动作错误与旧列表；同路径点击不重复拉取）。 */
   const navigate = (next: string): void => {
     if (next === path) return
+    // 路径写回当前上下文；新目录从顶部开始，旧滚动不再恢复。
+    updateSftpViewContext(contextKey, { remotePath: next, remoteScrollTop: 0 })
+    scrollRestoreRef.current = null
     setLoading(true)
     setError(null)
     setActionError(null)
@@ -213,6 +249,17 @@ export default function RemoteBrowser({
     setCleanupNotice(null)
     setEntries([])
     setPath(next)
+  }
+
+  /** 排序变化：组件状态 + 当前上下文写回（远端侧独立）。 */
+  const changeSort = (next: SortState): void => {
+    setSort(next)
+    updateSftpViewContext(contextKey, { remoteSort: next })
+  }
+
+  /** 列表滚动：按当前 contextKey 记录位置（不触发组件重渲染）。 */
+  const handleScroll = (event: UIEvent<HTMLDivElement>): void => {
+    updateSftpViewContext(contextKey, { remoteScrollTop: event.currentTarget.scrollTop })
   }
 
   // 当前路径列表：sessionId / path / 重试代次变化即拉取；卸载或切换时丢弃
@@ -243,6 +290,17 @@ export default function RemoteBrowser({
       active = false
     }
   }, [sessionId, path, reloadToken, t])
+
+  // 列表加载完成后恢复当前 contextKey 的滚动位置；读取失败保留待恢复值，
+  // 重试成功后再应用。contextKey 变化由外层 key 重挂载，旧滚动不会带入。
+  useLayoutEffect(() => {
+    if (loading || error !== null) return
+    const target = scrollRestoreRef.current
+    if (target === null) return
+    scrollRestoreRef.current = null
+    const list = listRef.current
+    if (list !== null) list.scrollTop = target
+  }, [loading, error, entries.length])
 
   // 排序只作用于当前目录视图：复制后排序，不修改 IPC 返回数组的顺序。
   // 导航/刷新改变 entries 后自动重新应用；卸载即随组件状态重置。
@@ -597,8 +655,10 @@ export default function RemoteBrowser({
     <div
       className="remote-browser"
       data-testid="remote-browser"
+      data-context-key={contextKey}
       data-host-id={hostId ?? ''}
       data-session-id={String(sessionId)}
+      data-path={path}
       aria-busy={loading}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -688,7 +748,7 @@ export default function RemoteBrowser({
         </button>
       </div>
 
-      <SortControls sort={sort} onChange={setSort} testIdPrefix="remote" />
+      <SortControls sort={sort} onChange={changeSort} testIdPrefix="remote" />
 
       {dropNotice !== null && (
         <div
@@ -745,7 +805,13 @@ export default function RemoteBrowser({
           {t('sftp.empty')}
         </div>
       ) : (
-        <div className="sftp-list" data-testid="remote-list" onContextMenu={blankMenu}>
+        <div
+          className="sftp-list"
+          data-testid="remote-list"
+          ref={listRef}
+          onScroll={handleScroll}
+          onContextMenu={blankMenu}
+        >
           {sortedEntries.map(renderRow)}
         </div>
       )}
@@ -839,4 +905,13 @@ export default function RemoteBrowser({
       )}
     </div>
   )
+}
+
+/**
+ * 对外入口：contextKey 变化即重挂载内部视图，保证路径/排序/滚动状态
+ * 严格按上下文隔离（同一组件实例切换上下文也不复用旧状态）。
+ */
+export default function RemoteBrowser(props: RemoteBrowserProps) {
+  const contextKey = normalizeContextKey(props.contextKey)
+  return <RemoteBrowserView key={contextKey} {...props} contextKey={contextKey} />
 }

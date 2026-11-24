@@ -17,6 +17,9 @@
 //! - 弹出大窗口入口（F1 Task 2）：仅远端已建立会话可用，命令失败以应用内
 //!   action-error 展示（i18n，不用原生弹窗）；窗口创建/聚焦由 Rust 负责；
 //! - 主面板保留宽度拖拽/收起/键盘行为；弹出窗口只复用标题栏与内容。
+//! - 视图上下文（F3 Task 1）：contextKey = `${tabId}:${activePaneId}`，
+//!   传给内容区按页签+pane 隔离路径/排序/滚动；切换页签或活动 pane 由
+//!   DualPane 重挂载并恢复各自上下文。
 
 import { useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -155,6 +158,8 @@ export default function SftpPanel({
   const sessionId = Number.isSafeInteger(parsedSession) && parsedSession > 0 ? parsedSession : null
   const hostId = pane.bookmarkId
   const title = t('sftp.panelTitle')
+  // 视图上下文键：主窗按页签 + 活动 pane 隔离（同一会话切 pane 也不串用）。
+  const contextKey = `${tabId}:${activePaneId}`
   // 与既有内容渲染条件一致（本机 > 断开 > 有效会话 > 未建立）。
   const phase: SftpContentPhase = local
     ? 'local'
@@ -258,6 +263,7 @@ export default function SftpPanel({
               </div>
             )}
             <SftpContent
+              contextKey={contextKey}
               hostId={hostId}
               sessionId={sessionId}
               phase={phase}

@@ -5,19 +5,25 @@
 //!   主面板保留宽度拖拽/收起/键盘行为，弹出窗口只提供标题栏与本内容区；
 //! - 阶段与既有面板语义一致：local=禁用提示、disconnected=断开态（可选
 //!   关闭入口）、pending=会话未建立、ready=远端双栏；
-//! - 传输队列始终随内容挂载，并按当前 hostId/sessionId 过滤（F1 Task 1）。
+//! - 传输队列始终随内容挂载，并按当前 hostId/sessionId 过滤（F1 Task 1）；
+//! - 视图上下文（F3 Task 1）：`contextKey` 透传到 DualPane；以
+//!   `${contextKey}:${sessionId}` 作为 DualPane 的 key，页签/pane 或会话
+//!   变化都重挂载双栏，浏览器从各自上下文恢复路径/排序/滚动。
 
 import { useTranslation } from 'react-i18next'
 import ConflictDialog from './ConflictDialog'
 import DualPane from './DualPane'
 import TransferQueue from './TransferQueue'
 import { useSftpConflictQueue } from './useSftpConflictQueue'
+import { DEFAULT_CONTEXT_KEY } from './sftpViewContext'
 import type { ConflictHandler } from './transferApi'
 
 /** 内容区阶段（由面板/弹窗按 pane 状态与 sessionId 推导）。 */
 export type SftpContentPhase = 'local' | 'disconnected' | 'pending' | 'ready'
 
 export interface SftpContentProps {
+  /** 视图上下文键（主窗 `tabId:paneId`、popout `popout:sessionId`；缺省 default）。 */
+  contextKey?: string
   /** 传输 store 的主机身份（书签 uuid；本地/未知为 null）。 */
   hostId: string | null
   /** 后端 u64 会话号（无效会话为 null）。 */
@@ -38,6 +44,7 @@ export interface SftpContentProps {
 }
 
 export default function SftpContent({
+  contextKey = DEFAULT_CONTEXT_KEY,
   hostId,
   sessionId,
   phase,
@@ -74,10 +81,12 @@ export default function SftpContent({
           </div>
         ) : phase === 'ready' && sessionId !== null ? (
           <div className="sftp-panel-content" data-testid="sftp-panel-content">
-            {/* 会话变化以 sessionId 重挂载（两侧路径状态回到起始，不做
-                跨会话猜测）；冲突请求统一由本内容区弹窗解析。 */}
+            {/* 会话变化与会话上下文（页签/pane/popout）变化都以组合 key
+                重挂载（两侧从各自视图上下文恢复，不跨上下文猜测）；冲突
+                请求统一由本内容区弹窗解析。 */}
             <DualPane
-              key={sessionId}
+              key={`${contextKey}:${sessionId}`}
+              contextKey={contextKey}
               hostId={hostId}
               sessionId={sessionId}
               onConflict={handleConflict}

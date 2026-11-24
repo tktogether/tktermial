@@ -23,6 +23,7 @@ import DualPane from '../DualPane'
 import LocalBrowser, { LOCAL_DRAG_MIME } from '../LocalBrowser'
 import { listLocalDirectory, listRemoteDirectory, type LocalEntry } from '../transferApi'
 import { deleteLocalParts, protectedPartPaths, scanLocalParts } from '../partCleanup'
+import { useSftpViewContextStore } from '../sftpViewContext'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
@@ -114,6 +115,8 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  // 视图上下文为模块级内存状态：测试间复位，避免默认 contextKey 串用。
+  useSftpViewContextStore.getState().reset()
   homeMock.mockReset()
   homeMock.mockResolvedValue(HOME)
   localListMock.mockReset()

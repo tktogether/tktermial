@@ -28,6 +28,7 @@ import {
   useTransferHistoryStore,
 } from '../transferHistory'
 import type { SessionFailure } from '../../terminal/session'
+import { useSftpViewContextStore } from '../sftpViewContext'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -146,6 +147,8 @@ beforeAll(() => {
 
 beforeEach(() => {
   window.localStorage.clear()
+  // 视图上下文为模块级内存状态：同一 popout:42 键在测试间复位。
+  useSftpViewContextStore.getState().reset()
   clearInjected()
   listeners.clear()
   // windowControls 在非 Tauri 环境降级为无操作；测试需要窗口控制调用，

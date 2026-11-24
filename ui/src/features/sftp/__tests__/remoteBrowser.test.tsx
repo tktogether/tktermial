@@ -29,6 +29,7 @@ import {
   type RemoteEntry,
 } from '../transferApi'
 import { deleteRemoteParts, protectedPartPaths, scanRemoteParts } from '../partCleanup'
+import { useSftpViewContextStore } from '../sftpViewContext'
 import '../../../i18n'
 
 vi.mock('../transferApi', () => ({
@@ -93,6 +94,8 @@ function css(): string {
 }
 
 beforeEach(() => {
+  // 视图上下文为模块级内存状态：测试间复位，避免默认 contextKey 串用。
+  useSftpViewContextStore.getState().reset()
   listMock.mockReset()
   listMock.mockResolvedValue([])
   mkdirMock.mockReset()

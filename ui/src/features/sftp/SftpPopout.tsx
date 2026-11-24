@@ -6,6 +6,8 @@
 //! - 独立标题栏：`data-tauri-drag-region` 拖拽区 + 文件标识 + 主机/会话名
 //!   + 最小化/最大化/关闭（复用 windowControls，不显示凭证）；
 //! - 内容复用 SftpContent（双栏 + 冲突队列 + 按当前主机过滤的传输队列）；
+//! - 视图上下文（F3 Task 1）：独立 key `popout:${sessionId}`，不继承主
+//!   窗口路径/排序/滚动；关闭后以新会话重开即新 key（sessionId 变化）；
 //! - 挂载时订阅传输进度/完成事件、登记 hostId→sessionId、reconcile 后端
 //!   快照；`session://closed/{id}` 只显示断开态与关闭窗口入口，不自动重连
 //!   （重连由主窗口负责，重新弹出由用户再次触发）；
@@ -93,6 +95,8 @@ function PopoutHeader({ label }: { label?: string }) {
 export default function SftpPopout({ context }: SftpPopoutProps) {
   const { t } = useTranslation()
   const { sessionId, hostId, label } = context
+  // 弹出窗口独立视图上下文：不继承主窗口；同一窗口的会话号决定 key。
+  const contextKey = `popout:${sessionId}`
   const [disconnected, setDisconnected] = useState<SessionFailure | null>(null)
 
   // 本窗口独立订阅传输事件：进度/完成落位本窗口 store（与主窗口互不共享）。
@@ -144,6 +148,7 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
       <PopoutHeader label={label} />
       <div className="popout-body">
         <SftpContent
+          contextKey={contextKey}
           hostId={hostId}
           sessionId={sessionId}
           phase={disconnected === null ? 'ready' : 'disconnected'}

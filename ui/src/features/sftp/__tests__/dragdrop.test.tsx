@@ -33,6 +33,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { homeDir } from '@tauri-apps/api/path'
 import DualPane from '../DualPane'
 import { joinLocalPath } from '../dragDrop'
+import { useSftpViewContextStore } from '../sftpViewContext'
 import type {
   ConflictHandler,
   ConflictStrategy,
@@ -70,6 +71,8 @@ let transferResponses: TransferResponse[] = []
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // 视图上下文为模块级内存状态：测试间复位，避免默认 contextKey 串用。
+  useSftpViewContextStore.getState().reset()
   transferResponses = []
   homeMock.mockResolvedValue(HOME)
   invokeMock.mockImplementation(async (command: string) => {

@@ -19,8 +19,20 @@
 //! - 临时文件清理（F2b Task 2）：工具栏“清理临时文件”按钮扫描当前目录
 //!   中由本应用生成的 `.part`，候选默认全选；确认后只删除勾选项并刷新
 //!   列表（保护项由传输 store 快照 + 后端复核排除）。
+//! - 视图上下文（F3 Task 1）：按 contextKey 恢复/写回 localPath、localSort
+//!   与 `.sftp-list` 滚动位置；有保存路径直接加载，否则 homeDir；读取
+//!   失败保留该路径供重试；contextKey 变化由外层 key 重挂载，不串用。
 
-import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type ReactNode,
+  type UIEvent,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { homeDir } from '@tauri-apps/api/path'
 import { Eraser, File as FileIcon, Folder } from 'lucide-react'
@@ -28,7 +40,12 @@ import SortControls from './SortControls'
 import PartCleanupDialog from './PartCleanupDialog'
 import { protectedPartPaths, type PartDeleteFailure } from './partCleanup'
 import { formatBytes, formatRemoteMtime } from './format'
-import { DEFAULT_SORT, sortDirectoryEntries, type SortState } from './sorting'
+import { sortDirectoryEntries, type SortState } from './sorting'
+import {
+  getSftpViewContext,
+  normalizeContextKey,
+  updateSftpViewContext,
+} from './sftpViewContext'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
   LOCAL_DRAG_MIME,
@@ -55,6 +72,8 @@ import {
 export { LOCAL_DRAG_MIME } from './dragDrop'
 
 export interface LocalBrowserProps {
+  /** 视图上下文键（缺省 default；用于路径/排序/滚动隔离）。 */
+  contextKey?: string
   /** 传输 store 的主机身份（DualPane 传入；入队登记与恢复门控用）。 */
   hostId?: string | null
   /** 后端 u64 会话号（下载入队用；与远端栏同一会话）。 */
@@ -155,21 +174,34 @@ function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
-export default function LocalBrowser({
+type LocalBrowserViewProps = LocalBrowserProps & { contextKey: string }
+
+function LocalBrowserView({
+  contextKey,
   hostId = null,
   sessionId,
   onConflict,
   onDragOverChange,
-}: LocalBrowserProps) {
+}: LocalBrowserViewProps) {
   const { t } = useTranslation()
-  const [path, setPath] = useState<string | null>(null)
+  // 当前 contextKey 的初始视图：有保存路径直接以该路径加载，否则走 homeDir。
+  const initialView = getSftpViewContext(contextKey)
+  const [path, setPath] = useState<string | null>(() => {
+    const savedPath = initialView.localPath
+    return savedPath === undefined || savedPath === '' ? null : savedPath
+  })
   const [entries, setEntries] = useState<LocalEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [homeError, setHomeError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
-  const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
+  const [sort, setSort] = useState<SortState>(initialView.localSort)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  // 挂载时读取当前 contextKey 的滚动位置；列表加载成功后恢复一次。
+  const scrollRestoreRef = useRef<number | null>(
+    initialView.localScrollTop > 0 ? initialView.localScrollTop : null,
+  )
   // 清理对话框：打开时快照当前目录与传输保护路径，关闭后清空。
   const [cleanup, setCleanup] = useState<{
     dir: string
@@ -191,7 +223,10 @@ export default function LocalBrowser({
           if (!active) return
           setHomeError(null)
           // 尾分隔符归一化：后续面包屑/aria-current 与目录请求使用同一形态。
-          setPath(normalizeLocalPath(home))
+          const resolved = normalizeLocalPath(home)
+          // 解析结果写回当前上下文：重挂载/切回时无需再次解析 homeDir。
+          updateSftpViewContext(contextKey, { localPath: resolved })
+          setPath(resolved)
         },
         (reason: unknown) => {
           if (!active) return
@@ -227,7 +262,18 @@ export default function LocalBrowser({
     return () => {
       active = false
     }
-  }, [path, reloadToken, t])
+  }, [path, reloadToken, t, contextKey])
+
+  // 列表加载完成后恢复当前 contextKey 的滚动位置；读取失败保留待恢复值，
+  // 重试成功后再应用。contextKey 变化由外层 key 重挂载，旧滚动不会带入。
+  useLayoutEffect(() => {
+    if (loading || homeError !== null || error !== null) return
+    const target = scrollRestoreRef.current
+    if (target === null) return
+    scrollRestoreRef.current = null
+    const list = listRef.current
+    if (list !== null) list.scrollTop = target
+  }, [loading, homeError, error, entries.length])
 
   // 排序只作用于当前目录视图：复制后排序，不修改 IPC 返回数组的顺序。
   // 导航/刷新改变 entries 后自动重新应用；卸载即随组件状态重置。
@@ -240,6 +286,9 @@ export default function LocalBrowser({
   const navigate = (next: string): void => {
     const target = normalizeLocalPath(next)
     if (target === path) return
+    // 路径写回当前上下文；新目录从顶部开始，旧滚动不再恢复。
+    updateSftpViewContext(contextKey, { localPath: target, localScrollTop: 0 })
+    scrollRestoreRef.current = null
     setLoading(true)
     setError(null)
     setHomeError(null)
@@ -247,6 +296,17 @@ export default function LocalBrowser({
     setCleanupNotice(null)
     setEntries([])
     setPath(target)
+  }
+
+  /** 排序变化：组件状态 + 当前上下文写回（两侧独立）。 */
+  const changeSort = (next: SortState): void => {
+    setSort(next)
+    updateSftpViewContext(contextKey, { localSort: next })
+  }
+
+  /** 列表滚动：按当前 contextKey 记录位置（不触发组件重渲染）。 */
+  const handleScroll = (event: UIEvent<HTMLDivElement>): void => {
+    updateSftpViewContext(contextKey, { localScrollTop: event.currentTarget.scrollTop })
   }
 
   /** 错误重试：homeDir 失败重试起始路径；目录读取失败重拉当前路径。 */
@@ -423,6 +483,7 @@ export default function LocalBrowser({
     <div
       className="local-browser"
       data-testid="local-browser"
+      data-context-key={contextKey}
       data-path={path ?? ''}
       aria-busy={loading}
       onDragEnter={handleDragEnter}
@@ -492,7 +553,7 @@ export default function LocalBrowser({
         </button>
       </div>
 
-      <SortControls sort={sort} onChange={setSort} testIdPrefix="local" />
+      <SortControls sort={sort} onChange={changeSort} testIdPrefix="local" />
 
       {dropNotice !== null && (
         <div
@@ -541,7 +602,12 @@ export default function LocalBrowser({
           {t('sftp.empty')}
         </div>
       ) : (
-        <div className="sftp-list" data-testid="local-list">
+        <div
+          className="sftp-list"
+          data-testid="local-list"
+          ref={listRef}
+          onScroll={handleScroll}
+        >
           {sortedEntries.map(renderRow)}
         </div>
       )}
@@ -558,4 +624,13 @@ export default function LocalBrowser({
       )}
     </div>
   )
+}
+
+/**
+ * 对外入口：contextKey 变化即重挂载内部视图，保证路径/排序/滚动状态
+ * 严格按上下文隔离（同一组件实例切换上下文也不复用旧状态）。
+ */
+export default function LocalBrowser(props: LocalBrowserProps) {
+  const contextKey = normalizeContextKey(props.contextKey)
+  return <LocalBrowserView key={contextKey} {...props} contextKey={contextKey} />
 }
