@@ -71,6 +71,7 @@ import {
   type ConnectBlockReason,
 } from './features/connections/connect-precheck'
 import TitleBlock, { type TitlePhase } from './features/titleblock/TitleBlock'
+import { shouldIgnoreTitleAction } from './features/titleblock/globalEnter'
 import TabBar from './features/tabs/TabBar'
 import SplitPane from './features/tabs/SplitPane'
 import {
@@ -1618,11 +1619,10 @@ function AppShell() {
         return
       }
       if (e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.altKey) return
-      const el = document.activeElement
       // 原生/自定义按钮已自带 Enter 激活：全局动作位不得重复触发（E1）。
-      // 覆盖 input/textarea/select（既有约定）与 button/[role=button]
-      // （指纹格、目录附录行等）。LedgerTable 行另有 stopPropagation。
-      if (el?.closest('input, textarea, select, button, [role="button"]') != null) return
+      // 目录树节点/面板内的 Enter 归树处理（只导航；F4 验收 D-FAIL-1），
+      // 否则已建立态动作位“新开”会新建并接通第二个会话。
+      if (shouldIgnoreTitleAction(e.target, document.activeElement)) return
       runTitleAction()
     }
     window.addEventListener('keydown', onKeyDown)

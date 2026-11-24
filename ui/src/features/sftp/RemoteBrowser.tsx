@@ -344,10 +344,14 @@ function RemoteBrowserView({
     setPath(next)
   }
 
-  /** 关闭目录树：焦点返回工具栏入口（Esc/点外/关闭按钮统一路径）。 */
+  /** 关闭目录树：焦点返回工具栏入口（Esc/点外/关闭按钮统一路径）。
+   * 下一拍聚焦：点外 mousedown 的浏览器默认聚焦发生在事件分发后，会覆盖
+   * 同步 focus（F4 实机验收 D-FAIL-2），必须等默认行为完成后再聚焦。 */
   const closeTree = (): void => {
     setTreeOpen(false)
-    treeButtonRef.current?.focus()
+    window.setTimeout(() => {
+      treeButtonRef.current?.focus()
+    }, 0)
   }
 
   const toggleTree = (): void => {

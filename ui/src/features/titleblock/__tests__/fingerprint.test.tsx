@@ -408,6 +408,34 @@ describe('E1 键盘 Enter 不重复触发图签动作', () => {
     await screen.findByRole('dialog', { name: '主机指纹' })
     expect(sessionOpenCalls()).toEqual([])
   })
+
+  it('目录树节点/面板内 Enter 不触发图签动作：不调用 session_open（F4 D-FAIL-1）', async () => {
+    installBackend({ bookmarks: [bookmark()], credentials: [credential()], knownHosts: [RECORD] })
+    render(<App />)
+    await selectBookmark()
+
+    // 与 RemoteDirectoryTree 相同结构：面板 + treeitem（树自行 stopPropagation，
+    // 此处验证 App 全局 Enter 的防御性排除）。
+    const panel = document.createElement('div')
+    panel.className = 'sftp-tree-panel'
+    panel.setAttribute('role', 'dialog')
+    const item = document.createElement('div')
+    item.setAttribute('role', 'treeitem')
+    item.tabIndex = 0
+    panel.appendChild(item)
+    document.body.appendChild(panel)
+    try {
+      item.focus()
+      fireEvent.keyDown(item, { key: 'Enter' })
+      fireEvent.keyDown(panel, { key: 'Enter' })
+      await act(async () => {
+        await Promise.resolve()
+      })
+      expect(sessionOpenCalls()).toEqual([])
+    } finally {
+      panel.remove()
+    }
+  })
 })
 
 describe('E2 接受后连接失败刷新缓存', () => {

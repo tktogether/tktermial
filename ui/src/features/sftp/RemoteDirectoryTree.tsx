@@ -455,6 +455,9 @@ export default function RemoteDirectoryTree({
       case 'Enter':
       case ' ':
         event.preventDefault()
+        // Enter/Space 归树导航，不再冒泡到 App 全局键位（D-FAIL-1：
+        // 已建立态全局 Enter 会触发“新开”并新建/接通第二个会话）。
+        event.stopPropagation()
         onNavigate(path)
         break
       default:

@@ -1070,18 +1070,66 @@ describe('远端目录树（F4 Task 3：懒加载、导航与键盘）', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByTestId('remote-tree-panel')).toBeNull())
-    expect(document.activeElement).toBe(trigger)
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
     expect(trigger.getAttribute('aria-expanded')).toBe('false')
 
     await openTree()
-    fireEvent.mouseDown(document.body)
+    // 点面板外：jsdom 不模拟 mousedown 默认聚焦，显式聚焦外部按钮模拟
+    // 浏览器默认行为覆盖同步 focus（D-FAIL-2 的实机现象）。
+    const outside = screen.getByRole('button', { name: '刷新' })
+    fireEvent.mouseDown(outside)
+    outside.focus()
     await waitFor(() => expect(screen.queryByTestId('remote-tree-panel')).toBeNull())
-    expect(document.activeElement).toBe(trigger)
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
 
     await openTree()
     fireEvent.click(screen.getByRole('button', { name: '关闭目录树' }))
     await waitFor(() => expect(screen.queryByTestId('remote-tree-panel')).toBeNull())
-    expect(document.activeElement).toBe(trigger)
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
+  })
+
+  it('Enter/Space 在树节点上只导航，不冒泡到全局键位；方向键不受影响', async () => {
+    const globalKeys: string[] = []
+    const onGlobalKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Enter' || event.key === ' ') globalKeys.push(event.key)
+    }
+    window.addEventListener('keydown', onGlobalKey)
+    try {
+      const listings: Record<string, RemoteEntry[]> = {
+        '/': [dirEntry('docs'), dirEntry('other')],
+        '/docs': [],
+        '/other': [],
+      }
+      listMock.mockImplementation(async (_sessionId, path) => listings[path] ?? [])
+      renderBrowser()
+      await screen.findByTestId('remote-entry-docs')
+
+      await openTree()
+      await screen.findByRole('treeitem', { name: 'docs' })
+
+      fireEvent.keyDown(treeItem('docs'), { key: 'Enter' })
+      await waitFor(() =>
+        expect(screen.getByTestId('remote-browser').getAttribute('data-path')).toBe(
+          '/docs',
+        ),
+      )
+      expect(globalKeys).toEqual([])
+
+      fireEvent.keyDown(treeItem('docs'), { key: ' ' })
+      await waitFor(() =>
+        expect(screen.getByTestId('remote-browser').getAttribute('data-path')).toBe(
+          '/docs',
+        ),
+      )
+      expect(globalKeys).toEqual([])
+
+      // 方向键仍正常移动，且不触发 Enter/Space 全局动作。
+      fireEvent.keyDown(treeItem('docs'), { key: 'ArrowDown' })
+      expect(document.activeElement).toBe(treeItem('other'))
+      expect(globalKeys).toEqual([])
+    } finally {
+      window.removeEventListener('keydown', onGlobalKey)
+    }
   })
 
   it('键盘：方向键移动/展开折叠，Enter 与 Space 导航', async () => {
