@@ -212,6 +212,129 @@ describe('传输队列抽屉：聚合头与展开/收起', () => {
   })
 })
 
+describe('传输队列抽屉：当前主机作用域', () => {
+  it('只显示当前主机行与同会话过渡行；其他主机隐藏，汇总计数基于过滤后集合', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'running' }),
+      viewItem({ id: 2, hostId: 'host-a', sessionId: 7, state: 'queued' }),
+      viewItem({ id: 3, hostId: 'host-b', sessionId: 8, state: 'queued' }),
+      viewItem({ id: 4, hostId: null, sessionId: 7, state: 'queued' }),
+      viewItem({ id: 5, hostId: null, sessionId: 8, state: 'paused' }),
+    ])
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+
+    // host-a 自身 running 1 / queued 1，加上 hostId 缺失但 session 匹配的过渡行 1。
+    expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+      '传输中 1 / 排队 2',
+    )
+    openDrawer()
+
+    const list = screen.getByTestId('transfer-queue-list')
+    expect(list.children).toHaveLength(3)
+    for (const id of [1, 2, 4]) {
+      expect(within(list).getByTestId(`transfer-row-${id}`)).toBeTruthy()
+    }
+    expect(screen.queryByTestId('transfer-row-3')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-5')).toBeNull()
+  })
+
+  it('hostId 缺失但 sessionId 匹配的过渡行在当前主机下可见', () => {
+    seed([viewItem({ id: 4, hostId: null, sessionId: 7, state: 'running' })])
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+
+    expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+      '传输中 1 / 排队 0',
+    )
+    openDrawer()
+    expect(rowEl(4)).toBeTruthy()
+  })
+
+  it.each<string | null>([null, ''])(
+    '当前 hostId 为 %s 时不显示无法归属的行',
+    (value) => {
+      seed([
+        viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'queued' }),
+        viewItem({ id: 4, hostId: null, sessionId: 7, state: 'queued' }),
+      ])
+      render(<TransferQueue hostId={value} sessionId={7} />)
+
+      expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+        '传输中 0 / 排队 0',
+      )
+      openDrawer()
+      expect(screen.queryAllByTestId(/^transfer-row-/)).toHaveLength(0)
+      expect(screen.getByTestId('transfer-queue-empty').textContent).toBe(
+        '当前主机暂无传输任务',
+      )
+    },
+  )
+
+  it('过滤后其余行不渲染，可见行动作仍可用', () => {
+    const pause = vi.fn(async () => true)
+    const cancel = vi.fn(async () => 'canceled' as const)
+    useTransferStore.setState({ pause, cancel })
+    seed([
+      viewItem({ id: 2, hostId: 'host-a', sessionId: 7, state: 'queued' }),
+      viewItem({ id: 3, hostId: 'host-b', sessionId: 8, state: 'queued' }),
+    ])
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openDrawer()
+
+    expect(screen.queryByTestId('transfer-row-3')).toBeNull()
+    fireEvent.click(within(rowEl(2)).getByRole('button', { name: '暂停' }))
+    expect(pause).toHaveBeenCalledWith(2)
+    fireEvent.click(within(rowEl(2)).getByRole('button', { name: '取消' }))
+    expect(cancel).toHaveBeenCalledWith(2)
+  })
+
+  it('过滤后为空仍显示动作错误条与主机空态', async () => {
+    const retry = vi.fn(async () => {
+      throw new Error('retry failed')
+    })
+    useTransferStore.setState({ retry })
+    seed([viewItem({ id: 4, hostId: 'host-a', sessionId: 7, state: 'failed', error: 'boom' })], {
+      'host-a': [7],
+    })
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openDrawer()
+
+    fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
+    const error = await screen.findByTestId('transfer-queue-error')
+    expect(error.textContent).toContain('操作失败：retry failed')
+
+    // 队列只剩其他主机行：过滤后为空，错误条不回退、不泄露其他主机行。
+    act(() => {
+      useTransferStore.setState({
+        items: [viewItem({ id: 5, hostId: 'host-b', sessionId: 8, state: 'queued' })],
+      })
+    })
+    expect(screen.getByTestId('transfer-queue-error')).toBe(error)
+    expect(screen.getByTestId('transfer-queue-empty').textContent).toBe(
+      '当前主机暂无传输任务',
+    )
+    expect(screen.queryByTestId('transfer-row-5')).toBeNull()
+  })
+
+  it('未传 hostId 时保持全局模式：所有归属（含未知）行均显示', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'running' }),
+      viewItem({ id: 2, hostId: 'host-b', sessionId: 8, state: 'paused' }),
+      viewItem({ id: 3, hostId: null, sessionId: 9, state: 'queued' }),
+    ])
+    render(<TransferQueue />)
+
+    expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+      '传输中 1 / 排队 1',
+    )
+    openDrawer()
+    const list = screen.getByTestId('transfer-queue-list')
+    expect(list.children).toHaveLength(3)
+    for (const id of [1, 2, 3]) {
+      expect(within(list).getByTestId(`transfer-row-${id}`)).toBeTruthy()
+    }
+  })
+})
+
 describe('传输队列抽屉：行渲染', () => {
   it('方向图标、basename（兼容 / 与 \\）、title 完整路径、进度与速度/状态', () => {
     seed([

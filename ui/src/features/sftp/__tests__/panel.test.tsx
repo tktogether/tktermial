@@ -16,6 +16,7 @@ import { listen } from '@tauri-apps/api/event'
 import SplitPane from '../../tabs/SplitPane'
 import SftpPanel from '../SftpPanel'
 import { useWorkspace, type PaneInit } from '../../../stores/workspace'
+import { useTransferStore, type TransferItemView } from '../transferStore'
 import { failureForCode } from '../../terminal/session'
 import '../../../i18n'
 
@@ -98,6 +99,37 @@ function renderPanel(
   return render(<SftpPanel tabId={tabId} activePaneId={paneId} onClosePane={onClosePane} />)
 }
 
+/** 传输队列行构造器（默认 bm-1 主机、session 42 的排队上传）。 */
+function queueItem(patch: Partial<TransferItemView> = {}): TransferItemView {
+  return {
+    id: 1,
+    sessionId: 42,
+    hostId: 'bm-1',
+    direction: 'upload',
+    localPath: 'C:\\tmp\\a.bin',
+    remotePath: '/a.bin',
+    state: 'queued',
+    bytesDone: 0,
+    size: 100,
+    speedBps: 0,
+    ...patch,
+  }
+}
+
+/** 注入传输 store 行（不依赖真实入队/IPC）。 */
+function seedTransfers(items: TransferItemView[]): void {
+  act(() => {
+    useTransferStore.setState({
+      items,
+      activeHostSessions: {},
+      pendingProgress: {},
+      pendingDone: {},
+      retiredIds: [],
+      busyIds: [],
+    })
+  })
+}
+
 /** Ctrl+Shift+F 全局开关（按键经 window 冒泡，与 App 键盘层一致）。 */
 function pressPanelShortcut(): boolean {
   return fireEvent.keyDown(window, { key: 'F', ctrlKey: true, shiftKey: true })
@@ -127,6 +159,14 @@ beforeEach(() => {
   window.localStorage.clear()
   // 复位模块级 zustand 状态（测试间互不污染）。
   useWorkspace.setState({ tabs: [], activeTabId: null })
+  useTransferStore.setState({
+    items: [],
+    activeHostSessions: {},
+    pendingProgress: {},
+    pendingDone: {},
+    retiredIds: [],
+    busyIds: [],
+  })
   invokeMock.mockReset()
   invokeMock.mockResolvedValue(undefined)
   listenMock.mockReset()
@@ -284,6 +324,59 @@ describe('SftpPanel 收起/展开（Ctrl+Shift+F 全局开关）', () => {
     pressPanelShortcut()
     expect(panelEl().className).not.toContain('collapsed')
     input.remove()
+  })
+})
+
+describe('SftpPanel 传输队列：按活动 pane 主机过滤', () => {
+  it('只显示活动 pane 主机的任务；切换 pane 主机后队列随之过滤', () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', '42', 'bm-1')
+    const ws = useWorkspace.getState()
+    const second = ws.split(tabId, 'vertical') as string
+    ws.setPaneSession(tabId, second, '43')
+    // 二分 pane 继承源 pane 的书签：改绑到另一主机，覆盖主机切换过滤。
+    act(() => {
+      useWorkspace.setState((state) => ({
+        tabs: state.tabs.map((tab) =>
+          tab.id === tabId
+            ? {
+                ...tab,
+                panes: tab.panes.map((pane) =>
+                  pane.id === second ? { ...pane, bookmarkId: 'bm-2' } : pane,
+                ),
+              }
+            : tab,
+        ),
+      }))
+    })
+    seedTransfers([
+      queueItem({ id: 1, hostId: 'bm-1', sessionId: 42 }),
+      queueItem({ id: 2, hostId: 'bm-2', sessionId: 43 }),
+      // hostId 缺失的过渡行：仅同会话匹配时可见。
+      queueItem({ id: 3, hostId: null, sessionId: 42 }),
+      queueItem({ id: 4, hostId: null, sessionId: 43 }),
+    ])
+
+    const view = renderPanel(tabId, paneId)
+    pressPanelShortcut()
+
+    expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+      '传输中 0 / 排队 2',
+    )
+    fireEvent.click(screen.getByTestId('transfer-queue-toggle'))
+    expect(screen.getByTestId('transfer-row-1')).toBeTruthy()
+    expect(screen.getByTestId('transfer-row-3')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-2')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-4')).toBeNull()
+
+    // 活动 pane 切到另一主机：队列只保留该主机行与同会话过渡行。
+    view.rerender(<SftpPanel tabId={tabId} activePaneId={second} />)
+    expect(screen.getByTestId('transfer-queue-toggle').textContent).toContain(
+      '传输中 0 / 排队 2',
+    )
+    expect(screen.getByTestId('transfer-row-2')).toBeTruthy()
+    expect(screen.getByTestId('transfer-row-4')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-1')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-3')).toBeNull()
   })
 })
 

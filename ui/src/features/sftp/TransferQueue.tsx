@@ -13,6 +13,10 @@
 //!   `reconcile()` 对账后端快照（进度/完成事件订阅由 App 的
 //!   `useTransferEvents` 承接）；restore/retry/resume 的恢复目标冲突经
 //!   `onConflict`（SftpPanel 的 ConflictDialog 队列）选择策略。
+//! - 当前主机作用域（F1 Task 1）：传入 `hostId` 时只显示该主机任务与
+//!   hostId 缺失但 sessionId 匹配的过渡行；hostId 为 ''/null 时不显示
+//!   无法归属的行；不传时保持全局视图（后续总览复用）。过滤只影响本组件
+//!   渲染与汇总计数，不改变 store、动作门控、事件订阅与对账语义。
 
 import { useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -76,6 +80,30 @@ function errorSummary(error: string): string {
 /** IPC 错误 → 文本（Tauri 拒绝值为字符串，前端 Error 取 message）。 */
 function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
+}
+
+/**
+ * 当前主机作用域过滤（F1 Task 1）：
+ * - 未传 `hostId`（undefined）→ 全局视图，保持既有行为；
+ * - `hostId` 为空（''/null）→ 当前上下文无可归属主机，不显示任何行
+ *   （未知归属行只在后续全局总览显示）；
+ * - 传入 `hostId` → 该主机行，以及 hostId 缺失但 sessionId 匹配的过渡行。
+ */
+function scopedItems(
+  items: TransferItemView[],
+  hostId: string | null | undefined,
+  sessionId: number | null | undefined,
+): TransferItemView[] {
+  if (hostId === undefined) return items
+  if (hostId === null || hostId === '') return []
+  return items.filter(
+    (item) =>
+      item.hostId === hostId ||
+      (item.hostId === null &&
+        sessionId !== undefined &&
+        sessionId !== null &&
+        item.sessionId === sessionId),
+  )
 }
 
 type TransferAction = (id: number) => Promise<boolean | number | null>
@@ -235,14 +263,21 @@ export interface TransferQueueProps {
   onConflict?: ConflictHandler
   /** Task 11 兼容名（等价 `onConflict`）。 */
   onRestoreConflict?: ConflictHandler
+  /** 当前主机（书签 uuid）作用域：缺省（undefined）时显示全局队列（后续
+   * 总览复用）；传入 ''/null 时不显示无法归属的行。 */
+  hostId?: string | null
+  /** 当前会话 id：显示 hostId 缺失但 sessionId 匹配的过渡行。 */
+  sessionId?: number | null
 }
 
 export default function TransferQueue({
   onConflict,
   onRestoreConflict,
+  hostId,
+  sessionId,
 }: TransferQueueProps = {}) {
   const { t } = useTranslation()
-  const items = useTransferStore((state) => state.items)
+  const allItems = useTransferStore((state) => state.items)
   const pause = useTransferStore((state) => state.pause)
   const resume = useTransferStore((state) => state.resume)
   const cancel = useTransferStore((state) => state.cancel)
@@ -256,6 +291,9 @@ export default function TransferQueue({
   } | null>(null)
   const listId = useId()
 
+  // 过滤只影响本组件渲染与汇总；store/动作/对账仍针对全部行。
+  const items = scopedItems(allItems, hostId, sessionId)
+  const scoped = hostId !== undefined
   const running = items.filter((item) => item.state === 'running').length
   const queued = items.filter((item) => item.state === 'queued').length
 
@@ -388,7 +426,7 @@ export default function TransferQueue({
           )}
           {items.length === 0 ? (
             <div className="transfer-queue-empty" data-testid="transfer-queue-empty">
-              {t('transfer.queueEmpty')}
+              {t(scoped ? 'transfer.queueEmptyHost' : 'transfer.queueEmpty')}
             </div>
           ) : (
             items.map((item) => (

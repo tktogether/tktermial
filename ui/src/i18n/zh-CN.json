@@ -369,6 +369,7 @@
     "queueExpand": "展开传输队列",
     "queueCollapse": "收起传输队列",
     "queueEmpty": "暂无传输任务",
+    "queueEmptyHost": "当前主机暂无传输任务",
     "queueProgress": "传输进度",
     "actionPause": "暂停",
     "actionResume": "恢复",

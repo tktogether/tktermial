@@ -16,7 +16,8 @@
 //!   本机会话保持禁用提示；
 //! - 底部传输队列抽屉（Task 10）：始终随展开面板挂载，数据来自传输
 //!   store；冲突请求在面板内维护队列，逐条经 ConflictDialog 解析后回传
-//!   策略给 DualPane 的 onConflict 约定。
+//!   策略给 DualPane 的 onConflict 约定。F1 Task 1 起队列按当前 pane 的
+//!   hostId/sessionId 过滤（本地会话 hostId 为空 → 不显示无法归属的远端行）。
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -289,8 +290,14 @@ export default function SftpPanel({
                 </div>
               )}
               {/* Task 10：底部传输队列抽屉（数据来自传输 store）。Task 11/13：
-                  restore/retry/resume 目标冲突复用本面板的 ConflictDialog 队列。 */}
-              <TransferQueue onConflict={handleConflict} />
+                  restore/retry/resume 目标冲突复用本面板的 ConflictDialog 队列。
+                  F1 Task 1：按当前 pane 主机过滤（本地会话 hostId 为空 → 不显示
+                  无法归属的远端任务）。 */}
+              <TransferQueue
+                hostId={hostId}
+                sessionId={sessionId}
+                onConflict={handleConflict}
+              />
             </div>
           </div>
           {conflictCurrent !== null && (
