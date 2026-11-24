@@ -1,7 +1,8 @@
 //! 冲突处理对话框（M2a Task 10/11 契约）：上传/下载目标已存在时三选一。
 //!
 //! - 覆盖 / 跳过 / 重命名（重命名候选名由后端 `rename_candidate` 生成）；
-//! - 展示目标路径与候选名（完整路径、等宽、可选中）；重命名分支固定说明
+//! - 展示目标路径与候选名（完整路径、等宽、可选中）；总览可传只读主机
+//!   标签（`hostLabel`，不含凭证/地址）；重命名分支固定说明
 //!   “从零开始、旧临时文件不会自动删除”（评审 M1）；
 //! - 覆盖为破坏性动作：`btn-danger` 底 + `--on-danger` 文字；
 //! - Esc 与背板取消一律按 `skip` 返回（安全、不覆盖）；初始焦点落跳过；
@@ -23,6 +24,8 @@ export interface ConflictDialogProps {
   open: boolean
   /** 冲突目标路径（上传为远端目标、下载为本地目标）。 */
   targetPath: string
+  /** 只读主机归属标签（F3 Task 2 总览；缺省不渲染，不显示凭证）。 */
+  hostLabel?: string
   /** 后端生成的重命名候选（裸文件名，如 `a (1).txt`；缺省时按钮用通用文案）。 */
   renameCandidate?: string
   /** 用户选择（Esc/背板 → skip）；调用方负责关闭并推进下一个冲突请求。 */
@@ -43,6 +46,7 @@ function basename(path: string): string {
 export default function ConflictDialog({
   open,
   targetPath,
+  hostLabel,
   renameCandidate,
   onResolve,
   armWindowMs = CONFLICT_ARM_WINDOW_MS,
@@ -136,6 +140,20 @@ export default function ConflictDialog({
       >
         <h2 className="overlay-title">{title}</h2>
         <p className="overlay-hint">{t('transfer.conflictMessage')}</p>
+        {hostLabel !== undefined && (
+          <div className="conflict-row">
+            <span className="conflict-label">
+              {t('transfer.conflictHostLabel')}
+            </span>
+            <span
+              className="conflict-path"
+              data-testid="conflict-host"
+              title={hostLabel}
+            >
+              {hostLabel}
+            </span>
+          </div>
+        )}
         <div className="conflict-row">
           <span className="conflict-label">{t('transfer.conflictTargetLabel')}</span>
           <span

@@ -345,6 +345,43 @@ describe('TransferQueue overview 模式：始终展开与全主机聚合', () =>
     expect(screen.getByTestId('transfer-host-4').textContent).toBe('未知:8')
     expect(screen.getByTestId('history-host-hk-a').textContent).toBe('主机:host-a')
   })
+it('hostFilter 非空且无匹配时显示主机筛选空态，不回退全局空态', () => {
+    render(<TransferQueue mode="overview" hostFilter="host-a" />)
+    expect(screen.getByTestId('transfer-queue-empty').textContent).toBe(
+      '该主机暂无传输任务',
+    )
+    openHistoryTab()
+    expect(screen.getByTestId('transfer-history-empty').textContent).toBe(
+      '该主机暂无传输历史',
+    )
+  })
+
+  it('hostFilter 变化时清除上一筛选下的动作错误条', async () => {
+    const retry = vi.fn(async () => {
+      throw new Error('retry failed')
+    })
+    useTransferStore.setState({ retry })
+    seed(
+      [
+        viewItem({
+          id: 4,
+          hostId: 'host-a',
+          state: 'failed',
+          error: 'boom',
+        }),
+      ],
+      { 'host-a': [7] },
+    )
+    const view = render(<TransferQueue mode="overview" />)
+    openHistoryTab()
+    fireEvent.click(within(rowEl(4)).getByRole('button', { name: '重试' }))
+    expect(await screen.findByTestId('transfer-queue-error')).toBeTruthy()
+
+    view.rerender(<TransferQueue mode="overview" hostFilter="host-b" />)
+    await waitFor(() => {
+      expect(screen.queryByTestId('transfer-queue-error')).toBeNull()
+    })
+  })
 })
 
 describe('TransferQueue overview 模式：全局清空', () => {
@@ -478,7 +515,7 @@ describe('TransferOverview 模态：聚合、筛选与主机映射', () => {
     // 无任务书签不出现在筛选列表。
     expect(within(select).queryByRole('option', { name: 'Backup' })).toBeNull()
     expect(
-      within(select).getByRole('option', { name: '未知主机' }),
+      within(select).getByRole('option', { name: '未知主机（无归属）' }),
     ).toBeTruthy()
 
     const list = screen.getByTestId('transfer-queue-list')
@@ -498,6 +535,45 @@ describe('TransferOverview 模态：聚合、筛选与主机映射', () => {
     expect(screen.getByTestId('history-host-hk-null').textContent).toBe(
       '未知主机 / 会话 9',
     )
+  })
+
+  it('同名书签筛选选项追加短 id；未知主机选项不与真实书签重名', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'running' }),
+      viewItem({ id: 2, hostId: 'host-b', sessionId: 8, state: 'queued' }),
+      viewItem({ id: 3, hostId: 'host-c', sessionId: 9, state: 'queued' }),
+      viewItem({ id: 4, hostId: null, sessionId: 10, state: 'queued' }),
+    ])
+    render(
+      <TransferOverview
+        open
+        onClose={vi.fn()}
+        bookmarks={[
+          bookmark('host-a', 'Web'),
+          bookmark('host-b', 'Web'),
+          bookmark('host-c', '未知主机（无归属）'),
+        ]}
+      />,
+    )
+
+    const select = screen.getByTestId(
+      'transfer-overview-host-filter',
+    ) as HTMLSelectElement
+    expect(
+      within(select).getByRole('option', { name: 'Web · host-a' }),
+    ).toBeTruthy()
+    expect(
+      within(select).getByRole('option', { name: 'Web · host-b' }),
+    ).toBeTruthy()
+    // 与未知主机哨兵同名的书签追加短 id，避免不可区分。
+    expect(
+      within(select).getByRole('option', {
+        name: '未知主机（无归属） · host-c',
+      }),
+    ).toBeTruthy()
+    expect(
+      within(select).getByRole('option', { name: '未知主机（无归属）' }),
+    ).toBeTruthy()
   })
 
   it('主机筛选切换（具体/未知/全部）过滤活动与历史', () => {
@@ -643,6 +719,34 @@ describe('TransferOverview 模态：关闭、键盘与冲突', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
+  it('Tab 循环限制在模态内：首尾回绕，焦点落到 body 后回到面板', () => {
+    render(<TransferOverview open onClose={vi.fn()} bookmarks={[]} />)
+    const dialog = overviewDialog()
+    const close = within(dialog).getByRole('button', { name: '关闭传输总览' })
+    expect(document.activeElement).toBe(close)
+
+    // 首端 Shift+Tab → 最后一个可聚焦控件（反向回绕）。
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(close)
+
+    // 尾端 Tab → 回到关闭按钮（正向回绕）。
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(close)
+
+    // 失焦到 body 后立即回到面板内（focusout 守卫）。
+    ;(document.activeElement as HTMLElement).blur()
+    expect(dialog.contains(document.activeElement)).toBe(true)
+
+    // 程序化聚焦面板外元素同样被 focusin 守卫收回。
+    const outside = document.createElement('button')
+    outside.type = 'button'
+    document.body.append(outside)
+    outside.focus()
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    outside.remove()
+  })
+
   it('确认对话框打开时 Esc 不关闭总览（归确认对话框）', () => {
     seedHistory([historyRecord({ historyKey: 'hk-a', id: 6, hostId: 'host-a' })])
     const onClose = vi.fn()
@@ -758,6 +862,10 @@ describe('TransferOverview 模态：关闭、键盘与冲突', () => {
     expect(within(conflict).getByTestId('conflict-target').textContent).toBe(
       '/home/user/a.bin',
     )
+    // M4：冲突对话框只读主机标签（会话 → 活跃 host → bookmark 名称）。
+    expect(within(conflict).getByTestId('conflict-host').textContent).toBe(
+      'Web',
+    )
     fireEvent.keyDown(window, { key: 'Escape' })
     await waitFor(() => {
       expect(screen.queryByTestId('conflict-dialog')).toBeNull()
@@ -778,11 +886,11 @@ describe('App 主窗总览入口', () => {
         case 'vault_status':
           return { status: 'unlocked' }
         case 'bookmarks_list':
-          return [bookmark('host-a', 'Web')]
+          return [{ ...bookmark('host-a', 'Web'), credential_id: 'cred-1' }]
         case 'groups_list':
           return []
         case 'credentials_list':
-          return []
+          return [{ id: 'cred-1', name: '主机凭证', kind: 'password' }]
         case 'known_hosts_list':
           return []
         case 'shell_probe':
@@ -818,6 +926,169 @@ describe('App 主窗总览入口', () => {
     expect(screen.getByRole('button', { name: '传输总览' })).toBeTruthy()
     expect(useWorkspace.getState().tabs).toEqual([])
     expect(useTransferStore.getState().items).toEqual(items)
+  })
+
+  it('总览打开时 Ctrl+N/T/W/\\、Enter 不穿透；关闭后 Enter 恢复', async () => {
+    installAppBackend()
+    render(<App />)
+
+    const entry = await screen.findByRole('button', { name: '传输总览' })
+    // 选中台账行，关闭总览后 Enter 应能接通选中主机。
+    fireEvent.click(await screen.findByTestId('ledger-host-a'))
+    fireEvent.click(entry)
+    expect(overviewDialog()).toBeTruthy()
+
+    const sessionOpenCalls = (): number =>
+      invokeMock.mock.calls.filter(([command]) => command === 'session_open')
+        .length
+    expect(sessionOpenCalls()).toBe(0)
+
+    fireEvent.keyDown(window, { key: 'n', ctrlKey: true })
+    expect(screen.queryByRole('form', { name: '新建主机' })).toBeNull()
+
+    fireEvent.keyDown(window, { key: 't', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toEqual([])
+
+    fireEvent.keyDown(window, { key: 'w', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toEqual([])
+
+    fireEvent.keyDown(window, { key: '\\', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toEqual([])
+
+    fireEvent.keyDown(window, { key: 'Enter' })
+    expect(sessionOpenCalls()).toBe(0)
+
+    fireEvent.click(
+      within(overviewDialog()).getByRole('button', { name: '关闭传输总览' }),
+    )
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    fireEvent.keyDown(window, { key: 'Enter' })
+    await waitFor(() => expect(sessionOpenCalls()).toBe(1))
+  })
+
+  it('总览打开时 Ctrl+W/\\ 不改变页签；关闭后 Ctrl+W 恢复', async () => {
+    installAppBackend()
+    useWorkspace.setState({
+      tabs: [
+        {
+          id: 'tab-1',
+          panes: [
+            {
+              id: 'pane-1',
+              sessionId: null,
+              bookmarkId: null,
+              kind: { Local: { shell: null } },
+              title: '本机',
+              hostPort: '—',
+              authLabel: '—',
+              status: 'negotiating',
+              failure: null,
+              startedAt: null,
+              fingerprint: null,
+              targetHost: null,
+              targetPort: null,
+              progress: [],
+            },
+          ],
+          activePaneId: 'pane-1',
+          splitDir: null,
+          splitRatio: 0.5,
+        },
+      ],
+      activeTabId: 'tab-1',
+    })
+    render(<App />)
+
+    const entry = await screen.findByRole('button', { name: '传输总览' })
+    fireEvent.click(entry)
+
+    fireEvent.keyDown(window, { key: '\\', ctrlKey: true })
+    expect(useWorkspace.getState().tabs[0]?.panes).toHaveLength(1)
+    fireEvent.keyDown(window, { key: 'w', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toHaveLength(1)
+
+    fireEvent.click(
+      within(overviewDialog()).getByRole('button', { name: '关闭传输总览' }),
+    )
+    fireEvent.keyDown(window, { key: 'w', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toEqual([])
+  })
+
+  it('异步指纹提示渲染在总览之上且焦点归指纹对话框', async () => {
+    const hostkeyListeners = new Map<
+      string,
+      (event: { event: string; id: number; payload: unknown }) => void
+    >()
+    listenMock.mockImplementation((async (
+      name: string,
+      handler: (event: { event: string; id: number; payload: unknown }) => void,
+    ) => {
+      hostkeyListeners.set(name, handler)
+      return () => {
+        hostkeyListeners.delete(name)
+      }
+    }) as never)
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'vault_status':
+          return { status: 'unlocked' }
+        case 'bookmarks_list':
+          return [{ ...bookmark('host-a', 'Web'), credential_id: 'cred-1' }]
+        case 'groups_list':
+          return []
+        case 'credentials_list':
+          return [{ id: 'cred-1', name: '主机凭证', kind: 'password' }]
+        case 'known_hosts_list':
+          return []
+        case 'shell_probe':
+          return 'pwsh'
+        case 'transfer_list':
+          return []
+        case 'session_open':
+          // 连接保持挂起，等待 hostkey 事件。
+          return new Promise(() => {})
+        default:
+          return undefined
+      }
+    })
+
+    render(<App />)
+    const ledger = await screen.findByTestId('ledger-host-a')
+    fireEvent.click(within(ledger).getByRole('button', { name: '连接' }))
+
+    let hostkeyEvent: string | undefined
+    await waitFor(() => {
+      hostkeyEvent = [...hostkeyListeners.keys()].find((name) =>
+        name.startsWith('session://hostkey/'),
+      )
+      expect(hostkeyEvent).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '传输总览' }))
+    expect(overviewDialog()).toBeTruthy()
+
+    act(() => {
+      hostkeyListeners.get(hostkeyEvent as string)?.({
+        event: hostkeyEvent as string,
+        id: 0,
+        payload: {
+          host: '10.0.0.8',
+          port: 22,
+          fingerprint: 'SHA256:test',
+          needs_confirm: true,
+          kind: 'first',
+        },
+      })
+    })
+
+    const hostkey = await screen.findByRole('alertdialog')
+    const overview = screen.getByTestId('transfer-overview')
+    // 指纹提示必须在总览之后（同 z-index 下后绘制者在上）。
+    expect(
+      overview.compareDocumentPosition(hostkey) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).not.toBe(0)
+    expect(hostkey.contains(document.activeElement)).toBe(true)
   })
 
   it('弹出窗口不显示总览入口', async () => {

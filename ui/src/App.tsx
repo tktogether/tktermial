@@ -1574,6 +1574,9 @@ function AppShell() {
       // 焦点意外落在层外时本守卫兜底）。焦点在对话框内时对话框已阻断
       // 冒泡，本守卫主要覆盖焦点逃逸的边缘情况。
       if (document.querySelector('[role="alertdialog"]') !== null) return
+      // 全局传输总览（F3 Task 2 评审 I1）：总览打开期间 Ctrl+N/T/W/\ 与
+      // Enter 等快捷键不得穿透到背景页签/会话/传输。
+      if (overviewOpen) return
       const ctrl = e.ctrlKey || e.metaKey
       if (ctrl && e.key.toLowerCase() === 'n') {
         // 覆盖层打开时不接管 Ctrl+N（避免冲掉在编辑的表单）。
@@ -1615,6 +1618,7 @@ function AppShell() {
     handleCloseTab,
     openLocal,
     overlay,
+    overviewOpen,
     runTitleAction,
     splitActive,
     vaultStatus,
@@ -2124,6 +2128,15 @@ function AppShell() {
           onCancel={() => setOverlay({ type: 'credentials' })}
         />
       )}
+      {/* 全局传输总览（F3 Task 2）：所有主机的活动/历史 + 逐项动作；
+       * 打开时由 overview 队列挂载触发 reconcile；关闭不影响页签/传输。
+       * 渲染在指纹确认/确认对话框之前（F3 评审 M2）：同 z-index 下后渲染
+       * 的异步指纹提示覆盖总览，且焦点归 alertdialog，不被总览抢回。 */}
+      <TransferOverview
+        open={overviewOpen}
+        onClose={() => setOverviewOpen(false)}
+        bookmarks={overviewBookmarks}
+      />
       {/* 主机指纹确认（Round 10/S3/S4）：
        * 首连：信任 → known_hosts 记录并继续连接；取消 → 中止且不写入。
        * 变更：勾选核实并确认 → CAS 更新记录后继续；取消并断开 → 中止且
@@ -2232,13 +2245,6 @@ function AppShell() {
           void performKnownHostsReset()
         }}
         onCancel={() => setPendingKnownHostsReset(false)}
-      />
-      {/* 全局传输总览（F3 Task 2）：所有主机的活动/历史 + 逐项动作；
-       * 打开时由 overview 队列挂载触发 reconcile；关闭不影响页签/传输。 */}
-      <TransferOverview
-        open={overviewOpen}
-        onClose={() => setOverviewOpen(false)}
-        bookmarks={overviewBookmarks}
       />
     </div>
   )
