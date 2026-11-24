@@ -26,7 +26,7 @@
 //!   则以原明文按新主口令重新加密原子落盘（凭证集合原样保留），随后按新
 //!   口令正常打开。迁移后文件即新口令密文，该分支不再触发。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -2177,6 +2177,452 @@ pub fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
     crate::local_fs::list_dir(&path).map_err(AppError::Io)
 }
 
+// —— 临时文件（.part）扫描与受保护删除（F2b Task 1） ——
+//
+// 传输临时文件命名为 `{目标路径}.{transferId}.part`（见 [`part_path_for`]）。
+// 扫描只接受当前目录直接子项的普通文件，且文件名必须满足“末段 `.part`、
+// 前一段为正整数 id”；未知 `.part`（用户自有文件）永不进入候选。删除只
+// 接受 basename，重新校验模式/类型/目录归属，并在删除前用参数保护列表 +
+// 当前传输队列的 `part_path` 复核；保护项、目录、符号链接一律不删。
+
+/// 单次删除请求允许的 basename 上限（异常批量直接拒绝）。
+pub const MAX_PART_DELETE_NAMES: usize = 2000;
+/// 单段文件名最大字符数（常见文件系统单段 255 字节；按字符数保守校验）。
+pub const MAX_PART_NAME_CHARS: usize = 255;
+
+/// 扫描候选：应用创建的 `.part` 文件（名称、完整路径、字节大小）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PartFileDto {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+}
+
+/// 删除结果中的单项失败（部分成功不中断整批删除）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PartDeleteFailure {
+    pub name: String,
+    pub error: String,
+}
+
+/// 批量删除应答：实际删除的 basename 与逐项失败原因。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PartDeleteReport {
+    pub deleted: Vec<String>,
+    pub failed: Vec<PartDeleteFailure>,
+}
+
+/// 是否为应用传输临时文件名：`{任意非空目标}.{正整数 id}.part`。
+///
+/// 仅末段 `.part`、其前一段全部为 ASCII 数字且解析为正整数时成立；
+/// 目标段允许点号/中文/空格（`a.b.12.part` 合法，`notes.part`、
+/// `a.x.part`、`.12.part` 不合法）。
+pub fn is_part_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".part") else {
+        return false;
+    };
+    let Some((target, id_text)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    !target.is_empty()
+        && !id_text.is_empty()
+        && id_text.bytes().all(|byte| byte.is_ascii_digit())
+        && id_text.parse::<u64>().is_ok_and(|id| id > 0)
+}
+
+/// 本地路径保护比较键：Windows 分隔符归一为 `/`、大小写不敏感、去尾部 `/`。
+/// 仅用于保护列表与候选比较，不用于访问文件系统。
+pub fn normalize_local_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/").to_lowercase();
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        normalized
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 本地保护集合：命令参数 + 当前传输队列 `part_path`（均按 Windows 语义归一）。
+fn local_protected_set(
+    protected_paths: &[String],
+    transfer_part_paths: &[String],
+) -> HashSet<String> {
+    protected_paths
+        .iter()
+        .chain(transfer_part_paths)
+        .map(|path| normalize_local_path(path))
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+/// 远端保护集合：POSIX 路径精确匹配（不做大小写/分隔符归一）。
+fn remote_protected_set(
+    protected_paths: &[String],
+    transfer_part_paths: &[String],
+) -> HashSet<String> {
+    protected_paths
+        .iter()
+        .chain(transfer_part_paths)
+        .filter(|path| !path.is_empty())
+        .cloned()
+        .collect()
+}
+
+/// 当前传输服务中全部任务的 `part_path`（含 active/paused/failed 等状态）。
+/// 服务未装配（凭证库未解锁）时为空集合。
+fn transfer_part_paths(state: &AppState) -> Vec<String> {
+    state
+        .transfers()
+        .map(|transfers| {
+            transfers
+                .list()
+                .into_iter()
+                .map(|item| item.part_path)
+                .filter(|path| !path.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 本地目录校验：空路径拒绝；不存在/不可读以 IO 错误返回；非目录明确拒绝。
+fn require_local_directory(dir: &str) -> Result<PathBuf, AppError> {
+    if dir.is_empty() {
+        return Err(AppError::Transfer(String::from(
+            "directory path is empty",
+        )));
+    }
+    let path = PathBuf::from(dir);
+    let metadata = std::fs::metadata(&path)?;
+    if !metadata.is_dir() {
+        return Err(AppError::Transfer(format!("not a directory: {dir}")));
+    }
+    Ok(path)
+}
+
+/// 远端目录入参校验（存在性/可读性由 list_dir 的 SFTP 错误给出）。
+fn require_remote_directory(dir: &str) -> Result<(), AppError> {
+    if dir.is_empty() {
+        return Err(AppError::Transfer(String::from(
+            "directory path is empty",
+        )));
+    }
+    Ok(())
+}
+
+/// 远端目录拼接（与 `SftpSession::list_dir` 的 `entry.path()` 规则一致）。
+fn remote_join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// 删除请求的 basename 校验：拒绝空、`.`/`..`、路径分隔符、NUL 与超长名称。
+fn validate_part_basename(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(String::from("part file name is empty"));
+    }
+    if name == "." || name == ".." {
+        return Err(format!("part file name is a directory reference: {name}"));
+    }
+    if name.contains(['/', '\\', '\0']) {
+        return Err(format!(
+            "part file name must be a single path segment: {name}"
+        ));
+    }
+    if name.chars().count() > MAX_PART_NAME_CHARS {
+        return Err(format!(
+            "part file name exceeds {MAX_PART_NAME_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
+/// 整批删除请求校验：数量上限、逐项 basename 安全校验、按请求顺序去重。
+fn validate_part_delete_request(names: &[String]) -> Result<Vec<String>, AppError> {
+    if names.len() > MAX_PART_DELETE_NAMES {
+        return Err(AppError::Transfer(format!(
+            "too many part names in one request: {} (max {MAX_PART_DELETE_NAMES})",
+            names.len()
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut validated = Vec::with_capacity(names.len());
+    for name in names {
+        validate_part_basename(name).map_err(AppError::Transfer)?;
+        if seen.insert(name.as_str()) {
+            validated.push(name.clone());
+        }
+    }
+    Ok(validated)
+}
+
+/// 扫描本地目录直接子项：仅普通文件 + 应用模式 + 非保护项；不递归、不跟随链接。
+fn scan_local_parts_with(
+    dir: &str,
+    protected: &HashSet<String>,
+) -> Result<Vec<PartFileDto>, AppError> {
+    let dir = require_local_directory(dir)?;
+    let mut parts = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // 与删除侧同一 basename 规则：无法删除的名称不进入候选。
+        if !is_part_name(&name) || validate_part_basename(&name).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        // symlink_metadata 不跟随链接：symlink/目录/其他特殊类型均不是候选。
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        if protected.contains(&normalize_local_path(&path.to_string_lossy())) {
+            continue;
+        }
+        parts.push(PartFileDto {
+            name,
+            path: path.to_string_lossy().into_owned(),
+            size: metadata.len(),
+        });
+    }
+    parts.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(parts)
+}
+
+/// 删除本地 `.part`：重新校验模式/类型/保护；单项失败不影响其余项。
+fn delete_local_parts_with(
+    dir: &str,
+    names: Vec<String>,
+    protected: &HashSet<String>,
+) -> Result<PartDeleteReport, AppError> {
+    let names = validate_part_delete_request(&names)?;
+    let dir = require_local_directory(dir)?;
+    let mut report = PartDeleteReport::default();
+    for name in names {
+        if !is_part_name(&name) {
+            report.failed.push(PartDeleteFailure {
+                name,
+                error: String::from("name does not match the transfer part pattern"),
+            });
+            continue;
+        }
+        let path = dir.join(&name);
+        if protected.contains(&normalize_local_path(&path.to_string_lossy())) {
+            report.failed.push(PartDeleteFailure {
+                name,
+                error: String::from("protected: part file is still referenced by a transfer"),
+            });
+            continue;
+        }
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                report.failed.push(PartDeleteFailure {
+                    name,
+                    error: format!("cannot inspect: {error}"),
+                });
+                continue;
+            }
+        };
+        if !metadata.is_file() {
+            report.failed.push(PartDeleteFailure {
+                name,
+                error: String::from("not a regular file"),
+            });
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => report.deleted.push(name),
+            Err(error) => report.failed.push(PartDeleteFailure {
+                name,
+                error: format!("delete failed: {error}"),
+            }),
+        }
+    }
+    Ok(report)
+}
+
+/// 远端目录条目过滤：仅非目录 + 应用模式 + 单段安全名称 + 非保护项
+/// （POSIX 精确比较）。
+fn remote_part_candidates(
+    dir: &str,
+    entries: Vec<RemoteEntry>,
+    protected: &HashSet<String>,
+) -> Vec<PartFileDto> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            !entry.is_dir
+                && is_part_name(&entry.name)
+                && validate_part_basename(&entry.name).is_ok()
+        })
+        .filter(|entry| {
+            !protected.contains(&entry.path)
+                && !protected.contains(&remote_join(dir, &entry.name))
+        })
+        .map(|entry| PartFileDto {
+            name: entry.name,
+            path: entry.path,
+            size: entry.size,
+        })
+        .collect()
+}
+
+/// 扫描远端目录直接子项（不存在/不可读时 list_dir 错误上抛）。
+async fn scan_remote_parts_with(
+    sftp: &SftpSession,
+    dir: &str,
+    protected: &HashSet<String>,
+) -> Result<Vec<PartFileDto>, AppError> {
+    require_remote_directory(dir)?;
+    let entries = sftp
+        .list_dir(dir)
+        .await
+        .map_err(|error| AppError::Ssh(error.to_string()))?;
+    Ok(remote_part_candidates(dir, entries, protected))
+}
+
+/// 删除远端 `.part`：先列目录确认目录可读与条目归属，再逐项重验后删除；
+/// 非递归、目录/未知模式/保护项不删，单项失败不中断。
+async fn delete_remote_parts_with(
+    sftp: &SftpSession,
+    dir: &str,
+    names: Vec<String>,
+    protected: &HashSet<String>,
+) -> Result<PartDeleteReport, AppError> {
+    require_remote_directory(dir)?;
+    let names = validate_part_delete_request(&names)?;
+    let entries = sftp
+        .list_dir(dir)
+        .await
+        .map_err(|error| AppError::Ssh(error.to_string()))?;
+    let mut report = PartDeleteReport::default();
+    if names.is_empty() {
+        return Ok(report);
+    }
+    let by_name: HashMap<&str, &RemoteEntry> = entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry))
+        .collect();
+    for name in names {
+        if !is_part_name(&name) {
+            report.failed.push(PartDeleteFailure {
+                name,
+                error: String::from("name does not match the transfer part pattern"),
+            });
+            continue;
+        }
+        let expected_path = remote_join(dir, &name);
+        if protected.contains(&expected_path) {
+            report.failed.push(PartDeleteFailure {
+                name,
+                error: String::from("protected: part file is still referenced by a transfer"),
+            });
+            continue;
+        }
+        let Some(entry) = by_name.get(name.as_str()) else {
+            report.failed.push(PartDeleteFailure {
+                name,
+                error: String::from("not found in the listed directory"),
+            });
+            continue;
+        };
+        if protected.contains(&entry.path) {
+            report.failed.push(PartDeleteFailure {
+                name,
+                error: String::from("protected: part file is still referenced by a transfer"),
+            });
+            continue;
+        }
+        if entry.is_dir {
+            report.failed.push(PartDeleteFailure {
+                name,
+                error: String::from("not a regular file"),
+            });
+            continue;
+        }
+        match sftp.remove_file(Path::new(&entry.path)).await {
+            Ok(()) => report.deleted.push(name),
+            Err(error) => report.failed.push(PartDeleteFailure {
+                name,
+                error: format!("delete failed: {error}"),
+            }),
+        }
+    }
+    Ok(report)
+}
+
+/// 扫描本地当前目录的应用 `.part` 文件（保护项不返回）。
+#[tauri::command]
+pub fn local_scan_parts(
+    dir: String,
+    protected_paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<PartFileDto>, AppError> {
+    let active = transfer_part_paths(&state);
+    let protected = local_protected_set(&protected_paths, &active);
+    scan_local_parts_with(&dir, &protected)
+}
+
+/// 删除本地当前目录的应用 `.part` 文件（basename 列表；部分失败返回报告）。
+#[tauri::command]
+pub fn local_delete_parts(
+    dir: String,
+    names: Vec<String>,
+    protected_paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<PartDeleteReport, AppError> {
+    let active = transfer_part_paths(&state);
+    let protected = local_protected_set(&protected_paths, &active);
+    delete_local_parts_with(&dir, names, &protected)
+}
+
+/// 扫描远端当前目录的应用 `.part` 文件（保护项不返回）。
+#[tauri::command]
+pub async fn remote_scan_parts(
+    session_id: u64,
+    dir: String,
+    protected_paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<PartFileDto>, AppError> {
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    let sftp = service.sftp(session_id).await?;
+    // 传输队列快照尽量贴近实际扫描/删除时刻，缩小新任务入队的竞态窗口。
+    let active = transfer_part_paths(&state);
+    let protected = remote_protected_set(&protected_paths, &active);
+    scan_remote_parts_with(&sftp, &dir, &protected).await
+}
+
+/// 删除远端当前目录的应用 `.part` 文件（basename 列表；部分失败返回报告）。
+#[tauri::command]
+pub async fn remote_delete_parts(
+    session_id: u64,
+    dir: String,
+    names: Vec<String>,
+    protected_paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<PartDeleteReport, AppError> {
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    let sftp = service.sftp(session_id).await?;
+    // 删除前的最后一次保护快照（参数 + 当前全部传输 part_path）。
+    let active = transfer_part_paths(&state);
+    let protected = remote_protected_set(&protected_paths, &active);
+    delete_remote_parts_with(&sftp, &dir, names, &protected).await
+}
+
 // —— 当前会话弹出窗口（F1 Task 2） ——
 
 /// 弹出窗口固定标签（同一时间最多一个；capability/default.json 覆盖）。
@@ -3314,5 +3760,555 @@ mod unlock_tests {
         assert!(text.starts_with("# TKtermial known hosts:"), "comment header kept");
         assert_eq!(text.lines().count(), 1, "no records remain");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// —— F2b Task 1：临时文件（.part）扫描与受保护删除 ——
+
+#[cfg(test)]
+mod part_cleanup_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-part-cleanup-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// 尝试建立文件符号链接；Windows 未启用开发者模式时可能失败（跳过链接断言）。
+    fn try_file_symlink(original: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(original, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (original, link);
+            false
+        }
+    }
+
+    fn path_text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn names(parts: &[PartFileDto]) -> Vec<&str> {
+        parts.iter().map(|part| part.name.as_str()).collect()
+    }
+
+    fn failure<'a>(report: &'a PartDeleteReport, name: &str) -> &'a str {
+        report
+            .failed
+            .iter()
+            .find(|failure| failure.name == name)
+            .unwrap_or_else(|| panic!("expected failure for {name}: {:?}", report.failed))
+            .error
+            .as_str()
+    }
+
+    #[test]
+    fn part_name_requires_positive_integer_id_before_part_suffix() {
+        for valid in [
+            "a.b.12.part",
+            "file.1.part",
+            "报告 v2.42.part",
+            "a.b.c.0007.part",
+            "archive.tar.gz.3.part",
+        ] {
+            assert!(is_part_name(valid), "{valid} is an application part");
+        }
+        for invalid in [
+            "notes.part",
+            "a.part",
+            "12.part",
+            ".12.part",
+            "a.x.part",
+            "a.-1.part",
+            "a.0.part",
+            "a.00.part",
+            "a.1.part.part",
+            "a.1.PART",
+            "a.1.partx",
+            "a.1.part.bak",
+            "a.999999999999999999999999999999999.part",
+        ] {
+            assert!(!is_part_name(invalid), "{invalid} is not an application part");
+        }
+    }
+
+    #[test]
+    fn local_protection_normalizes_windows_separators_and_case() {
+        assert_eq!(
+            normalize_local_path("C:\\Temp\\Web\\File.12.part"),
+            "c:/temp/web/file.12.part"
+        );
+        assert_eq!(
+            normalize_local_path("c:/Temp/报告 v2.7.part/"),
+            "c:/temp/报告 v2.7.part"
+        );
+
+        let protected = local_protected_set(
+            &[String::from("C:\\Temp\\Keep.9.part")],
+            &[String::from("C:/Temp/Active.4.part")],
+        );
+        assert!(protected.contains(&normalize_local_path("c:/temp/keep.9.part")));
+        assert!(protected.contains(&normalize_local_path("C:\\Temp\\active.4.PART")));
+        assert!(!protected.contains(&normalize_local_path("C:/Temp/Other.5.part")));
+    }
+
+    #[test]
+    fn remote_protection_is_posix_exact() {
+        let protected = remote_protected_set(
+            &[String::from("/srv/up/Keep.9.part")],
+            &[String::from("/srv/up/active.4.part")],
+        );
+        assert!(protected.contains("/srv/up/Keep.9.part"));
+        assert!(protected.contains("/srv/up/active.4.part"));
+        assert!(!protected.contains("/srv/up/keep.9.part"), "POSIX comparisons are case-sensitive");
+        assert!(!protected.contains("/srv/up/Keep.9.part/"), "no path normalization on remote");
+    }
+
+    #[test]
+    fn local_scan_reports_only_direct_orphan_parts() {
+        let dir = temp_dir("scan");
+        std::fs::write(dir.join("a.b.12.part"), b"hello").expect("write part");
+        std::fs::write(dir.join("报告 v2.7.part"), b"abc").expect("write unicode part");
+        std::fs::write(dir.join("notes.part"), b"user file").expect("write unknown part");
+        std::fs::write(dir.join("a.x.part"), b"unknown").expect("write unknown pattern");
+        std::fs::write(dir.join("plain.txt"), b"plain").expect("write plain file");
+        std::fs::create_dir(dir.join("folder.4.part")).expect("create matching dir");
+        std::fs::write(dir.join("Keep.9.part"), b"keep").expect("write protected part");
+        // 子目录中的合法 part 不在当前目录扫描范围（不递归）。
+        std::fs::create_dir(dir.join("nested")).expect("create nested dir");
+        std::fs::write(dir.join("nested").join("deep.5.part"), b"deep").expect("write nested part");
+
+        let link_created =
+            try_file_symlink(&dir.join("a.b.12.part"), &dir.join("link.8.part"));
+        let protected = local_protected_set(
+            &[String::from("C:\\TEMP\\KEEP.9.PART")],
+            &[path_text(&dir.join("keep.9.part"))],
+        );
+
+        let parts = scan_local_parts_with(dir.to_str().expect("utf-8 temp dir"), &protected)
+            .expect("scan parts");
+        assert_eq!(names(&parts), vec!["a.b.12.part", "报告 v2.7.part"]);
+        let hello = parts
+            .iter()
+            .find(|part| part.name == "a.b.12.part")
+            .expect("hello part present");
+        assert_eq!(hello.size, 5, "size comes from file metadata");
+        assert!(hello.path.ends_with("a.b.12.part"), "path is the full child path");
+        let unicode = parts
+            .iter()
+            .find(|part| part.name == "报告 v2.7.part")
+            .expect("unicode part present");
+        assert_eq!(unicode.size, 3);
+        if link_created {
+            assert!(
+                !parts.iter().any(|part| part.name == "link.8.part"),
+                "symlinks are not candidates"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_delete_request_rejects_unsafe_names_and_oversized_batches() {
+        let validated = validate_part_delete_request(&[
+            String::from("a.1.part"),
+            String::from("b.2.part"),
+            String::from("a.1.part"),
+        ])
+        .expect("valid request");
+        assert_eq!(validated, vec!["a.1.part", "b.2.part"], "duplicates are removed in order");
+
+        for bad in [
+            String::new(),
+            String::from("."),
+            String::from(".."),
+            String::from("a/b.1.part"),
+            String::from("a\\b.1.part"),
+            String::from("a\0b.1.part"),
+        ] {
+            assert!(
+                validate_part_delete_request(std::slice::from_ref(&bad)).is_err(),
+                "unsafe basename accepted: {bad:?}"
+            );
+        }
+        let longest_ok = format!(
+            "{}.1.part",
+            "x".repeat(MAX_PART_NAME_CHARS - ".1.part".len())
+        );
+        assert_eq!(longest_ok.chars().count(), MAX_PART_NAME_CHARS);
+        assert!(
+            validate_part_delete_request(&[longest_ok]).is_ok(),
+            "name at the length limit is accepted"
+        );
+        let too_long = format!("{}.1.part", "x".repeat(MAX_PART_NAME_CHARS));
+        assert!(
+            validate_part_delete_request(&[too_long]).is_err(),
+            "long names are rejected"
+        );
+
+        let at_limit: Vec<String> = (0..MAX_PART_DELETE_NAMES)
+            .map(|index| format!("file{index}.1.part"))
+            .collect();
+        assert!(
+            validate_part_delete_request(&at_limit).is_ok(),
+            "batch at the limit is accepted"
+        );
+        let over_limit: Vec<String> = (0..=MAX_PART_DELETE_NAMES)
+            .map(|index| format!("file{index}.1.part"))
+            .collect();
+        assert!(
+            validate_part_delete_request(&over_limit).is_err(),
+            "oversized batches are rejected"
+        );
+    }
+
+    #[test]
+    fn local_delete_revalidates_pattern_type_and_protection() {
+        let dir = temp_dir("delete");
+        std::fs::write(dir.join("a.1.part"), b"orphan").expect("write orphan");
+        std::fs::write(dir.join("b.2.part"), b"protected").expect("write protected");
+        std::fs::write(dir.join("notes.part"), b"user").expect("write unknown part");
+        std::fs::create_dir(dir.join("c.3.part")).expect("create matching dir");
+        let link_created = try_file_symlink(&dir.join("a.1.part"), &dir.join("d.4.part"));
+        let protected =
+            local_protected_set(&[path_text(&dir.join("B.2.PART"))], &[]);
+
+        let mut requested = vec![
+            String::from("a.1.part"),
+            String::from("b.2.part"),
+            String::from("notes.part"),
+            String::from("c.3.part"),
+            String::from("missing.6.part"),
+        ];
+        if link_created {
+            requested.push(String::from("d.4.part"));
+        }
+        let report = delete_local_parts_with(
+            dir.to_str().expect("utf-8 temp dir"),
+            requested,
+            &protected,
+        )
+        .expect("delete parts");
+
+        assert_eq!(report.deleted, vec!["a.1.part"]);
+        assert!(!dir.join("a.1.part").exists(), "orphan deleted");
+        assert!(dir.join("b.2.part").exists(), "protected part kept");
+        assert!(dir.join("notes.part").exists(), "unknown part kept");
+        assert!(dir.join("c.3.part").is_dir(), "directory kept");
+        if link_created {
+            assert!(
+                std::fs::symlink_metadata(dir.join("d.4.part")).is_ok(),
+                "symlink kept"
+            );
+        }
+
+        assert!(
+            failure(&report, "b.2.part").contains("protected"),
+            "protected reason: {}",
+            failure(&report, "b.2.part")
+        );
+        assert!(
+            failure(&report, "notes.part").contains("does not match"),
+            "pattern reason: {}",
+            failure(&report, "notes.part")
+        );
+        assert!(
+            failure(&report, "c.3.part").contains("not a regular file"),
+            "type reason: {}",
+            failure(&report, "c.3.part")
+        );
+        assert!(
+            failure(&report, "missing.6.part").contains("cannot inspect"),
+            "missing reason: {}",
+            failure(&report, "missing.6.part")
+        );
+        if link_created {
+            assert!(
+                failure(&report, "d.4.part").contains("not a regular file"),
+                "symlink reason: {}",
+                failure(&report, "d.4.part")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_scan_and_delete_reject_missing_or_non_directory_paths() {
+        let missing = temp_dir("missing").join("gone");
+        let protected = HashSet::new();
+        let missing_text = path_text(&missing);
+        let scan_err =
+            scan_local_parts_with(&missing_text, &protected).expect_err("missing dir fails scan");
+        assert!(scan_err.to_string().contains("io error"), "got {scan_err}");
+        let delete_err = delete_local_parts_with(&missing_text, Vec::new(), &protected)
+            .expect_err("missing dir fails delete even with no names");
+        assert!(delete_err.to_string().contains("io error"), "got {delete_err}");
+
+        let file_dir = temp_dir("file-as-dir");
+        let file_path = file_dir.join("plain.txt");
+        std::fs::write(&file_path, b"x").expect("write file");
+        let file_text = path_text(&file_path);
+        let err = scan_local_parts_with(&file_text, &protected)
+            .expect_err("regular file is not a directory");
+        assert!(err.to_string().contains("not a directory"), "got {err}");
+        let err = delete_local_parts_with(&file_text, Vec::new(), &protected)
+            .expect_err("regular file is not a directory");
+        assert!(err.to_string().contains("not a directory"), "got {err}");
+
+        let _ = std::fs::remove_dir_all(&file_dir);
+    }
+
+    #[test]
+    fn local_delete_empty_names_returns_empty_report() {
+        let dir = temp_dir("empty");
+        std::fs::write(dir.join("a.1.part"), b"orphan").expect("write orphan");
+        let report = delete_local_parts_with(
+            dir.to_str().expect("utf-8 temp dir"),
+            Vec::new(),
+            &HashSet::new(),
+        )
+        .expect("empty request is valid");
+        assert!(report.deleted.is_empty());
+        assert!(report.failed.is_empty());
+        assert!(dir.join("a.1.part").exists(), "nothing deleted without names");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_join_handles_root_and_trailing_separators() {
+        assert_eq!(remote_join("/", "a.1.part"), "/a.1.part");
+        assert_eq!(remote_join("/srv/up", "a.1.part"), "/srv/up/a.1.part");
+        assert_eq!(remote_join("/srv/up/", "a.1.part"), "/srv/up/a.1.part");
+    }
+
+    fn remote_entry(dir: &str, name: &str, is_dir: bool, size: u64) -> RemoteEntry {
+        RemoteEntry {
+            name: String::from(name),
+            path: remote_join(dir, name),
+            is_dir,
+            size,
+            mtime: None,
+        }
+    }
+
+    #[test]
+    fn remote_candidates_skip_directories_unknown_names_and_protected_paths() {
+        let dir = "/srv/up";
+        let entries = vec![
+            remote_entry(dir, "a.b.12.part", false, 10),
+            remote_entry(dir, "报告 v2.7.part", false, 20),
+            remote_entry(dir, "notes.part", false, 0),
+            remote_entry(dir, "a.x.part", false, 0),
+            remote_entry(dir, "weird\\name.6.part", false, 0),
+            remote_entry(dir, "dir.4.part", true, 0),
+            remote_entry(dir, "keep.9.part", false, 0),
+            remote_entry(dir, "active.5.part", false, 0),
+        ];
+        let protected = remote_protected_set(
+            &[String::from("/srv/up/keep.9.part")],
+            &[String::from("/srv/up/active.5.part")],
+        );
+        let parts = remote_part_candidates(dir, entries, &protected);
+        assert_eq!(names(&parts), vec!["a.b.12.part", "报告 v2.7.part"]);
+        assert_eq!(parts[0].size, 10);
+        assert_eq!(parts[1].path, "/srv/up/报告 v2.7.part");
+
+        // 远端保护为 POSIX 精确比较：大小写不同不构成保护。
+        let entries = vec![remote_entry(dir, "keep.9.part", false, 0)];
+        let protected = remote_protected_set(&[String::from("/srv/up/KEEP.9.part")], &[]);
+        let parts = remote_part_candidates(dir, entries, &protected);
+        assert_eq!(names(&parts), vec!["keep.9.part"]);
+    }
+
+    #[test]
+    fn part_cleanup_dtos_serialize_wire_contract() {
+        let dto = PartFileDto {
+            name: String::from("a.b.12.part"),
+            path: String::from("/srv/up/a.b.12.part"),
+            size: 42,
+        };
+        let value = serde_json::to_value(&dto).expect("serialize part");
+        assert_eq!(value["name"], "a.b.12.part");
+        assert_eq!(value["path"], "/srv/up/a.b.12.part");
+        assert_eq!(value["size"], 42);
+
+        let report = PartDeleteReport {
+            deleted: vec![String::from("a.b.12.part")],
+            failed: vec![PartDeleteFailure {
+                name: String::from("keep.9.part"),
+                error: String::from("protected"),
+            }],
+        };
+        let value = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(value["deleted"][0], "a.b.12.part");
+        assert_eq!(value["failed"][0]["name"], "keep.9.part");
+        assert_eq!(value["failed"][0]["error"], "protected");
+    }
+
+    // —— 真实 SFTP 集成（需要环境变量；无环境时忽略/跳过） ——
+
+    fn integration_base() -> Option<(String, u16, String)> {
+        let host = std::env::var("TKTERMIAL_SSH_TEST_HOST").ok()?;
+        let user = std::env::var("TKTERMIAL_SSH_TEST_USER").ok()?;
+        let port = std::env::var("TKTERMIAL_SSH_TEST_PORT")
+            .ok()
+            .map(|port| port.parse().expect("TKTERMIAL_SSH_TEST_PORT must be a u16"))
+            .unwrap_or(22);
+        Some((host, port, user))
+    }
+
+    fn integration_auth() -> Option<SshAuth> {
+        if let Ok(password) = std::env::var("TKTERMIAL_SSH_TEST_PATH") {
+            return Some(SshAuth::Password(Zeroizing::new(password)));
+        }
+        let key_path = std::env::var("TKTERMIAL_SSH_TEST_KEY").ok()?;
+        let pem = std::fs::read_to_string(Path::new(&key_path)).expect("read private key file");
+        Some(SshAuth::Key {
+            pem: Zeroizing::new(pem.into_bytes()),
+            passphrase: std::env::var("TKTERMIAL_SSH_TEST_KEY_PASSPHRASE")
+                .ok()
+                .map(Zeroizing::new),
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "需要真实 SSH 主机：设置 TKTERMIAL_SSH_TEST_HOST/USER/PATH 或 /KEY 后以 --ignored 运行"]
+    async fn remote_scan_and_delete_parts_against_real_sftp() {
+        let Some((host, port, user)) = integration_base() else {
+            eprintln!("TKTERMIAL_SSH_TEST_HOST/USER 未设置，跳过");
+            return;
+        };
+        let Some(auth) = integration_auth() else {
+            eprintln!("TKTERMIAL_SSH_TEST_PATH/KEY 均未设置，跳过");
+            return;
+        };
+        let known_hosts = temp_dir("known-hosts").join("known_hosts");
+        let cfg = SshConfig {
+            host,
+            port,
+            username: user,
+            auth,
+        };
+        let mut session = tokio::time::timeout(
+            Duration::from_secs(30),
+            SshSession::connect(cfg, HostKeyConfirm::auto(known_hosts)),
+        )
+        .await
+        .expect("ssh connect exceeded 30s")
+        .expect("connect");
+        let sftp = session.sftp().await.expect("open sftp");
+
+        let unique = format!(
+            "tktermial-part-cleanup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        );
+        let dir = match std::env::var("TKTERMIAL_SSH_TEST_REMOTE_DIR") {
+            Ok(base) if !base.is_empty() => remote_join(&base, &unique),
+            _ => unique,
+        };
+        sftp.mkdir(&dir).await.expect("create remote test dir");
+
+        let local_dir = temp_dir("remote-fixtures");
+        let files = [
+            ("a.b.12.part", b"hello".as_slice()),
+            ("keep.9.part", b"keep".as_slice()),
+            ("notes.part", b"notes".as_slice()),
+            ("a.x.part", b"unknown".as_slice()),
+        ];
+        for (name, content) in files {
+            let local = local_dir.join(name);
+            std::fs::write(&local, content).expect("write local fixture");
+            sftp.upload(&local, Path::new(&remote_join(&dir, name)))
+                .await
+                .expect("upload fixture");
+        }
+        sftp.mkdir(&remote_join(&dir, "dir.4.part"))
+            .await
+            .expect("create matching remote dir");
+
+        let protected =
+            remote_protected_set(&[remote_join(&dir, "keep.9.part")], &[]);
+        let entries = sftp.list_dir(&dir).await.expect("list remote dir");
+        let parts = remote_part_candidates(&dir, entries, &protected);
+        assert_eq!(names(&parts), vec!["a.b.12.part"]);
+
+        let report = delete_remote_parts_with(
+            &sftp,
+            &dir,
+            vec![
+                String::from("a.b.12.part"),
+                String::from("keep.9.part"),
+                String::from("notes.part"),
+                String::from("dir.4.part"),
+                String::from("missing.5.part"),
+            ],
+            &protected,
+        )
+        .await
+        .expect("delete remote parts");
+        assert_eq!(report.deleted, vec!["a.b.12.part"]);
+        assert!(
+            sftp.stat(&remote_join(&dir, "a.b.12.part"))
+                .await
+                .expect("stat deleted part")
+                .is_none(),
+            "orphan removed"
+        );
+        assert!(
+            sftp.stat(&remote_join(&dir, "keep.9.part"))
+                .await
+                .expect("stat protected part")
+                .is_some(),
+            "protected part kept"
+        );
+        assert!(
+            sftp.stat(&remote_join(&dir, "notes.part"))
+                .await
+                .expect("stat unknown part")
+                .is_some(),
+            "unknown part kept"
+        );
+        let dir_entry = sftp
+            .stat(&remote_join(&dir, "dir.4.part"))
+            .await
+            .expect("stat matching dir")
+            .expect("matching dir still present");
+        assert!(dir_entry.is_dir, "directory never deleted");
+
+        for name in ["keep.9.part", "notes.part", "a.x.part"] {
+            sftp.remove_file(Path::new(&remote_join(&dir, name)))
+                .await
+                .expect("cleanup fixture");
+        }
+        sftp.remove_dir_recursive(&dir)
+            .await
+            .expect("cleanup remote test dir");
+        sftp.close().await.expect("close sftp");
+        session.disconnect().await.expect("disconnect");
+        let _ = std::fs::remove_dir_all(&local_dir);
     }
 }

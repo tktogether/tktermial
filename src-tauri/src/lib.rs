@@ -81,6 +81,11 @@ pub fn run() {
       commands::remote_rename,
       commands::remote_remove,
       commands::local_list_dir,
+      // 临时文件（.part）扫描与受保护删除（F2b Task 1）
+      commands::local_scan_parts,
+      commands::local_delete_parts,
+      commands::remote_scan_parts,
+      commands::remote_delete_parts,
       // 台账/目录/凭证库（Task 11）
       store_commands::bookmarks_list,
       store_commands::bookmarks_upsert,
