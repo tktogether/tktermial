@@ -11,10 +11,15 @@
 //!   `tk-sftp-popout-view`（JSON map key→上下文）。弹出窗口是独立 WebView，
 //!   关闭即销毁 JS 上下文；同 session 重开必须以持久化数据恢复路径/排序/
 //!   滚动。主窗 tab/pane 键保持纯内存（页签关闭后仅当前运行期保留）；
+//! - 生命周期（评审轮次 2）：应用重启后后端 session id 可能复用，主窗
+//!   （AppShell）启动时清空整批旧快照（`clearPersistedPopoutViewContexts`），
+//!   popout 窗口自身不清理；同一次运行内关闭重开仍从本次写入的快照恢复；
+//! - 写盘节奏：路径/排序即时；滚动为 leading + trailing 节流（100ms），
+//!   popout 卸载/pagehide 前 `flushPopoutViewPersistence` 补写末值；
 //! - 读写纪律：组件以 `getSftpViewContext` 读取快照（不订阅，避免滚动事件
 //!   触发列表重渲染），以 `updateSftpViewContext` 合并写回当前键；
 //!   `SftpPopout` 挂载时调用 `hydratePopoutViewContext` 把当前 key 的持久化
-//!   快照载入内存；store 对 popout key 的每次更新自动写回。
+//!   快照载入内存；store 对 popout key 的更新自动写回（滚动节流）。
 //! - 容错：坏 JSON、非对象、字段类型/取值范围非法的记录整体丢弃；localStorage
 //!   不可用/配额/隐私模式失败静默，仅内存状态生效。
 
@@ -179,6 +184,26 @@ export function readPersistedPopoutViewContexts(): Record<string, SftpViewContex
   return contexts
 }
 
+/**
+ * 主窗口启动清理（F3 Task 4 R2）：应用重启后后端 session id 可能被复用，
+ * 上一进程的 popout 快照不能被新进程继承。只有主窗（AppShell）启动时调用
+ * 一次；popout 窗口不调用，保证同一次运行内关闭重开仍可恢复。
+ * 同进程尚未落盘的滚动快照一并丢弃（新进程启动时理论上为空）。
+ */
+export function clearPersistedPopoutViewContexts(): void {
+  for (const state of popoutPersistStates.values()) {
+    if (state.pending !== null) clearTimeout(state.pending.timer)
+  }
+  popoutPersistStates.clear()
+  const storage = viewStorage()
+  if (storage === null) return
+  try {
+    storage.removeItem(POPOUT_VIEW_STORAGE_KEY)
+  } catch {
+    // 隐私模式/安全异常：静默；内存状态不受影响。
+  }
+}
+
 /** 把单个 popout 上下文写回 map（写失败静默：内存状态仍然生效）。 */
 function persistPopoutViewContext(contextKey: string, context: SftpViewContext): void {
   const storage = viewStorage()
@@ -192,8 +217,93 @@ function persistPopoutViewContext(contextKey: string, context: SftpViewContext):
   }
 }
 
+/** 滚动持久化最短间隔：连续滚动最多约 10 次/秒落盘（路径/排序即时）。 */
+const POPOUT_SCROLL_PERSIST_INTERVAL_MS = 100
+
+interface PopoutPersistState {
+  /** 上次落盘（或尝试落盘）时间；用于 leading + trailing 节流。 */
+  lastPersistedAt: number
+  /** 待写快照与定时器（连续滚动期间只保留最新值）。 */
+  pending: { context: SftpViewContext; timer: ReturnType<typeof setTimeout> } | null
+}
+
+const popoutPersistStates = new Map<string, PopoutPersistState>()
+
+/** 立即写出单个待写滚动快照（无待写时为空操作）。 */
+function flushPendingPopoutViewContext(contextKey: string): void {
+  const state = popoutPersistStates.get(contextKey)
+  if (state === undefined || state.pending === null) return
+  const { context, timer } = state.pending
+  clearTimeout(timer)
+  state.pending = null
+  state.lastPersistedAt = Date.now()
+  persistPopoutViewContext(contextKey, context)
+}
+
+/**
+ * 滚动落盘：leading + trailing 节流。首个滚动事件立即写（测试/快速关闭也
+ * 有位置），100ms 内后续事件只保留最新快照并在窗口末端补写；路径/排序等
+ * 非滚动更新取消待写滚动并立即写最新合并快照。
+ */
+function schedulePopoutViewContextPersist(
+  contextKey: string,
+  context: SftpViewContext,
+  scrollOnly: boolean,
+): void {
+  let state = popoutPersistStates.get(contextKey)
+  if (state === undefined) {
+    state = { lastPersistedAt: 0, pending: null }
+    popoutPersistStates.set(contextKey, state)
+  }
+  if (!scrollOnly) {
+    if (state.pending !== null) {
+      clearTimeout(state.pending.timer)
+      state.pending = null
+    }
+    state.lastPersistedAt = Date.now()
+    persistPopoutViewContext(contextKey, context)
+    return
+  }
+
+  const now = Date.now()
+  const elapsed = now - state.lastPersistedAt
+  if (state.pending === null && elapsed >= POPOUT_SCROLL_PERSIST_INTERVAL_MS) {
+    state.lastPersistedAt = now
+    persistPopoutViewContext(contextKey, context)
+    return
+  }
+  if (state.pending !== null) {
+    state.pending.context = context
+    return
+  }
+  const delay = Math.max(0, POPOUT_SCROLL_PERSIST_INTERVAL_MS - elapsed)
+  state.pending = {
+    context,
+    timer: setTimeout(() => {
+      const current = popoutPersistStates.get(contextKey)
+      if (current === undefined || current.pending === null) return
+      const pendingContext = current.pending.context
+      current.pending = null
+      current.lastPersistedAt = Date.now()
+      persistPopoutViewContext(contextKey, pendingContext)
+    }, delay),
+  }
+}
+
+/** 立即补写所有待写滚动快照（popout 卸载/pagehide/测试用）。 */
+export function flushPopoutViewPersistence(): void {
+  for (const contextKey of [...popoutPersistStates.keys()]) {
+    flushPendingPopoutViewContext(contextKey)
+  }
+}
+
 /** 从持久化 map 删除单个 popout 上下文（写失败静默）。 */
 function removePersistedPopoutViewContext(contextKey: string): void {
+  const state = popoutPersistStates.get(contextKey)
+  if (state !== undefined && state.pending !== null) {
+    clearTimeout(state.pending.timer)
+  }
+  popoutPersistStates.delete(contextKey)
   const storage = viewStorage()
   if (storage === null) return
   try {
@@ -236,8 +346,16 @@ export const useSftpViewContextStore = create<SftpViewContextState>((set, get) =
       contexts: { ...state.contexts, [contextKey]: next },
     }))
     // 仅 popout 键跨窗口生命周期持久化；主窗 tab/pane 键保持纯内存。
+    // 滚动事件高频：只含 localScrollTop/remoteScrollTop 的合并走节流，
+    // 路径/排序更新立即落盘并取消待写滚动。
     if (isPopoutContextKey(contextKey)) {
-      persistPopoutViewContext(contextKey, next)
+      const fields = Object.keys(patch)
+      const scrollOnly =
+        fields.length > 0 &&
+        fields.every(
+          (field) => field === 'localScrollTop' || field === 'remoteScrollTop',
+        )
+      schedulePopoutViewContextPersist(contextKey, next, scrollOnly)
     }
   },
   clearContext: (contextKey) => {

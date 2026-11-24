@@ -10,6 +10,8 @@
 //!   窗口路径/排序/滚动；本窗口关闭会销毁 JS 上下文，故挂载时从
 //!   localStorage `tk-sftp-popout-view` 恢复同 key 快照（路径/排序/滚动），
 //!   之后的更新由 store 自动写回；以新会话重开即新 key，不继承旧上下文；
+//!   跨应用重启的旧批次由主窗启动清理，本窗口不清理；滚动写盘节流，窗口
+//!   pagehide/卸载前 flush；
 //! - 挂载时订阅传输进度/完成事件、登记 hostId→sessionId、reconcile 后端
 //!   快照；`session://closed/{id}` 只显示断开态与关闭窗口入口，不自动重连
 //!   （重连由主窗口负责，重新弹出由用户再次触发）；
@@ -22,7 +24,7 @@ import { listen } from '@tauri-apps/api/event'
 import { Maximize2, Minus, Minimize2, X } from 'lucide-react'
 import SftpContent from './SftpContent'
 import type { SftpPopoutContext } from './popoutQuery'
-import { hydratePopoutViewContext } from './sftpViewContext'
+import { hydratePopoutViewContext, flushPopoutViewPersistence } from './sftpViewContext'
 import { notifyTransferSessionClosed, registerTransferHostSession } from './transferSession'
 import { useTransferStore } from './transferStore'
 import { useTransferHistoryStore } from './transferHistory'
@@ -101,15 +103,34 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
   // 弹出窗口独立视图上下文：不继承主窗口；同一窗口的会话号决定 key。
   const contextKey = `popout:${sessionId}`
   // 真实窗口关闭会销毁本 WebView 的 store；在子组件（DualPane/浏览器）
-  // 首次渲染读取上下文之前同步 hydrate 当前 key（幂等，StrictMode 双渲染
-  // 与同 key 重挂载安全；主窗键不落盘也不在此恢复）。
-  hydratePopoutViewContext(contextKey)
+  // 首次 render 读取上下文之前，用 useState 初始化器一次性 hydrate 当前
+  // key（React 在首次 render 内同步执行，早于子组件；StrictMode 双调用时
+  // hydrate 幂等，不在 render 体内做其他写操作）。窗口生命周期内 session
+  // 固定（新会话即新窗口），初始化器覆盖当前 key 即可。主窗键不落盘也不
+  // 在此恢复。
+  useState(() => {
+    hydratePopoutViewContext(contextKey)
+  })
   const [disconnected, setDisconnected] = useState<SessionFailure | null>(null)
 
   // 本窗口独立订阅传输事件：进度/完成落位本窗口 store（与主窗口互不共享）。
   useTransferEvents()
   // 弹出窗口最小化→还原的首帧重绘防御（与 AppShell 同一钩子）。
   useRestoreRepaint()
+
+  // 滚动持久化为 leading+trailing 节流；窗口关闭/隐藏前补写最后一次滚动
+  // 位置，避免丢失关闭前 100ms 内的滚动。卸载清理同样 flush（测试与路由
+  // 切换）。
+  useEffect(() => {
+    const flush = (): void => flushPopoutViewPersistence()
+    window.addEventListener('pagehide', flush)
+    window.addEventListener('beforeunload', flush)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      window.removeEventListener('beforeunload', flush)
+      flush()
+    }
+  }, [])
 
   useEffect(() => {
     // 单写者（评审 I1）：本窗口 store 只改内存，禁用 localStorage 持久化；

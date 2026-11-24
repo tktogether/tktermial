@@ -28,7 +28,7 @@ import {
   useTransferHistoryStore,
 } from '../transferHistory'
 import type { SessionFailure } from '../../terminal/session'
-import { useSftpViewContextStore } from '../sftpViewContext'
+import { useSftpViewContextStore, clearPersistedPopoutViewContexts, POPOUT_VIEW_STORAGE_KEY } from '../sftpViewContext'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -146,6 +146,8 @@ beforeAll(() => {
 })
 
 beforeEach(() => {
+  // 取消上一用例可能遗留的滚动节流定时器，再清空存储。
+  clearPersistedPopoutViewContexts()
   window.localStorage.clear()
   // 视图上下文为模块级内存状态：同一 popout:42 键在测试间复位。
   useSftpViewContextStore.getState().reset()
@@ -522,5 +524,91 @@ describe('App 顶层弹出窗口路由', () => {
       finishedAt,
     })
     expect(document.querySelector('[data-testid="sftp-popout"]')).toBeNull()
+  })
+})
+
+describe('F3 Task 4 R2：主窗启动清理旧 popout 视图', () => {
+  function seedStaleView(): void {
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        'popout:42': {
+          localPath: '/stale/previous-run',
+          localSort: { key: 'mtime', direction: 'desc' },
+          localScrollTop: 500,
+          remotePath: '/stale/remote',
+          remoteSort: { key: 'mtime', direction: 'desc' },
+          remoteScrollTop: 600,
+        },
+      }),
+    )
+  }
+
+  it('应用重启：主窗启动清空旧 map；同 id 新 popout 不恢复旧视图', async () => {
+    seedStaleView()
+
+    const main = render(<App />)
+    await waitFor(() => {
+      expect(window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY)).toBeNull()
+    })
+    main.unmount()
+
+    // 新进程的新 WebView：内存 store 为空，磁盘旧批次已被主窗清理。
+    useSftpViewContextStore.getState().reset()
+    renderPopout()
+    const popout = screen.getByTestId('sftp-popout')
+    await waitFor(() => {
+      expect(
+        within(popout).getByTestId('local-browser').getAttribute('data-path'),
+      ).toBe('/home/user')
+    })
+    expect(
+      within(popout).getByTestId('remote-browser').getAttribute('data-path'),
+    ).toBe('/')
+    expect(
+      within(popout).getByTestId('local-sort-name').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(
+      within(popout).getByTestId('remote-sort-name').getAttribute('aria-pressed'),
+    ).toBe('true')
+  })
+
+  it('popout 窗口挂载不清理 map；同一次运行内关闭重开仍恢复', async () => {
+    const stored = JSON.stringify({
+      'popout:42': {
+        localPath: '/same/run/local',
+        remotePath: '/same/run/remote',
+        localScrollTop: 12,
+        remoteScrollTop: 34,
+      },
+    })
+    window.localStorage.setItem(POPOUT_VIEW_STORAGE_KEY, stored)
+
+    const first = renderPopout()
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('local-browser').getAttribute('data-path'),
+      ).toBe('/same/run/local')
+    })
+    expect(screen.getByTestId('remote-browser').getAttribute('data-path')).toBe(
+      '/same/run/remote',
+    )
+    // popout 只读 hydrate，不清空/重写持久化 map。
+    expect(window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY)).toBe(stored)
+
+    // 关闭窗口（卸载 + 新 store）后同 session 重开：仍恢复同一次运行的快照。
+    first.unmount()
+    expect(window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY)).toBe(stored)
+    useSftpViewContextStore.getState().reset()
+
+    renderPopout()
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('local-browser').getAttribute('data-path'),
+      ).toBe('/same/run/local')
+    })
+    expect(screen.getByTestId('remote-browser').getAttribute('data-path')).toBe(
+      '/same/run/remote',
+    )
   })
 })

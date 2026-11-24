@@ -7,14 +7,18 @@
 //! - 写入按 contextKey 合并，不同键互不影响；清理只作用于目标键；
 //! - 持久化（F3 Task 4）：只有 `popout:` 键写入 localStorage
 //!   `tk-sftp-popout-view`（JSON map）；主窗 tab/pane 键保持纯内存；
-//!   坏 JSON/非法记录在读取时丢弃；写失败静默。
+//!   坏 JSON/非法记录在读取时丢弃；写失败静默；
+//! - 评审轮次 2：主窗启动清理旧批次；滚动 leading+trailing 节流（路径/
+//!   排序即时），flush 补写最后位置；合法写入重写 map 时删除非法项。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_CONTEXT_KEY,
   DEFAULT_SFTP_VIEW_CONTEXT,
   POPOUT_VIEW_STORAGE_KEY,
+  clearPersistedPopoutViewContexts,
   clearSftpViewContext,
+  flushPopoutViewPersistence,
   getSftpViewContext,
   hydratePopoutViewContext,
   readPersistedPopoutViewContexts,
@@ -23,6 +27,8 @@ import {
 } from '../sftpViewContext'
 
 beforeEach(() => {
+  // 取消上一用例可能遗留的节流定时器，再复位内存与存储。
+  clearPersistedPopoutViewContexts()
   useSftpViewContextStore.getState().reset()
   window.localStorage.clear()
 })
@@ -274,5 +280,73 @@ describe('popout 持久化：仅 popout 键落盘', () => {
     hydratePopoutViewContext('tab-a:pane-1')
     hydratePopoutViewContext(undefined)
     expect(useSftpViewContextStore.getState().contexts).toEqual({})
+  })
+
+  it('主窗启动清理：删除旧 map、取消待写滚动，内存上下文不变', () => {
+    updateSftpViewContext('popout:42', { localPath: '/previous/run' })
+    updateSftpViewContext('popout:42', { localScrollTop: 20 })
+    expect(readPersistedPopoutViewContexts()['popout:42']).toBeTruthy()
+
+    clearPersistedPopoutViewContexts()
+    expect(window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY)).toBeNull()
+    // 内存状态不清（主窗清理只影响跨进程持久化批次）。
+    expect(getSftpViewContext('popout:42').localPath).toBe('/previous/run')
+
+    // 待写滚动已取消：flush 不会把旧批次重新写回。
+    flushPopoutViewPersistence()
+    expect(window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY)).toBeNull()
+  })
+
+  it('滚动落盘 leading+trailing 节流；flush 补写最后位置', () => {
+    updateSftpViewContext('popout:42', { localScrollTop: 10 })
+    // 首个滚动事件立即落盘（快速关闭也有位置）。
+    expect(readPersistedPopoutViewContexts()['popout:42']?.localScrollTop).toBe(10)
+
+    // 100ms 窗口内的连续滚动只保留最新值，不逐事件写盘。
+    updateSftpViewContext('popout:42', { localScrollTop: 20 })
+    updateSftpViewContext('popout:42', { localScrollTop: 30 })
+    expect(readPersistedPopoutViewContexts()['popout:42']?.localScrollTop).toBe(10)
+
+    flushPopoutViewPersistence()
+    expect(readPersistedPopoutViewContexts()['popout:42']?.localScrollTop).toBe(30)
+  })
+
+  it('路径/排序更新立即落盘并取消待写滚动（合并最新快照）', () => {
+    updateSftpViewContext('popout:42', { localScrollTop: 10 })
+    updateSftpViewContext('popout:42', { localScrollTop: 20 })
+    updateSftpViewContext('popout:42', { localPath: '/next' })
+
+    expect(readPersistedPopoutViewContexts()['popout:42']).toMatchObject({
+      localPath: '/next',
+      localScrollTop: 20,
+    })
+    // 无待写值：flush 不改变结果。
+    flushPopoutViewPersistence()
+    expect(readPersistedPopoutViewContexts()['popout:42']).toMatchObject({
+      localPath: '/next',
+      localScrollTop: 20,
+    })
+  })
+
+  it('合法写入重写 map 时删除非法记录与非 popout 键', () => {
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        'popout:42': { localPath: '/valid' },
+        'popout:43': { localSort: { key: 'size', direction: 'asc' } },
+        'tab-1:pane-1': { localPath: '/not-persisted' },
+      }),
+    )
+    hydratePopoutViewContext('popout:42')
+    updateSftpViewContext('popout:42', { localScrollTop: 5 })
+
+    const persisted = JSON.parse(
+      window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY) ?? '{}',
+    ) as Record<string, unknown>
+    expect(Object.keys(persisted)).toEqual(['popout:42'])
+    expect(persisted['popout:42']).toMatchObject({
+      localPath: '/valid',
+      localScrollTop: 5,
+    })
   })
 })

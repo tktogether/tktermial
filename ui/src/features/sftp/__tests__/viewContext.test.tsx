@@ -418,8 +418,13 @@ describe('popout：真实窗口生命周期持久化（F3 Task 4）', () => {
     const localList = within(popout()).getByTestId('local-list')
     localList.scrollTop = 160
     fireEvent.scroll(localList)
+    // 100ms 窗口内第二次滚动进入 trailing 待写：验证关闭前 flush 保留末值。
+    localList.scrollTop = 200
+    fireEvent.scroll(localList)
     const remoteList = within(popout()).getByTestId('remote-list')
     remoteList.scrollTop = 340
+    fireEvent.scroll(remoteList)
+    remoteList.scrollTop = 380
     fireEvent.scroll(remoteList)
   }
 
@@ -427,20 +432,20 @@ describe('popout：真实窗口生命周期持久化（F3 Task 4）', () => {
     const first = render(<SftpPopout context={POPOUT_CONTEXT} />)
     await navigatePopoutToSavedView()
 
+    // 真实窗口关闭会销毁整个 JS 上下文：卸载触发待写滚动 flush，再重置内存
+    // store（等效新 WebView）。滚动末值必须由卸载前 flush 保留。
+    first.unmount()
     const persisted = JSON.parse(
       window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY) ?? '{}',
     ) as Record<string, unknown>
     expect(persisted['popout:42']).toMatchObject({
       localPath: `${HOME}/docs`,
       localSort: { key: 'mtime', direction: 'desc' },
-      localScrollTop: 160,
+      localScrollTop: 200,
       remotePath: '/home',
       remoteSort: { key: 'name', direction: 'desc' },
-      remoteScrollTop: 340,
+      remoteScrollTop: 380,
     })
-
-    // 真实窗口关闭会销毁整个 JS 上下文：卸载组件并重置内存 store。
-    first.unmount()
     useSftpViewContextStore.getState().reset()
 
     // 同 session 重开（新 WebView 重建 store）：从 localStorage 恢复。
@@ -461,10 +466,10 @@ describe('popout：真实窗口生命周期持久化（F3 Task 4）', () => {
       within(popout()).getByTestId('remote-sort-name').getAttribute('aria-label'),
     ).toContain('降序')
     await waitFor(() => {
-      expect(within(popout()).getByTestId('local-list').scrollTop).toBe(160)
+      expect(within(popout()).getByTestId('local-list').scrollTop).toBe(200)
     })
     await waitFor(() => {
-      expect(within(popout()).getByTestId('remote-list').scrollTop).toBe(340)
+      expect(within(popout()).getByTestId('remote-list').scrollTop).toBe(380)
     })
   })
 

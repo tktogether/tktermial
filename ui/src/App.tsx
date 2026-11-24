@@ -99,6 +99,7 @@ import {
 import { useTransferEvents } from './features/sftp/useTransferEvents'
 import { useTransferStore } from './features/sftp/transferStore'
 import { useTransferHistoryStore } from './features/sftp/transferHistory'
+import { clearPersistedPopoutViewContexts } from './features/sftp/sftpViewContext'
 import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
 import TransferOverview from './features/sftp/TransferOverview'
 import { readPopoutBootstrap } from './features/sftp/popoutQuery'
@@ -324,6 +325,9 @@ function AppShell() {
   // 启动恢复只执行一次（StrictMode 双 effect 下由 ref 挡住；store 自身也
   // 只在本进程队列为空时载入，不覆盖已在跑任务）。
   const transferRestoreStartedRef = useRef(false)
+  // F3 Task 4 R2：popout 视图快照清理也只执行一次（仅主窗启动；popout
+  // 窗口不渲染 AppShell）。不依赖任何状态，避免重跑清掉运行中 popout 数据。
+  const popoutViewCleanupStartedRef = useRef(false)
   // 指纹缓存刷新代际（E2 顺手②）：并发刷新只采用最后一次请求结果，防止
   // 先发后到的旧快照覆盖新记录。
   const knownHostsRequestGenRef = useRef(0)
@@ -404,6 +408,16 @@ function AppShell() {
     void fetchVaultStatus()
       .then(setVaultStatus)
       .catch(() => setVaultStatus('locked'))
+  }, [])
+
+  // F3 Task 4 R2：应用重启后后端 session id 可能复用，主窗启动先丢弃上一
+  // 进程写入的 `tk-sftp-popout-view`。同一次运行内 popout 关闭重开仍可恢复；
+  // 只有主窗（本组件）执行，popout 窗口不清理。ref 守卫兼作 StrictMode 与
+  // 后续重渲染的一次性保护，避免清掉已打开 popout 的存储。
+  useEffect(() => {
+    if (popoutViewCleanupStartedRef.current) return
+    popoutViewCleanupStartedRef.current = true
+    clearPersistedPopoutViewContexts()
   }, [])
 
   // 重启恢复（Task 11）：上一次进程遗留的未完成传输进入 restore-pending，
