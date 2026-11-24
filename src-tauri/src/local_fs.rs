@@ -115,6 +115,95 @@ fn roots_from_mask(mask: u32) -> Vec<LocalRootDto> {
         .collect()
 }
 
+/// 单条目展示属性（逐条容错后供 DTO 使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EntryAttributes {
+    is_dir: bool,
+    size: u64,
+    mtime_secs: Option<u64>,
+    is_symlink: bool,
+}
+
+/// 链接元数据 → 展示属性：链接类条目优先读取目标元数据（保持既有目录
+/// 浏览行为），目标不可读时退回链接自身元数据。
+fn attributes_from_metadata(path: &Path, link_metadata: std::fs::Metadata) -> EntryAttributes {
+    let is_symlink = is_link_like(&link_metadata);
+    let metadata = if is_symlink {
+        std::fs::metadata(path).unwrap_or(link_metadata)
+    } else {
+        link_metadata
+    };
+    EntryAttributes {
+        is_dir: metadata.is_dir(),
+        size: metadata.len(),
+        mtime_secs: modified_secs(&metadata),
+        is_symlink,
+    }
+}
+
+/// 单条目元数据解析（F5 Task 0 R3）：任一步失败都不得中止整个目录。
+///
+/// Windows WSL/SMB 共享根可能出现个别条目 `symlink_metadata` 拒绝访问
+/// （例如 `\\wsl.localhost\...\init`）。此时依次回退：
+/// 1. `DirEntry::metadata()`（枚举时缓存的元数据，不跟随链接）；
+/// 2. `DirEntry::file_type()`（仍不跟随链接）：目录按链接类保守标记，
+///    防止元数据缺失时递归上传穿透未知 reparse point；
+/// 3. 全部失败：保留条目为“未知非目录 + 链接类”，只展示名称，不参与递归。
+fn describe_entry<F, G>(
+    path: &Path,
+    link_metadata: std::io::Result<std::fs::Metadata>,
+    fallback_metadata: F,
+    fallback_file_type: G,
+) -> EntryAttributes
+where
+    F: FnOnce() -> std::io::Result<std::fs::Metadata>,
+    G: FnOnce() -> std::io::Result<std::fs::FileType>,
+{
+    match link_metadata {
+        Ok(metadata) => attributes_from_metadata(path, metadata),
+        Err(primary_error) => {
+            log::warn!(
+                "local entry metadata unavailable path={} error={primary_error}",
+                path.display()
+            );
+            match fallback_metadata() {
+                Ok(metadata) => attributes_from_metadata(path, metadata),
+                Err(metadata_error) => {
+                    log::warn!(
+                        "local entry fallback metadata unavailable path={} error={metadata_error}",
+                        path.display()
+                    );
+                    match fallback_file_type() {
+                        Ok(file_type) => {
+                            let is_dir = file_type.is_dir();
+                            EntryAttributes {
+                                is_dir,
+                                size: 0,
+                                mtime_secs: None,
+                                // 无法排除 reparse point：目录按链接类处理，
+                                // 避免递归跟随未知链接。
+                                is_symlink: file_type.is_symlink() || is_dir,
+                            }
+                        }
+                        Err(type_error) => {
+                            log::warn!(
+                                "local entry file type unavailable path={} error={type_error}",
+                                path.display()
+                            );
+                            EntryAttributes {
+                                is_dir: false,
+                                size: 0,
+                                mtime_secs: None,
+                                is_symlink: true,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 列出本地目录内容：目录优先，其后按名称大小写不敏感升序（稳定排序，
 /// 与远端 `list_dir` 同一呈现规则）。不会返回 `.` / `..`。
 ///
@@ -125,23 +214,31 @@ pub fn list_dir(path: impl AsRef<Path>) -> std::io::Result<Vec<LocalEntryDto>> {
     let path = path.as_ref();
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let link_metadata = std::fs::symlink_metadata(entry.path())?;
-        let is_symlink = is_link_like(&link_metadata);
-        // 链接类条目：优先按链接目标展示（保持既有目录浏览行为）；目标不可
-        // 读取（断链/权限）时退回链接自身元数据，不让单个坏链导致整目录失败。
-        let metadata = if is_symlink {
-            std::fs::metadata(entry.path()).unwrap_or(link_metadata)
-        } else {
-            link_metadata
+        // 单个目录项读取错误跳过并记录，不让一个坏项拖垮整个目录。
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                log::warn!(
+                    "local directory entry unavailable path={} error={error}",
+                    path.display()
+                );
+                continue;
+            }
         };
+        let entry_path = entry.path();
+        let attributes = describe_entry(
+            &entry_path,
+            std::fs::symlink_metadata(&entry_path),
+            || entry.metadata(),
+            || entry.file_type(),
+        );
         entries.push(LocalEntryDto {
             name: entry.file_name().to_string_lossy().into_owned(),
-            path: entry.path().to_string_lossy().into_owned(),
-            is_dir: metadata.is_dir(),
-            size: metadata.len(),
-            mtime_secs: modified_secs(&metadata),
-            is_symlink,
+            path: entry_path.to_string_lossy().into_owned(),
+            is_dir: attributes.is_dir,
+            size: attributes.size,
+            mtime_secs: attributes.mtime_secs,
+            is_symlink: attributes.is_symlink,
         });
     }
     entries.sort_by(|a, b| {
@@ -499,5 +596,80 @@ mod tests {
         let value = serde_json::to_value(root).expect("serialize root");
         assert_eq!(value["name"], "C:");
         assert_eq!(value["path"], "C:\\");
+    }
+
+    // —— F5 Task 0 R3：单条目元数据失败不得中止整个目录 ——
+
+    fn denied() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")
+    }
+
+    #[test]
+    fn describe_entry_falls_back_to_dir_entry_metadata() {
+        let dir = temp_dir("entry-meta-fallback");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"abc").expect("write file");
+
+        let attributes = describe_entry(
+            &file,
+            Err(denied()),
+            || std::fs::metadata(&file),
+            || Err(std::io::Error::other("file type fallback must not run")),
+        );
+        assert!(!attributes.is_dir, "regular file not a directory");
+        assert_eq!(attributes.size, 3);
+        assert!(!attributes.is_symlink);
+        assert!(attributes.mtime_secs.is_some(), "cached metadata has mtime");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn describe_entry_falls_back_to_file_type_conservatively() {
+        let dir = temp_dir("entry-type-fallback");
+        let file = dir.join("a.txt");
+        let sub = dir.join("sub");
+        std::fs::write(&file, b"x").expect("write file");
+        std::fs::create_dir(&sub).expect("create subdir");
+
+        let file_type =
+            |path: &Path| std::fs::symlink_metadata(path).map(|metadata| metadata.file_type());
+        let file_attributes = describe_entry(
+            &file,
+            Err(denied()),
+            || Err(std::io::Error::other("no cached metadata")),
+            || file_type(&file),
+        );
+        assert!(!file_attributes.is_dir);
+        assert!(!file_attributes.is_symlink);
+        assert_eq!(file_attributes.size, 0);
+        assert_eq!(file_attributes.mtime_secs, None);
+
+        let dir_attributes = describe_entry(
+            &sub,
+            Err(denied()),
+            || Err(std::io::Error::other("no cached metadata")),
+            || file_type(&sub),
+        );
+        assert!(dir_attributes.is_dir);
+        // 无法读取属性时目录按链接类保守处理，递归上传不得穿透未知链接。
+        assert!(dir_attributes.is_symlink);
+        assert_eq!(dir_attributes.size, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn describe_entry_keeps_unknown_entry_as_non_directory_link() {
+        let attributes = describe_entry(
+            Path::new("unknown-entry"),
+            Err(denied()),
+            || Err(denied()),
+            || Err(denied()),
+        );
+        assert!(!attributes.is_dir);
+        assert!(attributes.is_symlink);
+        assert_eq!(attributes.size, 0);
+        assert_eq!(attributes.mtime_secs, None);
     }
 }

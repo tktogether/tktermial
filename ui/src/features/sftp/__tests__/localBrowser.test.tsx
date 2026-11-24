@@ -773,6 +773,17 @@ describe('DualPane（左本地右远端，固定 50/50 v1）', () => {
     // 排序栏独立一行，路径工具行不被挤压。
     expect(styles).toMatch(/\.sftp-sortbar\s*\{[^}]*display:\s*flex/)
   })
+
+  it('F5 窄栏 280px：路径栏允许换行，路径输入保留可用基准宽度', () => {
+    const styles = css()
+    // 根按钮 + 长 UNC 标签无法与输入同排时，输入换到下一行并占满宽度。
+    expect(styles).toMatch(/\.sftp-pathbar\s*\{[^}]*flex-wrap:\s*wrap/)
+    expect(styles).toMatch(/\.sftp-pathbar\s*\{[^}]*min-height:\s*36px/)
+    expect(styles).toMatch(/\.sftp-path-input\s*\{[^}]*flex:\s*1 1 140px/)
+    expect(styles).toMatch(/\.sftp-path-input\s*\{[^}]*min-width:\s*0/)
+    // 盘符按钮仍限制宽度，不挤出路径栏。
+    expect(styles).toMatch(/\.sftp-root-btn\s*\{[^}]*max-width:\s*104px/)
+  })
 })
 
 describe('临时文件清理入口（F2b Task 2）', () => {

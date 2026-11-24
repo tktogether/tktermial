@@ -2171,10 +2171,54 @@ pub async fn remote_remove(
     .map_err(|e| AppError::Ssh(e.to_string()))
 }
 
+/// 本地目录读取 IPC 超时（F5 Task 0 R3）。
+///
+/// 离线 UNC 的目录枚举可能阻塞到系统网络超时（实机约 10–12s）；在
+/// `spawn_blocking` 隔离线程上等待，超时即返回 `AppError::Io(TimedOut)`，
+/// 不占用 IPC 命令线程。阻塞线程本身无法强制取消，会在系统调用结束后自行
+/// 退出；前端可取消/重试，重试会创建新的隔离任务。
+pub const LOCAL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 在阻塞线程池执行本地 IO，并以超时隔离慢路径。
+///
+/// 时间参数显式传入便于测试（生产统一使用 [`LOCAL_LIST_TIMEOUT`]）。
+async fn run_blocking_io_with_timeout<T, F>(
+    label: &str,
+    timeout: Duration,
+    work: F,
+) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+{
+    let handle = tokio::task::spawn_blocking(work);
+    match tokio::time::timeout(timeout, handle).await {
+        Err(_) => Err(AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "local directory listing timed out after {} ms: {label}",
+                timeout.as_millis()
+            ),
+        ))),
+        Ok(Err(join_error)) => Err(AppError::Io(std::io::Error::other(format!(
+            "local directory listing task failed: {join_error}"
+        )))),
+        Ok(Ok(result)) => result.map_err(AppError::Io),
+    }
+}
+
 /// 列出本地目录（真实 fs；不存在/不可读以错误返回）。
+///
+/// 异步命令 + 阻塞线程池 + 10s 超时：离线 UNC/断开的映射盘不得阻塞其他
+/// IPC 或窗口。超时错误经 `localLoadError`/`localPathUnreadable` 展示，
+/// 前端保留当前目录与选择。
 #[tauri::command]
-pub fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
-    crate::local_fs::list_dir(&path).map_err(AppError::Io)
+pub async fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
+    let label = path.clone();
+    run_blocking_io_with_timeout(&label, LOCAL_LIST_TIMEOUT, move || {
+        crate::local_fs::list_dir(&path)
+    })
+    .await
 }
 
 /// 枚举本地根（F5 Task 0：盘符切换/“此电脑”入口的数据源）。
@@ -4592,6 +4636,94 @@ mod local_create_dir_tests {
             occupied.to_string().contains("io error"),
             "non-directory error mapped: {occupied}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// —— F5 Task 0 R3：本地目录异步读取与超时隔离 ——
+
+#[cfg(test)]
+mod local_list_dir_async_tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-local-list-async-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn blocking_io_timeout_returns_clear_timed_out_error() {
+        let started = Instant::now();
+        let error = run_blocking_io_with_timeout(
+            "\\\\192.0.2.1\\f5share",
+            Duration::from_millis(20),
+            || {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(Vec::<LocalEntryDto>::new())
+            },
+        )
+        .await
+        .expect_err("slow listing times out");
+        // 超时先于阻塞调用返回，命令线程不被占满。
+        assert!(started.elapsed() < Duration::from_secs(1));
+        match error {
+            AppError::Io(io) => {
+                assert_eq!(io.kind(), ErrorKind::TimedOut);
+                let text = io.to_string();
+                assert!(text.contains("timed out"), "clear timeout text: {text}");
+                assert!(text.contains("192.0.2.1"), "target in timeout text: {text}");
+            }
+            other => panic!("expected io timeout error, got {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_io_returns_result_before_timeout() {
+        let list = run_blocking_io_with_timeout("fast", Duration::from_secs(1), || {
+            Ok(vec![LocalEntryDto {
+                name: String::from("a.txt"),
+                path: String::from("C:\\a.txt"),
+                is_dir: false,
+                size: 1,
+                mtime_secs: None,
+                is_symlink: false,
+            }])
+        })
+        .await
+        .expect("fast listing returns");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "a.txt");
+    }
+
+    #[tokio::test]
+    async fn local_list_dir_async_lists_real_directory_and_maps_missing_path() {
+        let dir = temp_dir("command");
+        std::fs::write(dir.join("a.txt"), b"abc").expect("write file");
+        let list = local_list_dir(dir.to_string_lossy().into_owned())
+            .await
+            .expect("list real directory");
+        assert!(list.iter().any(|entry| entry.name == "a.txt"));
+
+        let missing = dir.join("does-not-exist");
+        let error = local_list_dir(missing.to_string_lossy().into_owned())
+            .await
+            .expect_err("missing path rejected");
+        match error {
+            AppError::Io(io) => assert_eq!(io.kind(), ErrorKind::NotFound),
+            other => panic!("expected io not-found, got {other}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

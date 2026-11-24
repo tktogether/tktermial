@@ -1415,12 +1415,14 @@ tr:hover .host-cell .copy-btn,
  * 独立一行，输入框由 1px accent（聚焦）/ --danger（非法）描边反馈。
  * 窄栏下盘符入口不收缩、路径输入占满剩余宽度。 */
 .sftp-pathbar {
-  height: 36px;
+  min-height: 36px;
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  padding: 0 4px 0 6px;
+  align-content: center;
+  gap: 2px 4px;
+  padding: 2px 4px 2px 6px;
   border-bottom: 1px solid var(--line);
 }
 .sftp-root-select { position: relative; flex-shrink: 0; }
@@ -1515,8 +1517,10 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-root-menu .sftp-select-btn[aria-disabled='true']:hover { background: transparent; }
 .sftp-root-menu-actions { display: flex; justify-content: flex-end; padding: 4px 6px 2px; }
+/* 窄栏（约 280px 面板）下长 UNC 根标签不得把输入压到不可用宽度：
+ * 输入以 140px 为基准参与换行，空间不足时独占下一行。 */
 .sftp-path-input {
-  flex: 1;
+  flex: 1 1 140px;
   min-width: 0;
   height: 26px;
   padding: 0 8px;
