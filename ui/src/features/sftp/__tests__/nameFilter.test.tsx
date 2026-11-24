@@ -5,14 +5,17 @@
 //! - 隐藏开关：本地点文件/`is_hidden` 标记（Windows 属性）、远端点文件；
 //!   默认显示隐藏文件，关闭后隐藏；空态区分“无匹配结果”与“无可见文件”；
 //! - 呈现规则：过滤先于排序，排序只作用于可见项；过滤不改变真实列表；
-//! - 选择：过滤/隐藏变化后清理不可见路径；全选只选可见项；批量上传/删除
-//!   只作用于可见选择；切换目录清空过滤（隐藏开关保留）；
+//! - 选择：过滤/隐藏变化后清理不可见路径；刷新/重试期间变化在加载完成后
+//!   补裁剪；全选只选可见项；批量上传/删除只作用于可见选择；批量进行中
+//!   过滤输入/清除/开关禁用；切换目录清空过滤（隐藏开关保留）；
 //! - 上下文：过滤/开关按 contextKey 隔离，切回后恢复；
-//! - 窄栏：280/520px 下过滤栏允许换行、不横向溢出。
+//! - 窄栏：280/520px 下过滤栏样式存在性检查（真实布局由 F5 Task 6 实机
+//!   验收，jsdom 不做布局断言）。
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -93,6 +96,17 @@ function renderRemote(
   return render(
     <RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} {...props} />,
   )
+}
+
+/** 手动控制 promise 的 resolve/reject（加载中/批量挂起断言用）。 */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
 
 function localFilterInput(): HTMLInputElement {
@@ -476,7 +490,7 @@ describe('远端：名称过滤、隐藏与空态', () => {
     expect(await screen.findByTestId('remote-entry-.bashrc')).toBeTruthy()
   })
 
-  it('Esc 清除过滤；切换目录清空过滤、保留隐藏开关', async () => {
+  it('M2：过滤非空时直接点击目录导航，导航分支清空过滤并保留隐藏开关', async () => {
     remoteListMock.mockImplementation(async (_sessionId, path) => {
       if (path === '/') {
         return [remoteDir('docs'), remoteFile('a.txt')]
@@ -489,16 +503,24 @@ describe('远端：名称过滤、隐藏与空态', () => {
     fireEvent.change(remoteFilterInput(), { target: { value: 'doc' } })
     fireEvent.click(screen.getByTestId('remote-show-hidden'))
     expect(remoteRowNames()).toEqual(['docs'])
-    fireEvent.keyDown(remoteFilterInput(), { key: 'Escape' })
-    expect(remoteFilterInput().value).toBe('')
-    expect(getSftpViewContext('default').remoteNameFilter).toBe('')
+    expect(getSftpViewContext('default').remoteNameFilter).toBe('doc')
 
+    // 不先按 Esc：导航本身必须清空过滤（覆盖 navigate 分支）。
     fireEvent.click(screen.getByTestId('remote-entry-docs'))
     expect(await screen.findByTestId('remote-entry-inside.txt')).toBeTruthy()
+    expect(remoteFilterInput().value).toBe('')
+    expect(getSftpViewContext('default').remoteNameFilter).toBe('')
     expect(getSftpViewContext('default').remoteShowHidden).toBe(false)
     expect(screen.getByTestId('remote-show-hidden').getAttribute('aria-pressed')).toBe(
       'false',
     )
+
+    // Esc 清除本目录过滤仍可用（新目录输入过滤后按 Esc）。
+    fireEvent.change(remoteFilterInput(), { target: { value: 'inside' } })
+    expect(remoteRowNames()).toEqual(['inside.txt'])
+    fireEvent.keyDown(remoteFilterInput(), { key: 'Escape' })
+    expect(remoteFilterInput().value).toBe('')
+    expect(getSftpViewContext('default').remoteNameFilter).toBe('')
   })
 })
 
@@ -567,8 +589,189 @@ describe('远端：选择清理与批量删除只作用可见选择', () => {
   })
 })
 
+describe('I1：刷新/重试期间改变过滤或隐藏，加载完成后补裁剪', () => {
+  it('本地刷新中改过滤：加载完成后移除不可见选择，批量只入队可见项', async () => {
+    localListMock.mockResolvedValue([localFile('a.txt'), localFile('b.txt')])
+    const view = renderLocal({ peerPath: '/remote' })
+    await screen.findByTestId('local-entry-a.txt')
+
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
+    fireEvent.click(screen.getByRole('button', { name: '全选' }))
+    expect(getSftpViewContext('default').localSelectedPaths).toHaveLength(2)
+
+    const pending = deferred<LocalEntry[]>()
+    localListMock.mockReturnValueOnce(pending.promise)
+    view.rerender(
+      <LocalBrowser sessionId={SESSION_ID} peerPath="/remote" refreshSignal={1} />,
+    )
+    expect(await screen.findByTestId('local-loading')).toBeTruthy()
+
+    fireEvent.change(localFilterInput(), { target: { value: 'a' } })
+    // 加载中先记录过滤，不在骨架期改写选择。
+    expect(getSftpViewContext('default').localSelectedPaths).toHaveLength(2)
+    expect(localFilterInput().value).toBe('a')
+
+    await act(async () => {
+      pending.resolve([localFile('a.txt'), localFile('b.txt')])
+      await pending.promise
+    })
+    await waitFor(() =>
+      expect(getSftpViewContext('default').localSelectedPaths).toEqual([
+        `${HOME}/a.txt`,
+      ]),
+    )
+    expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 1 项')
+    expect(localRowNames()).toEqual(['a.txt'])
+
+    fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
+    await screen.findByTestId('local-batch-notice')
+    expect(enqueueMock).toHaveBeenCalledTimes(1)
+    expect(enqueueMock.mock.calls[0][0]).toMatchObject({
+      local_path: `${HOME}/a.txt`,
+      remote_path: '/remote/a.txt',
+    })
+  })
+
+  it('远端重试中关闭隐藏：加载完成后移除隐藏项，保留可见选择', async () => {
+    remoteListMock.mockResolvedValue([
+      remoteFile('a.txt'),
+      remoteFile('.bashrc'),
+    ])
+    const view = renderRemote({ peerPath: HOME })
+    await screen.findByTestId('remote-entry-a.txt')
+
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
+    fireEvent.click(screen.getByRole('button', { name: '全选' }))
+    expect(getSftpViewContext('default').remoteSelectedPaths).toEqual([
+      '/.bashrc',
+      '/a.txt',
+    ])
+
+    remoteListMock.mockRejectedValueOnce(new Error('boom'))
+    view.rerender(
+      <RemoteBrowser
+        hostId="bm-1"
+        sessionId={SESSION_ID}
+        peerPath={HOME}
+        refreshSignal={1}
+      />,
+    )
+    const errorBox = await screen.findByTestId('remote-error')
+
+    // 错误态改变隐藏开关：先记录，重试成功后再裁剪。
+    fireEvent.click(screen.getByTestId('remote-show-hidden'))
+    expect(getSftpViewContext('default').remoteSelectedPaths).toHaveLength(2)
+
+    remoteListMock.mockResolvedValueOnce([
+      remoteFile('a.txt'),
+      remoteFile('.bashrc'),
+    ])
+    fireEvent.click(within(errorBox).getByRole('button', { name: '重试' }))
+    await screen.findByTestId('remote-entry-a.txt')
+    await waitFor(() =>
+      expect(getSftpViewContext('default').remoteSelectedPaths).toEqual([
+        '/a.txt',
+      ]),
+    )
+    expect(screen.getByTestId('remote-selection-count').textContent).toBe('已选 1 项')
+    expect(remoteRowNames()).toEqual(['a.txt'])
+  })
+})
+
+describe('M3：刷新/重试不清空名称过滤', () => {
+  it('本地错误重试保留过滤与呈现', async () => {
+    localListMock.mockRejectedValueOnce(new Error('boom'))
+    localListMock.mockResolvedValueOnce([localFile('a.txt'), localFile('b.txt')])
+    renderLocal()
+    const errorBox = await screen.findByTestId('local-error')
+
+    fireEvent.change(localFilterInput(), { target: { value: 'a' } })
+    expect(getSftpViewContext('default').localNameFilter).toBe('a')
+
+    fireEvent.click(within(errorBox).getByRole('button', { name: '重试' }))
+    await screen.findByTestId('local-entry-a.txt')
+    await waitFor(() => expect(localRowNames()).toEqual(['a.txt']))
+    expect(localFilterInput().value).toBe('a')
+    expect(getSftpViewContext('default').localNameFilter).toBe('a')
+  })
+
+  it('远端工具栏刷新保留过滤与呈现', async () => {
+    remoteListMock.mockResolvedValue([remoteFile('a.txt'), remoteFile('b.txt')])
+    renderRemote()
+    await screen.findByTestId('remote-entry-a.txt')
+    fireEvent.change(remoteFilterInput(), { target: { value: 'a' } })
+
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(remoteListMock).toHaveBeenCalledTimes(2))
+    await screen.findByTestId('remote-entry-a.txt')
+    await waitFor(() => expect(remoteRowNames()).toEqual(['a.txt']))
+    expect(remoteFilterInput().value).toBe('a')
+    expect(getSftpViewContext('default').remoteNameFilter).toBe('a')
+  })
+})
+
+describe('M4：批量进行中过滤输入/清除/隐藏开关禁用', () => {
+  it('本地上传挂起期间三项控件禁用，完成后恢复', async () => {
+    localListMock.mockResolvedValue([localFile('a.txt')])
+    const pending = deferred<EnqueueResolution>()
+    enqueueMock.mockReturnValueOnce(pending.promise)
+    renderLocal({ peerPath: '/remote' })
+    await screen.findByTestId('local-entry-a.txt')
+
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择文件 a.txt' }))
+    fireEvent.change(localFilterInput(), { target: { value: 'a' } })
+
+    const input = localFilterInput()
+    const clear = screen.getByTestId('local-filter-clear') as HTMLButtonElement
+    const toggle = screen.getByTestId('local-show-hidden') as HTMLButtonElement
+    fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
+    await waitFor(() => expect(input.disabled).toBe(true))
+    expect(clear.disabled).toBe(true)
+    expect(toggle.disabled).toBe(true)
+    expect(input.title).toBe('批量操作进行中，请稍候')
+
+    await act(async () => {
+      pending.resolve({ outcome: 'queued', results: [{ id: 1 }] })
+      await pending.promise
+    })
+    await screen.findByTestId('local-batch-notice')
+    await waitFor(() => expect(input.disabled).toBe(false))
+    expect(clear.disabled).toBe(false)
+    expect(toggle.disabled).toBe(false)
+  })
+
+  it('远端下载挂起期间过滤输入与隐藏开关禁用，完成后恢复', async () => {
+    remoteListMock.mockResolvedValue([remoteFile('a.txt')])
+    const pending = deferred<EnqueueResolution>()
+    enqueueMock.mockReturnValueOnce(pending.promise)
+    renderRemote({ peerPath: HOME })
+    await screen.findByTestId('remote-entry-a.txt')
+
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择文件 a.txt' }))
+    fireEvent.change(remoteFilterInput(), { target: { value: 'a' } })
+
+    const input = remoteFilterInput()
+    const clear = screen.getByTestId('remote-filter-clear') as HTMLButtonElement
+    const toggle = screen.getByTestId('remote-show-hidden') as HTMLButtonElement
+    fireEvent.click(screen.getByRole('button', { name: '下载选中' }))
+    await waitFor(() => expect(input.disabled).toBe(true))
+    expect(clear.disabled).toBe(true)
+    expect(toggle.disabled).toBe(true)
+
+    await act(async () => {
+      pending.resolve({ outcome: 'queued', results: [{ id: 1 }] })
+      await pending.promise
+    })
+    await screen.findByTestId('remote-batch-notice')
+    await waitFor(() => expect(input.disabled).toBe(false))
+    expect(toggle.disabled).toBe(false)
+  })
+})
+
 describe('窄栏（280/520px）过滤栏布局', () => {
-  it('过滤栏允许换行、输入保留可用基准宽度、开关不收缩且不横向溢出', () => {
+  it('样式存在性：过滤栏允许换行、输入保留基准宽度、开关不收缩（真实布局待 F5 Task 6 实机验收）', () => {
     const styles = css()
     expect(styles).toMatch(/\.sftp-filterbar\s*\{[^}]*display:\s*flex/)
     expect(styles).toMatch(/\.sftp-filterbar\s*\{[^}]*flex-wrap:\s*wrap/)
@@ -602,6 +805,16 @@ describe('窄栏（280/520px）过滤栏布局', () => {
     )
     expect(screen.getByTestId('remote-show-hidden').getAttribute('aria-label')).toBe(
       '显示隐藏文件',
+    )
+    // M6：本地点文件+隐藏属性；远端只按点文件，提示不得提“隐藏属性”。
+    expect(screen.getByTestId('local-show-hidden').getAttribute('title')).toContain(
+      '隐藏属性',
+    )
+    expect(screen.getByTestId('remote-show-hidden').getAttribute('title')).toBe(
+      '显示名称以点开头的条目',
+    )
+    expect(screen.getByTestId('remote-show-hidden').getAttribute('title')).not.toContain(
+      '隐藏属性',
     )
     // 过滤输入有占位说明；清除按钮仅在输入非空时出现。
     expect(

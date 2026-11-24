@@ -33,9 +33,8 @@ pub struct LocalEntryDto {
     /// `FILE_ATTRIBUTE_HIDDEN` / `FILE_ATTRIBUTE_SYSTEM` 属性。前端默认
     /// 显示隐藏文件以保持既有可见性，用户可按列表关闭。
     ///
-    /// 本 DTO 只用于 IPC 输出；`serde(default)` 声明旧载荷（缺失该字段）
-    /// 按非隐藏处理，供前端可选字段契约与测试夹具对齐。
-    #[serde(default)]
+    /// 本 DTO 只用于 IPC 输出；前端 `LocalEntry.is_hidden` 为可选字段，
+    /// 缺失时按非隐藏/点文件兜底，以兼容旧后端载荷与测试夹具。
     pub is_hidden: bool,
 }
 

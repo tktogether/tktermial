@@ -713,6 +713,41 @@ function LocalBrowserView({
     filterInputRef.current?.focus()
   }
 
+  /**
+   * F5 Task 1 R1：列表落位后按当前过滤/隐藏补裁剪一次。
+   * 刷新/重试期间改变过滤或隐藏时，加载中的 `pruneSelection` 不改写选择；
+   * entries 落位后在此按最新列表裁剪（同时覆盖 popout 恢复的过滤+选择）。
+   * 批量进行中跳过，批量收尾（batchBusy=false）后再执行，避免中途改写选择。
+   */
+  useEffect(() => {
+    if (batchBusy || loading || homeError !== null || error !== null) return
+    if (nameFilter === '' && showHidden) return
+    const selected =
+      useSftpViewContextStore.getState().contexts[contextKey]
+        ?.localSelectedPaths ?? []
+    if (selected.length === 0) return
+    const visible = new Set(
+      filterDirectoryEntries(
+        entries,
+        { filter: nameFilter, showHidden },
+        isLocalEntryHidden,
+      ).map((entry) => entry.path),
+    )
+    const kept = selected.filter((entryPath) => visible.has(entryPath))
+    if (kept.length !== selected.length) {
+      updateSftpViewContext(contextKey, { localSelectedPaths: kept })
+    }
+  }, [
+    batchBusy,
+    loading,
+    homeError,
+    error,
+    entries,
+    nameFilter,
+    showHidden,
+    contextKey,
+  ])
+
   /** 选择模式开关：退出时清空选择，避免隐藏选择继续参与批量动作。 */
   const toggleSelecting = (): void => {
     if (selecting) writeSelection([])
@@ -1740,7 +1775,7 @@ function LocalBrowserView({
           aria-pressed={showHidden}
           aria-label={t('sftp.showHiddenFiles')}
           title={
-            batchBusy ? t('sftp.batchBusy') : t('sftp.showHiddenFilesHint')
+            batchBusy ? t('sftp.batchBusy') : t('sftp.localShowHiddenHint')
           }
           disabled={batchBusy}
           onClick={() => applyShowHidden(!showHidden)}
