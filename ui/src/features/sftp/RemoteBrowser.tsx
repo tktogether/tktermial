@@ -673,24 +673,29 @@ function RemoteBrowserView({
       .map((entry) => entry.path)
     setBatchBusy(false)
     if (pathRef.current === startPath) {
+      // M1（评审轮次 1）：主行只保留入队/目录/文件/失败；细节放 title；
+      // danger 仅由 failed/unhandled/invalid/unsafe/limited 驱动。
+      const problems = failed + unhandled + unsafe + invalid + limited
       setBatchNotice({
-        kind:
-          failed + unhandled + unsafe + invalid + skipped + symlinks + limited > 0
-            ? 'partial'
-            : 'success',
+        kind: problems > 0 ? 'partial' : 'success',
         message: t('sftp.batchDownloadSummary', {
           queued,
           directories,
           files,
-          skipped,
-          symlinks,
-          limited,
-          unhandled,
-          unsafe,
-          invalid,
-          failed,
+          problems,
         }),
-        ...(details.length === 0 ? {} : { detail: details.join('\n') }),
+        detail: [
+          t('sftp.batchTransferDetail', {
+            skipped,
+            symlinks,
+            limited,
+            unhandled,
+            unsafe,
+            invalid,
+            failed,
+          }),
+          ...details,
+        ].join('\n'),
       })
       writeSelection(remainingSelection)
     }
@@ -1010,7 +1015,12 @@ function RemoteBrowserView({
 
   const renderRow = (entry: RemoteEntry): ReactNode => {
     const isDir = entry.is_dir
+    const isLink = entry.is_symlink === true
     const selected = selectedSet.has(entry.path)
+    const linkHint = t(
+      isDir ? 'sftp.symlinkDirHint' : 'sftp.symlinkHint',
+      { name: entry.name },
+    )
     return (
       <div
         key={entry.path}
@@ -1024,10 +1034,20 @@ function RemoteBrowserView({
         data-selected={selected ? '1' : '0'}
         // 目录行 v1 不可拖拽（目录传输经选择后批量执行）；title 提示原因。
         draggable={!isDir}
-        title={isDir ? t('sftp.dragDirHint') : undefined}
+        title={
+          isLink
+            ? linkHint
+            : isDir
+              ? t('sftp.dragDirHint')
+              : undefined
+        }
+        // 批量进行中冻结选择（复选框/全选/清空/选择模式/行勾选），避免收尾覆盖
+        // 用户中途改选；导航仍可经面包屑/上级进行，导航保护同 Task 1。
         onClick={
           selecting
-            ? () => togglePath(entry.path)
+            ? batchBusy
+              ? undefined
+              : () => togglePath(entry.path)
             : isDir
               ? () => navigate(entry.path)
               : undefined
@@ -1040,6 +1060,8 @@ function RemoteBrowserView({
             <input
               type="checkbox"
               checked={selected}
+              disabled={batchBusy}
+              title={batchBusy ? t('sftp.batchBusy') : undefined}
               aria-label={
                 isDir
                   ? t('sftp.selectDirectory', { name: entry.name })
@@ -1055,8 +1077,20 @@ function RemoteBrowserView({
         ) : (
           <FileIcon size={14} strokeWidth={1.5} aria-hidden="true" className="sftp-icon" />
         )}
-        <span className="sftp-name" title={entry.name}>
-          {entry.name}
+        <span
+          className={`sftp-name${isLink ? ' linked' : ''}`}
+          title={isLink ? linkHint : entry.name}
+        >
+          {isLink ? (
+            <>
+              <span className="sftp-name-text">{entry.name}</span>
+              <span className="sftp-link-badge" title={linkHint}>
+                {t(isDir ? 'sftp.symlinkDirBadge' : 'sftp.symlinkBadge')}
+              </span>
+            </>
+          ) : (
+            entry.name
+          )}
         </span>
         <span className="sftp-size">{isDir ? t('sftp.noSize') : formatBytes(entry.size)}</span>
         <span className="sftp-mtime">{formatRemoteMtime(entry.mtime)}</span>
@@ -1210,7 +1244,8 @@ function RemoteBrowserView({
             type="button"
             className="sftp-select-btn"
             aria-pressed={selecting}
-            title={t('sftp.selectMode')}
+            disabled={batchBusy}
+            title={batchBusy ? t('sftp.batchBusy') : t('sftp.selectMode')}
             onClick={toggleSelecting}
           >
             {t('sftp.selectMode')}
@@ -1218,7 +1253,8 @@ function RemoteBrowserView({
           <button
             type="button"
             className="sftp-select-btn"
-            disabled={sortedEntries.length === 0}
+            disabled={batchBusy || sortedEntries.length === 0}
+            title={batchBusy ? t('sftp.batchBusy') : t('sftp.selectAll')}
             onClick={selectAllEntries}
           >
             {t('sftp.selectAll')}
@@ -1226,7 +1262,8 @@ function RemoteBrowserView({
           <button
             type="button"
             className="sftp-select-btn"
-            disabled={selectedPaths.length === 0}
+            disabled={batchBusy || selectedPaths.length === 0}
+            title={batchBusy ? t('sftp.batchBusy') : t('sftp.clearSelection')}
             onClick={() => writeSelection([])}
           >
             {t('sftp.clearSelection')}

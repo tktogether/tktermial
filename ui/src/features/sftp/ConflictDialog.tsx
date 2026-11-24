@@ -86,12 +86,18 @@ export default function ConflictDialog({
   }, [open, targetPath, renameCandidate, armWindowMs])
 
   /** 激活（指针/Enter/Space）在闸门窗口内忽略；Esc 取消不受闸门限制。
-   * Esc/背板（immediate）始终只跳过当前冲突，不扩散 applyToAll。 */
-  const choose = (strategy: ConflictStrategy, immediate = false): void => {
+   * 背板/Esc 只跳过当前冲突（allowBatch=false），只有显式策略按钮在勾选时
+   * 才携带 applyToAll。 */
+  const choose = (
+    strategy: ConflictStrategy,
+    options: { immediate?: boolean; allowBatch?: boolean } = {},
+  ): void => {
+    const { immediate = false, allowBatch = true } = options
     if (settledRef.current) return
     if (!immediate && Date.now() < armedAtRef.current) return
     settledRef.current = true
-    const applyToAll = !immediate && allowApplyToAll && applyToAllChecked
+    const applyToAll =
+      allowBatch && !immediate && allowApplyToAll && applyToAllChecked
     if (applyToAll) resolveRef.current(strategy, true)
     else resolveRef.current(strategy)
   }
@@ -104,7 +110,7 @@ export default function ConflictDialog({
     const onKey = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         event.preventDefault()
-        choose('skip', true)
+        choose('skip', { immediate: true, allowBatch: false })
       }
     }
     window.addEventListener('keydown', onKey)
@@ -127,10 +133,11 @@ export default function ConflictDialog({
       data-testid="conflict-backdrop"
       style={{ zIndex }}
       onMouseDown={(event) => {
-        // 背板取消按跳过返回（安全默认）；点击面板内部不关闭。
+        // 背板取消按跳过返回（安全默认）；即使已勾选 applyToAll 也只跳过
+        // 当前冲突，不把取消扩散到批量剩余项。
         if (event.target !== event.currentTarget) return
         event.preventDefault()
-        choose('skip')
+        choose('skip', { allowBatch: false })
       }}
     >
       <div

@@ -26,7 +26,8 @@
 //!   均可勾选）；工具栏全选/清空/已选数量；“上传选中”对文件逐项
 //!   enqueueTransferWithConflict（沿用 onConflict），对目录递归收集后先建
 //!   远端目录（父先建、空目录建）再按相对结构逐文件入队（整批共用一次性
-//!   applyToAll 包装器）；不跟随符号链接；深度/节点超限中止该目录并汇总。
+//!   applyToAll 包装器）；不跟随链接类条目（符号链接/Windows junction）；
+//!   深度/节点超限中止该目录并汇总。
 //!   完成后清空本侧选择并通知远端栏刷新。选择按 contextKey 隔离，路径
 //!   变化由 store 清空本侧选择。
 
@@ -486,7 +487,8 @@ function LocalBrowserView({
         noteFailure(entry.path, t('sftp.unsafeEntryName'))
         continue
       }
-      // 符号链接（文件或目录）一律不跟随、不传输；作为已处理项移出选择。
+      // 链接类条目（符号链接/Windows junction，文件或目录）一律不跟随、不传输；
+      // 作为已处理项移出选择。
       if (entry.is_symlink === true) {
         symlinks += 1
         continue
@@ -599,24 +601,31 @@ function LocalBrowserView({
       .map((entry) => entry.path)
     setBatchBusy(false)
     if (pathRef.current === startPath) {
+      // M1（评审轮次 1）：主行只保留入队/目录/文件/失败；跳过、符号链接、
+      // 冲突未处理、不安全、结果异常、超限等细节放 title。danger 仅由真正
+      // 失败类指标（failed/unhandled/invalid/unsafe/limited）驱动，跳过与
+      // 符号链接不计入失败色。
+      const problems = failed + unhandled + unsafe + invalid + limited
       setBatchNotice({
-        kind:
-          failed + unhandled + unsafe + invalid + skipped + symlinks + limited > 0
-            ? 'partial'
-            : 'success',
+        kind: problems > 0 ? 'partial' : 'success',
         message: t('sftp.batchUploadSummary', {
           queued,
           directories,
           files,
-          skipped,
-          symlinks,
-          limited,
-          unhandled,
-          unsafe,
-          invalid,
-          failed,
+          problems,
         }),
-        ...(details.length === 0 ? {} : { detail: details.join('\n') }),
+        detail: [
+          t('sftp.batchTransferDetail', {
+            skipped,
+            symlinks,
+            limited,
+            unhandled,
+            unsafe,
+            invalid,
+            failed,
+          }),
+          ...details,
+        ].join('\n'),
       })
       writeSelection(remainingSelection)
     }
@@ -780,7 +789,12 @@ function LocalBrowserView({
 
   const renderRow = (entry: LocalEntry): ReactNode => {
     const isDir = entry.is_dir
+    const isLink = entry.is_symlink === true
     const selected = selectedSet.has(entry.path)
+    const linkHint = t(
+      isDir ? 'sftp.symlinkDirHint' : 'sftp.symlinkHint',
+      { name: entry.name },
+    )
     return (
       <div
         key={entry.path}
@@ -795,9 +809,13 @@ function LocalBrowserView({
         data-selected={selected ? '1' : '0'}
         // 文件行为拖拽源；目录行保持可尝试但 dragstart 被阻止并提示。
         draggable
+        // 批量进行中冻结选择（复选框/全选/清空/选择模式/行勾选），避免收尾覆盖
+        // 用户中途改选；导航仍可经面包屑/上级进行，导航保护同 Task 1。
         onClick={
           selecting
-            ? () => togglePath(entry.path)
+            ? batchBusy
+              ? undefined
+              : () => togglePath(entry.path)
             : isDir
               ? () => navigate(entry.path)
               : undefined
@@ -809,6 +827,8 @@ function LocalBrowserView({
             <input
               type="checkbox"
               checked={selected}
+              disabled={batchBusy}
+              title={batchBusy ? t('sftp.batchBusy') : undefined}
               aria-label={
                 isDir
                   ? t('sftp.selectDirectory', { name: entry.name })
@@ -824,8 +844,20 @@ function LocalBrowserView({
         ) : (
           <FileIcon size={14} strokeWidth={1.5} aria-hidden="true" className="sftp-icon" />
         )}
-        <span className="sftp-name" title={entry.name}>
-          {entry.name}
+        <span
+          className={`sftp-name${isLink ? ' linked' : ''}`}
+          title={isLink ? linkHint : entry.name}
+        >
+          {isLink ? (
+            <>
+              <span className="sftp-name-text">{entry.name}</span>
+              <span className="sftp-link-badge" title={linkHint}>
+                {t(isDir ? 'sftp.symlinkDirBadge' : 'sftp.symlinkBadge')}
+              </span>
+            </>
+          ) : (
+            entry.name
+          )}
         </span>
         <span className="sftp-size">{isDir ? t('sftp.noSize') : formatBytes(entry.size)}</span>
         <span className="sftp-mtime">{formatRemoteMtime(entry.mtime_secs)}</span>
@@ -945,7 +977,8 @@ function LocalBrowserView({
             type="button"
             className="sftp-select-btn"
             aria-pressed={selecting}
-            title={t('sftp.selectMode')}
+            disabled={batchBusy}
+            title={batchBusy ? t('sftp.batchBusy') : t('sftp.selectMode')}
             onClick={toggleSelecting}
           >
             {t('sftp.selectMode')}
@@ -953,7 +986,8 @@ function LocalBrowserView({
           <button
             type="button"
             className="sftp-select-btn"
-            disabled={sortedEntries.length === 0}
+            disabled={batchBusy || sortedEntries.length === 0}
+            title={batchBusy ? t('sftp.batchBusy') : t('sftp.selectAll')}
             onClick={selectAllEntries}
           >
             {t('sftp.selectAll')}
@@ -961,7 +995,8 @@ function LocalBrowserView({
           <button
             type="button"
             className="sftp-select-btn"
-            disabled={selectedPaths.length === 0}
+            disabled={batchBusy || selectedPaths.length === 0}
+            title={batchBusy ? t('sftp.batchBusy') : t('sftp.clearSelection')}
             onClick={() => writeSelection([])}
           >
             {t('sftp.clearSelection')}

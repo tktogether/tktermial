@@ -3,7 +3,8 @@
 //! - 只收集元数据，不建目录、不入队；调用方先按 `directories` 顺序
 //!   （父目录先于子目录，BFS）创建目标目录，再按 `files` 顺序逐文件入队；
 //! - 空目录保留在 `directories`（调用方建目录后无需文件）；
-//! - 不跟随任何符号链接：本地 `is_symlink=true` 的文件/目录一律跳过并
+//! - 不跟随任何链接类条目：本地 `is_symlink=true`（符号链接；Windows
+//!   另含 junction/mount point 等 reparse point）的文件/目录一律跳过并
 //!   计数（远端条目无 symlink 元数据时按普通目录遍历，边界由深度/节点
 //!   上限兜底并在 UI 报告）；
 //! - 名称安全：每层条目名必须是单层名称（拒绝空、`.`、`..`、分隔符），
@@ -27,7 +28,7 @@ export interface DirectoryWalkEntry {
   path: string
   is_dir: boolean
   size: number
-  /** 本地条目符号链接标记；远端缺省（没有该元数据）。 */
+  /** 本地链接类标记（符号链接；Windows 含 junction/reparse point）。 */
   is_symlink?: boolean
 }
 
@@ -56,7 +57,7 @@ export interface CollectedDirectoryTree {
   /** 含选中根目录（relative=''），父目录先于子目录。 */
   directories: PlannedDirectory[]
   files: PlannedFile[]
-  /** 因符号链接被跳过的条目数（文件与目录都计入）。 */
+  /** 因符号链接/Windows junction 等链接类条目被跳过的数量（文件与目录都计入）。 */
   symlinks: number
   /** 因名称不安全被跳过的条目数（含根目录）。 */
   unsafe: number

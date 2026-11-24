@@ -23,8 +23,10 @@ pub struct LocalEntryDto {
     /// 无法读取或早于 Unix 纪元时缺省（前端显示 `—` 并排在末尾）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtime_secs: Option<u64>,
-    /// 是否为符号链接（`symlink_metadata` 判定）。递归上传不跟随/不传输
-    /// 任何符号链接条目（文件或目录均跳过），避免环路与越界读取。
+    /// 是否为链接类条目：普通符号链接；Windows 上还包括 junction /
+    /// mount point 等带有 `FILE_ATTRIBUTE_REPARSE_POINT` 的 reparse point。
+    /// 递归上传不跟随/不传输任何链接类条目（文件或目录均跳过），避免
+    /// 环路与越界读取。
     pub is_symlink: bool,
 }
 
@@ -40,6 +42,20 @@ fn modified_secs(metadata: &std::fs::Metadata) -> Option<u64> {
     metadata.modified().ok().and_then(system_time_to_secs)
 }
 
+/// 链接类条目判定：符号链接；Windows 另含 junction / mount point 等
+/// reparse point（`FILE_ATTRIBUTE_REPARSE_POINT`）。
+fn is_link_like(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
 /// 列出本地目录内容：目录优先，其后按名称大小写不敏感升序（稳定排序，
 /// 与远端 `list_dir` 同一呈现规则）。不会返回 `.` / `..`。
 ///
@@ -52,8 +68,8 @@ pub fn list_dir(path: impl AsRef<Path>) -> std::io::Result<Vec<LocalEntryDto>> {
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
         let link_metadata = std::fs::symlink_metadata(entry.path())?;
-        let is_symlink = link_metadata.file_type().is_symlink();
-        // 符号链接：优先按链接目标展示（保持既有目录浏览行为）；目标不可
+        let is_symlink = is_link_like(&link_metadata);
+        // 链接类条目：优先按链接目标展示（保持既有目录浏览行为）；目标不可
         // 读取（断链/权限）时退回链接自身元数据，不让单个坏链导致整目录失败。
         let metadata = if is_symlink {
             std::fs::metadata(entry.path()).unwrap_or(link_metadata)
@@ -77,10 +93,45 @@ pub fn list_dir(path: impl AsRef<Path>) -> std::io::Result<Vec<LocalEntryDto>> {
     Ok(entries)
 }
 
+/// Windows：拒绝任何已存在的链接类路径分量（符号链接/junction/mount point），
+/// 防止递归下载经 reparse point 静默写入其他位置。非 Windows 不改变
+/// `create_dir_all` 的常规语义（跟随符号链接由系统决定）。
+#[cfg(windows)]
+fn reject_link_traversal(path: &Path) -> std::io::Result<()> {
+    let mut current = std::path::PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        // Prefix/RootDir 不是可 stat 的完整路径；只检查 Normal 分量。
+        if !matches!(component, std::path::Component::Normal(_)) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if is_link_like(&metadata) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "path traverses a symbolic link, junction or reparse point",
+                    ));
+                }
+            }
+            // 首个不存在的分量之后均不存在，可安全停止。
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn reject_link_traversal(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// 创建本地目录（含所有父目录；已存在视为成功）。
 ///
 /// 空路径与“路径已存在但不是目录”显式映射为清晰的 IO 错误；其余错误
 /// 原样上抛，由命令层映射为 `AppError::Io`（前端保留原始原因）。
+/// Windows 上拒绝沿链接类分量（符号链接/junction/mount point）创建或写入。
 pub fn create_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
     let path = path.as_ref();
     if path.as_os_str().is_empty() {
@@ -89,6 +140,7 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
             "directory path is empty",
         ));
     }
+    reject_link_traversal(path)?;
     if path.exists() && !path.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotADirectory,
@@ -143,6 +195,18 @@ mod tests {
             let _ = (original, link, is_dir);
             false
         }
+    }
+
+    /// 尝试以 `mklink /J` 建立 junction；权限/环境不支持时返回 false。
+    #[cfg(windows)]
+    fn try_junction(target: &Path, link: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
     }
 
     #[test]
@@ -249,6 +313,43 @@ mod tests {
             assert!(!broken.is_dir, "broken symlink not a directory");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_is_marked_and_create_dir_refuses_link_traversal() {
+        let dir = temp_dir("junction");
+        let target = dir.join("real-target");
+        std::fs::create_dir(&target).expect("create junction target");
+        let junction = dir.join("junction");
+        if !try_junction(&target, &junction) {
+            // 无权限/文件系统不支持 junction：条件跳过（测试仍通过但未覆盖）。
+            eprintln!("skip windows junction test: mklink /J unavailable");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let entries = list_dir(&dir).expect("list dir with junction");
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name == "junction")
+            .expect("junction entry present");
+        assert!(entry.is_symlink, "junction/reparse point marked");
+        assert!(entry.is_dir, "junction target is a browsable directory");
+
+        // create_dir_all 拒绝在 junction 自身及任何后代上创建（不得穿透写）。
+        let error = create_dir_all(&junction).expect_err("junction target refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let nested = junction.join("child");
+        let error = create_dir_all(&nested).expect_err("junction descendant refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            !target.join("child").exists(),
+            "must not create through junction"
+        );
+
+        let _ = std::fs::remove_dir(&junction);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -195,6 +195,39 @@ describe('本地列表渲染（默认名称升序，目录与文件混排）', (
       '11-22 09:05',
     ])
   })
+
+  it('链接类条目（symlink/junction）显示可见标识与不参与传输 title', async () => {
+    localListMock.mockResolvedValueOnce([
+      {
+        ...dirEntry('link-dir'),
+        is_symlink: true,
+      },
+      {
+        ...fileEntry('link.txt', 7),
+        is_symlink: true,
+      },
+    ])
+    renderLocal()
+
+    const dirRow = await screen.findByTestId('local-entry-link-dir')
+    expect(dirRow.textContent).toContain('链接目录')
+    expect(
+      dirRow.querySelector('.sftp-name')?.getAttribute('title'),
+    ).toBe('链接目录（不参与传输）：link-dir')
+    expect(
+      dirRow.querySelector('.sftp-link-badge')?.getAttribute('title'),
+    ).toBe('链接目录（不参与传输）：link-dir')
+
+    const fileRow = screen.getByTestId('local-entry-link.txt')
+    expect(fileRow.textContent).toContain('链接')
+    expect(
+      fileRow.querySelector('.sftp-name')?.getAttribute('title'),
+    ).toBe('符号链接（不参与传输）：link.txt')
+    // 名称仍由内部文本节点承担 ellipsis，标识固定可见。
+    expect(
+      fileRow.querySelector('.sftp-name-text')?.textContent,
+    ).toBe('link.txt')
+  })
 })
 
 describe('排序控件（本地侧：名称/修改时间，独立状态）', () => {

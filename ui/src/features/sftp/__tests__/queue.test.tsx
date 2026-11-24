@@ -1507,7 +1507,7 @@ describe('ConflictDialog：三种策略与安全取消', () => {
     expect(onResolve).toHaveBeenCalledWith('skip')
   })
 
-  it('勾选后 Esc/背板取消仍只跳过当前冲突（不扩散到本批剩余项）', () => {
+  it('勾选后 Esc 仅跳过当前冲突，不扩散 applyToAll', () => {
     const onResolve = vi.fn()
     render(
       <ConflictDialog
@@ -1524,8 +1524,58 @@ describe('ConflictDialog：三种策略与安全取消', () => {
       }),
     )
     fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onResolve).toHaveBeenCalledTimes(1)
     expect(onResolve).toHaveBeenCalledWith('skip')
     expect(onResolve).not.toHaveBeenCalledWith('skip', true)
+  })
+
+  it('勾选后点击背板仅跳过当前冲突，不扩散 applyToAll', () => {
+    const onResolve = vi.fn()
+    render(
+      <ConflictDialog
+        open
+        targetPath={TARGET}
+        allowApplyToAll
+        onResolve={onResolve}
+        armWindowMs={0}
+      />,
+    )
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: '对本次批量剩余冲突应用同一策略',
+      }),
+    )
+    fireEvent.mouseDown(screen.getByTestId('conflict-backdrop'))
+    expect(onResolve).toHaveBeenCalledTimes(1)
+    expect(onResolve).toHaveBeenCalledWith('skip')
+    expect(onResolve).not.toHaveBeenCalledWith('skip', true)
+  })
+
+  it('勾选后显式按钮仍返回 applyToAll=true（三种策略）', () => {
+    for (const [label, strategy] of [
+      ['跳过', 'skip'],
+      ['重命名', 'rename'],
+      ['覆盖', 'overwrite'],
+    ] as const) {
+      const onResolve = vi.fn()
+      const view = render(
+        <ConflictDialog
+          open
+          targetPath={TARGET}
+          allowApplyToAll
+          onResolve={onResolve}
+          armWindowMs={0}
+        />,
+      )
+      fireEvent.click(
+        screen.getByRole('checkbox', {
+          name: '对本次批量剩余冲突应用同一策略',
+        }),
+      )
+      fireEvent.click(screen.getByRole('button', { name: label }))
+      expect(onResolve).toHaveBeenCalledWith(strategy, true)
+      view.unmount()
+    }
   })
 })
 
@@ -1833,6 +1883,48 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记
     await armConflictDialog()
     fireEvent.click(screen.getByRole('button', { name: '跳过' }))
     await expect(singlePromise).resolves.toBe('skip')
+  })
+
+  it('批量请求勾选后背板跳过当前冲突，下一条冲突仍弹窗询问', async () => {
+    const captured: { handler: ConflictHandler | null } = { handler: null }
+    openPanel((current) => {
+      captured.handler = current
+    })
+    await waitForEntries()
+    const handler = captured.handler
+    if (handler === null) throw new Error('conflict handler not captured')
+
+    const job: TransferJob = {
+      session_id: sessionId,
+      direction: 'upload',
+      local_path: '/home/user/a.txt',
+      remote_path: '/a.txt',
+    }
+    const firstPromise = handler(job, 'a (1).txt', { allowApplyToAll: true })
+    await screen.findByTestId('conflict-dialog')
+    await armConflictDialog()
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: '对本次批量剩余冲突应用同一策略',
+      }),
+    )
+    fireEvent.mouseDown(screen.getByTestId('conflict-backdrop'))
+    await expect(firstPromise).resolves.toBe('skip')
+
+    // 未缓存 applyToAll：第二条批量冲突仍需用户选择，且复选框复位未勾选。
+    const secondPromise = handler(
+      { ...job, remote_path: '/b.txt' },
+      'b (1).txt',
+      { allowApplyToAll: true },
+    )
+    await screen.findByTestId('conflict-dialog')
+    const checkbox = screen.getByRole('checkbox', {
+      name: '对本次批量剩余冲突应用同一策略',
+    }) as HTMLInputElement
+    expect(checkbox.checked).toBe(false)
+    await armConflictDialog()
+    fireEvent.click(screen.getByRole('button', { name: '跳过' }))
+    await expect(secondPromise).resolves.toBe('skip')
   })
 
   it('两个冲突未决时卸载面板：捕获的 Promise 全部以 skip 收尾且不重入队', async () => {

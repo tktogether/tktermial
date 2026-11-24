@@ -1707,6 +1707,22 @@ tr:hover .host-cell .copy-btn,
 .sftp-row:hover { background: var(--sel); }
 .sftp-icon { color: var(--dim-strong); }
 .sftp-name { overflow: hidden; text-overflow: ellipsis; }
+/* 链接类条目（符号链接/Windows junction）：名称内联可见标识；名称仍可
+ * 省略号截断，标识固定可见，title 说明不参与递归传输。 */
+.sftp-name.linked { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sftp-name.linked .sftp-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sftp-link-badge {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  color: var(--dim-strong);
+  font: 10px/1.4 var(--font-ui);
+}
 .sftp-size { text-align: right; font: 12px/1.4 var(--font-mono); color: var(--dim); }
 .sftp-mtime {
   white-space: nowrap;

@@ -83,7 +83,7 @@ export interface RemoteEntry {
   size: number
   /** 修改时间（Unix 秒）；服务器未提供时缺省。 */
   mtime?: number
-  /** 符号链接标记（当前后端不返回；递归逻辑防御性识别，未来可扩展）。 */
+  /** 链接类标记（符号链接/junction；当前后端不返回；递归逻辑防御性识别）。 */
   is_symlink?: boolean
 }
 
@@ -95,8 +95,8 @@ export interface LocalEntry {
   size: number
   /** 修改时间（Unix 秒）；无法读取或早于 Unix 纪元时缺省。 */
   mtime_secs?: number
-  /** 是否为符号链接（后端 `symlink_metadata` 判定；递归传输跳过）。
-   * 旧载荷/测试夹具可缺省，视为非链接。 */
+  /** 是否为链接类条目（符号链接；Windows 另含 junction/mount point 等
+   * reparse point；递归传输跳过）。旧载荷/测试夹具可缺省，视为非链接。 */
   is_symlink?: boolean
 }
 
