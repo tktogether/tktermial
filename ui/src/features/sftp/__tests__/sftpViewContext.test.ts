@@ -259,6 +259,10 @@ describe('popout 持久化：仅 popout 键落盘', () => {
       remoteScrollTop: 340,
       localSelectedPaths: ['/home/user/docs'],
       remoteSelectedPaths: ['/tmp/work'],
+      localNameFilter: ' notes ',
+      localShowHidden: false,
+      remoteNameFilter: '日志',
+      remoteShowHidden: true,
     }
     updateSftpViewContext('popout:42', popoutView)
 
@@ -319,7 +323,7 @@ describe('popout 持久化：仅 popout 键落盘', () => {
     expect(useSftpViewContextStore.getState().contexts['popout:43']).toBeUndefined()
   })
 
-  it('非法记录整体丢弃（排序键/方向、路径类型、负滚动），合法记录保留', () => {
+  it('非法记录整体丢弃（排序键/方向、路径类型、负滚动、过滤/开关类型），合法记录保留', () => {
     window.localStorage.setItem(
       POPOUT_VIEW_STORAGE_KEY,
       JSON.stringify({
@@ -330,6 +334,11 @@ describe('popout 持久化：仅 popout 键落盘', () => {
         'popout:46': { localScrollTop: -1 },
         'popout:47': { remoteScrollTop: '120' },
         'popout:48': 'not-an-object',
+        // F5 Task 1：过滤必须为字符串、开关必须为布尔；非法整条丢弃。
+        'popout:49': { localNameFilter: 42 },
+        'popout:50': { remoteNameFilter: null },
+        'popout:51': { localShowHidden: 'false' },
+        'popout:52': { remoteShowHidden: 0 },
         'tab-a:pane-1': { localPath: '/not-persisted' },
       }),
     )
@@ -343,6 +352,10 @@ describe('popout 持久化：仅 popout 键落盘', () => {
         remoteScrollTop: 0,
         localSelectedPaths: [],
         remoteSelectedPaths: [],
+        localNameFilter: '',
+        localShowHidden: true,
+        remoteNameFilter: '',
+        remoteShowHidden: true,
       },
     })
 
@@ -463,6 +476,82 @@ describe('popout 持久化：仅 popout 键落盘', () => {
     expect(persisted['popout:42']).toMatchObject({
       localPath: '/valid',
       localScrollTop: 5,
+    })
+  })
+})
+
+describe('名称过滤与隐藏开关（F5 Task 1：按 contextKey 隔离）', () => {
+  it('缺省：过滤空串、显示隐藏文件（保持既有可见性）', () => {
+    const view = getSftpViewContext('filter-default')
+    expect(view.localNameFilter).toBe('')
+    expect(view.remoteNameFilter).toBe('')
+    expect(view.localShowHidden).toBe(true)
+    expect(view.remoteShowHidden).toBe(true)
+  })
+
+  it('写入按 contextKey 隔离；字符串保留空格（不 trim）', () => {
+    updateSftpViewContext('filter-a', {
+      localNameFilter: ' notes ',
+      localShowHidden: false,
+    })
+    updateSftpViewContext('filter-b', {
+      remoteNameFilter: '日志',
+      remoteShowHidden: false,
+    })
+
+    expect(getSftpViewContext('filter-a')).toMatchObject({
+      localNameFilter: ' notes ',
+      localShowHidden: false,
+      remoteNameFilter: '',
+      remoteShowHidden: true,
+    })
+    expect(getSftpViewContext('filter-b')).toMatchObject({
+      localNameFilter: '',
+      localShowHidden: true,
+      remoteNameFilter: '日志',
+      remoteShowHidden: false,
+    })
+    // 主窗键不落盘。
+    expect(window.localStorage.length).toBe(0)
+  })
+
+  it('popout 持久化并恢复过滤/开关；旧记录缺失字段按缺省恢复', () => {
+    updateSftpViewContext('popout:42', {
+      localNameFilter: '报告',
+      localShowHidden: false,
+      remoteNameFilter: 'log ',
+      remoteShowHidden: false,
+    })
+    expect(readPersistedPopoutViewContexts()['popout:42']).toMatchObject({
+      localNameFilter: '报告',
+      localShowHidden: false,
+      remoteNameFilter: 'log ',
+      remoteShowHidden: false,
+    })
+
+    // F3/F4 旧记录没有过滤字段：恢复缺省，不丢弃其余字段。
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        ...readPersistedPopoutViewContexts(),
+        'popout:legacy': { localPath: '/legacy' },
+      }),
+    )
+    expect(readPersistedPopoutViewContexts()['popout:legacy']).toMatchObject({
+      localPath: '/legacy',
+      localNameFilter: '',
+      localShowHidden: true,
+      remoteNameFilter: '',
+      remoteShowHidden: true,
+    })
+
+    useSftpViewContextStore.getState().reset()
+    hydratePopoutViewContext('popout:42')
+    expect(getSftpViewContext('popout:42')).toMatchObject({
+      localNameFilter: '报告',
+      localShowHidden: false,
+      remoteNameFilter: 'log ',
+      remoteShowHidden: false,
     })
   })
 })

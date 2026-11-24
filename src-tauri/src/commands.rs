@@ -2211,7 +2211,8 @@ where
 ///
 /// 异步命令 + 阻塞线程池 + 10s 超时：离线 UNC/断开的映射盘不得阻塞其他
 /// IPC 或窗口。超时错误经 `localLoadError`/`localPathUnreadable` 展示，
-/// 前端保留当前目录与选择。
+/// 前端保留当前目录与选择。条目原样透传 `local_fs::list_dir` 的结果
+/// （含 F5 Task 1 的 `is_hidden` 标记）。
 #[tauri::command]
 pub async fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
     let label = path.clone();
@@ -4699,6 +4700,7 @@ mod local_list_dir_async_tests {
                 size: 1,
                 mtime_secs: None,
                 is_symlink: false,
+                is_hidden: false,
             }])
         })
         .await

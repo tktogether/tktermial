@@ -98,6 +98,9 @@ export interface LocalEntry {
   /** 是否为链接类条目（符号链接；Windows 另含 junction/mount point 等
    * reparse point；递归传输跳过）。旧载荷/测试夹具可缺省，视为非链接。 */
   is_symlink?: boolean
+  /** 是否隐藏条目（F5 Task 1）：名称以 `.` 开头，或 Windows 上带
+   * HIDDEN/SYSTEM 属性。旧载荷/测试夹具可缺省，前端按点文件兜底。 */
+  is_hidden?: boolean
 }
 
 /** 本地根（`local_list_roots` 行）：Windows 盘符或 POSIX `/`。 */

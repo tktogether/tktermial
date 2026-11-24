@@ -5,9 +5,14 @@
 //!   弹出窗口 `popout:${sessionId}`。两者互不继承；缺省/空键归入 `default`，
 //!   便于独立组件与测试在没有页签上下文时使用；
 //! - 值：localPath?/localSort/localScrollTop/remotePath?/remoteSort/
-//!   remoteScrollTop/localSelectedPaths/remoteSelectedPaths。路径缺省表示
+//!   remoteScrollTop/localSelectedPaths/remoteSelectedPaths；路径缺省表示
 //!   “尚未确定”（本地走 homeDir、远端走 `/`），排序缺省为名称升序，滚动
 //!   缺省 0，选择缺省为空数组；
+//! - 名称过滤与隐藏开关（F5 Task 1）：localNameFilter/remoteNameFilter
+//!   缺省空串（显示全部，不 trim 用户输入），localShowHidden/remoteShowHidden
+//!   缺省 true（默认显示隐藏文件，保持既有可见性）。四者按 contextKey
+//!   隔离，不写全局设置；popout 持久化并校验类型（过滤必须为字符串，
+//!   开关必须为布尔；非法字段整条记录丢弃，旧记录缺失按缺省恢复）；
 //! - 选择状态（F4 Task 1）：localSelectedPaths/remoteSelectedPaths 只存
 //!   文件路径字符串。按 contextKey 隔离；本侧路径发生变化时自动清空本侧
 //!   选择（同一路径重写不清空）；popout 持久化可包含选择，旧记录缺失或
@@ -48,12 +53,20 @@ export interface SftpViewContext {
   localScrollTop: number
   /** 本地已选路径（F4 Task 1/2；目录与文件均可选择，目录由批量操作递归展开）。 */
   localSelectedPaths: readonly string[]
+  /** 本地名称过滤（F5 Task 1）：空串显示全部；不 trim，大小写不敏感子串。 */
+  localNameFilter: string
+  /** 本地是否显示隐藏条目（缺省 true，保持既有“所有文件可见”行为）。 */
+  localShowHidden: boolean
   /** 远端当前路径；undefined 表示尚未导航（回落到 `/`）。 */
   remotePath?: string
   remoteSort: SortState
   remoteScrollTop: number
   /** 远端已选路径（F4 Task 1/2；目录与文件均可选择，目录由批量操作递归展开）。 */
   remoteSelectedPaths: readonly string[]
+  /** 远端名称过滤（F5 Task 1）：规则与本地一致。 */
+  remoteNameFilter: string
+  /** 远端是否显示隐藏条目（缺省 true）。 */
+  remoteShowHidden: boolean
 }
 
 /** 空选择只读常量：未写过的键共享同一引用，避免无意义重渲染。 */
@@ -64,9 +77,13 @@ export const DEFAULT_SFTP_VIEW_CONTEXT: Readonly<SftpViewContext> = Object.freez
   localSort: DEFAULT_SORT,
   localScrollTop: 0,
   localSelectedPaths: EMPTY_SELECTED_PATHS,
+  localNameFilter: '',
+  localShowHidden: true,
   remoteSort: DEFAULT_SORT,
   remoteScrollTop: 0,
   remoteSelectedPaths: EMPTY_SELECTED_PATHS,
+  remoteNameFilter: '',
+  remoteShowHidden: true,
 })
 
 export interface SftpViewContextState {
@@ -129,6 +146,8 @@ function parseSelectedPaths(value: unknown): string[] | null {
  * 路径必须为非空字符串，滚动必须为有限非负数。
  * 选择字段（F4 Task 1）兼容旧记录：缺失或非法 → 空数组，但保留其余字段；
  * 只有选择字段本身非法不再丢弃整条记录。
+ * 名称过滤/隐藏开关（F5 Task 1）：过滤必须为字符串（空串与空格合法，
+ * 不 trim），开关必须为布尔；旧记录缺失按缺省（显示全部/显示隐藏）。
  */
 function parsePersistedPopoutContext(value: unknown): SftpViewContext | null {
   if (!isPlainObject(value)) return null
@@ -136,9 +155,13 @@ function parsePersistedPopoutContext(value: unknown): SftpViewContext | null {
     localSort: DEFAULT_SORT,
     localScrollTop: 0,
     localSelectedPaths: EMPTY_SELECTED_PATHS,
+    localNameFilter: '',
+    localShowHidden: true,
     remoteSort: DEFAULT_SORT,
     remoteScrollTop: 0,
     remoteSelectedPaths: EMPTY_SELECTED_PATHS,
+    remoteNameFilter: '',
+    remoteShowHidden: true,
   }
   if ('localPath' in value) {
     if (typeof value.localPath !== 'string' || value.localPath === '') return null
@@ -147,6 +170,22 @@ function parsePersistedPopoutContext(value: unknown): SftpViewContext | null {
   if ('remotePath' in value) {
     if (typeof value.remotePath !== 'string' || value.remotePath === '') return null
     context.remotePath = value.remotePath
+  }
+  if ('localNameFilter' in value) {
+    if (typeof value.localNameFilter !== 'string') return null
+    context.localNameFilter = value.localNameFilter
+  }
+  if ('remoteNameFilter' in value) {
+    if (typeof value.remoteNameFilter !== 'string') return null
+    context.remoteNameFilter = value.remoteNameFilter
+  }
+  if ('localShowHidden' in value) {
+    if (typeof value.localShowHidden !== 'boolean') return null
+    context.localShowHidden = value.localShowHidden
+  }
+  if ('remoteShowHidden' in value) {
+    if (typeof value.remoteShowHidden !== 'boolean') return null
+    context.remoteShowHidden = value.remoteShowHidden
   }
   if ('localSelectedPaths' in value) {
     const paths = parseSelectedPaths(value.localSelectedPaths)

@@ -36,6 +36,14 @@
 //!   深度/节点超限中止该目录并汇总。
 //!   完成后清空本侧选择并通知远端栏刷新。选择按 contextKey 隔离，路径
 //!   变化由 store 清空本侧选择。
+//! - 名称过滤与隐藏开关（F5 Task 1）：工具栏下方独立一行，按当前
+//!   contextKey 保存 localNameFilter/localShowHidden（popout 持久化）。
+//!   过滤为大小写不敏感子串、不 trim 输入、空串显示全部，在排序前应用
+//!   （排序只作用于可见项）；隐藏按后端 `is_hidden`（点文件/Windows
+//!   HIDDEN/SYSTEM）判定，旧载荷缺失时按点文件兜底。默认显示隐藏文件。
+//!   过滤/隐藏变化后从选择集移除不可见路径；全选只选可见项；批量上传
+//!   只作用于可见选择。切换目录清空名称过滤（隐藏开关保留）；空态区分
+//!   “无匹配结果”（清除过滤）与“无可见文件”（显示隐藏文件）。
 
 import {
   useEffect,
@@ -55,13 +63,21 @@ import {
   Check,
   ChevronDown,
   Eraser,
+  Eye,
+  EyeOff,
   File as FileIcon,
   Folder,
   HardDrive,
+  Search,
+  X,
 } from 'lucide-react'
 import SortControls from './SortControls'
 import PartCleanupDialog from './PartCleanupDialog'
 import { protectedPartPaths, type PartDeleteFailure } from './partCleanup'
+import {
+  filterDirectoryEntries,
+  isLocalEntryHidden,
+} from './filter'
 import { formatBytes, formatRemoteMtime } from './format'
 import { sortDirectoryEntries, type SortState } from './sorting'
 import {
@@ -381,6 +397,12 @@ function LocalBrowserView({
   const [reloadToken, setReloadToken] = useState(0)
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
   const [sort, setSort] = useState<SortState>(initialView.localSort)
+  // 名称过滤与隐藏开关（F5 Task 1）：按 contextKey 恢复/写回，默认显示
+  // 隐藏文件以保持既有可见性。
+  const [nameFilter, setNameFilter] = useState(initialView.localNameFilter)
+  const [showHidden, setShowHidden] = useState(initialView.localShowHidden)
+  const filterInputRef = useRef<HTMLInputElement | null>(null)
+  const showHiddenButtonRef = useRef<HTMLButtonElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
   // 挂载时读取当前 contextKey 的滚动位置；列表加载成功后恢复一次。
   const scrollRestoreRef = useRef<number | null>(
@@ -609,11 +631,22 @@ function LocalBrowserView({
     if (list !== null) list.scrollTop = target
   }, [loading, homeError, error, entries.length])
 
+  // 名称过滤先于排序（F5 Task 1）：过滤/隐藏只改变呈现，不修改 entries；
+  // 排序只作用于可见项。导航/刷新改变 entries 后自动重新应用。
+  const visibleEntries = useMemo(
+    () =>
+      filterDirectoryEntries(
+        entries,
+        { filter: nameFilter, showHidden },
+        isLocalEntryHidden,
+      ),
+    [entries, nameFilter, showHidden],
+  )
   // 排序只作用于当前目录视图：复制后排序，不修改 IPC 返回数组的顺序。
   // 导航/刷新改变 entries 后自动重新应用；卸载即随组件状态重置。
   const sortedEntries = useMemo(
-    () => sortDirectoryEntries(entries, sort, (entry) => entry.mtime_secs),
-    [entries, sort],
+    () => sortDirectoryEntries(visibleEntries, sort, (entry) => entry.mtime_secs),
+    [visibleEntries, sort],
   )
 
   // —— 多选与目录递归（F4 Task 1/2）——
@@ -629,6 +662,55 @@ function LocalBrowserView({
   /** 写入本侧选择（路径数组；不存条目对象）。 */
   const writeSelection = (paths: readonly string[]): void => {
     updateSftpViewContext(contextKey, { localSelectedPaths: paths })
+  }
+
+  /** 读取最新选择快照：同一事件循环内连续过滤变化时不以陈旧闭包为准。 */
+  const readSelection = (): readonly string[] =>
+    useSftpViewContextStore.getState().contexts[contextKey]
+      ?.localSelectedPaths ?? initialView.localSelectedPaths
+
+  /**
+   * 过滤/隐藏变化后移除不可见路径（F5 Task 1）：不可见条目不得留在选择集
+   * 中参与批量动作。列表尚未加载时不清理（避免加载期误清空恢复的选择）。
+   */
+  const pruneSelection = (
+    nextFilter: string,
+    nextShowHidden: boolean,
+  ): void => {
+    if (loading || homeError !== null || error !== null) return
+    const selected = readSelection()
+    if (selected.length === 0) return
+    const visible = new Set(
+      filterDirectoryEntries(
+        entries,
+        { filter: nextFilter, showHidden: nextShowHidden },
+        isLocalEntryHidden,
+      ).map((entry) => entry.path),
+    )
+    const kept = selected.filter((entryPath) => visible.has(entryPath))
+    if (kept.length !== selected.length) writeSelection(kept)
+  }
+
+  /** 名称过滤变化：写回当前上下文 + 清理不可见选择。 */
+  const applyNameFilter = (next: string): void => {
+    if (next === nameFilter) return
+    setNameFilter(next)
+    updateSftpViewContext(contextKey, { localNameFilter: next })
+    pruneSelection(next, showHidden)
+  }
+
+  /** 隐藏开关变化：写回当前上下文 + 清理不可见选择。 */
+  const applyShowHidden = (next: boolean): void => {
+    if (next === showHidden) return
+    setShowHidden(next)
+    updateSftpViewContext(contextKey, { localShowHidden: next })
+    pruneSelection(nameFilter, next)
+  }
+
+  /** 清除名称过滤（清空按钮/Esc/空态动作）：保留隐藏开关与选择。 */
+  const clearNameFilter = (): void => {
+    applyNameFilter('')
+    filterInputRef.current?.focus()
   }
 
   /** 选择模式开关：退出时清空选择，避免隐藏选择继续参与批量动作。 */
@@ -903,7 +985,15 @@ function LocalBrowserView({
     prefetchedRef.current =
       preloaded === undefined ? null : { target, entries: preloaded }
     // 路径写回当前上下文；新目录从顶部开始，旧滚动不再恢复。
-    updateSftpViewContext(contextKey, { localPath: target, localScrollTop: 0 })
+    // 名称过滤随目录切换清空（新目录沿用旧过滤会只剩空态）；隐藏开关是
+    // 显示偏好，跨目录保留。
+    const clearingFilter = nameFilter !== ''
+    updateSftpViewContext(contextKey, {
+      localPath: target,
+      localScrollTop: 0,
+      ...(clearingFilter ? { localNameFilter: '' } : {}),
+    })
+    if (clearingFilter) setNameFilter('')
     scrollRestoreRef.current = null
     setLoading(true)
     setError(null)
@@ -1331,6 +1421,8 @@ function LocalBrowserView({
       data-context-key={contextKey}
       data-path={path ?? ''}
       data-peer-path={peerPath ?? ''}
+      data-name-filter={nameFilter}
+      data-show-hidden={showHidden ? '1' : '0'}
       aria-busy={loading}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -1589,6 +1681,81 @@ function LocalBrowserView({
         </div>
       )}
 
+      {/* 名称过滤与隐藏开关（F5 Task 1）：独立一行；窄栏（约 280–520px）
+       * 整体换行，输入占满一行后开关移到下一行，不溢出、不横向滚动。 */}
+      <div
+        className="sftp-filterbar"
+        role="group"
+        aria-label={t('sftp.listFilter')}
+      >
+        <div className="sftp-filter-field">
+          <Search
+            size={12}
+            strokeWidth={1.5}
+            aria-hidden="true"
+            className="sftp-filter-icon"
+          />
+          <input
+            ref={filterInputRef}
+            type="text"
+            className="sftp-filter-input"
+            data-testid="local-filter-input"
+            aria-label={t('sftp.nameFilter')}
+            placeholder={t('sftp.nameFilterPlaceholder')}
+            spellCheck={false}
+            autoComplete="off"
+            value={nameFilter}
+            disabled={batchBusy}
+            title={batchBusy ? t('sftp.batchBusy') : undefined}
+            onChange={(event) => applyNameFilter(event.target.value)}
+            onKeyDown={(event) => {
+              // 输入法组合期间的 Esc 交给输入法（同路径输入约定）。
+              if (event.nativeEvent.isComposing) return
+              if (event.key === 'Escape' && nameFilter !== '') {
+                event.preventDefault()
+                event.stopPropagation()
+                clearNameFilter()
+              }
+            }}
+          />
+          {nameFilter !== '' && (
+            <button
+              type="button"
+              className="sftp-filter-clear"
+              data-testid="local-filter-clear"
+              aria-label={t('sftp.clearNameFilter')}
+              title={t('sftp.clearNameFilter')}
+              disabled={batchBusy}
+              onClick={clearNameFilter}
+            >
+              <X size={12} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+        <button
+          ref={showHiddenButtonRef}
+          type="button"
+          className="sftp-select-btn sftp-filter-toggle"
+          data-testid="local-show-hidden"
+          aria-pressed={showHidden}
+          aria-label={t('sftp.showHiddenFiles')}
+          title={
+            batchBusy ? t('sftp.batchBusy') : t('sftp.showHiddenFilesHint')
+          }
+          disabled={batchBusy}
+          onClick={() => applyShowHidden(!showHidden)}
+        >
+          {showHidden ? (
+            <Eye size={13} strokeWidth={1.5} aria-hidden="true" />
+          ) : (
+            <EyeOff size={13} strokeWidth={1.5} aria-hidden="true" />
+          )}
+          <span className="sftp-filter-toggle-label">
+            {t('sftp.showHiddenFiles')}
+          </span>
+        </button>
+      </div>
+
       <SortControls sort={sort} onChange={changeSort} testIdPrefix="local" />
 
       <div
@@ -1720,6 +1887,37 @@ function LocalBrowserView({
         <div className="sftp-list-state" data-testid="local-empty">
           {t('sftp.empty')}
         </div>
+      ) : sortedEntries.length === 0 ? (
+        // 目录本身非空，但当前呈现为空：区分“过滤无匹配”与“仅隐藏而无
+        // 可见项”；不得显示成目录读取错误。
+        nameFilter !== '' ? (
+          <div className="sftp-list-state" data-testid="local-filter-empty">
+            <span>{t('sftp.filterNoMatch')}</span>
+            <button
+              type="button"
+              className="btn sftp-retry"
+              data-testid="local-filter-clear-empty"
+              onClick={clearNameFilter}
+            >
+              {t('sftp.clearNameFilter')}
+            </button>
+          </div>
+        ) : (
+          <div className="sftp-list-state" data-testid="local-hidden-empty">
+            <span>{t('sftp.hiddenAllFiltered')}</span>
+            <button
+              type="button"
+              className="btn sftp-retry"
+              data-testid="local-show-hidden-empty"
+              onClick={() => {
+                applyShowHidden(true)
+                showHiddenButtonRef.current?.focus()
+              }}
+            >
+              {t('sftp.showHiddenFiles')}
+            </button>
+          </div>
+        )
       ) : (
         <div
           className="sftp-list"

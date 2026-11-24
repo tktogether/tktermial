@@ -29,6 +29,14 @@ pub struct LocalEntryDto {
     /// 递归上传不跟随/不传输任何链接类条目（文件或目录均跳过），避免
     /// 环路与越界读取。
     pub is_symlink: bool,
+    /// 是否隐藏条目（F5 Task 1）：名称以 `.` 开头，或 Windows 上带
+    /// `FILE_ATTRIBUTE_HIDDEN` / `FILE_ATTRIBUTE_SYSTEM` 属性。前端默认
+    /// 显示隐藏文件以保持既有可见性，用户可按列表关闭。
+    ///
+    /// 本 DTO 只用于 IPC 输出；`serde(default)` 声明旧载荷（缺失该字段）
+    /// 按非隐藏处理，供前端可选字段契约与测试夹具对齐。
+    #[serde(default)]
+    pub is_hidden: bool,
 }
 
 /// 本地根（F5 Task 0）：Windows 盘符或 POSIX 文件系统根。
@@ -67,6 +75,26 @@ fn is_link_like(metadata: &std::fs::Metadata) -> bool {
         }
     }
     metadata.file_type().is_symlink()
+}
+
+/// 点文件判定（F5 Task 1）：名称以 `.` 开头即隐藏；跨平台一致。
+fn is_dot_name(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+/// Windows 隐藏属性判定（F5 Task 1）：`FILE_ATTRIBUTE_HIDDEN`（0x2）或
+/// `FILE_ATTRIBUTE_SYSTEM`（0x4）。非 Windows 恒为 false（只按点文件判定）。
+#[cfg(windows)]
+fn has_hidden_attribute(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+    metadata.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+}
+
+#[cfg(not(windows))]
+fn has_hidden_attribute(_metadata: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// 枚举本地根（F5 Task 0）。
@@ -122,12 +150,15 @@ struct EntryAttributes {
     size: u64,
     mtime_secs: Option<u64>,
     is_symlink: bool,
+    is_hidden: bool,
 }
 
 /// 链接元数据 → 展示属性：链接类条目优先读取目标元数据（保持既有目录
-/// 浏览行为），目标不可读时退回链接自身元数据。
+/// 浏览行为），目标不可读时退回链接自身元数据。隐藏属性取自链接自身，
+/// 不跟随目标（目标隐藏不改变链接自身可见性）。
 fn attributes_from_metadata(path: &Path, link_metadata: std::fs::Metadata) -> EntryAttributes {
     let is_symlink = is_link_like(&link_metadata);
+    let is_hidden = has_hidden_attribute(&link_metadata);
     let metadata = if is_symlink {
         std::fs::metadata(path).unwrap_or(link_metadata)
     } else {
@@ -138,6 +169,7 @@ fn attributes_from_metadata(path: &Path, link_metadata: std::fs::Metadata) -> En
         size: metadata.len(),
         mtime_secs: modified_secs(&metadata),
         is_symlink,
+        is_hidden,
     }
 }
 
@@ -183,6 +215,8 @@ where
                                 // 无法排除 reparse point：目录按链接类处理，
                                 // 避免递归跟随未知链接。
                                 is_symlink: file_type.is_symlink() || is_dir,
+                                // 属性不可读：隐藏标记缺失，名称规则仍生效。
+                                is_hidden: false,
                             }
                         }
                         Err(type_error) => {
@@ -195,6 +229,7 @@ where
                                 size: 0,
                                 mtime_secs: None,
                                 is_symlink: true,
+                                is_hidden: false,
                             }
                         }
                     }
@@ -206,6 +241,10 @@ where
 
 /// 列出本地目录内容：目录优先，其后按名称大小写不敏感升序（稳定排序，
 /// 与远端 `list_dir` 同一呈现规则）。不会返回 `.` / `..`。
+///
+/// 每条记录带 `is_hidden`（F5 Task 1）：名称以 `.` 开头，或 Windows 上
+/// 带 HIDDEN/SYSTEM 属性。该标记只描述可见性，不改变列表内容与顺序；
+/// 过滤与隐藏开关由前端按 contextKey 维护。
 ///
 /// 此顺序是后端呈现基线；前端浏览器按用户选择的排序键重新排列（Task 15），
 /// 不依赖本函数的原始顺序。路径不存在或不可读时返回底层 IO 错误（调用方
@@ -232,13 +271,17 @@ pub fn list_dir(path: impl AsRef<Path>) -> std::io::Result<Vec<LocalEntryDto>> {
             || entry.metadata(),
             || entry.file_type(),
         );
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // 隐藏 = 名称以 `.` 开头，或（Windows）HIDDEN/SYSTEM 属性。
+        let is_hidden = attributes.is_hidden || is_dot_name(&name);
         entries.push(LocalEntryDto {
-            name: entry.file_name().to_string_lossy().into_owned(),
+            name,
             path: entry_path.to_string_lossy().into_owned(),
             is_dir: attributes.is_dir,
             size: attributes.size,
             mtime_secs: attributes.mtime_secs,
             is_symlink: attributes.is_symlink,
+            is_hidden,
         });
     }
     entries.sort_by(|a, b| {
@@ -413,10 +456,121 @@ mod tests {
             size: 3,
             mtime_secs: Some(1_700_000_000),
             is_symlink: false,
+            is_hidden: false,
         };
         let value = serde_json::to_value(dto).expect("serialize dto");
         assert_eq!(value["mtime_secs"], 1_700_000_000_u64);
         assert_eq!(value["is_symlink"], false);
+    }
+
+    // —— F5 Task 1：隐藏标记（点文件 / Windows 属性） ——
+
+    #[test]
+    fn list_dir_marks_dot_files_hidden() {
+        let dir = temp_dir("hidden-dot");
+        std::fs::write(dir.join(".hidden.txt"), b"x").expect("write dot file");
+        std::fs::create_dir(dir.join(".hidden-dir")).expect("create dot dir");
+        std::fs::write(dir.join("visible.txt"), b"x").expect("write visible file");
+
+        let entries = list_dir(&dir).expect("list dir");
+        let dot_file = entries
+            .iter()
+            .find(|entry| entry.name == ".hidden.txt")
+            .expect("dot file present");
+        assert!(dot_file.is_hidden, "dot file marked hidden");
+        assert!(!dot_file.is_dir);
+        let dot_dir = entries
+            .iter()
+            .find(|entry| entry.name == ".hidden-dir")
+            .expect("dot dir present");
+        assert!(dot_dir.is_hidden, "dot directory marked hidden");
+        assert!(dot_dir.is_dir);
+        let visible = entries
+            .iter()
+            .find(|entry| entry.name == "visible.txt")
+            .expect("visible file present");
+        assert!(!visible.is_hidden, "plain name not hidden");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_dot_name_only_matches_leading_dot() {
+        assert!(is_dot_name(".gitignore"));
+        assert!(is_dot_name("."));
+        assert!(!is_dot_name("a.txt"));
+        assert!(!is_dot_name("mid.dle"));
+        assert!(!is_dot_name(""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_dir_marks_windows_hidden_and_system_attributes() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+
+        fn set_attributes(path: &Path, attributes: u32) -> bool {
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: path 以 NUL 结尾，缓冲区在调用期间有效。
+            unsafe { SetFileAttributesW(wide.as_ptr(), attributes) != 0 }
+        }
+
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+
+        let dir = temp_dir("hidden-attrs");
+        let hidden = dir.join("hidden.txt");
+        let system = dir.join("system.txt");
+        let plain = dir.join("plain.txt");
+        for path in [&hidden, &system, &plain] {
+            std::fs::write(path, b"x").expect("write file");
+        }
+        if !set_attributes(&hidden, FILE_ATTRIBUTE_HIDDEN)
+            || !set_attributes(&system, FILE_ATTRIBUTE_SYSTEM)
+        {
+            // 文件系统/权限不支持属性写入：条件跳过（点文件规则已单独覆盖）。
+            eprintln!("skip windows hidden attribute test: SetFileAttributesW unavailable");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let entries = list_dir(&dir).expect("list dir");
+        let hidden_entry = entries
+            .iter()
+            .find(|entry| entry.name == "hidden.txt")
+            .expect("hidden file present");
+        assert!(hidden_entry.is_hidden, "HIDDEN attribute marked");
+        let system_entry = entries
+            .iter()
+            .find(|entry| entry.name == "system.txt")
+            .expect("system file present");
+        assert!(system_entry.is_hidden, "SYSTEM attribute marked");
+        let plain_entry = entries
+            .iter()
+            .find(|entry| entry.name == "plain.txt")
+            .expect("plain file present");
+        assert!(!plain_entry.is_hidden, "plain file not hidden");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_entry_dto_serializes_hidden_flag() {
+        let dto = LocalEntryDto {
+            name: String::from(".env"),
+            path: String::from("/.env"),
+            is_dir: false,
+            size: 1,
+            mtime_secs: None,
+            is_symlink: false,
+            is_hidden: true,
+        };
+        let value = serde_json::to_value(dto).expect("serialize dto");
+        assert_eq!(value["is_hidden"], true);
     }
 
     #[test]
