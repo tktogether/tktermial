@@ -2171,39 +2171,59 @@ pub async fn remote_remove(
     .map_err(|e| AppError::Ssh(e.to_string()))
 }
 
-/// 本地目录读取 IPC 超时（F5 Task 0 R3）。
+/// 本地目录读取 IPC 超时（F5 Task 0 R3；F5 Task 2 沿用）。
 ///
 /// 离线 UNC 的目录枚举可能阻塞到系统网络超时（实机约 10–12s）；在
 /// `spawn_blocking` 隔离线程上等待，超时即返回 `AppError::Io(TimedOut)`，
 /// 不占用 IPC 命令线程。阻塞线程本身无法强制取消，会在系统调用结束后自行
 /// 退出；前端可取消/重试，重试会创建新的隔离任务。
+///
+/// 取舍（F5 Task 2）：有效但慢的本地目录（超大目录、机械盘/冷缓存）也可能
+/// 超过 10s 而被误判为超时；本轮不做分页或延长超时，前端保留当前目录/选择
+/// 并提供重试（重试沿用同一隔离路径）。真实 10k/离线 UNC 的门禁在 F5
+/// Task 6 实机验收。
 pub const LOCAL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 在阻塞线程池执行本地 IO（无内置超时）。
+///
+/// 用于破坏性/有副作用操作（创建目录、删除 `.part`）：超时返回时操作可能
+/// 已部分生效，调用方无法据此判断结果，因此不设短超时，等待阻塞任务完成或
+/// 由操作系统调用本身失败。`label` 只用于 join 失败诊断。
+async fn run_blocking_local<T, F>(label: &str, work: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(join_error) => Err(AppError::Io(std::io::Error::other(format!(
+            "local filesystem task failed: {label}: {join_error}"
+        )))),
+    }
+}
 
 /// 在阻塞线程池执行本地 IO，并以超时隔离慢路径。
 ///
+/// 只用于只读枚举（目录列表、`.part` 扫描）：超时安全（可重试、无副作用）。
 /// 时间参数显式传入便于测试（生产统一使用 [`LOCAL_LIST_TIMEOUT`]）。
-async fn run_blocking_io_with_timeout<T, F>(
+async fn run_blocking_local_with_timeout<T, F>(
     label: &str,
     timeout: Duration,
     work: F,
 ) -> Result<T, AppError>
 where
     T: Send + 'static,
-    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
 {
-    let handle = tokio::task::spawn_blocking(work);
-    match tokio::time::timeout(timeout, handle).await {
+    match tokio::time::timeout(timeout, run_blocking_local(label, work)).await {
         Err(_) => Err(AppError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!(
-                "local directory listing timed out after {} ms: {label}",
+                "local filesystem operation timed out after {} ms: {label}",
                 timeout.as_millis()
             ),
         ))),
-        Ok(Err(join_error)) => Err(AppError::Io(std::io::Error::other(format!(
-            "local directory listing task failed: {join_error}"
-        )))),
-        Ok(Ok(result)) => result.map_err(AppError::Io),
+        Ok(result) => result,
     }
 }
 
@@ -2216,8 +2236,8 @@ where
 #[tauri::command]
 pub async fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
     let label = path.clone();
-    run_blocking_io_with_timeout(&label, LOCAL_LIST_TIMEOUT, move || {
-        crate::local_fs::list_dir(&path)
+    run_blocking_local_with_timeout(&label, LOCAL_LIST_TIMEOUT, move || {
+        crate::local_fs::list_dir(&path).map_err(AppError::Io)
     })
     .await
 }
@@ -2234,9 +2254,18 @@ pub fn local_list_roots() -> Result<Vec<LocalRootDto>, AppError> {
 
 /// 创建本地目录（F4 Task 2 递归下载用）：递归创建父目录，已存在视为成功；
 /// 空路径与“路径已存在但不是目录”以 IO 错误上抛（不静默创建失败）。
+///
+/// 异步 + `spawn_blocking`（F5 Task 2）：离线 UNC/断开映射盘上的创建不得
+/// 阻塞命令线程。不设短超时——超时返回时目录可能已创建，调用方按幂等
+/// 重试处理（`create_dir_all` 对已存在目录成功）；错误仍原样映射为
+/// `AppError::Io`（含空路径/非目录目标）。
 #[tauri::command]
-pub fn local_create_dir(path: String) -> Result<(), AppError> {
-    crate::local_fs::create_dir_all(&path).map_err(AppError::Io)
+pub async fn local_create_dir(path: String) -> Result<(), AppError> {
+    let label = path.clone();
+    run_blocking_local(&label, move || {
+        crate::local_fs::create_dir_all(&path).map_err(AppError::Io)
+    })
+    .await
 }
 
 // —— 临时文件（.part）扫描与受保护删除（F2b Task 1） ——
@@ -2735,20 +2764,42 @@ async fn delete_remote_parts_with(
 }
 
 /// 扫描本地当前目录的应用 `.part` 文件（保护项不返回）。
+///
+/// 异步 + `spawn_blocking` + [`LOCAL_LIST_TIMEOUT`]（F5 Task 2）：`read_dir`
+/// 在离线 UNC/断开映射盘上可能阻塞到系统网络超时，不得占用命令线程。
+/// 只读扫描超时安全（无副作用，可重试）；`State` 与保护集合在 `await`
+/// 前快照为拥有所有权的数据，阻塞闭包不持有 `State`。
 #[tauri::command]
-pub fn local_scan_parts(
+pub async fn local_scan_parts(
     dir: String,
     protected_paths: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<PartFileDto>, AppError> {
     let active = transfer_part_paths(&state);
     let protected = local_protected_set(&protected_paths, &active);
-    scan_local_parts_with(&dir, &protected)
+    scan_local_parts_blocking(dir, protected).await
+}
+
+/// `local_scan_parts` 的异步体（测试直接调用，复用同一超时路径）。
+async fn scan_local_parts_blocking(
+    dir: String,
+    protected: HashSet<String>,
+) -> Result<Vec<PartFileDto>, AppError> {
+    let label = dir.clone();
+    run_blocking_local_with_timeout(&label, LOCAL_LIST_TIMEOUT, move || {
+        scan_local_parts_with(&dir, &protected)
+    })
+    .await
 }
 
 /// 删除本地当前目录的应用 `.part` 文件（basename 列表；部分失败返回报告）。
+///
+/// 异步 + `spawn_blocking`，不设短超时（F5 Task 2）：破坏性操作在超时返回
+/// 时可能已部分删除，调用方无法据此判断结果；逐项成功/失败由
+/// [`PartDeleteReport`] 报告，前端据失败项保留选择并允许重试。保护集合在
+/// `await` 前快照。
 #[tauri::command]
-pub fn local_delete_parts(
+pub async fn local_delete_parts(
     dir: String,
     names: Vec<String>,
     protected_paths: Vec<String>,
@@ -2756,7 +2807,20 @@ pub fn local_delete_parts(
 ) -> Result<PartDeleteReport, AppError> {
     let active = transfer_part_paths(&state);
     let protected = local_protected_set(&protected_paths, &active);
-    delete_local_parts_with(&dir, names, &protected)
+    delete_local_parts_blocking(dir, names, protected).await
+}
+
+/// `local_delete_parts` 的异步体（测试直接调用；无短超时）。
+async fn delete_local_parts_blocking(
+    dir: String,
+    names: Vec<String>,
+    protected: HashSet<String>,
+) -> Result<PartDeleteReport, AppError> {
+    let label = dir.clone();
+    run_blocking_local(&label, move || {
+        delete_local_parts_with(&dir, names, &protected)
+    })
+    .await
 }
 
 /// 扫描远端当前目录的应用 `.part` 文件（保护项不返回）。
@@ -4617,22 +4681,29 @@ mod local_create_dir_tests {
         dir
     }
 
-    #[test]
-    fn local_create_dir_creates_nested_dirs_and_maps_errors() {
+    #[tokio::test]
+    async fn local_create_dir_creates_nested_dirs_and_maps_errors() {
         let dir = temp_dir("command");
         let nested = dir.join("中文 目录").join("a").join("b");
-        local_create_dir(nested.to_string_lossy().into_owned()).expect("create nested dirs");
+        local_create_dir(nested.to_string_lossy().into_owned())
+            .await
+            .expect("create nested dirs");
         assert!(nested.is_dir(), "nested path exists");
         // 幂等：递归下载目标目录已存在时视为成功。
-        local_create_dir(nested.to_string_lossy().into_owned()).expect("existing dir accepted");
+        local_create_dir(nested.to_string_lossy().into_owned())
+            .await
+            .expect("existing dir accepted");
 
-        let empty = local_create_dir(String::new()).expect_err("empty path rejected");
+        let empty = local_create_dir(String::new())
+            .await
+            .expect_err("empty path rejected");
         assert!(empty.to_string().contains("io error"), "error mapped: {empty}");
 
         let file = dir.join("occupied.txt");
         std::fs::write(&file, b"x").expect("write file");
-        let occupied =
-            local_create_dir(file.to_string_lossy().into_owned()).expect_err("file target rejected");
+        let occupied = local_create_dir(file.to_string_lossy().into_owned())
+            .await
+            .expect_err("file target rejected");
         assert!(
             occupied.to_string().contains("io error"),
             "non-directory error mapped: {occupied}"
@@ -4667,7 +4738,7 @@ mod local_list_dir_async_tests {
     #[tokio::test]
     async fn blocking_io_timeout_returns_clear_timed_out_error() {
         let started = Instant::now();
-        let error = run_blocking_io_with_timeout(
+        let error = run_blocking_local_with_timeout(
             "\\\\192.0.2.1\\f5share",
             Duration::from_millis(20),
             || {
@@ -4692,7 +4763,7 @@ mod local_list_dir_async_tests {
 
     #[tokio::test]
     async fn blocking_io_returns_result_before_timeout() {
-        let list = run_blocking_io_with_timeout("fast", Duration::from_secs(1), || {
+        let list = run_blocking_local_with_timeout("fast", Duration::from_secs(1), || {
             Ok(vec![LocalEntryDto {
                 name: String::from("a.txt"),
                 path: String::from("C:\\a.txt"),
@@ -4709,6 +4780,23 @@ mod local_list_dir_async_tests {
         assert_eq!(list[0].name, "a.txt");
     }
 
+    /// 破坏性/有副作用操作使用无短超时的阻塞任务：慢操作完成后正常返回，
+    /// 不能被当作超时（超时返回时操作可能已部分生效）。
+    #[tokio::test]
+    async fn blocking_local_waits_for_destructive_operations_without_timeout() {
+        let started = Instant::now();
+        run_blocking_local("slow-create", || {
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(())
+        })
+        .await
+        .expect("destructive operation completes");
+        assert!(
+            started.elapsed() >= Duration::from_millis(40),
+            "blocking task was awaited to completion"
+        );
+    }
+
     #[tokio::test]
     async fn local_list_dir_async_lists_real_directory_and_maps_missing_path() {
         let dir = temp_dir("command");
@@ -4722,6 +4810,71 @@ mod local_list_dir_async_tests {
         let error = local_list_dir(missing.to_string_lossy().into_owned())
             .await
             .expect_err("missing path rejected");
+        match error {
+            AppError::Io(io) => assert_eq!(io.kind(), ErrorKind::NotFound),
+            other => panic!("expected io not-found, got {other}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.part` 扫描与目录列表同一异步/超时路径，不阻塞命令线程；缺失目录
+    /// 仍映射为 IO NotFound（不当作空候选）。
+    #[tokio::test]
+    async fn local_scan_parts_async_scans_real_directory_and_maps_missing_path() {
+        let dir = temp_dir("scan-command");
+        std::fs::write(dir.join("a.1.part"), b"abc").expect("write part");
+        std::fs::write(dir.join("notes.part"), b"notes").expect("write user file");
+
+        let parts = scan_local_parts_blocking(dir.to_string_lossy().into_owned(), HashSet::new())
+            .await
+            .expect("scan real directory");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].name, "a.1.part");
+        assert_eq!(parts[0].size, 3);
+
+        let missing = dir.join("does-not-exist");
+        let error =
+            scan_local_parts_blocking(missing.to_string_lossy().into_owned(), HashSet::new())
+                .await
+                .expect_err("missing directory rejected");
+        match error {
+            AppError::Io(io) => assert_eq!(io.kind(), ErrorKind::NotFound),
+            other => panic!("expected io not-found, got {other}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.part` 删除走无短超时的阻塞任务，逐项成功/失败由报告返回（部分
+    /// 失败不中断整批）；缺失目录仍映射为 IO NotFound。
+    #[tokio::test]
+    async fn local_delete_parts_async_reports_partial_results_and_maps_missing_path() {
+        let dir = temp_dir("delete-command");
+        std::fs::write(dir.join("a.1.part"), b"orphan").expect("write orphan");
+        std::fs::write(dir.join("notes.part"), b"user").expect("write user file");
+
+        let report = delete_local_parts_blocking(
+            dir.to_string_lossy().into_owned(),
+            vec![String::from("a.1.part"), String::from("notes.part")],
+            HashSet::new(),
+        )
+        .await
+        .expect("delete returns report");
+        assert_eq!(report.deleted, vec!["a.1.part"]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].name, "notes.part");
+        assert!(!dir.join("a.1.part").exists(), "orphan deleted");
+        assert!(dir.join("notes.part").exists(), "user file kept");
+
+        let missing = dir.join("does-not-exist");
+        let error = delete_local_parts_blocking(
+            missing.to_string_lossy().into_owned(),
+            Vec::new(),
+            HashSet::new(),
+        )
+        .await
+        .expect_err("missing directory rejected");
         match error {
             AppError::Io(io) => assert_eq!(io.kind(), ErrorKind::NotFound),
             other => panic!("expected io not-found, got {other}"),

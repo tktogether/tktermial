@@ -44,8 +44,15 @@
 //!   过滤/隐藏变化后从选择集移除不可见路径；全选只选可见项；批量上传
 //!   只作用于可见选择。切换目录清空名称过滤（隐藏开关保留）；空态区分
 //!   “无匹配结果”（清除过滤）与“无可见文件”（显示隐藏文件）。
+//! - 大目录虚拟滚动（F5 Task 2）：固定行高 36px、overscan 8 行，只渲染
+//!   视口 + overscan；上下占位保持总高度（行数 × 36px）。视口高度由
+//!   `ResizeObserver` 跟踪，不可用（jsdom/未测量）固定回退 50 行。排序/
+//!   过滤/选择/全选/批量/拖拽仍基于完整 `sortedEntries`，渲染切片只影响
+//!   DOM；目录切换回到顶部，刷新/重挂载保留滚动位置。已知限制：行内复选
+//!   框随行滚出窗口时会被卸载（无 roving tabindex），选择集不受影响。
 
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -55,7 +62,6 @@ import {
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
-  type UIEvent,
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { homeDir } from '@tauri-apps/api/path'
@@ -122,6 +128,7 @@ import {
   collectDirectoryTree,
   resolveRemoteTarget,
 } from './directoryTransfer'
+import { SFTP_ROW_HEIGHT, useVirtualList } from './virtualList'
 
 /** 拖拽源 MIME（Task 9 契约；定义在 dragDrop，保留此导出供既有引用）。 */
 export { LOCAL_DRAG_MIME } from './dragDrop'
@@ -403,7 +410,6 @@ function LocalBrowserView({
   const [showHidden, setShowHidden] = useState(initialView.localShowHidden)
   const filterInputRef = useRef<HTMLInputElement | null>(null)
   const showHiddenButtonRef = useRef<HTMLButtonElement | null>(null)
-  const listRef = useRef<HTMLDivElement | null>(null)
   // 挂载时读取当前 contextKey 的滚动位置；列表加载成功后恢复一次。
   const scrollRestoreRef = useRef<number | null>(
     initialView.localScrollTop > 0 ? initialView.localScrollTop : null,
@@ -620,17 +626,6 @@ function LocalBrowserView({
     }
   }, [path, reloadToken, t, contextKey])
 
-  // 列表加载完成后恢复当前 contextKey 的滚动位置；读取失败保留待恢复值，
-  // 重试成功后再应用。contextKey 变化由外层 key 重挂载，旧滚动不会带入。
-  useLayoutEffect(() => {
-    if (loading || homeError !== null || error !== null) return
-    const target = scrollRestoreRef.current
-    if (target === null) return
-    scrollRestoreRef.current = null
-    const list = listRef.current
-    if (list !== null) list.scrollTop = target
-  }, [loading, homeError, error, entries.length])
-
   // 名称过滤先于排序（F5 Task 1）：过滤/隐藏只改变呈现，不修改 entries；
   // 排序只作用于可见项。导航/刷新改变 entries 后自动重新应用。
   const visibleEntries = useMemo(
@@ -648,6 +643,37 @@ function LocalBrowserView({
     () => sortDirectoryEntries(visibleEntries, sort, (entry) => entry.mtime_secs),
     [visibleEntries, sort],
   )
+
+  // —— 大目录虚拟滚动（F5 Task 2）——
+  // 窗口以完整 `sortedEntries` 行数计算，只决定 DOM 渲染切片；排序/过滤/
+  // 选择/全选/批量/拖拽仍读取完整列表。滚动位置按 contextKey 写回（节流
+  // 落盘由 sftpViewContext 负责）。
+  const handleScrollTop = useCallback(
+    (next: number): void => {
+      updateSftpViewContext(contextKey, { localScrollTop: next })
+    },
+    [contextKey],
+  )
+  const {
+    listRef: virtualListRef,
+    range: virtualRange,
+    handleScroll: handleVirtualScroll,
+    scrollTo: scrollToVirtual,
+    resetScroll: resetVirtualScroll,
+  } = useVirtualList({
+    count: sortedEntries.length,
+    onScrollTopChange: handleScrollTop,
+  })
+
+  // 列表加载完成后恢复当前 contextKey 的滚动位置；读取失败保留待恢复值，
+  // 重试成功后再应用。contextKey 变化由外层 key 重挂载，旧滚动不会带入。
+  useLayoutEffect(() => {
+    if (loading || homeError !== null || error !== null) return
+    const target = scrollRestoreRef.current
+    if (target === null) return
+    scrollRestoreRef.current = null
+    scrollToVirtual(target)
+  }, [loading, homeError, error, entries.length, scrollToVirtual])
 
   // —— 多选与目录递归（F4 Task 1/2）——
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths])
@@ -1029,6 +1055,8 @@ function LocalBrowserView({
       ...(clearingFilter ? { localNameFilter: '' } : {}),
     })
     if (clearingFilter) setNameFilter('')
+    // 新目录从顶部开始：清空虚拟滚动内存位置（旧列表节点随后卸载）。
+    resetVirtualScroll()
     scrollRestoreRef.current = null
     setLoading(true)
     setError(null)
@@ -1212,11 +1240,6 @@ function LocalBrowserView({
     updateSftpViewContext(contextKey, { localSort: next })
   }
 
-  /** 列表滚动：按当前 contextKey 记录位置（不触发组件重渲染）。 */
-  const handleScroll = (event: UIEvent<HTMLDivElement>): void => {
-    updateSftpViewContext(contextKey, { localScrollTop: event.currentTarget.scrollTop })
-  }
-
   /** 错误重试：homeDir 失败重试起始路径；目录读取失败重拉当前路径。 */
   const retry = (): void => {
     setLoading(true)
@@ -1344,7 +1367,7 @@ function LocalBrowserView({
     }
   }
 
-  const renderRow = (entry: LocalEntry): ReactNode => {
+  const renderRow = (entry: LocalEntry, index: number): ReactNode => {
     const isDir = entry.is_dir
     const isLink = entry.is_symlink === true
     const selected = selectedSet.has(entry.path)
@@ -1358,9 +1381,12 @@ function LocalBrowserView({
         className={`sftp-row${isDir ? ' dir' : ''}${selecting ? ' selecting' : ''}${
           selected ? ' selected' : ''
         }`}
+        // 行高由 JS 常量驱动（与虚拟滚动计算同源）；CSS 36px 为兜底。
+        style={{ height: SFTP_ROW_HEIGHT }}
         data-testid={`local-entry-${entry.name}`}
         data-name={entry.name}
         data-path={entry.path}
+        data-index={index}
         data-is-dir={isDir ? '1' : '0'}
         data-is-symlink={entry.is_symlink === true ? '1' : '0'}
         data-selected={selected ? '1' : '0'}
@@ -1957,10 +1983,27 @@ function LocalBrowserView({
         <div
           className="sftp-list"
           data-testid="local-list"
-          ref={listRef}
-          onScroll={handleScroll}
+          ref={virtualListRef}
+          onScroll={handleVirtualScroll}
         >
-          {sortedEntries.map(renderRow)}
+          <div
+            className="sftp-list-window"
+            data-testid="local-list-window"
+            data-total-count={sortedEntries.length}
+            data-virtual-start={virtualRange.start}
+            data-virtual-end={virtualRange.end}
+            data-total-height={virtualRange.totalHeight}
+            style={{
+              paddingTop: virtualRange.paddingTop,
+              paddingBottom: virtualRange.paddingBottom,
+            }}
+          >
+            {sortedEntries
+              .slice(virtualRange.start, virtualRange.end)
+              .map((entry, offset) =>
+                renderRow(entry, virtualRange.start + offset),
+              )}
+          </div>
         </div>
       )}
 

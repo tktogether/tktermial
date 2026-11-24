@@ -47,8 +47,14 @@
 //!   可见项；批量下载/删除只作用于可见选择。切换目录清空名称过滤（隐藏
 //!   开关保留）；空态区分“无匹配结果”与“无可见文件”。目录树只导航，
 //!   不应用过滤/隐藏。
+//! - 大目录虚拟滚动（F5 Task 2）：固定行高 36px、overscan 8 行，只渲染
+//!   视口 + overscan；上下占位保持总高度（行数 × 36px）。视口高度由
+//!   `ResizeObserver` 跟踪，不可用（jsdom/未测量）固定回退 50 行。排序/
+//!   过滤/选择/全选/批量/右键菜单/拖拽仍基于完整 `sortedEntries`，渲染
+//!   切片只影响 DOM；目录切换回到顶部，刷新/重挂载保留滚动位置。
 
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -58,7 +64,6 @@ import {
   type DragEvent,
   type MouseEvent,
   type ReactNode,
-  type UIEvent,
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
@@ -130,6 +135,7 @@ import {
   collectDirectoryTree,
   resolveLocalTarget,
 } from './directoryTransfer'
+import { SFTP_ROW_HEIGHT, useVirtualList } from './virtualList'
 
 /** 拖拽源 MIME（Task 9 契约；定义在 dragDrop，保留此导出供既有引用）。 */
 export { REMOTE_DRAG_MIME } from './dragDrop'
@@ -279,7 +285,6 @@ function RemoteBrowserView({
   const [showHidden, setShowHidden] = useState(initialView.remoteShowHidden)
   const filterInputRef = useRef<HTMLInputElement | null>(null)
   const showHiddenButtonRef = useRef<HTMLButtonElement | null>(null)
-  const listRef = useRef<HTMLDivElement | null>(null)
   // 挂载时读取当前 contextKey 的滚动位置；列表加载成功后恢复一次。
   const scrollRestoreRef = useRef<number | null>(
     initialView.remoteScrollTop > 0 ? initialView.remoteScrollTop : null,
@@ -363,6 +368,8 @@ function RemoteBrowserView({
       ...(clearingFilter ? { remoteNameFilter: '' } : {}),
     })
     if (clearingFilter) setNameFilter('')
+    // 新目录从顶部开始：清空虚拟滚动内存位置（旧列表节点随后卸载）。
+    resetVirtualScroll()
     scrollRestoreRef.current = null
     setLoading(true)
     setError(null)
@@ -395,11 +402,6 @@ function RemoteBrowserView({
     updateSftpViewContext(contextKey, { remoteSort: next })
   }
 
-  /** 列表滚动：按当前 contextKey 记录位置（不触发组件重渲染）。 */
-  const handleScroll = (event: UIEvent<HTMLDivElement>): void => {
-    updateSftpViewContext(contextKey, { remoteScrollTop: event.currentTarget.scrollTop })
-  }
-
   // 当前路径列表：sessionId / path / 重试代次变化即拉取；卸载或切换时丢弃
   // 晚到的结果（防止旧目录响应覆盖新目录）。loading/error 的清理由触发方
   // （navigate/reload）在事件内完成，effect 只负责异步结果落位。
@@ -429,17 +431,6 @@ function RemoteBrowserView({
     }
   }, [sessionId, path, reloadToken, t])
 
-  // 列表加载完成后恢复当前 contextKey 的滚动位置；读取失败保留待恢复值，
-  // 重试成功后再应用。contextKey 变化由外层 key 重挂载，旧滚动不会带入。
-  useLayoutEffect(() => {
-    if (loading || error !== null) return
-    const target = scrollRestoreRef.current
-    if (target === null) return
-    scrollRestoreRef.current = null
-    const list = listRef.current
-    if (list !== null) list.scrollTop = target
-  }, [loading, error, entries.length])
-
   // 名称过滤先于排序（F5 Task 1）：过滤/隐藏只改变呈现，不修改 entries；
   // 排序只作用于可见项。导航/刷新改变 entries 后自动重新应用。
   const visibleEntries = useMemo(
@@ -457,6 +448,36 @@ function RemoteBrowserView({
     () => sortDirectoryEntries(visibleEntries, sort, (entry) => entry.mtime),
     [visibleEntries, sort],
   )
+
+  // —— 大目录虚拟滚动（F5 Task 2）——
+  // 窗口以完整 `sortedEntries` 行数计算，只决定 DOM 渲染切片；排序/过滤/
+  // 选择/全选/批量/右键菜单/拖拽仍读取完整列表。滚动位置按 contextKey 写回。
+  const handleScrollTop = useCallback(
+    (next: number): void => {
+      updateSftpViewContext(contextKey, { remoteScrollTop: next })
+    },
+    [contextKey],
+  )
+  const {
+    listRef: virtualListRef,
+    range: virtualRange,
+    handleScroll: handleVirtualScroll,
+    scrollTo: scrollToVirtual,
+    resetScroll: resetVirtualScroll,
+  } = useVirtualList({
+    count: sortedEntries.length,
+    onScrollTopChange: handleScrollTop,
+  })
+
+  // 列表加载完成后恢复当前 contextKey 的滚动位置；读取失败保留待恢复值，
+  // 重试成功后再应用。contextKey 变化由外层 key 重挂载，旧滚动不会带入。
+  useLayoutEffect(() => {
+    if (loading || error !== null) return
+    const target = scrollRestoreRef.current
+    if (target === null) return
+    scrollRestoreRef.current = null
+    scrollToVirtual(target)
+  }, [loading, error, entries.length, scrollToVirtual])
 
   // 右键菜单打开期间：点击任意处 / Esc / 窗口尺寸变化关闭（同 BookmarkTree）。
   useEffect(() => {
@@ -1150,7 +1171,7 @@ function RemoteBrowserView({
     })
   }
 
-  const renderRow = (entry: RemoteEntry): ReactNode => {
+  const renderRow = (entry: RemoteEntry, index: number): ReactNode => {
     const isDir = entry.is_dir
     const isLink = entry.is_symlink === true
     const selected = selectedSet.has(entry.path)
@@ -1164,9 +1185,12 @@ function RemoteBrowserView({
         className={`sftp-row${isDir ? ' dir' : ''}${selecting ? ' selecting' : ''}${
           selected ? ' selected' : ''
         }`}
+        // 行高由 JS 常量驱动（与虚拟滚动计算同源）；CSS 36px 为兜底。
+        style={{ height: SFTP_ROW_HEIGHT }}
         data-testid={`remote-entry-${entry.name}`}
         data-name={entry.name}
         data-path={entry.path}
+        data-index={index}
         data-is-dir={isDir ? '1' : '0'}
         data-selected={selected ? '1' : '0'}
         // 目录行 v1 不可拖拽（目录传输经选择后批量执行）；title 提示原因。
@@ -1668,11 +1692,28 @@ function RemoteBrowserView({
         <div
           className="sftp-list"
           data-testid="remote-list"
-          ref={listRef}
-          onScroll={handleScroll}
+          ref={virtualListRef}
+          onScroll={handleVirtualScroll}
           onContextMenu={blankMenu}
         >
-          {sortedEntries.map(renderRow)}
+          <div
+            className="sftp-list-window"
+            data-testid="remote-list-window"
+            data-total-count={sortedEntries.length}
+            data-virtual-start={virtualRange.start}
+            data-virtual-end={virtualRange.end}
+            data-total-height={virtualRange.totalHeight}
+            style={{
+              paddingTop: virtualRange.paddingTop,
+              paddingBottom: virtualRange.paddingBottom,
+            }}
+          >
+            {sortedEntries
+              .slice(virtualRange.start, virtualRange.end)
+              .map((entry, offset) =>
+                renderRow(entry, virtualRange.start + offset),
+              )}
+          </div>
         </div>
       )}
 

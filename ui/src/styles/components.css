@@ -1985,6 +1985,9 @@ tr:hover .host-cell .copy-btn,
 .sftp-tree-retry:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 
 .sftp-list { flex: 1; min-height: 0; overflow: auto; }
+/* 虚拟滚动窗口（F5 Task 2）：只承担上下占位与总高度；宽度随容器，
+ * 不引入横向 padding/最小宽度（窄栏 280px 不横向溢出）。 */
+.sftp-list-window { min-width: 0; }
 .sftp-row {
   position: relative;
   display: grid;
