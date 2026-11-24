@@ -1293,6 +1293,7 @@ mod last_connected_tests {
             color: None,
             favorite: false,
             last_connected_at: None,
+            tunnels: Vec::new(),
         }
     }
 

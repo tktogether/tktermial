@@ -3220,6 +3220,7 @@ mod unlock_tests {
             color: None,
             favorite: false,
             last_connected_at: None,
+            tunnels: Vec::new(),
         }
     }
 
@@ -3707,6 +3708,7 @@ mod unlock_tests {
             color: None,
             favorite: false,
             last_connected_at: None,
+            tunnels: Vec::new(),
         };
         let bookmarks_path = dir.join("bookmarks.json");
         std::fs::create_dir(&bookmarks_path).expect("block bookmarks path with directory");
