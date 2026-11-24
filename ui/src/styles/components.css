@@ -1368,7 +1368,7 @@ tr:hover .host-cell .copy-btn,
  * 名称单行 ellipsis（title 全名）、大小等宽 dim 右对齐、修改时间 dim。
  * 全部直角、1px、token 色，滚动条沿用全局自定义样式。 */
 
-.remote-browser { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.remote-browser { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 /* 工具行：面包屑横向可滚（深路径不换行、不挤压动作按钮）。 */
 .sftp-toolbar {
   height: 36px;
@@ -1689,6 +1689,99 @@ tr:hover .host-cell .copy-btn,
 }
 .part-cleanup-failure-reason { color: var(--danger-text); word-break: break-all; }
 .part-cleanup-dialog .overlay-actions { flex-wrap: wrap; }
+
+/* ===== 远端目录树（F4 Task 3） =====
+ * 工具栏“目录树”入口打开的应用内弹出层：绝对定位覆盖列表区，不永久
+ * 占用窄栏宽度；懒加载（展开才请求）、当前路径链自动展开。行 28px，直角
+ * 1px token 描边；选中行 --sel 底 + accent 竖条；聚焦可见；深浅主题随
+ * token 切换。 */
+.sftp-tree-open { flex-shrink: 0; }
+.sftp-tree-panel {
+  position: absolute;
+  top: 37px;
+  left: 4px;
+  z-index: 30;
+  width: min(320px, calc(100% - 8px));
+  max-height: min(360px, calc(100% - 45px));
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 12px var(--shadow-color);
+}
+.sftp-tree-header {
+  height: 32px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px 0 10px;
+  border-bottom: 1px solid var(--line);
+}
+.sftp-tree-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dim-strong);
+  font: 500 12px/1 var(--font-ui);
+}
+.sftp-tree-close { flex-shrink: 0; }
+.sftp-tree-scroll { flex: 1; min-height: 0; overflow: auto; padding: 4px 0; }
+.sftp-tree-node { display: flex; flex-direction: column; }
+.sftp-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding-right: 8px;
+  color: var(--text);
+  font: 12px/1.4 var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sftp-tree-row:hover { background: var(--sel); }
+.sftp-tree-node[aria-selected="true"] > .sftp-tree-row {
+  background: var(--sel);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.sftp-tree-node:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-tree-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  color: var(--dim-strong);
+  cursor: pointer;
+}
+.sftp-tree-toggle:hover { color: var(--text); }
+.sftp-tree-toggle svg { transition: transform 160ms ease-out; }
+.sftp-tree-toggle[data-expanded="true"] svg { transform: rotate(90deg); }
+.sftp-tree-icon { flex-shrink: 0; color: var(--dim-strong); }
+.sftp-tree-name { overflow: hidden; text-overflow: ellipsis; }
+.sftp-tree-status {
+  padding: 2px 8px;
+  color: var(--dim-strong);
+  font: 12px/1.6 var(--font-note);
+  word-break: break-all;
+}
+.sftp-tree-status.error { color: var(--danger-text); }
+.sftp-tree-retry {
+  margin-left: 6px;
+  min-height: 22px;
+  padding: 0 6px;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 12px/1 var(--font-ui);
+  cursor: pointer;
+}
+.sftp-tree-retry:hover { background: var(--cell); color: var(--text); }
+.sftp-tree-retry:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 
 .sftp-list { flex: 1; min-height: 0; overflow: auto; }
 .sftp-row {

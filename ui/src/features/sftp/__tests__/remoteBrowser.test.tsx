@@ -29,7 +29,11 @@ import {
   type RemoteEntry,
 } from '../transferApi'
 import { deleteRemoteParts, protectedPartPaths, scanRemoteParts } from '../partCleanup'
-import { useSftpViewContextStore } from '../sftpViewContext'
+import {
+  DEFAULT_CONTEXT_KEY,
+  updateSftpViewContext,
+  useSftpViewContextStore,
+} from '../sftpViewContext'
 import '../../../i18n'
 
 vi.mock('../transferApi', async (importOriginal) => {
@@ -752,5 +756,243 @@ describe('临时文件清理入口（F2b Task 2）', () => {
     fireEvent.click(button)
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(scanPartsMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('远端目录树（F4 Task 3：懒加载、导航与键盘）', () => {
+  async function openTree(): Promise<HTMLElement> {
+    fireEvent.click(screen.getByRole('button', { name: '目录树' }))
+    return screen.findByTestId('remote-tree-panel')
+  }
+
+  function treeItem(name: string): HTMLElement {
+    return screen.getByRole('treeitem', { name })
+  }
+
+  it('打开只拉取根目录、仅显示目录；展开懒加载一次，折叠再展开不重复请求', async () => {
+    const listings: Record<string, RemoteEntry[]> = {
+      '/': [dirEntry('docs'), dirEntry('empty'), fileEntry('a.txt', 10)],
+      '/docs': [
+        dirEntry('sub', '/docs/sub'),
+        fileEntry('x.txt', 1, undefined, '/docs/x.txt'),
+      ],
+      '/docs/sub': [],
+    }
+    listMock.mockImplementation(async (_sessionId, path) => listings[path] ?? [])
+    renderBrowser()
+    await screen.findByTestId('remote-entry-a.txt')
+
+    await openTree()
+    await screen.findByRole('treeitem', { name: 'docs' })
+    // 仅目录进入树；文件行不出现；展开前不请求子目录（不预取）。
+    expect(screen.queryByRole('treeitem', { name: 'a.txt' })).toBeNull()
+    expect(screen.queryByRole('treeitem', { name: 'x.txt' })).toBeNull()
+    expect(listMock.mock.calls.filter(([, path]) => path === '/docs')).toHaveLength(0)
+
+    const docs = treeItem('docs')
+    fireEvent.click(within(docs).getByTitle('展开 docs'))
+    await screen.findByRole('treeitem', { name: 'sub' })
+    expect(screen.queryByRole('treeitem', { name: 'x.txt' })).toBeNull()
+    expect(listMock.mock.calls.filter(([, path]) => path === '/docs')).toHaveLength(1)
+
+    fireEvent.click(within(docs).getByTitle('收起 docs'))
+    expect(screen.queryByRole('treeitem', { name: 'sub' })).toBeNull()
+    fireEvent.click(within(docs).getByTitle('展开 docs'))
+    expect(await screen.findByRole('treeitem', { name: 'sub' })).toBeTruthy()
+    expect(listMock.mock.calls.filter(([, path]) => path === '/docs')).toHaveLength(1)
+  })
+
+  it('当前路径祖先自动展开并选中；当前路径自身展开；未涉及分支不请求', async () => {
+    updateSftpViewContext(DEFAULT_CONTEXT_KEY, { remotePath: '/home/user' })
+    const listings: Record<string, RemoteEntry[]> = {
+      '/': [dirEntry('home', '/home'), dirEntry('srv', '/srv')],
+      '/home': [dirEntry('user', '/home/user')],
+      '/home/user': [],
+    }
+    listMock.mockImplementation(async (_sessionId, path) => listings[path] ?? [])
+    renderBrowser()
+    await screen.findByTestId('remote-empty')
+
+    await openTree()
+    const user = await screen.findByRole('treeitem', { name: 'user' })
+    expect(user.getAttribute('aria-selected')).toBe('true')
+    expect(treeItem('/').getAttribute('aria-expanded')).toBe('true')
+    expect(treeItem('home').getAttribute('aria-expanded')).toBe('true')
+    expect(user.getAttribute('aria-expanded')).toBe('true')
+    // 仅当前路径链上的目录被拉取；兄弟分支不预取。
+    expect(listMock.mock.calls.filter(([, path]) => path === '/home')).toHaveLength(1)
+    expect(listMock.mock.calls.filter(([, path]) => path === '/srv')).toHaveLength(0)
+    expect(screen.getByTestId('remote-tree-empty').textContent).toBe('空目录')
+  })
+
+  it('点击树节点导航当前路径，选中态与面包屑/列表同步', async () => {
+    const listings: Record<string, RemoteEntry[]> = {
+      '/': [dirEntry('docs')],
+      '/docs': [dirEntry('sub', '/docs/sub'), fileEntry('a.txt', 1)],
+      '/docs/sub': [fileEntry('deep.txt', 2, undefined, '/docs/sub/deep.txt')],
+    }
+    listMock.mockImplementation(async (_sessionId, path) => listings[path] ?? [])
+    renderBrowser()
+    await screen.findByTestId('remote-entry-docs')
+
+    await openTree()
+    const docs = await screen.findByRole('treeitem', { name: 'docs' })
+    fireEvent.click(within(docs).getByTitle('展开 docs'))
+    const sub = await screen.findByRole('treeitem', { name: 'sub' })
+
+    fireEvent.click(sub)
+    await waitFor(() =>
+      expect(screen.getByTestId('remote-browser').getAttribute('data-path')).toBe(
+        '/docs/sub',
+      ),
+    )
+    expect(await screen.findByTestId('remote-entry-deep.txt')).toBeTruthy()
+    expect(treeItem('sub').getAttribute('aria-selected')).toBe('true')
+    expect(treeItem('docs').getAttribute('aria-selected')).toBe('false')
+    const nav = screen.getByRole('navigation', { name: '路径' })
+    expect(within(nav).getByRole('button', { name: 'sub' })).toBeTruthy()
+  })
+
+  it('空目录显示空态；读取失败显示错误与重试，重试成功后加载子目录', async () => {
+    let brokenCalls = 0
+    listMock.mockImplementation(async (_sessionId, path) => {
+      if (path === '/') return [dirEntry('empty'), dirEntry('broken')]
+      if (path === '/empty') return []
+      if (path === '/broken') {
+        brokenCalls += 1
+        if (brokenCalls === 1) throw new Error('listing failed')
+        return [dirEntry('fixed', '/broken/fixed')]
+      }
+      return []
+    })
+    renderBrowser()
+    await screen.findByTestId('remote-entry-empty')
+
+    await openTree()
+    const empty = await screen.findByRole('treeitem', { name: 'empty' })
+    fireEvent.click(within(empty).getByTitle('展开 empty'))
+    const emptyState = await screen.findByTestId('remote-tree-empty')
+    expect(emptyState.textContent).toBe('空目录')
+
+    const broken = treeItem('broken')
+    fireEvent.click(within(broken).getByTitle('展开 broken'))
+    const errorBox = await screen.findByTestId('remote-tree-error')
+    expect(errorBox.textContent).toContain('目录读取失败：listing failed')
+    expect(errorBox.getAttribute('title')).toBe('listing failed')
+
+    fireEvent.click(within(errorBox).getByRole('button', { name: '重试' }))
+    expect(await screen.findByRole('treeitem', { name: 'fixed' })).toBeTruthy()
+    expect(screen.queryByTestId('remote-tree-error')).toBeNull()
+    expect(listMock.mock.calls.filter(([, path]) => path === '/broken')).toHaveLength(2)
+  })
+
+  it('sessionId 变化重置树并重新按新会话加载根目录', async () => {
+    listMock.mockImplementation(async (sessionId, path) => {
+      if (path !== '/') return []
+      return sessionId === SESSION_ID
+        ? [dirEntry('alpha', '/alpha')]
+        : [dirEntry('beta', '/beta')]
+    })
+    const view = render(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} />)
+    await screen.findByTestId('remote-entry-alpha')
+    await openTree()
+    await screen.findByRole('treeitem', { name: 'alpha' })
+
+    view.rerender(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID + 1} />)
+    expect(await screen.findByRole('treeitem', { name: 'beta' })).toBeTruthy()
+    expect(screen.queryByRole('treeitem', { name: 'alpha' })).toBeNull()
+    expect(screen.getByTestId('remote-tree-panel')).toBeTruthy()
+    expect(
+      listMock.mock.calls.some(
+        ([sessionId, path]) => sessionId === SESSION_ID + 1 && path === '/',
+      ),
+    ).toBe(true)
+  })
+
+  it('Esc/点外/关闭按钮关闭面板，焦点返回目录树按钮', async () => {
+    renderBrowser()
+    await screen.findByTestId('remote-empty')
+    const trigger = screen.getByRole('button', { name: '目录树' })
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+
+    await openTree()
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    await waitFor(() => expect(document.activeElement).toBe(treeItem('/')))
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByTestId('remote-tree-panel')).toBeNull())
+    expect(document.activeElement).toBe(trigger)
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+
+    await openTree()
+    fireEvent.mouseDown(document.body)
+    await waitFor(() => expect(screen.queryByTestId('remote-tree-panel')).toBeNull())
+    expect(document.activeElement).toBe(trigger)
+
+    await openTree()
+    fireEvent.click(screen.getByRole('button', { name: '关闭目录树' }))
+    await waitFor(() => expect(screen.queryByTestId('remote-tree-panel')).toBeNull())
+    expect(document.activeElement).toBe(trigger)
+  })
+
+  it('键盘：方向键移动/展开折叠，Enter 与 Space 导航', async () => {
+    const listings: Record<string, RemoteEntry[]> = {
+      '/': [dirEntry('docs'), dirEntry('other')],
+      '/docs': [dirEntry('sub', '/docs/sub')],
+      '/docs/sub': [],
+      '/other': [],
+    }
+    listMock.mockImplementation(async (_sessionId, path) => listings[path] ?? [])
+    renderBrowser()
+    await screen.findByTestId('remote-entry-docs')
+
+    await openTree()
+    await screen.findByRole('treeitem', { name: 'docs' })
+    await waitFor(() => expect(document.activeElement).toBe(treeItem('/')))
+
+    fireEvent.keyDown(treeItem('/'), { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(treeItem('docs'))
+
+    fireEvent.keyDown(treeItem('docs'), { key: 'ArrowRight' })
+    expect(treeItem('docs').getAttribute('aria-expanded')).toBe('true')
+    await screen.findByRole('treeitem', { name: 'sub' })
+    fireEvent.keyDown(treeItem('docs'), { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(treeItem('sub'))
+
+    fireEvent.keyDown(treeItem('sub'), { key: 'Enter' })
+    await waitFor(() =>
+      expect(screen.getByTestId('remote-browser').getAttribute('data-path')).toBe(
+        '/docs/sub',
+      ),
+    )
+    // 当前路径自身自动展开；ArrowLeft 先折叠，再按一次回到父节点。
+    await waitFor(() => expect(treeItem('sub').getAttribute('aria-expanded')).toBe('true'))
+    fireEvent.keyDown(treeItem('sub'), { key: 'ArrowLeft' })
+    expect(treeItem('sub').getAttribute('aria-expanded')).toBe('false')
+    fireEvent.keyDown(treeItem('sub'), { key: 'ArrowLeft' })
+    expect(document.activeElement).toBe(treeItem('docs'))
+    fireEvent.keyDown(treeItem('docs'), { key: 'ArrowLeft' })
+    expect(treeItem('docs').getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByRole('treeitem', { name: 'sub' })).toBeNull()
+
+    fireEvent.keyDown(treeItem('docs'), { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(treeItem('other'))
+    fireEvent.keyDown(treeItem('other'), { key: ' ' })
+    await waitFor(() =>
+      expect(screen.getByTestId('remote-browser').getAttribute('data-path')).toBe(
+        '/other',
+      ),
+    )
+  })
+
+  it('CSS：面板绝对定位（不占窄栏宽度）、token 描边、宽度自适应', () => {
+    const styles = css()
+    expect(styles).toMatch(/\.remote-browser\s*\{[^}]*position:\s*relative/)
+    expect(styles).toMatch(/\.sftp-tree-panel\s*\{[^}]*position:\s*absolute/)
+    expect(styles).toMatch(
+      /\.sftp-tree-panel\s*\{[^}]*width:\s*min\(320px,\s*calc\(100%\s*-\s*8px\)\)/,
+    )
+    expect(styles).toMatch(/\.sftp-tree-panel\s*\{[^}]*border:\s*1px solid var\(--line\)/)
+    expect(styles).toMatch(/\.sftp-tree-node\[aria-selected="true"\][^{]*\{[^}]*var\(--sel\)/)
   })
 })

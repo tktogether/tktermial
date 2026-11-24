@@ -59,6 +59,7 @@ import {
   Folder,
   FolderPlus,
   FolderSearch,
+  FolderTree,
   Pencil,
   RotateCw,
   Trash2,
@@ -67,6 +68,7 @@ import ConfirmDialog from '../../components/ConfirmDialog'
 import TextPromptDialog from '../../components/TextPromptDialog'
 import SortControls from './SortControls'
 import PartCleanupDialog from './PartCleanupDialog'
+import RemoteDirectoryTree from './RemoteDirectoryTree'
 import { protectedPartPaths, type PartDeleteFailure } from './partCleanup'
 import { formatBytes, formatRemoteMtime } from './format'
 import { sortDirectoryEntries, type SortState } from './sorting'
@@ -262,6 +264,10 @@ function RemoteBrowserView({
   )
   const dragOver = useDragOverSignal(onDragOverChange)
   const [prompt, setPrompt] = useState<PromptState | null>(null)
+  // 目录树弹出层（F4 Task 3）：不占栏宽，Esc/点外/关闭按钮关闭后焦点回入口。
+  const [treeOpen, setTreeOpen] = useState(false)
+  const treeButtonRef = useRef<HTMLButtonElement | null>(null)
+  const treePanelId = useId()
   const [pendingDelete, setPendingDelete] = useState<RemoteEntry | null>(null)
   const [pendingRename, setPendingRename] = useState<PendingRename | null>(null)
   const [menu, setMenu] = useState<CtxMenu | null>(null)
@@ -336,6 +342,17 @@ function RemoteBrowserView({
     setBatchNotice(null)
     setEntries([])
     setPath(next)
+  }
+
+  /** 关闭目录树：焦点返回工具栏入口（Esc/点外/关闭按钮统一路径）。 */
+  const closeTree = (): void => {
+    setTreeOpen(false)
+    treeButtonRef.current?.focus()
+  }
+
+  const toggleTree = (): void => {
+    if (treeOpen) closeTree()
+    else setTreeOpen(true)
   }
 
   /** 排序变化：组件状态 + 当前上下文写回（远端侧独立）。 */
@@ -1212,6 +1229,20 @@ function RemoteBrowserView({
           <FolderSearch size={14} strokeWidth={1.5} />
         </button>
         <button
+          ref={treeButtonRef}
+          type="button"
+          className="row-btn sftp-tree-open"
+          data-sftp-tree-trigger=""
+          aria-label={t('sftp.tree')}
+          title={sessionValid ? t('sftp.tree') : t('sftp.treeUnavailable')}
+          aria-expanded={treeOpen}
+          aria-controls={treeOpen ? treePanelId : undefined}
+          disabled={!sessionValid}
+          onClick={toggleTree}
+        >
+          <FolderTree size={14} strokeWidth={1.5} />
+        </button>
+        <button
           type="button"
           className="row-btn"
           aria-label={t('sftp.refresh')}
@@ -1230,6 +1261,17 @@ function RemoteBrowserView({
           <FolderPlus size={14} strokeWidth={1.5} />
         </button>
       </div>
+
+      {treeOpen && sessionValid && (
+        <RemoteDirectoryTree
+          key={sessionId}
+          id={treePanelId}
+          sessionId={sessionId}
+          currentPath={path}
+          onNavigate={navigate}
+          onClose={closeTree}
+        />
+      )}
 
       <SortControls sort={sort} onChange={changeSort} testIdPrefix="remote" />
 

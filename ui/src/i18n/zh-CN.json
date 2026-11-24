@@ -413,7 +413,16 @@
     "batchSessionUploadUnavailable": "会话已断开，无法上传选中文件",
     "batchSessionDownloadUnavailable": "会话已断开，无法下载选中文件",
     "batchSessionDeleteUnavailable": "会话已断开，无法删除选中文件",
-    "confirmDeleteSelected": "删除选中的 {{count}} 个文件？此操作不可撤销。\n{{paths}}"
+    "confirmDeleteSelected": "删除选中的 {{count}} 个文件？此操作不可撤销。\n{{paths}}",
+    "tree": "目录树",
+    "treeTitle": "目录树",
+    "treePanelLabel": "远端目录树",
+    "treeClose": "关闭目录树",
+    "treeEmpty": "空目录",
+    "treeLimit": "目录树已达展开上限，部分目录未显示",
+    "treeUnavailable": "会话已断开，无法打开目录树",
+    "treeExpand": "展开 {{name}}",
+    "treeCollapse": "收起 {{name}}"
   },
   "tabs": {
     "label": "会话页签"
