@@ -301,6 +301,11 @@ function validateLocalPathInput(raw: string): LocalPathValidation {
   // 差异属已知限制，Linux 非本任务交付目标）。
   if (value.startsWith('//')) {
     const normalized = value.replace(/\//g, '\\')
+    // 归一后必须重新做设备命名空间检查：`//?/C:/...` → `\\?\C:\...`、
+    // `//./PhysicalDrive0` → `\\.\PhysicalDrive0` 均不是可浏览目录。
+    if (/^\\\\[?.][\\/]/.test(normalized)) {
+      return { ok: false, reason: 'uncInvalid' }
+    }
     if (uncShareRoot(normalized) === null) {
       return { ok: false, reason: 'uncInvalid' }
     }
@@ -406,6 +411,9 @@ function LocalBrowserView({
   const [pathBusy, setPathBusy] = useState(false)
   // 同步镜像：同一事件循环内的重复 Enter 不能穿过 state 更新时序。
   const pathBusyRef = useRef(false)
+  // 进行中预检的目标路径：同一目标重复 Enter 忽略；新目标（如盘符选择）
+  // 取消旧请求并重新读取。
+  const pathInflightTargetRef = useRef<string | null>(null)
   const [rootsOpen, setRootsOpen] = useState(false)
   const [roots, setRoots] = useState<LocalRoot[]>([])
   const [rootsLoading, setRootsLoading] = useState(false)
@@ -421,6 +429,7 @@ function LocalBrowserView({
   )
   const rootButtonRef = useRef<HTMLButtonElement | null>(null)
   const rootMenuRef = useRef<HTMLDivElement | null>(null)
+  const rootMenuListRef = useRef<HTMLDivElement | null>(null)
   const pathInputRef = useRef<HTMLInputElement | null>(null)
   // 菜单关闭后的焦点目标（Esc/选择→触发按钮；Tab→相邻控件；外点→无）；
   // 在提交移除菜单后再聚焦，避免被移除的聚焦节点把 activeElement 落回 body。
@@ -505,18 +514,21 @@ function LocalBrowserView({
     const menu = rootMenuRef.current
     if (menu === null) return
     const active = document.activeElement
+    // 焦点已在具体菜单项（方向键/刷新）时不抢占；仍停在菜单容器/列表容器
+    // 时说明是加载中的临时焦点，列表到达后应落到首项。
     if (
       active instanceof HTMLElement &&
       active !== menu &&
+      active !== rootMenuListRef.current &&
       menu.contains(active)
     ) {
       return
     }
     const first = menu.querySelector<HTMLElement>(
-      '[role="menuitem"]:not([disabled])',
+      '[role="menuitem"]:not([disabled]):not([aria-disabled="true"])',
     )
     if (first !== null) first.focus()
-    else menu.focus()
+    else rootMenuListRef.current?.focus()
   }, [rootsOpen, rootsLoading, rootsError, roots])
   const batchHintId = useId()
   const rootMenuId = useId()
@@ -880,6 +892,7 @@ function LocalBrowserView({
   const navigate = (next: string, preloaded?: LocalEntry[]): void => {
     pathSubmitSeqRef.current += 1
     pathBusyRef.current = false
+    pathInflightTargetRef.current = null
     setPathBusy(false)
     const target = normalizeLocalPath(next)
     if (target === path) {
@@ -897,6 +910,11 @@ function LocalBrowserView({
     setHomeError(null)
     setPathError(null)
     setPathDraft(target)
+    if (rootsOpen) {
+      // 导航覆盖打开的盘符菜单：作废盘符读取并明确回焦触发按钮。
+      rootsSeqRef.current += 1
+      rootsRestoreFocusRef.current = 'trigger'
+    }
     setRootsOpen(false)
     setDropNotice(null)
     setCleanupNotice(null)
@@ -909,14 +927,21 @@ function LocalBrowserView({
    * 只有预检成功才切换路径（列表直接复用）；空/非法/不可读均在行内提示，
    * 保留当前目录、列表与选择。Esc 由输入框处理（恢复当前路径）。 */
   const submitPathInput = async (raw: string): Promise<void> => {
-    // 预检进行中禁用重复 Enter；草稿变化/导航/Esc 会先解除 busy 再允许提交。
-    if (pathBusyRef.current) return
     const validation = validateLocalPathInput(raw)
     if (!validation.ok) {
       setPathError(t(PATH_ERROR_KEYS[validation.reason]))
       return
     }
     const target = validation.path
+    // 预检进行中：同一目标重复 Enter 忽略；新目标（例如盘符菜单选择）先
+    // 取消旧请求，避免慢预检结果覆盖新导航。
+    if (pathBusyRef.current) {
+      if (pathInflightTargetRef.current === target) return
+      pathSubmitSeqRef.current += 1
+      pathBusyRef.current = false
+      pathInflightTargetRef.current = null
+      setPathBusy(false)
+    }
     setPathError(null)
     if (target === path) {
       setPathDraft(target)
@@ -925,6 +950,7 @@ function LocalBrowserView({
     const seq = pathSubmitSeqRef.current + 1
     pathSubmitSeqRef.current = seq
     pathBusyRef.current = true
+    pathInflightTargetRef.current = target
     setPathBusy(true)
     try {
       const list = await listLocalDirectory(target)
@@ -935,6 +961,7 @@ function LocalBrowserView({
         return
       }
       pathBusyRef.current = false
+      pathInflightTargetRef.current = null
       setPathBusy(false)
       setPathDraft(target)
       navigate(target, list)
@@ -946,15 +973,18 @@ function LocalBrowserView({
     } finally {
       if (mountedRef.current && seq === pathSubmitSeqRef.current) {
         pathBusyRef.current = false
+        pathInflightTargetRef.current = null
         setPathBusy(false)
       }
     }
   }
 
-  /** 取消进行中的路径预检（Esc/草稿变化）：晚到结果不得导航或回写草稿。 */
+  /** 取消进行中的路径预检（Esc/草稿变化/打开盘符菜单）：晚到结果不得
+   * 导航或回写草稿。 */
   const cancelPathSubmit = (): void => {
     pathSubmitSeqRef.current += 1
     pathBusyRef.current = false
+    pathInflightTargetRef.current = null
     setPathBusy(false)
   }
 
@@ -1000,6 +1030,9 @@ function LocalBrowserView({
       closeRoots('trigger')
       return
     }
+    // 打开菜单即取消 in-flight 路径预检：慢预检不得在菜单打开期间改写
+    // 当前目录，之后的选择/刷新均以新目标重新读取。
+    cancelPathSubmit()
     rootsRestoreFocusRef.current = null
     setRootsOpen(true)
     void refreshRoots()
@@ -1025,7 +1058,7 @@ function LocalBrowserView({
     if (menu === null) return
     const items = Array.from(
       menu.querySelectorAll<HTMLElement>(
-        '[role="menuitem"]:not([disabled])',
+        '[role="menuitem"]:not([disabled]):not([aria-disabled="true"])',
       ),
     )
     if (items.length === 0) return
@@ -1390,18 +1423,16 @@ function LocalBrowserView({
           {rootsOpen && (
             <div
               ref={rootMenuRef}
-              id={rootMenuId}
               className="sftp-root-menu"
               data-testid="local-root-menu"
-              role="menu"
-              aria-label={t('sftp.localRootsLabel')}
-              tabIndex={-1}
               onClick={(event) => event.stopPropagation()}
               onKeyDown={handleRootMenuKeyDown}
             >
               <div className="sftp-root-menu-title" role="presentation">
                 {t('sftp.localThisComputer')}
               </div>
+              {/* 状态/错误放在 menu 外壳（role=menu 只包 menuitem），
+               * 避免 status/alert 作为 menu 直接子项破坏 ARIA 结构。 */}
               {rootsLoading && (
                 <div
                   className="sftp-root-menu-state"
@@ -1429,63 +1460,75 @@ function LocalBrowserView({
                   )}
                 </div>
               )}
-              {roots.length > 0
-                ? roots.map((root) => {
-                    const isCurrent =
-                      localRootKey(root.path) === currentRootKey
-                    return (
-                      <button
-                        key={root.path}
-                        type="button"
-                        role="menuitem"
-                        className="sftp-root-item"
-                        data-testid={`local-root-item-${root.name}`}
-                        aria-current={isCurrent ? 'true' : undefined}
-                        title={root.path}
-                        onClick={() => {
-                          closeRoots('trigger')
-                          void submitPathInput(root.path)
-                        }}
-                      >
-                        <HardDrive
+              {!rootsLoading &&
+                rootsError === null &&
+                roots.length === 0 && (
+                  <div
+                    className="sftp-root-menu-state"
+                    data-testid="local-roots-empty"
+                    role="status"
+                  >
+                    {t('sftp.localRootsEmpty')}
+                  </div>
+                )}
+              <div
+                ref={rootMenuListRef}
+                id={rootMenuId}
+                className="sftp-root-menu-list"
+                role="menu"
+                aria-label={t('sftp.localRootsLabel')}
+                tabIndex={-1}
+              >
+                {roots.map((root) => {
+                  const isCurrent =
+                    localRootKey(root.path) === currentRootKey
+                  return (
+                    <button
+                      key={root.path}
+                      type="button"
+                      role="menuitem"
+                      className="sftp-root-item"
+                      data-testid={`local-root-item-${root.name}`}
+                      aria-current={isCurrent ? 'true' : undefined}
+                      title={root.path}
+                      onClick={() => {
+                        closeRoots('trigger')
+                        void submitPathInput(root.path)
+                      }}
+                    >
+                      <HardDrive
+                        size={12}
+                        strokeWidth={1.5}
+                        aria-hidden="true"
+                      />
+                      <span className="sftp-root-item-name">{root.name}</span>
+                      <span className="sftp-root-item-path">{root.path}</span>
+                      {isCurrent && (
+                        <Check
                           size={12}
                           strokeWidth={1.5}
                           aria-hidden="true"
                         />
-                        <span className="sftp-root-item-name">{root.name}</span>
-                        <span className="sftp-root-item-path">{root.path}</span>
-                        {isCurrent && (
-                          <Check
-                            size={12}
-                            strokeWidth={1.5}
-                            aria-hidden="true"
-                          />
-                        )}
-                      </button>
-                    )
-                  })
-                : !rootsLoading && rootsError === null && (
-                    <div
-                      className="sftp-root-menu-state"
-                      data-testid="local-roots-empty"
-                      role="status"
-                    >
-                      {t('sftp.localRootsEmpty')}
-                    </div>
-                  )}
-              <div className="sftp-root-menu-actions" role="presentation">
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="sftp-select-btn"
-                  data-testid="local-roots-refresh"
-                  disabled={rootsLoading}
-                  onClick={() => {
-                    void refreshRoots()
-                  }}
-                >
-                  {t('sftp.localRootsRefresh')}
-                </button>
+                      )}
+                    </button>
+                  )
+                })}
+                <div className="sftp-root-menu-actions" role="presentation">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sftp-select-btn"
+                    data-testid="local-roots-refresh"
+                    aria-disabled={rootsLoading ? 'true' : undefined}
+                    onClick={() => {
+                      // aria-disabled 保留焦点；处理函数拦截重复刷新。
+                      if (rootsLoading) return
+                      void refreshRoots()
+                    }}
+                  >
+                    {t('sftp.localRootsRefresh')}
+                  </button>
+                </div>
               </div>
             </div>
           )}

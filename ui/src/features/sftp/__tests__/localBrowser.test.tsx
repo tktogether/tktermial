@@ -1372,6 +1372,137 @@ describe('盘符菜单与路径输入（F5 Task 0）', () => {
     expect(localListMock.mock.calls).toEqual([[HOME], ['D:\\slow']])
   })
 
+  it('R2-I1：预检 pending 时选择盘符取消旧请求、重新读取并以触发按钮为焦点', async () => {
+    const pending = deferred<LocalEntry[]>()
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return []
+      if (path === 'D:\\') return [fileEntry('d.txt', 5, 'D:\\d.txt')]
+      return pending.promise
+    })
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    submitLocalPath('D:\\slow')
+    expect(pathInput().getAttribute('aria-busy')).toBe('true')
+
+    // 打开菜单即取消慢预检；选择 D: 必须重新读取，不能被 busy 静默丢弃。
+    fireEvent.click(rootButton())
+    const menu = await screen.findByTestId('local-root-menu')
+    expect(pathInput().getAttribute('aria-busy')).toBe('false')
+    fireEvent.click(within(menu).getByTestId('local-root-item-D:'))
+    expect(await screen.findByTestId('local-entry-d.txt')).toBeTruthy()
+    expect(localListMock.mock.calls).toEqual([
+      [HOME],
+      ['D:\\slow'],
+      ['D:\\'],
+    ])
+
+    // 旧预检晚到：不得导航、不得覆盖 D: 列表。
+    await act(async () => {
+      pending.resolve([fileEntry('late', 9, 'D:\\slow\\late')])
+      await pending.promise
+    })
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe('D:\\')
+    expect(screen.queryByTestId('local-entry-late')).toBeNull()
+    await waitFor(() => expect(document.activeElement).toBe(rootButton()))
+  })
+
+  it('R2-I2：//?/ 与 //./ 归一后仍按设备命名空间拒绝，不发起读取', async () => {
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    const callCount = localListMock.mock.calls.length
+
+    submitLocalPath('//?/C:/Windows')
+    await waitFor(() =>
+      expect(screen.getByTestId('local-path-error').textContent).toContain(
+        '网络路径格式无效',
+      ),
+    )
+    expect(localListMock.mock.calls.length).toBe(callCount)
+
+    submitLocalPath('//./PhysicalDrive0')
+    await waitFor(() =>
+      expect(screen.getByTestId('local-path-error').textContent).toContain(
+        '网络路径格式无效',
+      ),
+    )
+    expect(localListMock.mock.calls.length).toBe(callCount)
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+  })
+
+  it('R2-Minor3：role=menu 只包含 menuitem，加载/错误状态位于菜单外壳', async () => {
+    const pendingRoots = deferred<Array<{ name: string; path: string }>>()
+    localRootsMock.mockReturnValueOnce(pendingRoots.promise)
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    fireEvent.click(rootButton())
+    await screen.findByTestId('local-root-menu')
+
+    const menuRole = screen.getByRole('menu', { name: '选择盘符（此电脑）' })
+    expect(within(menuRole).queryByTestId('local-roots-loading')).toBeNull()
+    expect(within(menuRole).queryByRole('status')).toBeNull()
+    expect(within(menuRole).getAllByRole('menuitem')).toHaveLength(1)
+    expect(screen.getByTestId('local-roots-loading')).toBeTruthy()
+
+    await act(async () => {
+      pendingRoots.reject(new Error('enum failed'))
+      await pendingRoots.promise.catch(() => {})
+    })
+    expect(await screen.findByTestId('local-roots-error')).toBeTruthy()
+    expect(within(menuRole).queryByTestId('local-roots-error')).toBeNull()
+    expect(within(menuRole).queryByRole('alert')).toBeNull()
+    expect(within(menuRole).queryByRole('status')).toBeNull()
+    expect(within(menuRole).getAllByRole('menuitem')).toHaveLength(1)
+  })
+
+  it('R2-Minor4：刷新期间焦点保留在刷新项，不跳回首项', async () => {
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    fireEvent.click(rootButton())
+    const menu = await screen.findByTestId('local-root-menu')
+    expect(await screen.findByTestId('local-root-item-C:')).toBeTruthy()
+    const refresh = within(menu).getByTestId('local-roots-refresh')
+    fireEvent.keyDown(menu, { key: 'End' })
+    expect(document.activeElement).toBe(refresh)
+
+    const pendingRefresh = deferred<Array<{ name: string; path: string }>>()
+    localRootsMock.mockReturnValueOnce(pendingRefresh.promise)
+    fireEvent.click(refresh)
+    expect(refresh.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(refresh)
+
+    await act(async () => {
+      pendingRefresh.resolve([{ name: 'E:', path: 'E:\\' }])
+      await pendingRefresh.promise
+    })
+    expect(await within(menu).findByTestId('local-root-item-E:')).toBeTruthy()
+    expect(refresh.getAttribute('aria-disabled')).toBeNull()
+    expect(document.activeElement).toBe(refresh)
+  })
+
+  it('R2-Minor5：外点关闭不抢回触发按钮，Shift+Tab 回触发按钮', async () => {
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    const trigger = rootButton()
+    fireEvent.click(trigger)
+    let menu = await screen.findByTestId('local-root-menu')
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        within(menu).getByTestId('local-root-item-C:'),
+      ),
+    )
+    const external = pathInput()
+    external.focus()
+    fireEvent.mouseDown(external)
+    expect(screen.queryByTestId('local-root-menu')).toBeNull()
+    expect(document.activeElement).toBe(external)
+
+    fireEvent.click(trigger)
+    menu = await screen.findByTestId('local-root-menu')
+    fireEvent.keyDown(menu, { key: 'Tab', shiftKey: true })
+    expect(screen.queryByTestId('local-root-menu')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+  })
+
   it('输入路径按 contextKey 隔离：另一上下文保持 home，切回后恢复已输入路径', async () => {
     const first = render(<LocalBrowser sessionId={7} contextKey="tab-a:1" />)
     await screen.findByTestId('local-empty')

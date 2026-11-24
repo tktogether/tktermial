@@ -1507,7 +1507,13 @@ tr:hover .host-cell .copy-btn,
   color: var(--dim-strong);
   font: 11px/1.5 var(--font-note);
 }
-.sftp-root-menu:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-root-menu-list { display: flex; flex-direction: column; }
+.sftp-root-menu-list:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-root-menu .sftp-select-btn[aria-disabled='true'] {
+  color: var(--disabled);
+  cursor: default;
+}
+.sftp-root-menu .sftp-select-btn[aria-disabled='true']:hover { background: transparent; }
 .sftp-root-menu-actions { display: flex; justify-content: flex-end; padding: 4px 6px 2px; }
 .sftp-path-input {
   flex: 1;
