@@ -40,6 +40,7 @@
 
 import {
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -294,6 +295,12 @@ function RemoteBrowserView({
     setError(null)
     setReloadToken((token) => token + 1)
   }, [refreshSignal])
+  // 批量异步完成时用于判断目录是否已切换（M3：不覆盖新目录的选择）。
+  const pathRef = useRef(path)
+  useEffect(() => {
+    pathRef.current = path
+  }, [path])
+  const batchHintId = useId()
 
   /** 重新拉取当前路径（动作成功后 / error 重试 / 工具栏刷新）：回到 loading
    * 态；不重置动作错误条（显式刷新用于动作结果不确定后的对账）。 */
@@ -314,6 +321,7 @@ function RemoteBrowserView({
     setActionError(null)
     setDropNotice(null)
     setCleanupNotice(null)
+    setBatchNotice(null)
     setEntries([])
     setPath(next)
   }
@@ -411,6 +419,23 @@ function RemoteBrowserView({
     [fileEntries, selectedSet],
   )
   const selectedCount = selectedFiles.length
+  // 下载/删除门控原因（M5：aria-describedby 提供读屏可读说明）。
+  const downloadDisabledReason = !sessionValid
+    ? t('sftp.batchSessionDownloadUnavailable')
+    : peerPath === undefined
+      ? t('sftp.batchPeerUnavailableDownload')
+      : selectedCount === 0
+        ? t('sftp.batchNoSelection')
+        : batchBusy
+          ? t('sftp.batchBusy')
+          : undefined
+  const deleteDisabledReason = !sessionValid
+    ? t('sftp.batchSessionDeleteUnavailable')
+    : selectedCount === 0
+      ? t('sftp.batchNoSelection')
+      : batchBusy
+        ? t('sftp.batchBusy')
+        : undefined
 
   /** 写入本侧选择（路径数组；不存条目对象）。 */
   const writeSelection = (paths: readonly string[]): void => {
@@ -446,18 +471,29 @@ function RemoteBrowserView({
     ) {
       return
     }
+    // M3：记录起始目录；批量期间导航后不得清空/覆盖新目录选择与结果条。
+    const startPath = pathRef.current
     setBatchBusy(true)
     setBatchNotice(null)
     setDropNotice(null)
     setActionError(null)
     const requests: EnqueueRequest[] = []
     const results: TransferAddResult[] = []
+    // M4：失败/未处理项保留选中；成功入队与用户跳过项从选择中移除。
+    const failedPaths = new Set<string>()
     let skipped = 0
     let unhandled = 0
+    let unsafe = 0
     let invalid = 0
     let failed = 0
     let detail: string | undefined
     for (const entry of selectedFiles) {
+      // C1：远端名称可控；不安全的名称不得拼接本地目标路径或发起入队。
+      if (!isSafeEntryName(entry.name)) {
+        unsafe += 1
+        failedPaths.add(entry.path)
+        continue
+      }
       const job: TransferJob = {
         session_id: sessionId,
         direction: 'download',
@@ -480,11 +516,14 @@ function RemoteBrowserView({
           skipped += 1
         } else if (resolution.outcome === 'conflict-unhandled') {
           unhandled += 1
+          failedPaths.add(entry.path)
         } else {
           invalid += 1
+          failedPaths.add(entry.path)
         }
       } catch (reason) {
         failed += 1
+        failedPaths.add(entry.path)
         detail = errorText(reason)
       }
     }
@@ -492,20 +531,28 @@ function RemoteBrowserView({
       await useTransferStore.getState().trackEnqueued(requests, results)
     }
     const queued = requests.length
+    const remainingSelection = selectedFiles
+      .filter((entry) => failedPaths.has(entry.path))
+      .map((entry) => entry.path)
     setBatchBusy(false)
-    setBatchNotice({
-      kind:
-        failed + unhandled + invalid > 0 || skipped > 0 ? 'partial' : 'success',
-      message: t('sftp.batchDownloadSummary', {
-        queued,
-        skipped,
-        unhandled,
-        invalid,
-        failed,
-      }),
-      ...(detail === undefined ? {} : { detail }),
-    })
-    writeSelection([])
+    if (pathRef.current === startPath) {
+      setBatchNotice({
+        kind:
+          failed + unhandled + unsafe + invalid > 0 || skipped > 0
+            ? 'partial'
+            : 'success',
+        message: t('sftp.batchDownloadSummary', {
+          queued,
+          skipped,
+          unhandled,
+          unsafe,
+          invalid,
+          failed,
+        }),
+        ...(detail === undefined ? {} : { detail }),
+      })
+      writeSelection(remainingSelection)
+    }
     onBatchDownloaded?.()
   }
 
@@ -522,6 +569,8 @@ function RemoteBrowserView({
     const targets = pendingBatchDelete
     setPendingBatchDelete(null)
     if (targets === null || targets.length === 0) return
+    // M3：批量期间导航后不写回旧目录的失败选择/结果条。
+    const startPath = pathRef.current
     setBatchBusy(true)
     setBatchNotice(null)
     setActionError(null)
@@ -535,23 +584,25 @@ function RemoteBrowserView({
         failures.push({ path: entry.path, error: errorText(reason) })
       }
     }
-    // 失败项保持选中（路径），成功项从选择中移除；随后刷新列表。
-    writeSelection(failures.map((failure) => failure.path))
     setBatchBusy(false)
-    setBatchNotice({
-      kind: failures.length > 0 ? 'partial' : 'success',
-      message: t('sftp.batchDeleteSummary', {
-        deleted,
-        failed: failures.length,
-      }),
-      ...(failures.length === 0
-        ? {}
-        : {
-            detail: failures
-              .map((failure) => `${failure.path}: ${failure.error}`)
-              .join('\n'),
-          }),
-    })
+    if (pathRef.current === startPath) {
+      // 失败项保持选中（路径），成功项从选择中移除；随后刷新列表。
+      writeSelection(failures.map((failure) => failure.path))
+      setBatchNotice({
+        kind: failures.length > 0 ? 'partial' : 'success',
+        message: t('sftp.batchDeleteSummary', {
+          deleted,
+          failed: failures.length,
+        }),
+        ...(failures.length === 0
+          ? {}
+          : {
+              detail: failures
+                .map((failure) => `${failure.path}: ${failure.error}`)
+                .join('\n'),
+            }),
+      })
+    }
     reload()
   }
 
@@ -825,7 +876,13 @@ function RemoteBrowserView({
         // 目录行 v1 不可拖拽（其后由 Task 9 支持目录传输）；title 提示原因。
         draggable={!isDir}
         title={isDir ? t('sftp.dragDirHint') : undefined}
-        onClick={isDir ? () => navigate(entry.path) : undefined}
+        onClick={
+          isDir
+            ? () => navigate(entry.path)
+            : selecting
+              ? () => togglePath(entry.path)
+              : undefined
+        }
         onContextMenu={(event) => rowMenu(entry, event)}
         onDragStart={isDir ? undefined : startDrag(entry)}
       >
@@ -1004,87 +1061,90 @@ function RemoteBrowserView({
         role="toolbar"
         aria-label={t('sftp.selectionToolbar')}
       >
-        <button
-          type="button"
-          className="sftp-select-btn"
-          aria-pressed={selecting}
-          title={t('sftp.selectMode')}
-          onClick={toggleSelecting}
-        >
-          {t('sftp.selectMode')}
-        </button>
-        <button
-          type="button"
-          className="sftp-select-btn"
-          disabled={fileEntries.length === 0}
-          onClick={selectAllFiles}
-        >
-          {t('sftp.selectAllFiles')}
-        </button>
-        <button
-          type="button"
-          className="sftp-select-btn"
-          disabled={selectedPaths.length === 0}
-          onClick={() => writeSelection([])}
-        >
-          {t('sftp.clearSelection')}
-        </button>
-        <span
-          className="sftp-selection-count"
-          data-testid="remote-selection-count"
-          role="status"
-          aria-live="polite"
-        >
-          {t('sftp.selectedCount', { count: selectedCount })}
-        </span>
-        <span className="sftp-selectbar-spacer" aria-hidden="true" />
-        <button
-          type="button"
-          className="sftp-select-btn"
-          disabled={
-            batchBusy ||
-            !sessionValid ||
-            peerPath === undefined ||
-            selectedCount === 0
-          }
-          title={
-            !sessionValid
-              ? t('sftp.batchSessionDownloadUnavailable')
-              : peerPath === undefined
-                ? t('sftp.batchPeerUnavailableDownload')
-                : selectedCount === 0
-                  ? t('sftp.batchNoSelection')
-                  : batchBusy
-                    ? t('sftp.batchBusy')
-                    : t('sftp.downloadSelected')
-          }
-          onClick={() => {
-            void runBatchDownload()
-          }}
-        >
-          {t('sftp.downloadSelected')}
-        </button>
-        <button
-          type="button"
-          className="sftp-select-btn danger"
-          disabled={
-            batchBusy ||
-            !sessionValid ||
-            selectedCount === 0
-          }
-          title={
-            !sessionValid
-              ? t('sftp.batchSessionDeleteUnavailable')
-              : selectedCount === 0
-                ? t('sftp.batchNoSelection')
-                : batchBusy
-                  ? t('sftp.batchBusy')
-                  : t('sftp.deleteSelected')
-          }
-          onClick={requestBatchDelete}
-        >
-          {t('sftp.deleteSelected')}
-        </button>
+        {/* I2：选择控件与动作分组；窄栏整体换行到多行，动作始终可见可点。 */}
+        <div className="sftp-select-group">
+          <button
+            type="button"
+            className="sftp-select-btn"
+            aria-pressed={selecting}
+            title={t('sftp.selectMode')}
+            onClick={toggleSelecting}
+          >
+            {t('sftp.selectMode')}
+          </button>
+          <button
+            type="button"
+            className="sftp-select-btn"
+            disabled={fileEntries.length === 0}
+            onClick={selectAllFiles}
+          >
+            {t('sftp.selectAllFiles')}
+          </button>
+          <button
+            type="button"
+            className="sftp-select-btn"
+            disabled={selectedPaths.length === 0}
+            onClick={() => writeSelection([])}
+          >
+            {t('sftp.clearSelection')}
+          </button>
+          <span
+            className="sftp-selection-count"
+            data-testid="remote-selection-count"
+            role="status"
+            aria-live="polite"
+          >
+            {t('sftp.selectedCount', { count: selectedCount })}
+          </span>
+        </div>
+        <div className="sftp-select-actions">
+          <button
+            type="button"
+            className="sftp-select-btn"
+            disabled={downloadDisabledReason !== undefined}
+            title={downloadDisabledReason ?? t('sftp.downloadSelected')}
+            aria-describedby={
+              downloadDisabledReason === undefined
+                ? undefined
+                : `${batchHintId}-download`
+            }
+            onClick={() => {
+              void runBatchDownload()
+            }}
+          >
+            {t('sftp.downloadSelected')}
+          </button>
+          {downloadDisabledReason !== undefined && (
+            <span
+              id={`${batchHintId}-download`}
+              className="visually-hidden"
+            >
+              {downloadDisabledReason}
+            </span>
+          )}
+          <button
+            type="button"
+            className="sftp-select-btn danger"
+            disabled={deleteDisabledReason !== undefined}
+            title={deleteDisabledReason ?? t('sftp.deleteSelected')}
+            aria-describedby={
+              deleteDisabledReason === undefined
+                ? undefined
+                : `${batchHintId}-delete`
+            }
+            onClick={requestBatchDelete}
+          >
+            {t('sftp.deleteSelected')}
+          </button>
+          {deleteDisabledReason !== undefined && (
+            <span
+              id={`${batchHintId}-delete`}
+              className="visually-hidden"
+            >
+              {deleteDisabledReason}
+            </span>
+          )}
+        </div>
       </div>
 
       {batchNotice !== null && (

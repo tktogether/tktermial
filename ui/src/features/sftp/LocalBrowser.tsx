@@ -30,6 +30,7 @@
 
 import {
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -270,6 +271,12 @@ function LocalBrowserView({
     setHomeError(null)
     setReloadToken((token) => token + 1)
   }, [refreshSignal])
+  // 批量异步完成时用于判断目录是否已切换（M3：不覆盖新目录的选择）。
+  const pathRef = useRef(path)
+  useEffect(() => {
+    pathRef.current = path
+  }, [path])
+  const batchHintId = useId()
   const sessionValid = Number.isSafeInteger(sessionId) && sessionId > 0
 
   // 起始路径与列表：path 为 null 时先解析 homeDir；失败落到可重试错误。
@@ -388,17 +395,28 @@ function LocalBrowserView({
     ) {
       return
     }
+    // M3：记录起始目录；批量期间导航后不得清空/覆盖新目录选择与结果条。
+    const startPath = pathRef.current
     setBatchBusy(true)
     setBatchNotice(null)
     setDropNotice(null)
     const requests: EnqueueRequest[] = []
     const results: TransferAddResult[] = []
+    // M4：失败/未处理项保留选中；成功入队与用户跳过项从选择中移除。
+    const failedPaths = new Set<string>()
     let skipped = 0
     let unhandled = 0
+    let unsafe = 0
     let invalid = 0
     let failed = 0
     let detail: string | undefined
     for (const entry of selectedFiles) {
+      // C1：本地名称同样做防御性校验，拒绝分隔符/`.`/`..`/空名。
+      if (!isSafeEntryName(entry.name)) {
+        unsafe += 1
+        failedPaths.add(entry.path)
+        continue
+      }
       const job: TransferJob = {
         session_id: sessionId,
         direction: 'upload',
@@ -421,11 +439,14 @@ function LocalBrowserView({
           skipped += 1
         } else if (resolution.outcome === 'conflict-unhandled') {
           unhandled += 1
+          failedPaths.add(entry.path)
         } else {
           invalid += 1
+          failedPaths.add(entry.path)
         }
       } catch (reason) {
         failed += 1
+        failedPaths.add(entry.path)
         detail = errorText(reason)
       }
     }
@@ -434,21 +455,28 @@ function LocalBrowserView({
       await useTransferStore.getState().trackEnqueued(requests, results)
     }
     const queued = requests.length
+    const remainingSelection = selectedFiles
+      .filter((entry) => failedPaths.has(entry.path))
+      .map((entry) => entry.path)
     setBatchBusy(false)
-    setBatchNotice({
-      kind:
-        failed + unhandled + invalid > 0 || skipped > 0 ? 'partial' : 'success',
-      message: t('sftp.batchUploadSummary', {
-        queued,
-        skipped,
-        unhandled,
-        invalid,
-        failed,
-      }),
-      ...(detail === undefined ? {} : { detail }),
-    })
-    // 完成后清空选择（失败项也不保留，便于立即重选重试）。
-    writeSelection([])
+    if (pathRef.current === startPath) {
+      setBatchNotice({
+        kind:
+          failed + unhandled + unsafe + invalid > 0 || skipped > 0
+            ? 'partial'
+            : 'success',
+        message: t('sftp.batchUploadSummary', {
+          queued,
+          skipped,
+          unhandled,
+          unsafe,
+          invalid,
+          failed,
+        }),
+        ...(detail === undefined ? {} : { detail }),
+      })
+      writeSelection(remainingSelection)
+    }
     onBatchUploaded?.()
   }
 
@@ -464,6 +492,7 @@ function LocalBrowserView({
     setHomeError(null)
     setDropNotice(null)
     setCleanupNotice(null)
+    setBatchNotice(null)
     setEntries([])
     setPath(target)
   }
@@ -622,7 +651,13 @@ function LocalBrowserView({
         data-selected={selected ? '1' : '0'}
         // 文件行为拖拽源；目录行保持可尝试但 dragstart 被阻止并提示。
         draggable
-        onClick={isDir ? () => navigate(entry.path) : undefined}
+        onClick={
+          isDir
+            ? () => navigate(entry.path)
+            : selecting
+              ? () => togglePath(entry.path)
+              : undefined
+        }
         onDragStart={startDrag(entry)}
       >
         {selecting && (
@@ -766,51 +801,68 @@ function LocalBrowserView({
         role="toolbar"
         aria-label={t('sftp.selectionToolbar')}
       >
-        <button
-          type="button"
-          className="sftp-select-btn"
-          aria-pressed={selecting}
-          title={t('sftp.selectMode')}
-          onClick={toggleSelecting}
-        >
-          {t('sftp.selectMode')}
-        </button>
-        <button
-          type="button"
-          className="sftp-select-btn"
-          disabled={fileEntries.length === 0}
-          onClick={selectAllFiles}
-        >
-          {t('sftp.selectAllFiles')}
-        </button>
-        <button
-          type="button"
-          className="sftp-select-btn"
-          disabled={selectedPaths.length === 0}
-          onClick={() => writeSelection([])}
-        >
-          {t('sftp.clearSelection')}
-        </button>
-        <span
-          className="sftp-selection-count"
-          data-testid="local-selection-count"
-          role="status"
-          aria-live="polite"
-        >
-          {t('sftp.selectedCount', { count: selectedCount })}
-        </span>
-        <span className="sftp-selectbar-spacer" aria-hidden="true" />
-        <button
-          type="button"
-          className="sftp-select-btn"
-          disabled={uploadDisabledReason !== undefined}
-          title={uploadDisabledReason ?? t('sftp.uploadSelected')}
-          onClick={() => {
-            void runBatchUpload()
-          }}
-        >
-          {t('sftp.uploadSelected')}
-        </button>
+        {/* I2：选择控件与动作分组；窄栏整体换行到多行，动作始终可见可点。 */}
+        <div className="sftp-select-group">
+          <button
+            type="button"
+            className="sftp-select-btn"
+            aria-pressed={selecting}
+            title={t('sftp.selectMode')}
+            onClick={toggleSelecting}
+          >
+            {t('sftp.selectMode')}
+          </button>
+          <button
+            type="button"
+            className="sftp-select-btn"
+            disabled={fileEntries.length === 0}
+            onClick={selectAllFiles}
+          >
+            {t('sftp.selectAllFiles')}
+          </button>
+          <button
+            type="button"
+            className="sftp-select-btn"
+            disabled={selectedPaths.length === 0}
+            onClick={() => writeSelection([])}
+          >
+            {t('sftp.clearSelection')}
+          </button>
+          <span
+            className="sftp-selection-count"
+            data-testid="local-selection-count"
+            role="status"
+            aria-live="polite"
+          >
+            {t('sftp.selectedCount', { count: selectedCount })}
+          </span>
+        </div>
+        <div className="sftp-select-actions">
+          <button
+            type="button"
+            className="sftp-select-btn"
+            disabled={uploadDisabledReason !== undefined}
+            title={uploadDisabledReason ?? t('sftp.uploadSelected')}
+            aria-describedby={
+              uploadDisabledReason === undefined
+                ? undefined
+                : `${batchHintId}-upload`
+            }
+            onClick={() => {
+              void runBatchUpload()
+            }}
+          >
+            {t('sftp.uploadSelected')}
+          </button>
+          {uploadDisabledReason !== undefined && (
+            <span
+              id={`${batchHintId}-upload`}
+              className="visually-hidden"
+            >
+              {uploadDisabledReason}
+            </span>
+          )}
+        </div>
       </div>
 
       {batchNotice !== null && (

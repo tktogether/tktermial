@@ -1430,22 +1430,30 @@ tr:hover .host-cell .copy-btn,
 .sftp-sort-btn[aria-pressed="false"] .sftp-sort-arrow { visibility: hidden; }
 .sftp-sort-arrow { font: 12px/1 var(--font-mono); color: var(--accent); }
 
-/* ===== 多选与批量操作栏（F4 Task 1） =====
- * 独立 30px 工具行，与排序栏同语法：按钮 24px、12px 字号、token 色；
- * 窄栏横向滚动（scrollbar 隐藏），控件不压缩、不溢出。已选数量
+/* ===== 多选与批量操作栏（F4 Task 1 / 评审轮次 1 I2） =====
+ * 独立工具行，与排序栏同语法：按钮 24px、12px 字号、token 色。窄栏
+ * （280–520px 文件栏、每侧约 160–260px）整体换行自适应高度，选择控件与
+ * 动作分组分行，动作按钮始终可见可点；不依赖隐藏横向滚动。已选数量
  * aria-live 播报；批量结果条成功绿 / 部分失败 --danger-text。 */
 .sftp-selectbar {
-  height: 30px;
+  min-height: 30px;
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.sftp-select-group,
+.sftp-select-actions {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
-  padding: 0 4px;
-  border-bottom: 1px solid var(--line);
-  overflow-x: auto;
-  scrollbar-width: none;
+  min-width: 0;
 }
-.sftp-selectbar::-webkit-scrollbar { display: none; }
+.sftp-select-actions { margin-left: auto; }
 .sftp-select-btn {
   flex-shrink: 0;
   display: inline-flex;
@@ -1473,7 +1481,6 @@ tr:hover .host-cell .copy-btn,
   font: 12px/1 var(--font-mono);
   white-space: nowrap;
 }
-.sftp-selectbar-spacer { flex: 1 1 auto; min-width: 4px; }
 .sftp-batch-notice {
   flex-shrink: 0;
   padding: 6px 10px;
@@ -1749,6 +1756,7 @@ tr:hover .host-cell .copy-btn,
 
 /* 选择模式行：最左新增 16px 复选框列（仅选择模式，浏览态网格不变）。 */
 .sftp-row.selecting { grid-template-columns: 16px 16px minmax(0, 1fr) 64px auto; }
+.sftp-row.selecting:not(.dir) { cursor: pointer; }
 .local-browser .sftp-row.selecting {
   grid-template-columns: 16px 16px minmax(0, 1fr) 64px auto;
 }
