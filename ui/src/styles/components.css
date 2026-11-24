@@ -883,6 +883,11 @@ tr:hover .host-cell .copy-btn,
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
+  /* 长名称不得通过 flex 的自动最小尺寸（min-width:auto）撑宽祖先：
+   * 总览模态在窄窗口按视口收缩，行内 ellipsis/title 承接完整路径。 */
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   background: var(--panel);
   border-top: 1px solid var(--line);
 }
@@ -913,6 +918,8 @@ tr:hover .host-cell .copy-btn,
 .transfer-queue-body {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
   max-height: 280px;
   overflow: hidden;
   border-top: 1px solid var(--line);
@@ -976,14 +983,24 @@ tr:hover .host-cell .copy-btn,
 .transfer-queue-list,
 .transfer-queue-scroll {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  max-width: 100%;
+  /* 纵向滚动保留；横向由行内 ellipsis 收敛，不出现横向滚动条/裁切。 */
+  overflow-x: hidden;
   overflow-y: auto;
 }
 .transfer-queue-history {
   display: flex;
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  max-width: 100%;
   flex-direction: column;
+}
+.transfer-history-list {
+  min-width: 0;
+  max-width: 100%;
 }
 .transfer-queue-empty {
   padding: 12px 10px;
@@ -1004,6 +1021,8 @@ tr:hover .host-cell .copy-btn,
   flex-shrink: 0;
   flex-wrap: wrap;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
   gap: 6px 10px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--line);
@@ -1011,9 +1030,11 @@ tr:hover .host-cell .copy-btn,
 }
 .transfer-filter-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   min-width: 0;
+  max-width: 100%;
 }
 .transfer-filter-label {
   flex-shrink: 0;
@@ -1045,6 +1066,8 @@ tr:hover .host-cell .copy-btn,
   flex-wrap: wrap;
   gap: 4px;
   margin-left: auto;
+  min-width: 0;
+  max-width: 100%;
 }
 .transfer-history-command {
   height: 22px;
@@ -1119,6 +1142,9 @@ tr:hover .host-cell .copy-btn,
 .transfer-row {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   gap: 4px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--line);
@@ -1129,11 +1155,14 @@ tr:hover .host-cell .copy-btn,
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 .transfer-direction { display: inline-flex; flex-shrink: 0; color: var(--dim-strong); }
 .transfer-name {
   flex: 1;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1174,6 +1203,8 @@ tr:hover .host-cell .copy-btn,
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 .transfer-progress {
   flex: 1;
@@ -1227,8 +1258,16 @@ tr:hover .host-cell .copy-btn,
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
   padding: 14px 16px;
   border-bottom: 1px solid var(--line);
+}
+.transfer-overview-header .overlay-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .transfer-overview-close { width: 32px; height: 32px; }
 /* 初始焦点经程序化 .focus() 落关闭按钮；focus-visible 启发式可能不触发，
@@ -1239,6 +1278,8 @@ tr:hover .host-cell .copy-btn,
   flex-shrink: 0;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   padding: 8px 16px;
   border-bottom: 1px solid var(--line);
 }
@@ -1262,13 +1303,18 @@ tr:hover .host-cell .copy-btn,
 .transfer-overview-body {
   display: flex;
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  max-width: 100%;
   overflow: hidden;
 }
 /* overview 队列：始终展开并占满模态内容区；抽屉的 max-height 不生效。 */
 .transfer-queue[data-mode="overview"] {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  max-width: 100%;
+  overflow: hidden;
   border-top: none;
 }
 .transfer-queue[data-mode="overview"] .transfer-queue-body,

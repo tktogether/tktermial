@@ -1,18 +1,23 @@
-//! SFTP 视图上下文 store 测试（F3 Task 1，TDD）：
+//! SFTP 视图上下文 store 测试（F3 Task 1/4，TDD）：
 //!
 //! - 键为 contextKey（主窗 `${tabId}:${activePaneId}`、popout
 //!   `popout:${sessionId}`），缺省/空串归入 `default`；
 //! - 字段 localPath/localSort/localScrollTop/remotePath/remoteSort/
 //!   remoteScrollTop；未写字段读取默认（无路径、名称升序、滚动 0）；
 //! - 写入按 contextKey 合并，不同键互不影响；清理只作用于目标键；
-//! - 纯内存：不写 localStorage，不跨窗口/重启持久化。
+//! - 持久化（F3 Task 4）：只有 `popout:` 键写入 localStorage
+//!   `tk-sftp-popout-view`（JSON map）；主窗 tab/pane 键保持纯内存；
+//!   坏 JSON/非法记录在读取时丢弃；写失败静默。
 
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_CONTEXT_KEY,
   DEFAULT_SFTP_VIEW_CONTEXT,
+  POPOUT_VIEW_STORAGE_KEY,
   clearSftpViewContext,
   getSftpViewContext,
+  hydratePopoutViewContext,
+  readPersistedPopoutViewContexts,
   updateSftpViewContext,
   useSftpViewContextStore,
 } from '../sftpViewContext'
@@ -20,6 +25,10 @@ import {
 beforeEach(() => {
   useSftpViewContextStore.getState().reset()
   window.localStorage.clear()
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 describe('sftpViewContext：默认值与键归一化', () => {
@@ -110,7 +119,7 @@ describe('sftpViewContext：读写与隔离', () => {
     expect(useSftpViewContextStore.getState().contexts).toEqual({})
   })
 
-  it('纯内存：写入不产生 localStorage 键', () => {
+  it('主窗键纯内存：写入不产生 localStorage 键', () => {
     updateSftpViewContext('tab-a:pane-1', {
       localPath: '/a',
       remotePath: '/b',
@@ -118,5 +127,152 @@ describe('sftpViewContext：读写与隔离', () => {
       remoteScrollTop: 6,
     })
     expect(window.localStorage.length).toBe(0)
+  })
+})
+
+describe('popout 持久化：仅 popout 键落盘', () => {
+  it('popout 更新写出 JSON map（字段与 store 一致）；主窗更新不改动 map', () => {
+    const popoutView = {
+      localPath: '/home/user/docs',
+      localSort: { key: 'mtime' as const, direction: 'desc' as const },
+      localScrollTop: 120,
+      remotePath: '/tmp/work',
+      remoteSort: { key: 'name' as const, direction: 'desc' as const },
+      remoteScrollTop: 340,
+    }
+    updateSftpViewContext('popout:42', popoutView)
+
+    const raw = window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY)
+    expect(raw).not.toBeNull()
+    expect(JSON.parse(raw ?? '{}')).toEqual({ 'popout:42': popoutView })
+    expect(readPersistedPopoutViewContexts()).toEqual({ 'popout:42': popoutView })
+
+    updateSftpViewContext('tab-a:pane-1', { localPath: '/main/only' })
+    expect(window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY)).toBe(raw)
+    expect(readPersistedPopoutViewContexts()).toEqual({ 'popout:42': popoutView })
+  })
+
+  it('合并写入保留已持久化字段；clear popout 键同时删除持久化记录', () => {
+    updateSftpViewContext('popout:42', {
+      localPath: '/home/user/docs',
+      localScrollTop: 120,
+    })
+    updateSftpViewContext('popout:42', { remotePath: '/tmp' })
+
+    expect(readPersistedPopoutViewContexts()['popout:42']).toMatchObject({
+      localPath: '/home/user/docs',
+      localScrollTop: 120,
+      remotePath: '/tmp',
+      localSort: { key: 'name', direction: 'asc' },
+    })
+
+    clearSftpViewContext('popout:42')
+    expect(readPersistedPopoutViewContexts()).toEqual({})
+    expect(getSftpViewContext('popout:42')).toBe(DEFAULT_SFTP_VIEW_CONTEXT)
+  })
+
+  it('hydrate 当前 key：恢复路径/排序/滚动；其他 key 保持未加载', () => {
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        'popout:42': {
+          localPath: '/home/user/docs',
+          localSort: { key: 'mtime', direction: 'asc' },
+          localScrollTop: 160,
+          remotePath: '/var/log',
+          remoteSort: { key: 'mtime', direction: 'desc' },
+          remoteScrollTop: 340,
+        },
+        'popout:43': { localPath: '/other/session' },
+      }),
+    )
+
+    hydratePopoutViewContext('popout:42')
+    expect(getSftpViewContext('popout:42')).toMatchObject({
+      localPath: '/home/user/docs',
+      localSort: { key: 'mtime', direction: 'asc' },
+      localScrollTop: 160,
+      remotePath: '/var/log',
+      remoteSort: { key: 'mtime', direction: 'desc' },
+      remoteScrollTop: 340,
+    })
+    expect(useSftpViewContextStore.getState().contexts['popout:43']).toBeUndefined()
+  })
+
+  it('非法记录整体丢弃（排序键/方向、路径类型、负滚动），合法记录保留', () => {
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        'popout:42': { localPath: '/ok' },
+        'popout:43': { localSort: { key: 'size', direction: 'asc' } },
+        'popout:44': { remoteSort: { key: 'name', direction: 'sideways' } },
+        'popout:45': { localPath: 42 },
+        'popout:46': { localScrollTop: -1 },
+        'popout:47': { remoteScrollTop: '120' },
+        'popout:48': 'not-an-object',
+        'tab-a:pane-1': { localPath: '/not-persisted' },
+      }),
+    )
+
+    expect(readPersistedPopoutViewContexts()).toEqual({
+      'popout:42': {
+        localPath: '/ok',
+        localSort: { key: 'name', direction: 'asc' },
+        localScrollTop: 0,
+        remoteSort: { key: 'name', direction: 'asc' },
+        remoteScrollTop: 0,
+      },
+    })
+
+    hydratePopoutViewContext('popout:43')
+    expect(getSftpViewContext('popout:43')).toBe(DEFAULT_SFTP_VIEW_CONTEXT)
+  })
+
+  it('坏 JSON：读取/hydrate 降级为空，后续合法写入重建 map', () => {
+    window.localStorage.setItem(POPOUT_VIEW_STORAGE_KEY, '{not-json')
+
+    expect(readPersistedPopoutViewContexts()).toEqual({})
+    hydratePopoutViewContext('popout:42')
+    expect(getSftpViewContext('popout:42')).toBe(DEFAULT_SFTP_VIEW_CONTEXT)
+
+    updateSftpViewContext('popout:42', { localPath: '/rebuilt' })
+    expect(readPersistedPopoutViewContexts()['popout:42']).toMatchObject({
+      localPath: '/rebuilt',
+    })
+  })
+
+  it('同 key 已有内存状态时 hydrate 不覆盖（内存总是比持久化新）', () => {
+    updateSftpViewContext('popout:42', { localPath: '/memory/newer' })
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({ 'popout:42': { localPath: '/stale/persisted' } }),
+    )
+
+    hydratePopoutViewContext('popout:42')
+    expect(getSftpViewContext('popout:42').localPath).toBe('/memory/newer')
+  })
+
+  it('写失败静默：内存更新与清理仍生效', () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError')
+    })
+
+    expect(() => {
+      updateSftpViewContext('popout:42', { localPath: '/still/in-memory' })
+    }).not.toThrow()
+    expect(getSftpViewContext('popout:42').localPath).toBe('/still/in-memory')
+    expect(() => clearSftpViewContext('popout:42')).not.toThrow()
+    expect(getSftpViewContext('popout:42')).toBe(DEFAULT_SFTP_VIEW_CONTEXT)
+  })
+
+  it('非 popout 键调用 hydrate 不读也不写持久化数据', () => {
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({ 'popout:42': { localPath: '/x' } }),
+    )
+
+    hydratePopoutViewContext('tab-a:pane-1')
+    hydratePopoutViewContext(undefined)
+    expect(useSftpViewContextStore.getState().contexts).toEqual({})
   })
 })

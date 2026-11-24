@@ -6,8 +6,10 @@
 //! - 独立标题栏：`data-tauri-drag-region` 拖拽区 + 文件标识 + 主机/会话名
 //!   + 最小化/最大化/关闭（复用 windowControls，不显示凭证）；
 //! - 内容复用 SftpContent（双栏 + 冲突队列 + 按当前主机过滤的传输队列）；
-//! - 视图上下文（F3 Task 1）：独立 key `popout:${sessionId}`，不继承主
-//!   窗口路径/排序/滚动；关闭后以新会话重开即新 key（sessionId 变化）；
+//! - 视图上下文（F3 Task 1/4）：独立 key `popout:${sessionId}`，不继承主
+//!   窗口路径/排序/滚动；本窗口关闭会销毁 JS 上下文，故挂载时从
+//!   localStorage `tk-sftp-popout-view` 恢复同 key 快照（路径/排序/滚动），
+//!   之后的更新由 store 自动写回；以新会话重开即新 key，不继承旧上下文；
 //! - 挂载时订阅传输进度/完成事件、登记 hostId→sessionId、reconcile 后端
 //!   快照；`session://closed/{id}` 只显示断开态与关闭窗口入口，不自动重连
 //!   （重连由主窗口负责，重新弹出由用户再次触发）；
@@ -20,6 +22,7 @@ import { listen } from '@tauri-apps/api/event'
 import { Maximize2, Minus, Minimize2, X } from 'lucide-react'
 import SftpContent from './SftpContent'
 import type { SftpPopoutContext } from './popoutQuery'
+import { hydratePopoutViewContext } from './sftpViewContext'
 import { notifyTransferSessionClosed, registerTransferHostSession } from './transferSession'
 import { useTransferStore } from './transferStore'
 import { useTransferHistoryStore } from './transferHistory'
@@ -97,6 +100,10 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
   const { sessionId, hostId, label } = context
   // 弹出窗口独立视图上下文：不继承主窗口；同一窗口的会话号决定 key。
   const contextKey = `popout:${sessionId}`
+  // 真实窗口关闭会销毁本 WebView 的 store；在子组件（DualPane/浏览器）
+  // 首次渲染读取上下文之前同步 hydrate 当前 key（幂等，StrictMode 双渲染
+  // 与同 key 重挂载安全；主窗键不落盘也不在此恢复）。
+  hydratePopoutViewContext(contextKey)
   const [disconnected, setDisconnected] = useState<SessionFailure | null>(null)
 
   // 本窗口独立订阅传输事件：进度/完成落位本窗口 store（与主窗口互不共享）。

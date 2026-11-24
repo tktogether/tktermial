@@ -4,6 +4,9 @@
 //!   pane 时本地/远端路径、排序与滚动按上下文隔离并在切回时恢复；
 //! - popout contextKey = `popout:${sessionId}`：与主窗互不继承，关闭后
 //!   换新会话重开使用全新上下文；
+//! - popout 真实窗口生命周期（F3 Task 4）：JS 上下文随窗口销毁，路径/
+//!   排序/滚动经 localStorage 持久化，同 session 重开恢复；新 session
+//!   不继承旧 key；种子 localStorage 可直接恢复；
 //! - LocalBrowser/RemoteBrowser：优先恢复保存路径（本地无保存时 homeDir、
 //!   远端默认 `/`）；导航/排序写回；目录读取失败/重试保留上下文路径；
 //! - `.sftp-list` 滚动位置在当前 contextKey 内保存/恢复，切换上下文不
@@ -20,6 +23,7 @@ import LocalBrowser from '../LocalBrowser'
 import RemoteBrowser from '../RemoteBrowser'
 import { useWorkspace, type PaneInit } from '../../../stores/workspace'
 import {
+  POPOUT_VIEW_STORAGE_KEY,
   getSftpViewContext,
   updateSftpViewContext,
   useSftpViewContextStore,
@@ -387,6 +391,151 @@ describe('popout：独立 contextKey，不继承主窗', () => {
     await expectRemotePath(popout(), '/')
     // 主窗上下文仍保持 docs。
     await expectLocalPath(panel(), `${HOME}/docs`)
+  })
+})
+
+describe('popout：真实窗口生命周期持久化（F3 Task 4）', () => {
+  const POPOUT_CONTEXT: SftpPopoutContext = {
+    sessionId: 42,
+    hostId: 'bm-1',
+    label: 'web-01',
+  }
+  const popout = (): HTMLElement => screen.getByTestId('sftp-popout')
+
+  /** 在 popout 中设置本地/远端路径、排序与滚动（构成可恢复的完整视图）。 */
+  async function navigatePopoutToSavedView(): Promise<void> {
+    await within(popout()).findByTestId('local-entry-docs')
+    fireEvent.click(within(popout()).getByTestId('local-entry-docs'))
+    await within(popout()).findByTestId('local-entry-notes.txt')
+    fireEvent.click(within(popout()).getByTestId('remote-entry-home'))
+    await within(popout()).findByTestId('remote-entry-user')
+
+    // 本地 mtime 降序（点两次：切键 asc → 再点 desc）；远端名称降序。
+    fireEvent.click(within(popout()).getByTestId('local-sort-mtime'))
+    fireEvent.click(within(popout()).getByTestId('local-sort-mtime'))
+    fireEvent.click(within(popout()).getByTestId('remote-sort-name'))
+
+    const localList = within(popout()).getByTestId('local-list')
+    localList.scrollTop = 160
+    fireEvent.scroll(localList)
+    const remoteList = within(popout()).getByTestId('remote-list')
+    remoteList.scrollTop = 340
+    fireEvent.scroll(remoteList)
+  }
+
+  it('关闭窗口（卸载 + 新 store）后同 session 重开：路径/排序/滚动恢复', async () => {
+    const first = render(<SftpPopout context={POPOUT_CONTEXT} />)
+    await navigatePopoutToSavedView()
+
+    const persisted = JSON.parse(
+      window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY) ?? '{}',
+    ) as Record<string, unknown>
+    expect(persisted['popout:42']).toMatchObject({
+      localPath: `${HOME}/docs`,
+      localSort: { key: 'mtime', direction: 'desc' },
+      localScrollTop: 160,
+      remotePath: '/home',
+      remoteSort: { key: 'name', direction: 'desc' },
+      remoteScrollTop: 340,
+    })
+
+    // 真实窗口关闭会销毁整个 JS 上下文：卸载组件并重置内存 store。
+    first.unmount()
+    useSftpViewContextStore.getState().reset()
+
+    // 同 session 重开（新 WebView 重建 store）：从 localStorage 恢复。
+    render(<SftpPopout context={POPOUT_CONTEXT} />)
+    await within(popout()).findByTestId('local-entry-notes.txt')
+    await expectLocalPath(popout(), `${HOME}/docs`)
+    await expectRemotePath(popout(), '/home')
+    expect(
+      within(popout()).getByTestId('local-sort-mtime').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(
+      within(popout()).getByTestId('local-sort-mtime').getAttribute('aria-label'),
+    ).toContain('降序')
+    expect(
+      within(popout()).getByTestId('remote-sort-name').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(
+      within(popout()).getByTestId('remote-sort-name').getAttribute('aria-label'),
+    ).toContain('降序')
+    await waitFor(() => {
+      expect(within(popout()).getByTestId('local-list').scrollTop).toBe(160)
+    })
+    await waitFor(() => {
+      expect(within(popout()).getByTestId('remote-list').scrollTop).toBe(340)
+    })
+  })
+
+  it('种子 localStorage：新 store 挂载即恢复路径/排序/滚动，不重新解析 homeDir', async () => {
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        'popout:42': {
+          localPath: `${HOME}/docs`,
+          localSort: { key: 'mtime', direction: 'desc' },
+          localScrollTop: 120,
+          remotePath: '/home',
+          remoteSort: { key: 'mtime', direction: 'asc' },
+          remoteScrollTop: 80,
+        },
+      }),
+    )
+
+    render(<SftpPopout context={POPOUT_CONTEXT} />)
+    await within(popout()).findByTestId('local-entry-notes.txt')
+    await within(popout()).findByTestId('remote-entry-user')
+    expect(homeMock).not.toHaveBeenCalled()
+    expect(localBrowser(popout()).getAttribute('data-path')).toBe(`${HOME}/docs`)
+    expect(remoteBrowser(popout()).getAttribute('data-path')).toBe('/home')
+    expect(
+      within(popout()).getByTestId('local-sort-mtime').getAttribute('aria-label'),
+    ).toContain('降序')
+    expect(
+      within(popout()).getByTestId('remote-sort-mtime').getAttribute('aria-label'),
+    ).toContain('升序')
+    await waitFor(() => {
+      expect(within(popout()).getByTestId('local-list').scrollTop).toBe(120)
+    })
+    await waitFor(() => {
+      expect(within(popout()).getByTestId('remote-list').scrollTop).toBe(80)
+    })
+  })
+
+  it('新 session 使用新 key：不继承旧 session 已持久化的上下文', async () => {
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        'popout:42': {
+          localPath: `${HOME}/other`,
+          localSort: { key: 'mtime', direction: 'desc' },
+          localScrollTop: 200,
+          remotePath: '/home',
+          remoteSort: { key: 'mtime', direction: 'desc' },
+          remoteScrollTop: 300,
+        },
+      }),
+    )
+
+    render(<SftpPopout context={{ ...POPOUT_CONTEXT, sessionId: 43 }} />)
+    await within(popout()).findByTestId('local-entry-docs')
+    await expectLocalPath(popout(), HOME)
+    await expectRemotePath(popout(), '/')
+    expect(localBrowser(popout()).getAttribute('data-context-key')).toBe('popout:43')
+    expect(
+      within(popout()).getByTestId('local-sort-name').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(
+      within(popout()).getByTestId('remote-sort-name').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(within(popout()).getByTestId('local-list').scrollTop).toBe(0)
+    expect(within(popout()).getByTestId('remote-list').scrollTop).toBe(0)
+    // 旧 key 的持久化记录保持原值，未被新 session 读取或覆盖。
+    const persisted = JSON.parse(
+      window.localStorage.getItem(POPOUT_VIEW_STORAGE_KEY) ?? '{}',
+    ) as Record<string, { localPath?: string }>
+    expect(persisted['popout:42']?.localPath).toBe(`${HOME}/other`)
   })
 })
 

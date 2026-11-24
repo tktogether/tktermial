@@ -19,6 +19,8 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -176,6 +178,19 @@ function bookmark(id: string, name: string): Bookmark {
     favorite: false,
     last_connected_at: null,
   }
+}
+
+/** 读取组件样式表并返回指定选择器规则体（支持逗号选择器组；CSS 断言用）。 */
+function cssRule(selector: string): string {
+  const styles = readFileSync(
+    join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
+    'utf-8',
+  ).replace(/\/\*[\s\S]*?\*\//g, '')
+  for (const match of styles.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = match[1].split(',').map((entry) => entry.trim())
+    if (selectors.includes(selector)) return match[2]
+  }
+  throw new Error(`CSS rule not found: ${selector}`)
 }
 
 beforeEach(() => {
@@ -462,6 +477,87 @@ describe('TransferQueue overview 模式：全局清空', () => {
     expect(
       (screen.getByTestId('history-clear') as HTMLButtonElement).disabled,
     ).toBe(true)
+  })
+})
+
+describe('总览长路径横向约束（F3 Task 4）', () => {
+  // 110+ 字符文件名（Task 3 实机触发溢出的压力用例）。
+  const LONG_NAME = `${'very-long-file-name-'.repeat(7)}payload.bin`
+  const LONG_REMOTE = `/srv/${'nested-directory/'.repeat(4)}${LONG_NAME}`
+  const LONG_LOCAL = `C:\\Users\\tester\\Downloads\\${LONG_NAME}`
+
+  it('长名称行保留完整 title 与 ellipsis；队列/body/列表/行/名称列可收缩且不横向滚动', () => {
+    seed([
+      viewItem({
+        id: 1,
+        state: 'running',
+        remotePath: LONG_REMOTE,
+        localPath: LONG_LOCAL,
+      }),
+    ])
+    seedHistory([
+      historyRecord({
+        historyKey: 'hk-long',
+        id: 2,
+        remotePath: LONG_REMOTE,
+        localPath: LONG_LOCAL,
+      }),
+    ])
+
+    render(<TransferQueue mode="overview" />)
+    expect(screen.getByTestId('transfer-queue').getAttribute('data-mode')).toBe(
+      'overview',
+    )
+
+    const fullTitle = `${LONG_LOCAL} → ${LONG_REMOTE}`
+    const activeName = screen.getByTestId('transfer-name-1')
+    expect(activeName.className).toContain('transfer-name')
+    expect(activeName.textContent).toBe(LONG_NAME)
+    expect(activeName.getAttribute('title')).toBe(fullTitle)
+
+    openHistoryTab()
+    const historyName = screen.getByTestId('history-name-hk-long')
+    expect(historyName.className).toContain('transfer-name')
+    expect(historyName.textContent).toBe(LONG_NAME)
+    expect(historyName.getAttribute('title')).toBe(fullTitle)
+
+    // 收缩链：总览 body → 队列 → body → 列表/滚动区 → 行 → 名称列。
+    for (const selector of [
+      '.transfer-overview-body',
+      '.transfer-queue',
+      '.transfer-queue[data-mode="overview"]',
+      '.transfer-queue-body',
+      '.transfer-queue-list',
+      '.transfer-queue-scroll',
+      '.transfer-queue-history',
+      '.transfer-history-list',
+      '.transfer-row',
+      '.transfer-row-main',
+      '.transfer-row-meta',
+      '.transfer-name',
+    ]) {
+      expect(cssRule(selector), selector).toMatch(/min-width:\s*0/)
+    }
+    // 容器裁剪横向溢出；列表不出现横向滚动条。
+    expect(cssRule('.transfer-overview-body')).toMatch(/overflow:\s*hidden/)
+    expect(cssRule('.transfer-queue')).toMatch(/max-width:\s*100%/)
+    expect(cssRule('.transfer-queue').replace(/\s+/g, ' ')).toMatch(
+      /overflow: hidden/,
+    )
+    expect(cssRule('.transfer-queue-list')).toMatch(/overflow-x:\s*hidden/)
+    expect(cssRule('.transfer-queue-scroll')).toMatch(/overflow-x:\s*hidden/)
+    expect(cssRule('.transfer-row')).toMatch(/overflow:\s*hidden/)
+    // 名称列单行 ellipsis，完整路径由 title 保留。
+    expect(cssRule('.transfer-name')).toMatch(/overflow:\s*hidden/)
+    expect(cssRule('.transfer-name')).toMatch(/text-overflow:\s*ellipsis/)
+    expect(cssRule('.transfer-name').replace(/\s+/g, ' ')).toMatch(
+      /white-space: nowrap/,
+    )
+    // 历史工具栏在窄窗可换行/收缩，不撑宽模态。
+    expect(cssRule('.transfer-history-toolbar')).toMatch(/flex-wrap:\s*wrap/)
+    expect(cssRule('.transfer-history-toolbar')).toMatch(/max-width:\s*100%/)
+    expect(cssRule('.transfer-history-actions')).toMatch(/max-width:\s*100%/)
+    expect(cssRule('.transfer-filter-group')).toMatch(/flex-wrap:\s*wrap/)
   })
 })
 
