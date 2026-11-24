@@ -31,6 +31,14 @@
 //!   hostId 缺失但 sessionId 匹配的过渡行；hostId 为 ''/null 时不显示
 //!   无法归属的行；不传时保持全局视图（后续总览复用）。过滤只影响本组件
 //!   渲染与汇总计数，不改变 store、动作门控、事件订阅与对账语义。
+//! - 全局总览模式（F3 Task 2）：`mode="overview"` 时始终展开、不渲染抽屉
+//!   开关；`hostFilter`（undefined=全部、具体 hostId、'unknown'=hostId=null）
+//!   进一步筛选活动/历史；`hostLabel(hostId, sessionId)` 为活动、失败与
+//!   已完成行提供主机标签（总览按 bookmarks 映射，未知主机显示会话号）。
+//!   overview 历史工具栏的“清空所有主机已完成”调用 history.clear()（确认
+//!   文案明确所有主机），failed/paused/restore-pending 与 `tk-transfers`
+//!   不受影响；抽屉内仍保持当前主机 clearScoped。逐项动作与冲突门控不变，
+//!   不提供跨主机批量操作。
 
 import {
   useCallback,
@@ -81,6 +89,12 @@ const STATE_KEYS = {
 type QueueView = 'activity' | 'history'
 type HistoryResultFilter = 'all' | 'done' | 'failed'
 type HistoryDirectionFilter = 'all' | TransferDirection
+
+/** 队列渲染模式：抽屉（默认，可收起）与全局总览（始终展开）。 */
+export type TransferQueueMode = 'drawer' | 'overview'
+
+/** 总览主机筛选：undefined/null=全部、具体 hostId、'unknown'=hostId=null。 */
+export type TransferQueueHostFilter = string | null | 'unknown'
 
 interface ResultFilterOption {
   value: HistoryResultFilter
@@ -222,6 +236,36 @@ function scopedHistoryRecords(
   )
 }
 
+/**
+ * 总览主机筛选（F3 Task 2）：undefined/null=全部；'unknown'=无法归属
+ * （hostId=null）；其余字符串按 hostId 精确匹配。与 `hostId` 作用域叠加时
+ * 取交集（实际调用只使用其一）。
+ */
+function matchesHostFilter(
+  hostId: string | null,
+  filter: TransferQueueHostFilter | undefined,
+): boolean {
+  if (filter === undefined || filter === null) return true
+  if (filter === 'unknown') return hostId === null
+  return hostId === filter
+}
+
+function filterItemsByHost(
+  items: TransferItemView[],
+  filter: TransferQueueHostFilter | undefined,
+): TransferItemView[] {
+  if (filter === undefined || filter === null) return items
+  return items.filter((item) => matchesHostFilter(item.hostId, filter))
+}
+
+function filterRecordsByHost(
+  records: TransferHistoryRecord[],
+  filter: TransferQueueHostFilter | undefined,
+): TransferHistoryRecord[] {
+  if (filter === undefined || filter === null) return records
+  return records.filter((record) => matchesHostFilter(record.hostId, filter))
+}
+
 /** 完成时间排序键（缺失/0 视为未知，排到最后）。 */
 function finishedSortKey(value: number | null): number {
   return value !== null && Number.isFinite(value) && value > 0 ? value : -1
@@ -284,6 +328,8 @@ type TransferAction = (id: number) => Promise<boolean | number | null>
 
 interface TransferRowProps {
   item: TransferItemView
+  /** 总览行主机标签（抽屉不传，不占位）。 */
+  hostLabel?: string
   onPause: () => void
   onResume: () => void
   onCancel: () => void
@@ -293,6 +339,7 @@ interface TransferRowProps {
 
 function TransferRow({
   item,
+  hostLabel,
   onPause,
   onResume,
   onCancel,
@@ -337,6 +384,15 @@ function TransferRow({
         >
           {basename(targetPath(item))}
         </span>
+        {hostLabel !== undefined && (
+          <span
+            className="transfer-host"
+            data-testid={`transfer-host-${item.id}`}
+            title={hostLabel}
+          >
+            {hostLabel}
+          </span>
+        )}
         <div className="transfer-actions">
           {(item.state === 'queued' || item.state === 'running') && (
             <button type="button" className="transfer-action" onClick={onPause}>
@@ -443,11 +499,13 @@ function TransferRow({
 interface HistoryRowProps {
   record: TransferHistoryRecord
   readOnly: boolean
+  /** 总览行主机标签（抽屉不传，不占位）。 */
+  hostLabel?: string
   onDelete: () => void
 }
 
 /** 已完成历史行：方向/文件名/大小/结果/完成时间；路径 title。 */
-function HistoryRow({ record, readOnly, onDelete }: HistoryRowProps) {
+function HistoryRow({ record, readOnly, hostLabel, onDelete }: HistoryRowProps) {
   const { t } = useTranslation()
   const directionLabel =
     record.direction === 'upload'
@@ -476,6 +534,15 @@ function HistoryRow({ record, readOnly, onDelete }: HistoryRowProps) {
         >
           {basename(historyTargetPath(record))}
         </span>
+        {hostLabel !== undefined && (
+          <span
+            className="transfer-host"
+            data-testid={`history-host-${record.historyKey}`}
+            title={hostLabel}
+          >
+            {hostLabel}
+          </span>
+        )}
         {!readOnly && (
           <div className="transfer-actions">
             <button
@@ -516,6 +583,8 @@ function HistoryRow({ record, readOnly, onDelete }: HistoryRowProps) {
 }
 
 export interface TransferQueueProps {
+  /** 渲染模式：drawer（默认，可收起）或 overview（全局总览，始终展开）。 */
+  mode?: TransferQueueMode
   /** 目标冲突处理器（restore/retry/resume 共用）：SftpPanel 注入其
    * ConflictDialog 队列处理器；缺省时目标冲突保持原状态并由提示条说明。 */
   onConflict?: ConflictHandler
@@ -526,16 +595,24 @@ export interface TransferQueueProps {
   hostId?: string | null
   /** 当前会话 id：显示 hostId 缺失但 sessionId 匹配的过渡行。 */
   sessionId?: number | null
+  /** 总览主机筛选：undefined/null=全部；'unknown'=hostId=null；其余按
+   * hostId 精确匹配（F3 Task 2）。仅在 hostId 未传的全局视图使用。 */
+  hostFilter?: TransferQueueHostFilter
+  /** 总览行主机标签（hostId 与 sessionId → 展示文本）；抽屉不传。 */
+  hostLabel?: (hostId: string | null, sessionId: number) => string
   /** 只读历史（F2 Task 2）：popout 内历史可查看，但隐藏单条删除/清空/
    * 保留设置，且不写 `tk-transfer-history`。 */
   readOnlyHistory?: boolean
 }
 
 export default function TransferQueue({
+  mode = 'drawer',
   onConflict,
   onRestoreConflict,
   hostId,
   sessionId,
+  hostFilter,
+  hostLabel,
   readOnlyHistory = false,
 }: TransferQueueProps = {}) {
   const { t } = useTranslation()
@@ -548,6 +625,7 @@ export default function TransferQueue({
   const historyRecords = useTransferHistoryStore((state) => state.records)
   const historySettings = useTransferHistoryStore((state) => state.settings)
   const conflictHandler = onConflict ?? onRestoreConflict
+  const overview = mode === 'overview'
   const [expanded, setExpanded] = useState(false)
   const [view, setView] = useState<QueueView>('activity')
   const [resultFilter, setResultFilter] = useState<HistoryResultFilter>('all')
@@ -567,6 +645,7 @@ export default function TransferQueue({
   const [confirmTarget, setConfirmTarget] = useState<
     | { kind: 'delete'; record: TransferHistoryRecord }
     | { kind: 'clear'; hostId: string; sessionId: number | null }
+    | { kind: 'clearAll' }
     | null
   >(null)
   const idSeed = useId()
@@ -582,13 +661,19 @@ export default function TransferQueue({
   const countInputRef = useRef<HTMLInputElement>(null)
 
   // 过滤只影响本组件渲染与汇总；store/动作/对账仍针对全部行。
-  const items = scopedItems(allItems, hostId, sessionId)
+  const items = filterItemsByHost(
+    scopedItems(allItems, hostId, sessionId),
+    hostFilter,
+  )
   const scoped = hostId !== undefined
   const activeItems = items.filter((item) => ACTIVE_STATES.has(item.state))
   const failedItems = items.filter((item) => item.state === 'failed')
   const running = activeItems.filter((item) => item.state === 'running').length
   const queued = activeItems.filter((item) => item.state === 'queued').length
-  const scopedRecords = scopedHistoryRecords(historyRecords, hostId, sessionId)
+  const scopedRecords = filterRecordsByHost(
+    scopedHistoryRecords(historyRecords, hostId, sessionId),
+    hostFilter,
+  )
   const historyEntries = buildHistoryEntries(
     scopedRecords,
     failedItems,
@@ -604,6 +689,19 @@ export default function TransferQueue({
     typeof hostId === 'string' &&
     hostId !== '' &&
     scopedRecords.length > 0
+  // 总览全局清空：删除全部主机的 done 历史（确认文案明确所有主机），
+  // 与筛选无关；failed/paused/restore-pending 不参与。overview 仍传入
+  // 明确 hostId（非总览用法）时保持作用域清空，避免误删其他主机。
+  const globalOverview = overview && hostId === undefined
+  const canClearAll =
+    !readOnlyHistory && globalOverview && historyRecords.length > 0
+  const canClear = overview ? canClearAll : canClearScoped
+  const clearTitle = globalOverview
+    ? t('transfer.clearAllDoneTitle')
+    : t('transfer.clearDoneTitle')
+  const clearLabel = globalOverview
+    ? t('transfer.clearAllDone')
+    : t('transfer.clearDone')
   const historyEmptyKey = hasHistorySource
     ? 'transfer.historyFilteredEmpty'
     : scoped
@@ -622,10 +720,11 @@ export default function TransferQueue({
   }, [hostId, sessionId])
 
   // 展开时对账后端快照（捕获 partPath/终态；失败静默由 store 处理）。
+  // overview 模式始终展开，挂载即对账（总览打开时只挂载一次，不重复订阅）。
   useEffect(() => {
-    if (!expanded) return
+    if (!overview && !expanded) return
     void useTransferStore.getState().reconcile()
-  }, [expanded])
+  }, [expanded, overview])
 
   /** 动作拒绝：错误条展示 i18n 文案，title 保存原始错误。 */
   const reportFailure = (reason: unknown): void => {
@@ -798,6 +897,10 @@ export default function TransferQueue({
     setConfirmTarget(null)
     if (target.kind === 'delete') {
       useTransferHistoryStore.getState().remove(target.record.historyKey)
+    } else if (target.kind === 'clearAll') {
+      // 总览全局清空：删除全部主机的 done 历史并写清空线；items 中的
+      // failed/paused/restore-pending 与 tk-transfers 不受影响。
+      useTransferHistoryStore.getState().clear()
     } else {
       // 只清确认时主机作用域的 done 历史；其他主机与 failed 行不受影响。
       useTransferHistoryStore
@@ -813,27 +916,30 @@ export default function TransferQueue({
     <section
       className="transfer-queue"
       data-testid="transfer-queue"
-      data-open={expanded ? '1' : '0'}
+      data-mode={mode}
+      data-open={overview || expanded ? '1' : '0'}
     >
-      <button
-        type="button"
-        className="transfer-queue-toggle"
-        data-testid="transfer-queue-toggle"
-        aria-expanded={expanded}
-        aria-controls={bodyId}
-        title={expanded ? t('transfer.queueCollapse') : t('transfer.queueExpand')}
-        onClick={() => setExpanded((previous) => !previous)}
-      >
-        <span className="transfer-queue-summary">
-          {t('transfer.summary', { running, queued })}
-        </span>
-        {expanded ? (
-          <ChevronDown size={12} strokeWidth={1.5} />
-        ) : (
-          <ChevronUp size={12} strokeWidth={1.5} />
-        )}
-      </button>
-      {expanded && (
+      {!overview && (
+        <button
+          type="button"
+          className="transfer-queue-toggle"
+          data-testid="transfer-queue-toggle"
+          aria-expanded={expanded}
+          aria-controls={bodyId}
+          title={expanded ? t('transfer.queueCollapse') : t('transfer.queueExpand')}
+          onClick={() => setExpanded((previous) => !previous)}
+        >
+          <span className="transfer-queue-summary">
+            {t('transfer.summary', { running, queued })}
+          </span>
+          {expanded ? (
+            <ChevronDown size={12} strokeWidth={1.5} />
+          ) : (
+            <ChevronUp size={12} strokeWidth={1.5} />
+          )}
+        </button>
+      )}
+      {(overview || expanded) && (
         <div
           className="transfer-queue-body"
           data-testid="transfer-queue-body"
@@ -932,6 +1038,11 @@ export default function TransferQueue({
                   <TransferRow
                     key={item.id}
                     item={item}
+                    hostLabel={
+                      hostLabel === undefined
+                        ? undefined
+                        : hostLabel(item.hostId, item.sessionId)
+                    }
                     onPause={() => perform(pause, item.id)}
                     onResume={() => performResume(item.id)}
                     onCancel={() => performCancel(item.id)}
@@ -998,9 +1109,14 @@ export default function TransferQueue({
                       type="button"
                       className="transfer-history-command danger"
                       data-testid="history-clear"
-                      disabled={!canClearScoped}
-                      title={t('transfer.clearDoneTitle')}
+                      disabled={!canClear}
+                      title={clearTitle}
                       onClick={() => {
+                        if (overview) {
+                          if (!canClearAll) return
+                          setConfirmTarget({ kind: 'clearAll' })
+                          return
+                        }
                         if (typeof hostId !== 'string' || hostId === '') return
                         setConfirmTarget({
                           kind: 'clear',
@@ -1009,7 +1125,7 @@ export default function TransferQueue({
                         })
                       }}
                     >
-                      {t('transfer.clearDone')}
+                      {clearLabel}
                     </button>
                     <button
                       type="button"
@@ -1137,6 +1253,14 @@ export default function TransferQueue({
                           key={entry.key}
                           record={entry.record}
                           readOnly={readOnlyHistory}
+                          hostLabel={
+                            hostLabel === undefined
+                              ? undefined
+                              : hostLabel(
+                                  entry.record.hostId,
+                                  entry.record.sessionId,
+                                )
+                          }
                           onDelete={() =>
                             setConfirmTarget({ kind: 'delete', record: entry.record })
                           }
@@ -1145,6 +1269,11 @@ export default function TransferQueue({
                         <TransferRow
                           key={entry.key}
                           item={entry.item}
+                          hostLabel={
+                            hostLabel === undefined
+                              ? undefined
+                              : hostLabel(entry.item.hostId, entry.item.sessionId)
+                          }
                           onPause={() => perform(pause, entry.item.id)}
                           onResume={() => performResume(entry.item.id)}
                           onCancel={() => performCancel(entry.item.id)}
@@ -1163,19 +1292,25 @@ export default function TransferQueue({
       <ConfirmDialog
         open={confirmTarget !== null}
         title={
-          confirmTarget?.kind === 'clear'
-            ? t('transfer.clearDoneTitle')
-            : t('transfer.historyDeleteTitle')
+          confirmTarget?.kind === 'clearAll'
+            ? t('transfer.clearAllDoneTitle')
+            : confirmTarget?.kind === 'clear'
+              ? t('transfer.clearDoneTitle')
+              : t('transfer.historyDeleteTitle')
         }
         message={
-          confirmTarget?.kind === 'clear'
-            ? t('transfer.clearDoneMessage')
-            : t('transfer.historyDeleteMessage', { name: confirmName })
+          confirmTarget?.kind === 'clearAll'
+            ? t('transfer.clearAllDoneMessage')
+            : confirmTarget?.kind === 'clear'
+              ? t('transfer.clearDoneMessage')
+              : t('transfer.historyDeleteMessage', { name: confirmName })
         }
         confirmLabel={
-          confirmTarget?.kind === 'clear'
-            ? t('transfer.clearDoneConfirm')
-            : t('transfer.historyDelete')
+          confirmTarget?.kind === 'clearAll'
+            ? t('transfer.clearAllDoneConfirm')
+            : confirmTarget?.kind === 'clear'
+              ? t('transfer.clearDoneConfirm')
+              : t('transfer.historyDelete')
         }
         onConfirm={confirmHistoryAction}
         onCancel={closeConfirm}

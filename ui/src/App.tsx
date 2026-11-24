@@ -22,6 +22,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   KeyRound,
+  ListChecks,
   Maximize2,
   Minus,
   Minimize2,
@@ -99,6 +100,7 @@ import { useTransferEvents } from './features/sftp/useTransferEvents'
 import { useTransferStore } from './features/sftp/transferStore'
 import { useTransferHistoryStore } from './features/sftp/transferHistory'
 import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
+import TransferOverview from './features/sftp/TransferOverview'
 import { readPopoutBootstrap } from './features/sftp/popoutQuery'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
@@ -266,6 +268,9 @@ function AppShell() {
   }, [bookmarks])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
+  // 全局传输总览（F3 Task 2）：主窗 header 入口；独立状态，关闭不影响
+  // 页签/会话/传输。popout 走 App 顶层路由，不渲染本入口。
+  const [overviewOpen, setOverviewOpen] = useState(false)
   // 待确认删除的凭证（R1 C1/C4：打开确认前按最新书签重新计数；usage 为
   // 即时权威引用数，0=普通确认，N>0=danger 确认）。
   const [pendingCredential, setPendingCredential] = useState<{
@@ -1044,6 +1049,11 @@ function AppShell() {
     () => bookmarks.find((b) => b.id === selectedId) ?? null,
     [bookmarks, selectedId],
   )
+  // 总览主机映射（F3 Task 2）：只传 id/name，不暴露凭证或地址。
+  const overviewBookmarks = useMemo(
+    () => bookmarks.map((b) => ({ id: b.id, name: b.name })),
+    [bookmarks],
+  )
 
   // 分组过滤（Round 4 续）：存档 id 失效（分组已删除）时视为未过滤；
   // 收藏哨兵（Round 5）走 favoritesOnly 语义（虚拟组无分组子树）。
@@ -1662,6 +1672,19 @@ function AppShell() {
          * 44px 触控目标，aria-label + title 承载动作文案——"主题 · 浅"类
          * 文字按钮废除。 */}
         <div className="header-actions">
+          {/* 全局传输总览入口（F3 Task 2）：所有主机的活动/历史与逐项动作；
+           * 仅主窗渲染（App 顶层 popout 路由不加载 AppShell）。 */}
+          <button
+            type="button"
+            className="icon-btn"
+            data-testid="transfer-overview-open"
+            aria-label={t('transfer.overviewOpen')}
+            title={t('transfer.overviewOpen')}
+            aria-haspopup="dialog"
+            onClick={() => setOverviewOpen(true)}
+          >
+            <ListChecks size={16} strokeWidth={1.5} />
+          </button>
           <button
             type="button"
             className="icon-btn"
@@ -2209,6 +2232,13 @@ function AppShell() {
           void performKnownHostsReset()
         }}
         onCancel={() => setPendingKnownHostsReset(false)}
+      />
+      {/* 全局传输总览（F3 Task 2）：所有主机的活动/历史 + 逐项动作；
+       * 打开时由 overview 队列挂载触发 reconcile；关闭不影响页签/传输。 */}
+      <TransferOverview
+        open={overviewOpen}
+        onClose={() => setOverviewOpen(false)}
+        bookmarks={overviewBookmarks}
       />
     </div>
   )

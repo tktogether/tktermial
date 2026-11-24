@@ -1,0 +1,840 @@
+//! F3 Task 2：全局传输总览（TDD）。
+//!
+//! - `TransferQueue mode="overview"`：始终展开、无抽屉开关；聚合所有主机的
+//!   活动/历史；`hostFilter`（全部/具体主机/未知主机）与 `hostLabel` 行标签；
+//! - 全局清空只删 done 历史（history.clear）并在确认文案中明确所有主机；
+//!   failed/paused/restore-pending 与 `tk-transfers` 不受影响；抽屉仍走
+//!   当前主机 `clearScoped`（既有 queue.test 覆盖）；
+//! - `TransferOverview` 模态：主机筛选（全部/有任务的主机/未知主机）、
+//!   主机映射（bookmark 名称；未知显示“未知主机 / 会话 <id>”）、打开时
+//!   reconcile、共享冲突队列 + ConflictDialog、Esc/初始焦点/aria/背板；
+//! - App 主窗 header 入口；弹出窗口无入口；关闭总览不影响页签/传输。
+
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import App from '../../../App'
+import TransferOverview from '../TransferOverview'
+import TransferQueue from '../TransferQueue'
+import {
+  TRANSFER_STORAGE_KEY,
+  useTransferStore,
+  type TransferItemView,
+} from '../transferStore'
+import {
+  DEFAULT_TRANSFER_HISTORY_SETTINGS,
+  TRANSFER_HISTORY_STORAGE_KEY,
+  useTransferHistoryStore,
+  type TransferHistoryRecord,
+} from '../transferHistory'
+import { useWorkspace } from '../../../stores/workspace'
+import type { Bookmark } from '../../connections/store'
+import '../../../i18n'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+vi.mock('@tauri-apps/api/path', () => ({
+  homeDir: vi.fn().mockResolvedValue('/home/user'),
+}))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown> = {}
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class {
+    onContextLoss = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+
+const invokeMock = vi.mocked(invoke)
+const listenMock = vi.mocked(listen)
+
+/** 原始动作引用（部分用例以 spy 替换 action，用例间复位）。 */
+const ORIGINAL_ACTIONS = {
+  pause: useTransferStore.getState().pause,
+  resume: useTransferStore.getState().resume,
+  cancel: useTransferStore.getState().cancel,
+  retry: useTransferStore.getState().retry,
+  restore: useTransferStore.getState().restore,
+  reconcile: useTransferStore.getState().reconcile,
+}
+
+const HISTORY_NOW = new Date(2026, 4, 20, 10, 30).getTime()
+
+function viewItem(patch: Partial<TransferItemView> = {}): TransferItemView {
+  return {
+    id: 1,
+    sessionId: 7,
+    hostId: 'host-a',
+    direction: 'upload',
+    localPath: 'C:\\tmp\\a.bin',
+    remotePath: '/home/user/a.bin',
+    state: 'queued',
+    bytesDone: 0,
+    size: 1000,
+    speedBps: 0,
+    ...patch,
+  }
+}
+
+function historyRecord(
+  patch: Partial<TransferHistoryRecord> = {},
+): TransferHistoryRecord {
+  return {
+    historyKey: 'hk-1',
+    id: 1,
+    sessionId: 7,
+    hostId: 'host-a',
+    direction: 'upload',
+    localPath: 'C:\\tmp\\a.bin',
+    remotePath: '/home/user/a.bin',
+    size: 1024,
+    result: 'done',
+    finishedAt: HISTORY_NOW,
+    ...patch,
+  }
+}
+
+function seed(
+  items: TransferItemView[],
+  activeHostSessions: Record<string, number[]> = {},
+): void {
+  act(() => {
+    useTransferStore.setState({
+      items,
+      activeHostSessions,
+      pendingProgress: {},
+      pendingDone: {},
+      retiredIds: [],
+      busyIds: [],
+    })
+  })
+}
+
+function seedHistory(records: TransferHistoryRecord[] = []): void {
+  act(() => {
+    useTransferHistoryStore.setState({
+      records,
+      settings: { ...DEFAULT_TRANSFER_HISTORY_SETTINGS },
+      tombstones: [],
+      clearedAt: null,
+      processKeys: {},
+      persistenceEnabled: true,
+    })
+  })
+}
+
+function openHistoryTab(): void {
+  fireEvent.click(screen.getByTestId('transfer-view-tab-history'))
+}
+
+function rowEl(id: number): HTMLElement {
+  return screen.getByTestId(`transfer-row-${id}`)
+}
+
+function overviewDialog(): HTMLElement {
+  return screen.getByRole('dialog', { name: '传输总览' })
+}
+
+function bookmark(id: string, name: string): Bookmark {
+  return {
+    id,
+    name,
+    group_id: null,
+    host: '10.0.0.8',
+    port: 22,
+    username: 'root',
+    credential_id: null,
+    color: null,
+    favorite: false,
+    last_connected_at: null,
+  }
+}
+
+beforeEach(() => {
+  invokeMock.mockReset()
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'transfer_list') return []
+    if (command === 'remote_list' || command === 'local_list_dir') return []
+    return undefined
+  })
+  listenMock.mockReset()
+  listenMock.mockImplementation((async () => () => {}) as never)
+  window.localStorage.clear()
+  useWorkspace.setState({ tabs: [], activeTabId: null })
+  useTransferStore.setState({
+    items: [],
+    activeHostSessions: {},
+    pendingProgress: {},
+    pendingDone: {},
+    retiredIds: [],
+    busyIds: [],
+    ...ORIGINAL_ACTIONS,
+  })
+  useTransferHistoryStore.setState({
+    records: [],
+    settings: { ...DEFAULT_TRANSFER_HISTORY_SETTINGS },
+    tombstones: [],
+    clearedAt: null,
+    processKeys: {},
+    persistenceEnabled: true,
+  })
+})
+
+afterEach(() => {
+  cleanup()
+  delete (window as Window & { __TK_SFTP_POPOUT__?: unknown }).__TK_SFTP_POPOUT__
+})
+
+describe('TransferQueue overview 模式：始终展开与全主机聚合', () => {
+  it('不渲染抽屉开关、始终展开；活动/历史聚合所有主机', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'running' }),
+      viewItem({ id: 2, hostId: 'host-b', sessionId: 8, state: 'queued' }),
+      viewItem({ id: 3, hostId: null, sessionId: 9, state: 'paused' }),
+      viewItem({
+        id: 4,
+        hostId: 'host-b',
+        sessionId: 8,
+        state: 'failed',
+        error: 'boom',
+        finishedAt: HISTORY_NOW,
+      }),
+    ])
+    seedHistory([
+      historyRecord({ historyKey: 'hk-a', id: 5, hostId: 'host-a' }),
+      historyRecord({
+        historyKey: 'hk-null',
+        id: 6,
+        hostId: null,
+        sessionId: 9,
+        finishedAt: HISTORY_NOW - 1000,
+      }),
+    ])
+
+    render(<TransferQueue mode="overview" />)
+
+    expect(screen.queryByTestId('transfer-queue-toggle')).toBeNull()
+    expect(screen.getByTestId('transfer-queue').getAttribute('data-open')).toBe('1')
+    expect(screen.getByTestId('transfer-queue').getAttribute('data-mode')).toBe(
+      'overview',
+    )
+    const list = screen.getByTestId('transfer-queue-list')
+    for (const id of [1, 2, 3]) {
+      expect(within(list).getByTestId(`transfer-row-${id}`)).toBeTruthy()
+    }
+    expect(screen.queryByTestId('transfer-row-4')).toBeNull()
+    expect(screen.getByTestId('transfer-tab-activity-count').textContent).toBe('3')
+    expect(screen.getByTestId('transfer-tab-history-count').textContent).toBe('3')
+
+    openHistoryTab()
+    expect(screen.getByTestId('transfer-row-4')).toBeTruthy()
+    expect(screen.getByTestId('transfer-history-row-hk-a')).toBeTruthy()
+    expect(screen.getByTestId('transfer-history-row-hk-null')).toBeTruthy()
+  })
+
+  it('hostFilter：具体主机、未知主机、未设置（全部）分别过滤活动与历史', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'queued' }),
+      viewItem({ id: 2, hostId: 'host-b', sessionId: 8, state: 'running' }),
+      viewItem({ id: 3, hostId: null, sessionId: 9, state: 'paused' }),
+    ])
+    seedHistory([
+      historyRecord({ historyKey: 'hk-a', id: 5, hostId: 'host-a' }),
+      historyRecord({
+        historyKey: 'hk-b',
+        id: 6,
+        hostId: 'host-b',
+        sessionId: 8,
+        finishedAt: HISTORY_NOW - 1000,
+      }),
+      historyRecord({
+        historyKey: 'hk-null',
+        id: 7,
+        hostId: null,
+        sessionId: 9,
+        finishedAt: HISTORY_NOW - 2000,
+      }),
+    ])
+
+    const view = render(
+      <TransferQueue mode="overview" hostFilter="host-a" />,
+    )
+    let list = screen.getByTestId('transfer-queue-list')
+    expect(within(list).getByTestId('transfer-row-1')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-2')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-3')).toBeNull()
+    expect(screen.getByTestId('transfer-tab-activity-count').textContent).toBe('1')
+    openHistoryTab()
+    expect(screen.getByTestId('transfer-history-row-hk-a')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-history-row-hk-b')).toBeNull()
+    expect(screen.queryByTestId('transfer-history-row-hk-null')).toBeNull()
+
+    view.rerender(<TransferQueue mode="overview" hostFilter="unknown" />)
+    fireEvent.click(screen.getByTestId('transfer-view-tab-activity'))
+    list = screen.getByTestId('transfer-queue-list')
+    expect(within(list).getByTestId('transfer-row-3')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-1')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-2')).toBeNull()
+    openHistoryTab()
+    expect(screen.getByTestId('transfer-history-row-hk-null')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-history-row-hk-a')).toBeNull()
+
+    view.rerender(<TransferQueue mode="overview" />)
+    fireEvent.click(screen.getByTestId('transfer-view-tab-activity'))
+    list = screen.getByTestId('transfer-queue-list')
+    expect(list.children).toHaveLength(3)
+
+    view.rerender(<TransferQueue mode="overview" hostFilter={null} />)
+    list = screen.getByTestId('transfer-queue-list')
+    expect(list.children).toHaveLength(3)
+  })
+
+  it('hostLabel：活动、失败、已完成行显示主机标签', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'running' }),
+      viewItem({
+        id: 4,
+        hostId: null,
+        sessionId: 8,
+        state: 'failed',
+        error: 'boom',
+        finishedAt: HISTORY_NOW,
+      }),
+    ])
+    seedHistory([historyRecord({ historyKey: 'hk-a', id: 5, hostId: 'host-a' })])
+
+    render(
+      <TransferQueue
+        mode="overview"
+        hostLabel={(hostId, sessionId) =>
+          hostId === null ? `未知:${sessionId}` : `主机:${hostId}`
+        }
+      />,
+    )
+
+    expect(screen.getByTestId('transfer-host-1').textContent).toBe('主机:host-a')
+    openHistoryTab()
+    expect(screen.getByTestId('transfer-host-4').textContent).toBe('未知:8')
+    expect(screen.getByTestId('history-host-hk-a').textContent).toBe('主机:host-a')
+  })
+})
+
+describe('TransferQueue overview 模式：全局清空', () => {
+  it('确认明确所有主机；只清 done 历史，失败/暂停/待恢复与 tk-transfers 不受影响', () => {
+    const items = [
+      viewItem({
+        id: 4,
+        hostId: 'host-a',
+        state: 'failed',
+        error: 'boom',
+        finishedAt: HISTORY_NOW,
+      }),
+      viewItem({ id: 5, hostId: 'host-b', sessionId: 8, state: 'paused' }),
+      viewItem({
+        id: -1,
+        hostId: 'host-a',
+        state: 'restore-pending',
+        bytesDone: 100,
+      }),
+    ]
+    seed(items)
+    seedHistory([
+      historyRecord({ historyKey: 'hk-a', id: 6, hostId: 'host-a' }),
+      historyRecord({
+        historyKey: 'hk-b',
+        id: 7,
+        hostId: 'host-b',
+        sessionId: 8,
+        finishedAt: HISTORY_NOW - 1000,
+      }),
+      historyRecord({
+        historyKey: 'hk-null',
+        id: 8,
+        hostId: null,
+        sessionId: 9,
+        finishedAt: HISTORY_NOW - 2000,
+      }),
+    ])
+    const stored = JSON.stringify([{ sentinel: true }])
+    window.localStorage.setItem(TRANSFER_STORAGE_KEY, stored)
+
+    render(<TransferQueue mode="overview" />)
+    openHistoryTab()
+
+    const clear = screen.getByTestId('history-clear') as HTMLButtonElement
+    expect(clear.disabled).toBe(false)
+    expect(clear.textContent).toBe('清空所有主机已完成')
+    expect(clear.getAttribute('title')).toBe('清空所有主机已完成历史')
+
+    fireEvent.click(clear)
+    const dialog = screen.getByRole('alertdialog', {
+      name: '清空所有主机已完成历史',
+    })
+    expect(within(dialog).getByText(/将删除所有主机/)).toBeTruthy()
+    expect(within(dialog).getByText(/不影响失败、暂停或待恢复任务/)).toBeTruthy()
+    expect(
+      within(dialog).getByRole('button', { name: '清空所有主机' }),
+    ).toBeTruthy()
+
+    // 取消不清空。
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(useTransferHistoryStore.getState().records).toHaveLength(3)
+
+    fireEvent.click(screen.getByTestId('history-clear'))
+    fireEvent.click(
+      within(
+        screen.getByRole('alertdialog', { name: '清空所有主机已完成历史' }),
+      ).getByRole('button', { name: '清空所有主机' }),
+    )
+
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+    expect(useTransferStore.getState().items).toEqual(items)
+    expect(window.localStorage.getItem(TRANSFER_STORAGE_KEY)).toBe(stored)
+    expect(screen.queryByTestId('transfer-history-row-hk-a')).toBeNull()
+    expect(rowEl(4)).toBeTruthy()
+    // failed 仍计入历史 tab；done 记录已清空。
+    expect(screen.getByTestId('transfer-tab-history-count').textContent).toBe('1')
+    expect(
+      (screen.getByTestId('history-clear') as HTMLButtonElement).disabled,
+    ).toBe(true)
+  })
+})
+
+describe('TransferOverview 模态：聚合、筛选与主机映射', () => {
+  it('open=false 不渲染；打开后 aria/初始焦点/主机选项与行标签正确', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'running' }),
+      viewItem({ id: 2, hostId: 'host-b', sessionId: 8, state: 'queued' }),
+      viewItem({ id: 3, hostId: null, sessionId: 9, state: 'paused' }),
+      viewItem({ id: 5, hostId: 'host-c', sessionId: 10, state: 'queued' }),
+    ])
+    seedHistory([
+      historyRecord({ historyKey: 'hk-a', id: 6, hostId: 'host-a' }),
+      historyRecord({
+        historyKey: 'hk-null',
+        id: 7,
+        hostId: null,
+        sessionId: 9,
+        finishedAt: HISTORY_NOW - 1000,
+      }),
+    ])
+
+    const onClose = vi.fn()
+    const view = render(
+      <TransferOverview open={false} onClose={onClose} bookmarks={[]} />,
+    )
+    expect(screen.queryByTestId('transfer-overview')).toBeNull()
+
+    view.rerender(
+      <TransferOverview
+        open
+        onClose={onClose}
+        bookmarks={[bookmark('host-a', 'Web'), bookmark('host-b', 'DB')]}
+      />,
+    )
+
+    const dialog = overviewDialog()
+    expect(dialog.getAttribute('aria-modal')).toBe('true')
+    expect(dialog.getAttribute('aria-labelledby')).toBeTruthy()
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole('button', { name: '关闭传输总览' }),
+    )
+    const select = screen.getByTestId(
+      'transfer-overview-host-filter',
+    ) as HTMLSelectElement
+    expect(
+      within(select).getByRole('option', { name: '全部主机' }),
+    ).toBeTruthy()
+    expect(within(select).getByRole('option', { name: 'Web' })).toBeTruthy()
+    expect(within(select).getByRole('option', { name: 'DB' })).toBeTruthy()
+    // 无任务书签不出现在筛选列表。
+    expect(within(select).queryByRole('option', { name: 'Backup' })).toBeNull()
+    expect(
+      within(select).getByRole('option', { name: '未知主机' }),
+    ).toBeTruthy()
+
+    const list = screen.getByTestId('transfer-queue-list')
+    expect(list.children).toHaveLength(4)
+    // bookmark 映射 + 未知 hostId / hostId=null 的会话号兜底。
+    expect(screen.getByTestId('transfer-host-1').textContent).toBe('Web')
+    expect(screen.getByTestId('transfer-host-2').textContent).toBe('DB')
+    expect(screen.getByTestId('transfer-host-3').textContent).toBe(
+      '未知主机 / 会话 9',
+    )
+    expect(screen.getByTestId('transfer-host-5').textContent).toBe(
+      '未知主机 / 会话 10',
+    )
+
+    openHistoryTab()
+    expect(screen.getByTestId('history-host-hk-a').textContent).toBe('Web')
+    expect(screen.getByTestId('history-host-hk-null').textContent).toBe(
+      '未知主机 / 会话 9',
+    )
+  })
+
+  it('主机筛选切换（具体/未知/全部）过滤活动与历史', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'running' }),
+      viewItem({ id: 2, hostId: 'host-b', sessionId: 8, state: 'queued' }),
+      viewItem({ id: 3, hostId: null, sessionId: 9, state: 'paused' }),
+    ])
+    seedHistory([
+      historyRecord({ historyKey: 'hk-a', id: 6, hostId: 'host-a' }),
+      historyRecord({
+        historyKey: 'hk-b',
+        id: 7,
+        hostId: 'host-b',
+        sessionId: 8,
+        finishedAt: HISTORY_NOW - 1000,
+      }),
+      historyRecord({
+        historyKey: 'hk-null',
+        id: 8,
+        hostId: null,
+        sessionId: 9,
+        finishedAt: HISTORY_NOW - 2000,
+      }),
+    ])
+    render(
+      <TransferOverview
+        open
+        onClose={vi.fn()}
+        bookmarks={[bookmark('host-a', 'Web'), bookmark('host-b', 'DB')]}
+      />,
+    )
+
+    const select = screen.getByTestId(
+      'transfer-overview-host-filter',
+    ) as HTMLSelectElement
+    fireEvent.change(select, { target: { value: 'host:host-b' } })
+    let list = screen.getByTestId('transfer-queue-list')
+    expect(within(list).getByTestId('transfer-row-2')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-1')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-3')).toBeNull()
+    openHistoryTab()
+    expect(screen.getByTestId('transfer-history-row-hk-b')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-history-row-hk-a')).toBeNull()
+    expect(screen.queryByTestId('transfer-history-row-hk-null')).toBeNull()
+
+    fireEvent.change(select, { target: { value: 'unknown' } })
+    fireEvent.click(screen.getByTestId('transfer-view-tab-activity'))
+    list = screen.getByTestId('transfer-queue-list')
+    expect(within(list).getByTestId('transfer-row-3')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-1')).toBeNull()
+    openHistoryTab()
+    expect(screen.getByTestId('transfer-history-row-hk-null')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-history-row-hk-b')).toBeNull()
+
+    fireEvent.change(select, { target: { value: 'all' } })
+    fireEvent.click(screen.getByTestId('transfer-view-tab-activity'))
+    list = screen.getByTestId('transfer-queue-list')
+    expect(list.children).toHaveLength(3)
+  })
+
+  it('受控 hostFilter/onHostFilterChange：值由外部决定，变更只上抛', () => {
+    seed([
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'running' }),
+      viewItem({ id: 2, hostId: 'host-b', sessionId: 8, state: 'queued' }),
+    ])
+    const onHostFilterChange = vi.fn()
+    render(
+      <TransferOverview
+        open
+        onClose={vi.fn()}
+        bookmarks={[bookmark('host-a', 'Web'), bookmark('host-b', 'DB')]}
+        hostFilter="host-b"
+        onHostFilterChange={onHostFilterChange}
+      />,
+    )
+
+    const select = screen.getByTestId(
+      'transfer-overview-host-filter',
+    ) as HTMLSelectElement
+    expect(select.value).toBe('host:host-b')
+    expect(screen.getByTestId('transfer-row-2')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-row-1')).toBeNull()
+
+    fireEvent.change(select, { target: { value: 'unknown' } })
+    expect(onHostFilterChange).toHaveBeenCalledWith('unknown')
+    // 受控值未变化：视图保持 host-b，不做内部切换。
+    expect(select.value).toBe('host:host-b')
+    expect(screen.getByTestId('transfer-row-2')).toBeTruthy()
+  })
+
+  it('空态：无任务与无历史分别显示空文案', () => {
+    render(
+      <TransferOverview open onClose={vi.fn()} bookmarks={[]} />,
+    )
+    expect(screen.getByTestId('transfer-queue-empty').textContent).toBe(
+      '暂无传输任务',
+    )
+    openHistoryTab()
+    expect(
+      screen.getByTestId('transfer-history-list').textContent,
+    ).toContain('暂无传输历史')
+  })
+
+  it('打开（挂载）时 reconcile 一次', async () => {
+    const reconcile = vi.fn(async () => [])
+    useTransferStore.setState({ reconcile })
+    const view = render(
+      <TransferOverview open={false} onClose={vi.fn()} bookmarks={[]} />,
+    )
+    expect(reconcile).not.toHaveBeenCalled()
+
+    view.rerender(<TransferOverview open onClose={vi.fn()} bookmarks={[]} />)
+    await waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1))
+  })
+})
+
+describe('TransferOverview 模态：关闭、键盘与冲突', () => {
+  it('Esc 关闭；背板需按下与释放都在层外才关闭', () => {
+    const onClose = vi.fn()
+    render(<TransferOverview open onClose={onClose} bookmarks={[]} />)
+    const dialog = overviewDialog()
+    const backdrop = dialog.parentElement
+    expect(backdrop).toBeTruthy()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    onClose.mockClear()
+    fireEvent.mouseDown(dialog)
+    fireEvent.mouseUp(backdrop as HTMLElement)
+    expect(onClose).not.toHaveBeenCalled()
+
+    fireEvent.mouseDown(backdrop as HTMLElement)
+    fireEvent.mouseUp(backdrop as HTMLElement)
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    // 关闭按钮同样上抛关闭。
+    onClose.mockClear()
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: '关闭传输总览' }),
+    )
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('确认对话框打开时 Esc 不关闭总览（归确认对话框）', () => {
+    seedHistory([historyRecord({ historyKey: 'hk-a', id: 6, hostId: 'host-a' })])
+    const onClose = vi.fn()
+    render(<TransferOverview open onClose={onClose} bookmarks={[]} />)
+    openHistoryTab()
+    fireEvent.click(screen.getByTestId('history-clear'))
+    expect(
+      screen.getByRole('alertdialog', { name: '清空所有主机已完成历史' }),
+    ).toBeTruthy()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('关闭时卸载冲突队列：关闭后到达的冲突按 skip 收尾，不留悬挂动作', async () => {
+    seed(
+      [
+        viewItem({
+          id: -1,
+          hostId: 'host-a',
+          sessionId: 7,
+          state: 'restore-pending',
+          bytesDone: 100,
+          size: 500,
+        }),
+      ],
+      { 'host-a': [7] },
+    )
+    let resolveAdd: ((value: unknown) => void) | undefined
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'transfer_add') {
+        return new Promise((resolve) => {
+          resolveAdd = resolve
+        })
+      }
+      if (command === 'transfer_list') return []
+      return undefined
+    })
+
+    const view = render(
+      <TransferOverview
+        open
+        onClose={vi.fn()}
+        bookmarks={[bookmark('host-a', 'Web')]}
+      />,
+    )
+    fireEvent.click(within(rowEl(-1)).getByRole('button', { name: '恢复' }))
+    await waitFor(() => {
+      expect(useTransferStore.getState().busyIds).toEqual([-1])
+    })
+
+    // 冲突尚未返回时关闭总览：内部对话框/冲突队列卸载。
+    view.rerender(
+      <TransferOverview
+        open={false}
+        onClose={vi.fn()}
+        bookmarks={[bookmark('host-a', 'Web')]}
+      />,
+    )
+    expect(screen.queryByTestId('transfer-overview')).toBeNull()
+
+    act(() => {
+      resolveAdd?.([{ conflict: true, rename_candidate: 'a (1).bin' }])
+    })
+    await waitFor(() => {
+      expect(useTransferStore.getState().busyIds).toEqual([])
+    })
+    expect(useTransferStore.getState().items[0]).toMatchObject({
+      id: -1,
+      state: 'restore-pending',
+    })
+  })
+
+  it('逐项动作沿用门控；冲突经共享 ConflictDialog 处理', async () => {
+    const restore = ORIGINAL_ACTIONS.restore
+    seed(
+      [
+        viewItem({
+          id: -1,
+          hostId: 'host-a',
+          sessionId: 7,
+          state: 'restore-pending',
+          bytesDone: 100,
+          size: 500,
+        }),
+      ],
+      { 'host-a': [7] },
+    )
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'transfer_add') {
+        return [{ conflict: true, rename_candidate: 'a (1).bin' }]
+      }
+      if (command === 'transfer_list') return []
+      return undefined
+    })
+
+    render(
+      <TransferOverview
+        open
+        onClose={vi.fn()}
+        bookmarks={[bookmark('host-a', 'Web')]}
+      />,
+    )
+    expect(restore).toBe(useTransferStore.getState().restore)
+
+    const button = within(rowEl(-1)).getByRole('button', {
+      name: '恢复',
+    }) as HTMLButtonElement
+    expect(button.disabled).toBe(false)
+    fireEvent.click(button)
+
+    const conflict = await screen.findByTestId('conflict-dialog')
+    expect(within(conflict).getByTestId('conflict-target').textContent).toBe(
+      '/home/user/a.bin',
+    )
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => {
+      expect(screen.queryByTestId('conflict-dialog')).toBeNull()
+    })
+    const error = await screen.findByTestId('transfer-queue-error')
+    expect(error.textContent).toBe('已跳过恢复，该任务保持待恢复。')
+    expect(useTransferStore.getState().items[0]).toMatchObject({
+      id: -1,
+      state: 'restore-pending',
+    })
+  })
+})
+
+describe('App 主窗总览入口', () => {
+  function installAppBackend(): void {
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'vault_status':
+          return { status: 'unlocked' }
+        case 'bookmarks_list':
+          return [bookmark('host-a', 'Web')]
+        case 'groups_list':
+          return []
+        case 'credentials_list':
+          return []
+        case 'known_hosts_list':
+          return []
+        case 'shell_probe':
+          return 'pwsh'
+        case 'transfer_list':
+          return []
+        default:
+          return undefined
+      }
+    })
+  }
+
+  it('header 入口打开总览；关闭后页签/传输保持不变', async () => {
+    const items = [
+      viewItem({ id: 1, hostId: 'host-a', sessionId: 7, state: 'running' }),
+    ]
+    seed(items, { 'host-a': [7] })
+    installAppBackend()
+
+    render(<App />)
+
+    const entry = await screen.findByRole('button', { name: '传输总览' })
+    fireEvent.click(entry)
+
+    const dialog = await screen.findByRole('dialog', { name: '传输总览' })
+    expect(within(dialog).getByTestId('transfer-row-1')).toBeTruthy()
+    expect(screen.getByTestId('transfer-host-1').textContent).toBe('Web')
+
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: '关闭传输总览' }),
+    )
+    expect(screen.queryByTestId('transfer-overview')).toBeNull()
+    expect(screen.getByRole('button', { name: '传输总览' })).toBeTruthy()
+    expect(useWorkspace.getState().tabs).toEqual([])
+    expect(useTransferStore.getState().items).toEqual(items)
+  })
+
+  it('弹出窗口不显示总览入口', async () => {
+    ;(window as Window & { __TK_SFTP_POPOUT__?: unknown }).__TK_SFTP_POPOUT__ = {
+      sessionId: 42,
+      hostId: 'host-a',
+      label: 'web-01',
+    }
+    render(<App />)
+
+    expect(await screen.findByTestId('sftp-popout')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-overview-open')).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: '传输总览' }),
+    ).toBeNull()
+    expect(
+      window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY),
+    ).toBeNull()
+  })
+})

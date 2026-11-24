@@ -1140,6 +1140,17 @@ tr:hover .host-cell .copy-btn,
   font: 12px/1.4 var(--font-ui);
   color: var(--text);
 }
+/* 总览行主机标签（F3 Task 2）：单行 ellipsis（title 全名），抽屉不传标签
+ * 时不占位。 */
+.transfer-host {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 11px/1.4 var(--font-ui);
+  color: var(--dim-strong);
+}
 .transfer-actions { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
 .transfer-action {
   height: 20px;
@@ -1194,6 +1205,90 @@ tr:hover .host-cell .copy-btn,
   white-space: nowrap;
   font: 11px/1.4 var(--font-note);
   color: var(--danger-text);
+}
+
+/* ===== 全局传输总览模态（F3 Task 2） =====
+ * 继承 .overlay-panel 直角/描边/cell 底；固定头部（标题 + 关闭）与筛选行，
+ * 内容区交给 overview 队列占满剩余高度并内部滚动。窄窗口按视口收缩，
+ * 长路径由行内 ellipsis 与冲突对话框换行承接。 */
+.overlay-panel.transfer-overview {
+  width: min(880px, calc(100vw - 48px));
+  min-width: 0;
+  max-width: 880px;
+  height: min(640px, calc(100vh - 96px));
+  max-height: calc(100vh - 96px);
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.transfer-overview-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.transfer-overview-close { width: 32px; height: 32px; }
+/* 初始焦点经程序化 .focus() 落关闭按钮；focus-visible 启发式可能不触发，
+ * 显式给出 1px accent 描边（与 ConfirmDialog 同一处理）。 */
+.transfer-overview-close:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-overview-filter {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.transfer-overview-filter-label {
+  flex-shrink: 0;
+  font: 12px var(--font-ui);
+  color: var(--dim-strong);
+}
+.transfer-overview-select {
+  min-width: 200px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 6px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  font: 12px var(--font-ui);
+}
+.transfer-overview-select:focus { outline: none; border-color: var(--accent); }
+.transfer-overview-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+/* overview 队列：始终展开并占满模态内容区；抽屉的 max-height 不生效。 */
+.transfer-queue[data-mode="overview"] {
+  flex: 1;
+  min-height: 0;
+  border-top: none;
+}
+.transfer-queue[data-mode="overview"] .transfer-queue-body,
+.transfer-queue[data-mode="overview"] .transfer-queue-body[data-settings-open="1"] {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  border-top: none;
+}
+.transfer-queue[data-mode="overview"] .transfer-queue-list,
+.transfer-queue[data-mode="overview"] .transfer-queue-scroll { flex: 1; }
+@media (max-width: 620px) {
+  .overlay-panel.transfer-overview {
+    width: calc(100vw - 24px);
+    height: calc(100vh - 48px);
+    max-height: calc(100vh - 48px);
+  }
+  .transfer-overview-header,
+  .transfer-overview-filter { padding-left: 12px; padding-right: 12px; }
+  .transfer-overview-select { min-width: 0; flex: 1; }
 }
 
 /* 冲突对话框（覆盖/跳过/重命名）：沿用 confirm-dialog 窄面板语法；
