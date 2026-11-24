@@ -826,6 +826,23 @@ describe('传输队列：历史视图与保留设置', () => {
     expect(screen.getByTestId('transfer-history-empty').textContent).toBe(
       '暂无传输历史',
     )
+    expect(screen.queryByTestId('transfer-tab-history-failed')).toBeNull()
+  })
+
+  it('历史 tab 显示 failed 数量（活动视图下也能发现失败）', () => {
+    seed([
+      viewItem({ id: 4, hostId: 'host-a', sessionId: 7, state: 'failed', error: 'boom' }),
+      viewItem({ id: 5, hostId: 'host-a', sessionId: 7, state: 'failed', error: 'boom' }),
+      viewItem({ id: 6, hostId: 'host-a', sessionId: 7, state: 'queued' }),
+    ])
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openDrawer()
+
+    const failedBadge = screen.getByTestId('transfer-tab-history-failed')
+    expect(failedBadge.textContent).toContain('2')
+    expect(failedBadge.getAttribute('title')).toBe('失败 2')
+    expect(screen.queryByTestId('transfer-row-4')).toBeNull()
+    expect(screen.queryByTestId('transfer-row-5')).toBeNull()
   })
 
   it('历史已完成行：方向/文件名/大小/结果/时间与路径 title', () => {
@@ -970,6 +987,16 @@ describe('传输队列：历史视图与保留设置', () => {
     render(<TransferQueue hostId="host-a" sessionId={7} />)
     openHistory()
 
+    // M5：可见分组标签区分两个“全部”。
+    const resultGroup = screen
+      .getByTestId('history-filter-result-all')
+      .closest('[role="group"]') as HTMLElement
+    const directionGroup = screen
+      .getByTestId('history-filter-direction-all')
+      .closest('[role="group"]') as HTMLElement
+    expect(within(resultGroup).getByText('结果')).toBeTruthy()
+    expect(within(directionGroup).getByText('方向')).toBeTruthy()
+
     const countRows = (): number =>
       screen.queryAllByTestId(/^transfer-(history-row|row)-/).length
     expect(countRows()).toBe(4)
@@ -1040,7 +1067,7 @@ describe('传输队列：历史视图与保留设置', () => {
     expect(Array.isArray(stored) ? stored.length : -1).toBe(1)
   })
 
-  it('清空已完成仅删除 done 历史；failed/paused/restore-pending 与 tk-transfers 不受影响', () => {
+  it('清空已完成仅删除当前主机 done 历史；failed/paused/restore-pending 与 tk-transfers 不受影响', () => {
     const items = [
       viewItem({
         id: 4,
@@ -1073,11 +1100,17 @@ describe('传输队列：历史视图与保留设置', () => {
     ])
     window.localStorage.setItem(TRANSFER_STORAGE_KEY, stored)
 
-    render(<TransferQueue />)
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
     openHistory()
 
     fireEvent.click(screen.getByTestId('history-clear'))
-    const dialog = screen.getByRole('alertdialog', { name: '清空已完成历史' })
+    const dialog = screen.getByRole('alertdialog', {
+      name: '清空当前主机已完成历史',
+    })
+    expect(
+      within(dialog).getByText(/将删除当前主机的已完成传输历史/),
+    ).toBeTruthy()
+    expect(within(dialog).getByText(/不影响其他主机/)).toBeTruthy()
     expect(within(dialog).getByText(/不影响失败、暂停或待恢复任务/)).toBeTruthy()
     fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
     expect(useTransferHistoryStore.getState().records).toHaveLength(2)
@@ -1085,8 +1118,8 @@ describe('传输队列：历史视图与保留设置', () => {
     fireEvent.click(screen.getByTestId('history-clear'))
     fireEvent.click(
       within(
-        screen.getByRole('alertdialog', { name: '清空已完成历史' }),
-      ).getByRole('button', { name: '清空' }),
+        screen.getByRole('alertdialog', { name: '清空当前主机已完成历史' }),
+      ).getByRole('button', { name: '清空当前主机' }),
     )
     expect(useTransferHistoryStore.getState().records).toEqual([])
     expect(useTransferStore.getState().items).toEqual(items)
@@ -1094,9 +1127,77 @@ describe('传输队列：历史视图与保留设置', () => {
     expect(screen.queryByTestId('transfer-history-row-hk-1')).toBeNull()
     // 当前 failed 行仍可重试/取消，未随清空移除。
     expect(rowEl(4)).toBeTruthy()
+    // 当前主机已无可见 done 记录：清空入口禁用。
+    expect(
+      (screen.getByTestId('history-clear') as HTMLButtonElement).disabled,
+    ).toBe(true)
   })
 
-  it('保留设置默认 30/200；非法值行内提示且不保存', () => {
+  it('清空已完成只删除当前主机记录，不影响其他主机', () => {
+    seed([])
+    seedHistory([
+      historyRecord({ historyKey: 'hk-a', id: 1, hostId: 'host-a', sessionId: 7 }),
+      historyRecord({
+        historyKey: 'hk-b',
+        id: 2,
+        hostId: 'host-b',
+        sessionId: 8,
+        finishedAt: HISTORY_NOW - 1000,
+      }),
+      historyRecord({
+        historyKey: 'hk-null-a',
+        id: 3,
+        hostId: null,
+        sessionId: 7,
+        finishedAt: HISTORY_NOW - 2000,
+      }),
+      historyRecord({
+        historyKey: 'hk-null-b',
+        id: 4,
+        hostId: null,
+        sessionId: 8,
+        finishedAt: HISTORY_NOW - 3000,
+      }),
+    ])
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openHistory()
+
+    expect(screen.getByTestId('transfer-history-row-hk-a')).toBeTruthy()
+    expect(screen.getByTestId('transfer-history-row-hk-null-a')).toBeTruthy()
+    expect(screen.queryByTestId('transfer-history-row-hk-b')).toBeNull()
+    expect(screen.queryByTestId('transfer-history-row-hk-null-b')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('history-clear'))
+    fireEvent.click(
+      within(
+        screen.getByRole('alertdialog', { name: '清空当前主机已完成历史' }),
+      ).getByRole('button', { name: '清空当前主机' }),
+    )
+
+    expect(
+      useTransferHistoryStore.getState().records.map((entry) => entry.historyKey),
+    ).toEqual(['hk-b', 'hk-null-b'])
+    expect(screen.queryByTestId('transfer-history-row-hk-a')).toBeNull()
+    expect(screen.queryByTestId('transfer-history-row-hk-null-a')).toBeNull()
+    expect(screen.getByTestId('transfer-tab-history-count').textContent).toBe('0')
+  })
+
+  it('当前主机无可见记录时清空按钮禁用，不触发跨主机删除', () => {
+    seed([])
+    seedHistory([
+      historyRecord({ historyKey: 'hk-b', id: 2, hostId: 'host-b', sessionId: 8 }),
+    ])
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openHistory()
+
+    const clear = screen.getByTestId('history-clear') as HTMLButtonElement
+    expect(clear.disabled).toBe(true)
+    fireEvent.click(clear)
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(useTransferHistoryStore.getState().records).toHaveLength(1)
+  })
+
+  it('保留设置默认 30/200；非法值行内提示、首错聚焦且不保存', () => {
     seed([])
     seedHistory()
     render(<TransferQueue />)
@@ -1111,23 +1212,32 @@ describe('传输队列：历史视图与保留设置', () => {
     fireEvent.change(days, { target: { value: '0' } })
     fireEvent.change(count, { target: { value: '5001' } })
     fireEvent.click(screen.getByTestId('history-settings-save'))
-    expect(screen.getByTestId('history-days-error').textContent).toBe(
-      '请输入 1–3650 之间的整数',
-    )
-    expect(screen.getByTestId('history-count-error').textContent).toBe(
-      '请输入 1–5000 之间的整数',
-    )
+    const daysError = screen.getByTestId('history-days-error')
+    const countError = screen.getByTestId('history-count-error')
+    expect(daysError.textContent).toBe('请输入 1–3650 之间的整数')
+    expect(countError.textContent).toBe('请输入 1–5000 之间的整数')
+    expect(daysError.getAttribute('role')).toBe('alert')
+    expect(countError.getAttribute('role')).toBe('alert')
     expect(days.getAttribute('aria-invalid')).toBe('true')
     expect(count.getAttribute('aria-invalid')).toBe('true')
+    // 首错聚焦（M4）：天数优先。
+    expect(document.activeElement).toBe(days)
     expect(useTransferHistoryStore.getState().settings).toEqual(
       DEFAULT_TRANSFER_HISTORY_SETTINGS,
     )
+
+    // 修改字段即清除该字段旧错误，另一字段错误保留。
+    fireEvent.change(days, { target: { value: '30' } })
+    expect(screen.queryByTestId('history-days-error')).toBeNull()
+    expect(days.getAttribute('aria-invalid')).toBe('false')
+    expect(screen.getByTestId('history-count-error')).toBeTruthy()
 
     fireEvent.change(days, { target: { value: '3651' } })
     fireEvent.change(count, { target: { value: '' } })
     fireEvent.click(screen.getByTestId('history-settings-save'))
     expect(screen.getByTestId('history-days-error')).toBeTruthy()
     expect(screen.getByTestId('history-count-error')).toBeTruthy()
+    expect(document.activeElement).toBe(days)
     expect(useTransferHistoryStore.getState().settings).toEqual(
       DEFAULT_TRANSFER_HISTORY_SETTINGS,
     )
@@ -1198,7 +1308,9 @@ describe('传输队列：历史视图与保留设置', () => {
 
     expect(screen.getByTestId('transfer-history-row-hk-ro')).toBeTruthy()
     expect(rowEl(4)).toBeTruthy()
-    expect(screen.getByTestId('history-readonly')).toBeTruthy()
+    expect(screen.getByTestId('history-readonly').textContent).toContain(
+      '仅显示本窗口期间完成的记录',
+    )
     expect(screen.queryByTestId('history-clear')).toBeNull()
     expect(screen.queryByTestId('history-settings-toggle')).toBeNull()
     expect(screen.queryByRole('button', { name: '删除' })).toBeNull()
@@ -1210,12 +1322,28 @@ describe('传输队列：历史视图与保留设置', () => {
 
   it('主窗口历史提供清空与保留设置入口', () => {
     seedHistory([historyRecord({ historyKey: 'hk-1' })])
-    render(<TransferQueue />)
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
     openHistory()
 
-    expect(screen.getByTestId('history-clear')).toBeTruthy()
+    const clear = screen.getByTestId('history-clear') as HTMLButtonElement
+    expect(clear.disabled).toBe(false)
+    expect(clear.getAttribute('title')).toBe('清空当前主机已完成历史')
     expect(screen.getByTestId('history-settings-toggle')).toBeTruthy()
     expect(screen.queryByTestId('history-readonly')).toBeNull()
+  })
+
+  it('保留设置固定在滚动区之外（M3）', () => {
+    seedHistory([historyRecord({ historyKey: 'hk-1' })])
+    render(<TransferQueue hostId="host-a" sessionId={7} />)
+    openHistory()
+    fireEvent.click(screen.getByTestId('history-settings-toggle'))
+
+    const form = screen.getByTestId('history-settings')
+    const scroll = screen.getByTestId('transfer-history-scroll')
+    expect(scroll.contains(form)).toBe(false)
+    expect(
+      screen.getByTestId('transfer-queue-body').getAttribute('data-settings-open'),
+    ).toBe('1')
   })
 
   it('活动/历史 tab：方向键切换、焦点跟随、aria 状态正确', () => {

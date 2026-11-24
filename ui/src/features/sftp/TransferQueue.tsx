@@ -565,7 +565,9 @@ export default function TransferQueue({
     count?: string
   }>({})
   const [confirmTarget, setConfirmTarget] = useState<
-    { kind: 'delete'; record: TransferHistoryRecord } | { kind: 'clear' } | null
+    | { kind: 'delete'; record: TransferHistoryRecord }
+    | { kind: 'clear'; hostId: string; sessionId: number | null }
+    | null
   >(null)
   const idSeed = useId()
   const bodyId = `${idSeed}-body`
@@ -576,6 +578,8 @@ export default function TransferQueue({
   const settingsId = `${idSeed}-retention`
   const activityTabRef = useRef<HTMLButtonElement>(null)
   const historyTabRef = useRef<HTMLButtonElement>(null)
+  const daysInputRef = useRef<HTMLInputElement>(null)
+  const countInputRef = useRef<HTMLInputElement>(null)
 
   // 过滤只影响本组件渲染与汇总；store/动作/对账仍针对全部行。
   const items = scopedItems(allItems, hostId, sessionId)
@@ -593,6 +597,13 @@ export default function TransferQueue({
   )
   const historyTotal = scopedRecords.length + failedItems.length
   const hasHistorySource = historyTotal > 0
+  // 清空只作用于当前主机：无可见 done 记录（或没有明确 host 作用域）时
+  // 禁用，避免从当前主机视图触发跨主机删除。
+  const canClearScoped =
+    !readOnlyHistory &&
+    typeof hostId === 'string' &&
+    hostId !== '' &&
+    scopedRecords.length > 0
   const historyEmptyKey = hasHistorySource
     ? 'transfer.historyFilteredEmpty'
     : scoped
@@ -751,11 +762,33 @@ export default function TransferQueue({
     if (days === null) errors.days = t('transfer.retentionDaysInvalid')
     if (count === null) errors.count = t('transfer.retentionCountInvalid')
     setSettingsErrors(errors)
+    // 首错聚焦（M4）：先聚焦天数，其次条数；错误提示同时以 role=alert 播报。
+    if (days === null) {
+      daysInputRef.current?.focus()
+    } else if (count === null) {
+      countInputRef.current?.focus()
+    }
     if (days === null || count === null) return
     useTransferHistoryStore.getState().setSettings({
       retentionDays: days,
       retentionCount: count,
     })
+  }
+
+  /** 修改天数输入即清除该字段的旧错误（另一字段错误保留）。 */
+  const handleDaysChange = (value: string): void => {
+    setDaysInput(value)
+    setSettingsErrors((previous) =>
+      previous.days === undefined ? previous : { ...previous, days: undefined },
+    )
+  }
+
+  /** 修改条数输入即清除该字段的旧错误（另一字段错误保留）。 */
+  const handleCountChange = (value: string): void => {
+    setCountInput(value)
+    setSettingsErrors((previous) =>
+      previous.count === undefined ? previous : { ...previous, count: undefined },
+    )
   }
 
   /** 确认删除单条 done 历史（按 historyKey，不使用后端 id）。 */
@@ -766,7 +799,10 @@ export default function TransferQueue({
     if (target.kind === 'delete') {
       useTransferHistoryStore.getState().remove(target.record.historyKey)
     } else {
-      useTransferHistoryStore.getState().clear()
+      // 只清确认时主机作用域的 done 历史；其他主机与 failed 行不受影响。
+      useTransferHistoryStore
+        .getState()
+        .clearScoped(target.hostId, target.sessionId)
     }
   }, [confirmTarget])
 
@@ -801,6 +837,7 @@ export default function TransferQueue({
         <div
           className="transfer-queue-body"
           data-testid="transfer-queue-body"
+          data-settings-open={settingsOpen && !readOnlyHistory ? '1' : undefined}
           id={bodyId}
         >
           {actionError !== null && (
@@ -858,6 +895,21 @@ export default function TransferQueue({
               >
                 {historyTotal}
               </span>
+              {failedItems.length > 0 && (
+                <span
+                  className="transfer-tab-danger"
+                  data-testid="transfer-tab-history-failed"
+                  title={t('transfer.historyFailedCount', {
+                    count: failedItems.length,
+                  })}
+                  aria-label={t('transfer.historyFailedCount', {
+                    count: failedItems.length,
+                  })}
+                >
+                  <span className="transfer-tab-danger-dot" aria-hidden="true" />
+                  {failedItems.length}
+                </span>
+              )}
             </button>
           </div>
           {view === 'activity' ? (
@@ -903,6 +955,9 @@ export default function TransferQueue({
                   role="group"
                   aria-label={t('transfer.filterResult')}
                 >
+                  <span className="transfer-filter-label" aria-hidden="true">
+                    {t('transfer.filterResultLabel')}
+                  </span>
                   {RESULT_FILTERS.map((option) => (
                     <button
                       key={option.value}
@@ -921,6 +976,9 @@ export default function TransferQueue({
                   role="group"
                   aria-label={t('transfer.filterDirection')}
                 >
+                  <span className="transfer-filter-label" aria-hidden="true">
+                    {t('transfer.filterDirectionLabel')}
+                  </span>
                   {DIRECTION_FILTERS.map((option) => (
                     <button
                       key={option.value}
@@ -940,8 +998,16 @@ export default function TransferQueue({
                       type="button"
                       className="transfer-history-command danger"
                       data-testid="history-clear"
-                      disabled={historyRecords.length === 0}
-                      onClick={() => setConfirmTarget({ kind: 'clear' })}
+                      disabled={!canClearScoped}
+                      title={t('transfer.clearDoneTitle')}
+                      onClick={() => {
+                        if (typeof hostId !== 'string' || hostId === '') return
+                        setConfirmTarget({
+                          kind: 'clear',
+                          hostId,
+                          sessionId: sessionId ?? null,
+                        })
+                      }}
                     >
                       {t('transfer.clearDone')}
                     </button>
@@ -963,88 +1029,96 @@ export default function TransferQueue({
                   {t('transfer.historyReadOnly')}
                 </p>
               )}
-              <div className="transfer-queue-scroll">
-                {!readOnlyHistory && settingsOpen && (
-                  <form
-                    className="transfer-history-settings"
-                    id={settingsId}
-                    data-testid="history-settings"
-                    noValidate
-                    onSubmit={saveSettings}
+              {/* 保留设置固定在滚动区外（M3）：滚动历史列表不会带走表单。 */}
+              {!readOnlyHistory && settingsOpen && (
+                <form
+                  className="transfer-history-settings"
+                  id={settingsId}
+                  data-testid="history-settings"
+                  noValidate
+                  onSubmit={saveSettings}
+                >
+                  <div className="transfer-history-field">
+                    <label htmlFor={`${settingsId}-days`}>
+                      {t('transfer.retentionDays')}
+                    </label>
+                    <input
+                      ref={daysInputRef}
+                      id={`${settingsId}-days`}
+                      className="transfer-history-input"
+                      data-testid="history-days"
+                      type="number"
+                      min={RETENTION_DAYS_MIN}
+                      max={RETENTION_DAYS_MAX}
+                      step={1}
+                      inputMode="numeric"
+                      value={daysInput}
+                      aria-invalid={settingsErrors.days !== undefined}
+                      aria-describedby={
+                        settingsErrors.days === undefined
+                          ? undefined
+                          : `${settingsId}-days-error`
+                      }
+                      onChange={(event) => handleDaysChange(event.target.value)}
+                    />
+                    {settingsErrors.days !== undefined && (
+                      <span
+                        className="transfer-history-field-error"
+                        data-testid="history-days-error"
+                        id={`${settingsId}-days-error`}
+                        role="alert"
+                      >
+                        {settingsErrors.days}
+                      </span>
+                    )}
+                  </div>
+                  <div className="transfer-history-field">
+                    <label htmlFor={`${settingsId}-count`}>
+                      {t('transfer.retentionCount')}
+                    </label>
+                    <input
+                      ref={countInputRef}
+                      id={`${settingsId}-count`}
+                      className="transfer-history-input"
+                      data-testid="history-count"
+                      type="number"
+                      min={RETENTION_COUNT_MIN}
+                      max={RETENTION_COUNT_MAX}
+                      step={1}
+                      inputMode="numeric"
+                      value={countInput}
+                      aria-invalid={settingsErrors.count !== undefined}
+                      aria-describedby={
+                        settingsErrors.count === undefined
+                          ? undefined
+                          : `${settingsId}-count-error`
+                      }
+                      onChange={(event) => handleCountChange(event.target.value)}
+                    />
+                    {settingsErrors.count !== undefined && (
+                      <span
+                        className="transfer-history-field-error"
+                        data-testid="history-count-error"
+                        id={`${settingsId}-count-error`}
+                        role="alert"
+                      >
+                        {settingsErrors.count}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="submit"
+                    className="transfer-history-command transfer-history-settings-save"
+                    data-testid="history-settings-save"
                   >
-                    <div className="transfer-history-field">
-                      <label htmlFor={`${settingsId}-days`}>
-                        {t('transfer.retentionDays')}
-                      </label>
-                      <input
-                        id={`${settingsId}-days`}
-                        className="transfer-history-input"
-                        data-testid="history-days"
-                        type="number"
-                        min={RETENTION_DAYS_MIN}
-                        max={RETENTION_DAYS_MAX}
-                        step={1}
-                        inputMode="numeric"
-                        value={daysInput}
-                        aria-invalid={settingsErrors.days !== undefined}
-                        aria-describedby={
-                          settingsErrors.days === undefined
-                            ? undefined
-                            : `${settingsId}-days-error`
-                        }
-                        onChange={(event) => setDaysInput(event.target.value)}
-                      />
-                      {settingsErrors.days !== undefined && (
-                        <span
-                          className="transfer-history-field-error"
-                          data-testid="history-days-error"
-                          id={`${settingsId}-days-error`}
-                        >
-                          {settingsErrors.days}
-                        </span>
-                      )}
-                    </div>
-                    <div className="transfer-history-field">
-                      <label htmlFor={`${settingsId}-count`}>
-                        {t('transfer.retentionCount')}
-                      </label>
-                      <input
-                        id={`${settingsId}-count`}
-                        className="transfer-history-input"
-                        data-testid="history-count"
-                        type="number"
-                        min={RETENTION_COUNT_MIN}
-                        max={RETENTION_COUNT_MAX}
-                        step={1}
-                        inputMode="numeric"
-                        value={countInput}
-                        aria-invalid={settingsErrors.count !== undefined}
-                        aria-describedby={
-                          settingsErrors.count === undefined
-                            ? undefined
-                            : `${settingsId}-count-error`
-                        }
-                        onChange={(event) => setCountInput(event.target.value)}
-                      />
-                      {settingsErrors.count !== undefined && (
-                        <span
-                          className="transfer-history-field-error"
-                          data-testid="history-count-error"
-                          id={`${settingsId}-count-error`}
-                        >
-                          {settingsErrors.count}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="submit"
-                      className="transfer-history-command transfer-history-settings-save"
-                      data-testid="history-settings-save"
-                    >
-                      {t('transfer.retentionSave')}
-                    </button>
-                  </form>
-                )}
+                    {t('transfer.retentionSave')}
+                  </button>
+                </form>
+              )}
+              <div
+                className="transfer-queue-scroll"
+                data-testid="transfer-history-scroll"
+              >
                 <div
                   className="transfer-history-list"
                   data-testid="transfer-history-list"

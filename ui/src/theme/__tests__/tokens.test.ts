@@ -241,6 +241,19 @@ describe('tokens.css（design-spec §4）', () => {
     expectContrastAtLeast(darkVars['--dim-strong'], darkVars['--cell'], 4.5, 'dim-strong/cell(dark)')
   })
 
+  it('F2 Task 2 I2：--danger-text 对 panel/cell/sel ≥4.5:1（两主题）', () => {
+    for (const [theme, vars] of [
+      ['dark', darkVars],
+      ['light', lightVars],
+    ] as const) {
+      const value = vars['--danger-text']
+      expect(value, `${theme} --danger-text`).toBeDefined()
+      expectContrastAtLeast(value, vars['--panel'], 4.5, `danger-text/panel(${theme})`)
+      expectContrastAtLeast(value, vars['--cell'], 4.5, `danger-text/cell(${theme})`)
+      expectContrastAtLeast(value, vars['--sel'], 4.5, `danger-text/sel(${theme})`)
+    }
+  })
+
   it('Round 10 I：浅色状态点图形（--green）对 cell ≥3:1（非文字阈值）', () => {
     expectContrastAtLeast(lightVars['--green'], lightVars['--cell'], 3, 'green/cell(light 状态点)')
     expectContrastAtLeast(lightVars['--warn'], lightVars['--cell'], 3, 'warn/cell(light 状态点)')

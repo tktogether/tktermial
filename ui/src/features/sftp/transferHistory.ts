@@ -16,7 +16,10 @@
 //!     `{historyKey,id,finishedAt}[]`；
 //!   - `tk-transfer-history-cleared-at`：清空时间线（Unix ms 数字）。
 //!   坏 JSON/非法条目逐条丢弃，写失败静默（内存状态仍生效）；
-//! - 墓碑/清空线抑制 `recordDone`：被删除记录与清空前完成的任务不会在
+//! - 删除/清空写墓碑/清空线：`remove` 写单条墓碑；`clearScoped` 只删当前
+//!   主机（host 匹配，或 hostId=null 且 sessionId 匹配）并为每条被删记录
+//!   写墓碑，不写全局清空线；`clear` 清空全部并写清空线（F3 全局总览）。
+//!   墓碑/清空线抑制 `recordDone`：被删除记录与清空前完成的任务不会在
 //!   reconcile 时复活；清空线只抑制 `finishedAt <= clearedAt` 的旧完成，
 //!   晚于清空线的新完成正常归档；
 //! - 写入前裁剪：先按 retentionDays（默认 30 天，边界保留），再按
@@ -351,6 +354,14 @@ export interface TransferHistoryStoreState {
   recordDone(item: TransferItemView, finishedAt: number): void
   /** 按 historyKey 删除单条历史并写墓碑（只作用于历史键）。 */
   remove(historyKey: string): void
+  /** 按主机作用域清空已完成历史（F2 Task 2）：只删除 hostId 匹配、或
+   * hostId=null 且 sessionId 匹配的 done 记录，并为每条被删记录写墓碑
+   * （避免 reconcile 复活）；不写全局清空线。hostId 非字符串或空时
+   * no-op；全局清空保留给 `clear()`（F3 总览）。 */
+  clearScoped(
+    hostId: string | null | undefined,
+    sessionId: number | null | undefined,
+  ): void
   /** 清空全部历史并写清空线/清理墓碑（只作用于历史键）。 */
   clear(): void
   /** 合并保留设置；非法字段保留当前值，变更后立即裁剪并持久化。 */
@@ -440,6 +451,45 @@ export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set,
               ? tombstone
               : entry,
           )
+    set({ records, tombstones })
+    persistRecords(records)
+    persistTombstones(tombstones)
+  },
+
+  clearScoped(hostId, sessionId) {
+    // 只有明确的当前主机才能做作用域清空；全局总览使用 clear()。
+    if (hostId === undefined || hostId === null || hostId === '') return
+    const state = get()
+    const removed = state.records.filter(
+      (record) =>
+        record.hostId === hostId ||
+        (record.hostId === null &&
+          sessionId !== undefined &&
+          sessionId !== null &&
+          record.sessionId === sessionId),
+    )
+    if (removed.length === 0) return
+    const removedKeys = new Set(removed.map((record) => record.historyKey))
+    const records = state.records.filter(
+      (record) => !removedKeys.has(record.historyKey),
+    )
+    // 为每条被删记录写墓碑（同 key 保留较晚 finishedAt），避免 reconcile
+    // 再次看到同一完成时重新归档；不写全局 clearedAt（其他主机历史保留）。
+    const byKey = new Map(
+      state.tombstones.map((tombstone) => [tombstone.historyKey, tombstone]),
+    )
+    for (const record of removed) {
+      const tombstone: TransferHistoryTombstone = {
+        historyKey: record.historyKey,
+        id: record.id,
+        finishedAt: record.finishedAt,
+      }
+      const existing = byKey.get(record.historyKey)
+      if (existing === undefined || tombstone.finishedAt > existing.finishedAt) {
+        byKey.set(record.historyKey, tombstone)
+      }
+    }
+    const tombstones = [...byKey.values()]
     set({ records, tombstones })
     persistRecords(records)
     persistTombstones(tombstones)

@@ -914,6 +914,8 @@ tr:hover .host-cell .copy-btn,
   overflow: hidden;
   border-top: 1px solid var(--line);
 }
+/* 打开保留设置时给固定表单留出空间，历史列表仍可滚动（M3）。 */
+.transfer-queue-body[data-settings-open="1"] { max-height: 380px; }
 .transfer-queue-tabs {
   display: flex;
   flex-shrink: 0;
@@ -954,6 +956,20 @@ tr:hover .host-cell .copy-btn,
   background: var(--line);
   color: var(--text);
 }
+/* 历史 tab 的失败计数（M1）：活动视图下也能发现 failed 行。 */
+.transfer-tab-danger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  color: var(--danger-text);
+  font: 10px/16px var(--font-mono);
+}
+.transfer-tab-danger-dot {
+  width: 4px;
+  height: 4px;
+  background: var(--danger-text);
+}
 .transfer-queue-list,
 .transfer-queue-scroll {
   flex: 1;
@@ -976,7 +992,7 @@ tr:hover .host-cell .copy-btn,
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--cell);
-  color: var(--danger);
+  color: var(--danger-text);
   font: 12px/1.5 var(--font-note);
   word-break: break-all;
 }
@@ -990,7 +1006,17 @@ tr:hover .host-cell .copy-btn,
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
-.transfer-filter-group { display: inline-flex; min-width: 0; }
+.transfer-filter-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.transfer-filter-label {
+  flex-shrink: 0;
+  color: var(--dim);
+  font: 11px var(--font-ui);
+}
 .transfer-filter-button {
   height: 22px;
   padding: 0 6px;
@@ -1029,7 +1055,7 @@ tr:hover .host-cell .copy-btn,
 }
 .transfer-history-command:hover { background: var(--cell); color: var(--text); }
 .transfer-history-command:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.transfer-history-command.danger { color: var(--danger); }
+.transfer-history-command.danger { color: var(--danger-text); }
 .transfer-history-command.danger:hover { border-color: var(--danger); }
 .transfer-history-command:disabled {
   background: transparent;
@@ -1074,7 +1100,7 @@ tr:hover .host-cell .copy-btn,
 }
 .transfer-history-input:focus { outline: none; border-color: var(--accent); }
 .transfer-history-input[aria-invalid="true"] { border-color: var(--danger); }
-.transfer-history-field-error { font: 11px/1.4 var(--font-note); color: var(--danger); }
+.transfer-history-field-error { font: 11px/1.4 var(--font-note); color: var(--danger-text); }
 .transfer-history-settings-save { flex: 0 0 auto; height: 24px; }
 .transfer-history-size {
   flex-shrink: 0;
@@ -1152,7 +1178,7 @@ tr:hover .host-cell .copy-btn,
   font: 11px/1 var(--font-ui);
   color: var(--dim-strong);
 }
-.transfer-state[data-state="failed"] { color: var(--danger); }
+.transfer-state[data-state="failed"] { color: var(--danger-text); }
 .transfer-speed {
   flex-shrink: 0;
   font: 11px/1 var(--font-mono);
@@ -1164,7 +1190,7 @@ tr:hover .host-cell .copy-btn,
   text-overflow: ellipsis;
   white-space: nowrap;
   font: 11px/1.4 var(--font-note);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 /* 冲突对话框（覆盖/跳过/重命名）：沿用 confirm-dialog 窄面板语法；

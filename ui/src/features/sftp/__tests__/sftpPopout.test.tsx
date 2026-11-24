@@ -408,8 +408,10 @@ describe('SftpPopout：恢复重绘与单写者持久化', () => {
     expect(
       await screen.findByTestId(`transfer-history-row-${archived?.historyKey}`),
     ).toBeTruthy()
-    // popout 历史只读：无删除/清空/设置，仅显示只读说明。
-    expect(screen.getByTestId('history-readonly')).toBeTruthy()
+    // popout 历史只读：无删除/清空/设置，仅显示只读说明（含本窗口范围）。
+    expect(screen.getByTestId('history-readonly').textContent).toContain(
+      '仅显示本窗口期间完成的记录',
+    )
     expect(screen.queryByTestId('history-clear')).toBeNull()
     expect(screen.queryByTestId('history-settings-toggle')).toBeNull()
     expect(screen.queryByRole('button', { name: '删除' })).toBeNull()

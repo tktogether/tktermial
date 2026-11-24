@@ -4,13 +4,14 @@
 //! - 稳定 `historyKey`：同进程同后端 id 复用同一 key；重启（进程 key 缓存
 //!   清空）后同 id 新任务生成新 key，与旧历史共存；
 //! - 记录只含路径/大小/时间/主机/会话/方向/结果，不含 error/指纹/partPath；
-//! - 单条删除写墓碑、clear 写清空线；recordDone 跳过被覆盖的 done，避免
-//!   reconcile 复活已删除/已清空记录；clear 后新完成记录仍归档；
+//! - 单条删除写墓碑、clear 写清空线、clearScoped 只清当前主机并写墓碑；
+//!   recordDone 跳过被覆盖的 done，避免 reconcile 复活已删除/已清空记录；
+//!   clear 后新完成记录仍归档；
 //! - 墓碑/清空线持久化，重启后仍生效；旧记录无 historyKey 时迁移生成 key；
 //! - 加载与设置变更均裁剪：先 retentionDays（默认 30 天，边界保留），再
 //!   retentionCount（默认 200 条）；加载裁剪后回写一次历史键；
 //! - 完全相同的 done 归档不重复写盘；
-//! - remove/clear 只作用于历史键，绝不改动 `tk-transfers`；
+//! - remove/clearScoped/clear 只作用于历史键，绝不改动 `tk-transfers`；
 //! - persistenceEnabled=false（popout 单写者）时只改内存不写 localStorage。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -533,7 +534,7 @@ describe('remove 墓碑与 clear 清空线', () => {
     expect(ids()).toEqual([3])
   })
 
-  it('remove/clear/setSettings 不改动 tk-transfers（failed/paused/restore-pending 保留）', () => {
+  it('remove/clearScoped/clear/setSettings 不改动 tk-transfers（failed/paused/restore-pending 保留）', () => {
     const transfers = JSON.stringify([
       {
         id: -1,
@@ -561,10 +562,14 @@ describe('remove 墓碑与 clear 清空线', () => {
     ])
     window.localStorage.setItem(TRANSFER_STORAGE_KEY, transfers)
     const store = useTransferHistoryStore.getState()
-    store.recordDone(doneItem({ id: 1 }), NOW)
-    const key = useTransferHistoryStore.getState().records[0].historyKey
+    store.recordDone(doneItem({ id: 1, hostId: 'host-a' }), NOW)
+    store.recordDone(doneItem({ id: 2, hostId: 'host-b' }), NOW)
+    const keyForHostB = useTransferHistoryStore
+      .getState()
+      .records.find((entry) => entry.id === 2)!.historyKey
 
-    store.remove(key)
+    store.clearScoped('host-a', 3)
+    store.remove(keyForHostB)
     store.clear()
     store.setSettings({ retentionCount: 10 })
 
@@ -589,5 +594,116 @@ describe('remove 墓碑与 clear 清空线', () => {
     expect(window.localStorage.getItem(TRANSFER_HISTORY_SETTINGS_KEY)).toBeNull()
     expect(window.localStorage.getItem(TRANSFER_HISTORY_TOMBSTONES_KEY)).toBeNull()
     expect(window.localStorage.getItem(TRANSFER_HISTORY_CLEARED_AT_KEY)).toBeNull()
+  })
+})
+
+describe('clearScoped 主机作用域清空（评审轮次 1 I1）', () => {
+  it('只删除当前主机与 hostId=null 同会话记录；其他主机保留；写墓碑不写清空线', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1, hostId: 'host-a', sessionId: 3 }), NOW - 3000)
+    store.recordDone(doneItem({ id: 2, hostId: 'host-b', sessionId: 4 }), NOW - 2000)
+    store.recordDone(doneItem({ id: 3, hostId: null, sessionId: 3 }), NOW - 1000)
+    store.recordDone(doneItem({ id: 4, hostId: null, sessionId: 4 }), NOW)
+
+    store.clearScoped('host-a', 3)
+
+    expect(ids().sort()).toEqual([2, 4])
+    const tombstones = useTransferHistoryStore.getState().tombstones
+    expect(tombstones).toHaveLength(2)
+    expect(tombstones.map((entry) => entry.id).sort()).toEqual([1, 3])
+    expect(tombstones.find((entry) => entry.id === 1)?.finishedAt).toBe(NOW - 3000)
+    expect(tombstones.find((entry) => entry.id === 3)?.finishedAt).toBe(NOW - 1000)
+    expect(useTransferHistoryStore.getState().clearedAt).toBeNull()
+    expect(storedClearedAt()).toBeNull()
+    expect(storedHistory()).toEqual(useTransferHistoryStore.getState().records)
+    expect(storedTombstones()).toEqual(tombstones)
+  })
+
+  it('清空后同一完成再次 recordDone 不复活（模拟 reconcile 快照）', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1 }), NOW)
+    store.clearScoped('host-a', 3)
+
+    // reconcile 再次看到同一 done 行（相同 finishedAt）时不得复活。
+    store.recordDone(doneItem({ id: 1 }), NOW)
+
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+    expect(storedHistory()).toEqual([])
+  })
+
+  it('清空后同 id 更晚完成仍可归档（新任务不被旧墓碑误抑制）', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1 }), NOW)
+    store.clearScoped('host-a', 3)
+
+    store.recordDone(doneItem({ id: 1 }), NOW + 5000)
+
+    const records = useTransferHistoryStore.getState().records
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatchObject({ id: 1, finishedAt: NOW + 5000 })
+  })
+
+  it.each<[string, string | null | undefined]>([
+    ['null', null],
+    ['空字符串', ''],
+    ['undefined', undefined],
+  ])('hostId 为 %s 时 no-op，不触发跨主机删除', (_label, hostId) => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1, hostId: 'host-a' }), NOW)
+    store.recordDone(doneItem({ id: 2, hostId: 'host-b' }), NOW)
+
+    store.clearScoped(hostId, 3)
+
+    expect(ids().sort()).toEqual([1, 2])
+    expect(useTransferHistoryStore.getState().tombstones).toEqual([])
+  })
+
+  it('无匹配记录时 no-op（不写历史/墓碑键）', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 2, hostId: 'host-b', sessionId: 4 }), NOW)
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    setItemSpy.mockClear()
+
+    store.clearScoped('host-a', 3)
+
+    expect(ids()).toEqual([2])
+    expect(
+      setItemSpy.mock.calls.filter(([key]) => key === TRANSFER_HISTORY_STORAGE_KEY),
+    ).toHaveLength(0)
+    expect(
+      setItemSpy.mock.calls.filter(([key]) => key === TRANSFER_HISTORY_TOMBSTONES_KEY),
+    ).toHaveLength(0)
+    setItemSpy.mockRestore()
+  })
+
+  it('clearScoped 后全局 clear 仍清空全部主机并写清空线', () => {
+    const store = useTransferHistoryStore.getState()
+    store.recordDone(doneItem({ id: 1, hostId: 'host-a' }), NOW - 1000)
+    store.recordDone(doneItem({ id: 2, hostId: 'host-b' }), NOW)
+
+    store.clearScoped('host-a', 3)
+    expect(ids()).toEqual([2])
+
+    store.clear()
+
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+    expect(useTransferHistoryStore.getState().tombstones).toEqual([])
+    expect(useTransferHistoryStore.getState().clearedAt).toBe(NOW)
+    expect(storedClearedAt()).toBe(NOW)
+  })
+
+  it('persistenceEnabled=false 时 clearScoped 只改内存，不写历史/墓碑键', () => {
+    const sentinel = '[{"sentinel":true}]'
+    window.localStorage.setItem(TRANSFER_HISTORY_STORAGE_KEY, sentinel)
+    const store = useTransferHistoryStore.getState()
+    store.setPersistenceEnabled(false)
+    store.recordDone(doneItem({ id: 1 }), NOW)
+
+    store.clearScoped('host-a', 3)
+
+    expect(useTransferHistoryStore.getState().records).toEqual([])
+    expect(useTransferHistoryStore.getState().tombstones).toHaveLength(1)
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBe(sentinel)
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_TOMBSTONES_KEY)).toBeNull()
   })
 })
