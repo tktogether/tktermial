@@ -1430,6 +1430,62 @@ tr:hover .host-cell .copy-btn,
 .sftp-sort-btn[aria-pressed="false"] .sftp-sort-arrow { visibility: hidden; }
 .sftp-sort-arrow { font: 12px/1 var(--font-mono); color: var(--accent); }
 
+/* ===== 多选与批量操作栏（F4 Task 1） =====
+ * 独立 30px 工具行，与排序栏同语法：按钮 24px、12px 字号、token 色；
+ * 窄栏横向滚动（scrollbar 隐藏），控件不压缩、不溢出。已选数量
+ * aria-live 播报；批量结果条成功绿 / 部分失败 --danger-text。 */
+.sftp-selectbar {
+  height: 30px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.sftp-selectbar::-webkit-scrollbar { display: none; }
+.sftp-select-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 12px/1 var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sftp-select-btn:hover { background: var(--cell); color: var(--text); }
+.sftp-select-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-select-btn[aria-pressed="true"] { background: var(--cell); color: var(--text); }
+.sftp-select-btn:disabled { color: var(--disabled); cursor: default; }
+.sftp-select-btn:disabled:hover { background: transparent; }
+.sftp-select-btn.danger:not(:disabled) { color: var(--danger-text); }
+.sftp-selection-count {
+  flex-shrink: 0;
+  margin-left: 2px;
+  color: var(--dim-strong);
+  font: 12px/1 var(--font-mono);
+  white-space: nowrap;
+}
+.sftp-selectbar-spacer { flex: 1 1 auto; min-width: 4px; }
+.sftp-batch-notice {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--cell);
+  font: 12px/1.5 var(--font-note);
+  word-break: break-all;
+  white-space: pre-line;
+}
+.sftp-batch-notice.success { color: var(--green-text); }
+.sftp-batch-notice.partial { color: var(--danger-text); }
+
 /* 动作失败条（新建/重命名/删除）：i18n 原因 + 原始错误 title。 */
 .sftp-action-error {
   flex-shrink: 0;
@@ -1690,6 +1746,31 @@ tr:hover .host-cell .copy-btn,
 .local-browser .sftp-row:hover .sftp-mtime { visibility: visible; }
 .local-browser .sftp-row:focus-within .sftp-size { visibility: visible; }
 .local-browser .sftp-row:focus-within .sftp-mtime { visibility: visible; }
+
+/* 选择模式行：最左新增 16px 复选框列（仅选择模式，浏览态网格不变）。 */
+.sftp-row.selecting { grid-template-columns: 16px 16px minmax(0, 1fr) 64px auto; }
+.local-browser .sftp-row.selecting {
+  grid-template-columns: 16px 16px minmax(0, 1fr) 64px auto;
+}
+.sftp-row-check { display: inline-flex; align-items: center; justify-content: center; }
+.sftp-row-check input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent-strong);
+}
+.sftp-row-check input[type='checkbox']:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+.sftp-row-check input[type='checkbox']:disabled { cursor: default; opacity: 0.5; }
+/* 已选行：accent 左侧内描边 + cell 底，与悬停 --sel 区分。 */
+.sftp-row.selected { background: var(--cell); box-shadow: inset 2px 0 0 var(--accent); }
+.sftp-row.selected:hover { background: var(--sel); }
+.sftp-row.selected .sftp-row-actions { background: var(--sel); }
+
+/* 批量删除确认正文保留换行（逐路径列出）；其余确认对话框不受影响。 */
+.confirm-dialog .overlay-hint { white-space: pre-line; word-break: break-all; }
 
 /* ===== 双栏布局（左本地、右远端，固定 50/50 v1，M2a Task 8） =====
  * 页签级文件栏内左右等分（flex 1 1 50%）；两栏间 1px --line。

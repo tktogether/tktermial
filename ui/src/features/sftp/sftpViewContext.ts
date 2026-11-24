@@ -5,8 +5,13 @@
 //!   弹出窗口 `popout:${sessionId}`。两者互不继承；缺省/空键归入 `default`，
 //!   便于独立组件与测试在没有页签上下文时使用；
 //! - 值：localPath?/localSort/localScrollTop/remotePath?/remoteSort/
-//!   remoteScrollTop。路径缺省表示“尚未确定”（本地走 homeDir、远端走 `/`），
-//!   排序缺省为名称升序，滚动缺省 0；
+//!   remoteScrollTop/localSelectedPaths/remoteSelectedPaths。路径缺省表示
+//!   “尚未确定”（本地走 homeDir、远端走 `/`），排序缺省为名称升序，滚动
+//!   缺省 0，选择缺省为空数组；
+//! - 选择状态（F4 Task 1）：localSelectedPaths/remoteSelectedPaths 只存
+//!   文件路径字符串。按 contextKey 隔离；本侧路径发生变化时自动清空本侧
+//!   选择（同一路径重写不清空）；popout 持久化可包含选择，旧记录缺失或
+//!   非法选择字段按空数组恢复，不丢弃其余字段；
 //! - 持久化范围（F3 Task 4）：只有 `popout:` 前缀的上下文写入 localStorage
 //!   `tk-sftp-popout-view`（JSON map key→上下文）。弹出窗口是独立 WebView，
 //!   关闭即销毁 JS 上下文；同 session 重开必须以持久化数据恢复路径/排序/
@@ -41,18 +46,27 @@ export interface SftpViewContext {
   localPath?: string
   localSort: SortState
   localScrollTop: number
+  /** 本地已选文件路径（F4 Task 1；目录不进入本任务批量动作）。 */
+  localSelectedPaths: readonly string[]
   /** 远端当前路径；undefined 表示尚未导航（回落到 `/`）。 */
   remotePath?: string
   remoteSort: SortState
   remoteScrollTop: number
+  /** 远端已选文件路径（F4 Task 1；目录不进入本任务批量动作）。 */
+  remoteSelectedPaths: readonly string[]
 }
+
+/** 空选择只读常量：未写过的键共享同一引用，避免无意义重渲染。 */
+export const EMPTY_SELECTED_PATHS: readonly string[] = Object.freeze([])
 
 /** 缺省视图上下文（共享只读常量：未写过的键返回同一引用）。 */
 export const DEFAULT_SFTP_VIEW_CONTEXT: Readonly<SftpViewContext> = Object.freeze({
   localSort: DEFAULT_SORT,
   localScrollTop: 0,
+  localSelectedPaths: EMPTY_SELECTED_PATHS,
   remoteSort: DEFAULT_SORT,
   remoteScrollTop: 0,
+  remoteSelectedPaths: EMPTY_SELECTED_PATHS,
 })
 
 export interface SftpViewContextState {
@@ -99,17 +113,32 @@ function parseSortState(value: unknown): SortState | null {
   return null
 }
 
+/** 校验持久化选择：字符串数组（路径非空）；非法返回 null。 */
+function parseSelectedPaths(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null
+  const paths: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string' || item === '') return null
+    paths.push(item)
+  }
+  return paths
+}
+
 /**
  * 校验单条持久化上下文：缺省字段回落到默认；任一存在字段非法则整条丢弃。
  * 路径必须为非空字符串，滚动必须为有限非负数。
+ * 选择字段（F4 Task 1）兼容旧记录：缺失或非法 → 空数组，但保留其余字段；
+ * 只有选择字段本身非法不再丢弃整条记录。
  */
 function parsePersistedPopoutContext(value: unknown): SftpViewContext | null {
   if (!isPlainObject(value)) return null
   const context: SftpViewContext = {
     localSort: DEFAULT_SORT,
     localScrollTop: 0,
+    localSelectedPaths: EMPTY_SELECTED_PATHS,
     remoteSort: DEFAULT_SORT,
     remoteScrollTop: 0,
+    remoteSelectedPaths: EMPTY_SELECTED_PATHS,
   }
   if ('localPath' in value) {
     if (typeof value.localPath !== 'string' || value.localPath === '') return null
@@ -118,6 +147,14 @@ function parsePersistedPopoutContext(value: unknown): SftpViewContext | null {
   if ('remotePath' in value) {
     if (typeof value.remotePath !== 'string' || value.remotePath === '') return null
     context.remotePath = value.remotePath
+  }
+  if ('localSelectedPaths' in value) {
+    const paths = parseSelectedPaths(value.localSelectedPaths)
+    if (paths !== null) context.localSelectedPaths = paths
+  }
+  if ('remoteSelectedPaths' in value) {
+    const paths = parseSelectedPaths(value.remoteSelectedPaths)
+    if (paths !== null) context.remoteSelectedPaths = paths
   }
   if ('localSort' in value) {
     const sort = parseSortState(value.localSort)
@@ -337,10 +374,27 @@ export function hydratePopoutViewContext(contextKey?: string | null): void {
 export const useSftpViewContextStore = create<SftpViewContextState>((set, get) => ({
   contexts: {},
   updateContext: (contextKey, patch) => {
+    const current = get().contexts[contextKey]
     const next: SftpViewContext = {
       ...DEFAULT_SFTP_VIEW_CONTEXT,
-      ...get().contexts[contextKey],
+      ...current,
       ...patch,
+    }
+    // 路径变化即清空本侧选择（F4 Task 1）：同一路径重写保留既有选择；
+    // 调用方显式携带选择字段时以调用方为准（hydrate/恢复场景）。
+    if (
+      patch.localPath !== undefined &&
+      current?.localPath !== patch.localPath &&
+      patch.localSelectedPaths === undefined
+    ) {
+      next.localSelectedPaths = EMPTY_SELECTED_PATHS
+    }
+    if (
+      patch.remotePath !== undefined &&
+      current?.remotePath !== patch.remotePath &&
+      patch.remoteSelectedPaths === undefined
+    ) {
+      next.remoteSelectedPaths = EMPTY_SELECTED_PATHS
     }
     set((state) => ({
       contexts: { ...state.contexts, [contextKey]: next },

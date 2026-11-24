@@ -3,7 +3,8 @@
 //! - 键为 contextKey（主窗 `${tabId}:${activePaneId}`、popout
 //!   `popout:${sessionId}`），缺省/空串归入 `default`；
 //! - 字段 localPath/localSort/localScrollTop/remotePath/remoteSort/
-//!   remoteScrollTop；未写字段读取默认（无路径、名称升序、滚动 0）；
+//!   remoteScrollTop/localSelectedPaths/remoteSelectedPaths；未写字段读取
+//!   默认（无路径、名称升序、滚动 0、空选择）；
 //! - 写入按 contextKey 合并，不同键互不影响；清理只作用于目标键；
 //! - 持久化（F3 Task 4）：只有 `popout:` 键写入 localStorage
 //!   `tk-sftp-popout-view`（JSON map）；主窗 tab/pane 键保持纯内存；
@@ -47,6 +48,8 @@ describe('sftpViewContext：默认值与键归一化', () => {
     expect(view.remoteSort).toEqual({ key: 'name', direction: 'asc' })
     expect(view.localScrollTop).toBe(0)
     expect(view.remoteScrollTop).toBe(0)
+    expect(view.localSelectedPaths).toEqual([])
+    expect(view.remoteSelectedPaths).toEqual([])
   })
 
   it('contextKey 缺省/空串/null 归入 default，与显式 default 为同一上下文', () => {
@@ -136,6 +139,115 @@ describe('sftpViewContext：读写与隔离', () => {
   })
 })
 
+describe('选择状态：按 contextKey 隔离、路径变化清空本侧', () => {
+  it('local/remote 选择分别写入并隔离；未写侧保持空选择', () => {
+    updateSftpViewContext('tab-a:pane-1', {
+      localSelectedPaths: ['/a/one.txt', '/a/two.txt'],
+      remoteSelectedPaths: ['/r/one.txt'],
+    })
+    updateSftpViewContext('tab-a:pane-2', {
+      localSelectedPaths: ['/b/one.txt'],
+    })
+
+    expect(getSftpViewContext('tab-a:pane-1')).toMatchObject({
+      localSelectedPaths: ['/a/one.txt', '/a/two.txt'],
+      remoteSelectedPaths: ['/r/one.txt'],
+    })
+    expect(getSftpViewContext('tab-a:pane-2')).toMatchObject({
+      localSelectedPaths: ['/b/one.txt'],
+      remoteSelectedPaths: [],
+    })
+  })
+
+  it('本地路径变化只清空本地选择；远端路径变化只清空远端选择', () => {
+    updateSftpViewContext('sel', { localPath: '/local' })
+    updateSftpViewContext('sel', {
+      localSelectedPaths: ['/local/a.txt', '/local/b.txt'],
+      remoteSelectedPaths: ['/remote/a.txt'],
+    })
+
+    updateSftpViewContext('sel', { localPath: '/local/next' })
+    expect(getSftpViewContext('sel').localSelectedPaths).toEqual([])
+    expect(getSftpViewContext('sel').remoteSelectedPaths).toEqual(['/remote/a.txt'])
+
+    updateSftpViewContext('sel', { remotePath: '/remote/next' })
+    expect(getSftpViewContext('sel').remoteSelectedPaths).toEqual([])
+  })
+
+  it('同一路径重写（值未变化）不清空选择', () => {
+    updateSftpViewContext('sel-same', { localPath: '/local' })
+    updateSftpViewContext('sel-same', {
+      localSelectedPaths: ['/local/a.txt'],
+    })
+    updateSftpViewContext('sel-same', { localPath: '/local' })
+    expect(getSftpViewContext('sel-same').localSelectedPaths).toEqual(['/local/a.txt'])
+  })
+
+  it('popout 持久化包含选择；旧记录缺失字段解析为空；非法选择置空但保留其余字段', () => {
+    updateSftpViewContext('popout:42', {
+      localPath: '/local',
+      remotePath: '/remote',
+      localSelectedPaths: ['/local/a.txt'],
+      remoteSelectedPaths: ['/remote/b.txt'],
+    })
+    expect(readPersistedPopoutViewContexts()['popout:42']).toMatchObject({
+      localSelectedPaths: ['/local/a.txt'],
+      remoteSelectedPaths: ['/remote/b.txt'],
+    })
+
+    window.localStorage.setItem(
+      POPOUT_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        // F3 旧记录：没有选择字段 → 空选择，其余字段照常恢复。
+        'popout:old': { localPath: '/legacy/local' },
+        // 非法选择（非数组/含非字符串/空串）→ 置空，不丢弃整条记录。
+        'popout:bad-type': { localPath: '/bad/type', localSelectedPaths: 'nope' },
+        'popout:bad-item': {
+          remotePath: '/bad/item',
+          remoteSelectedPaths: ['/ok', 42],
+        },
+        'popout:bad-empty': { localPath: '/bad/empty', localSelectedPaths: [''] },
+        'popout:valid': {
+          localPath: '/valid/local',
+          localSelectedPaths: ['/valid/local/a.txt'],
+        },
+      }),
+    )
+
+    const persisted = readPersistedPopoutViewContexts()
+    expect(persisted['popout:old']).toMatchObject({
+      localPath: '/legacy/local',
+      localSelectedPaths: [],
+      remoteSelectedPaths: [],
+    })
+    expect(persisted['popout:bad-type']).toMatchObject({
+      localPath: '/bad/type',
+      localSelectedPaths: [],
+    })
+    expect(persisted['popout:bad-item']).toMatchObject({
+      remotePath: '/bad/item',
+      remoteSelectedPaths: [],
+    })
+    expect(persisted['popout:bad-empty']).toMatchObject({
+      localPath: '/bad/empty',
+      localSelectedPaths: [],
+    })
+    expect(persisted['popout:valid']).toMatchObject({
+      localPath: '/valid/local',
+      localSelectedPaths: ['/valid/local/a.txt'],
+      remoteSelectedPaths: [],
+    })
+
+    // hydrate 恢复同 key 的选择（路径未变化）。
+    useSftpViewContextStore.getState().reset()
+    hydratePopoutViewContext('popout:valid')
+    expect(getSftpViewContext('popout:valid')).toMatchObject({
+      localPath: '/valid/local',
+      localSelectedPaths: ['/valid/local/a.txt'],
+    })
+  })
+})
+
 describe('popout 持久化：仅 popout 键落盘', () => {
   it('popout 更新写出 JSON map（字段与 store 一致）；主窗更新不改动 map', () => {
     const popoutView = {
@@ -145,6 +257,8 @@ describe('popout 持久化：仅 popout 键落盘', () => {
       remotePath: '/tmp/work',
       remoteSort: { key: 'name' as const, direction: 'desc' as const },
       remoteScrollTop: 340,
+      localSelectedPaths: ['/home/user/docs'],
+      remoteSelectedPaths: ['/tmp/work'],
     }
     updateSftpViewContext('popout:42', popoutView)
 
@@ -227,6 +341,8 @@ describe('popout 持久化：仅 popout 键落盘', () => {
         localScrollTop: 0,
         remoteSort: { key: 'name', direction: 'asc' },
         remoteScrollTop: 0,
+        localSelectedPaths: [],
+        remoteSelectedPaths: [],
       },
     })
 

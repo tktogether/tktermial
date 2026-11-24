@@ -7,8 +7,13 @@
 //!   钩子（Task 9 起由浏览器上报的入栏状态驱动，容器结构不变）；
 //! - 冲突回调由上层注入（T10 接 ConflictDialog）；缺省时浏览器提示且
 //!   不入队（安全默认）。
+//! - 对侧路径（F4 Task 1）：浏览器经 onPathChange 回传当前路径，DualPane
+//!   汇总后把 peerPath 传给对侧（本地批量上传目标=远端路径，远端批量下载
+//!   目标=本地路径）；任一侧路径未就绪时对侧按钮禁用。
+//! - 批量完成刷新（F4 Task 1）：上传成功后通知远端栏刷新，下载成功后通知
+//!   本地栏刷新；刷新信号按侧独立递增，不改变各栏当前路径/排序/选择。
 
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import LocalBrowser from './LocalBrowser'
 import RemoteBrowser from './RemoteBrowser'
@@ -34,6 +39,26 @@ export default function DualPane({
 }: DualPaneProps) {
   const { t } = useTranslation()
   const [dragOver, setDragOver] = useState({ local: false, remote: false })
+  // 两侧当前路径（浏览器上报）：null 表示尚未就绪/解析失败。
+  const [localPath, setLocalPath] = useState<string | null>(null)
+  const [remotePath, setRemotePath] = useState<string | null>(null)
+  // 批量传输完成后的对侧列表刷新信号（只递增；各栏保持自身上下文）。
+  const [localRefreshSignal, setLocalRefreshSignal] = useState(0)
+  const [remoteRefreshSignal, setRemoteRefreshSignal] = useState(0)
+
+  const handleLocalPathChange = useCallback((next: string | null) => {
+    setLocalPath(next)
+  }, [])
+  const handleRemotePathChange = useCallback((next: string | null) => {
+    setRemotePath(next)
+  }, [])
+  const handleBatchUploaded = useCallback(() => {
+    setRemoteRefreshSignal((signal) => signal + 1)
+  }, [])
+  const handleBatchDownloaded = useCallback(() => {
+    setLocalRefreshSignal((signal) => signal + 1)
+  }, [])
+
   return (
     <div className="dual-pane" data-testid="dual-pane" data-split="50-50">
       <section
@@ -48,6 +73,10 @@ export default function DualPane({
           hostId={hostId}
           sessionId={sessionId}
           onConflict={onConflict}
+          peerPath={remotePath ?? undefined}
+          onPathChange={handleLocalPathChange}
+          refreshSignal={localRefreshSignal}
+          onBatchUploaded={handleBatchUploaded}
           onDragOverChange={(over) => setDragOver((state) => ({ ...state, local: over }))}
         />
       </section>
@@ -63,6 +92,10 @@ export default function DualPane({
           hostId={hostId}
           sessionId={sessionId}
           onConflict={onConflict}
+          peerPath={localPath ?? undefined}
+          onPathChange={handleRemotePathChange}
+          refreshSignal={remoteRefreshSignal}
+          onBatchDownloaded={handleBatchDownloaded}
           onDragOverChange={(over) => setDragOver((state) => ({ ...state, remote: over }))}
         />
       </section>

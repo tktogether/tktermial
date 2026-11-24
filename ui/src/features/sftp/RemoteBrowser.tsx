@@ -31,6 +31,12 @@
 //! - 视图上下文（F3 Task 1）：按 contextKey 恢复/写回 remotePath、
 //!   remoteSort 与 `.sftp-list` 滚动位置；有保存路径直接加载，否则 `/`；
 //!   读取失败保留该路径供重试；contextKey/sessionId 变化由外层 key 重挂载。
+//! - 多选与批量操作（F4 Task 1）：选择模式显示逐行复选框（目录行禁用）；
+//!   工具栏全选文件/清空/已选数量；“下载选中”只对选中的文件逐项
+//!   enqueueTransferWithConflict（沿用 onConflict），目标为本地 peerPath；
+//!   “删除选中”仅文件，应用内 ConfirmDialog（数量 + 路径）后逐项
+//!   remote_remove(isDir=false)，部分失败保留失败项选中并刷新列表。
+//!   选择按 contextKey 隔离，路径变化由 store 清空本侧选择。
 
 import {
   useEffect,
@@ -65,6 +71,7 @@ import {
   getSftpViewContext,
   normalizeContextKey,
   updateSftpViewContext,
+  useSftpViewContextStore,
 } from './sftpViewContext'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
@@ -73,6 +80,7 @@ import {
   dropTargetDirectory,
   hasDragMime,
   isSafeEntryName,
+  joinLocalPath,
   joinRemotePath,
   readDragPayload,
   useDragOverSignal,
@@ -88,6 +96,7 @@ import {
   renameRemote,
   type ConflictHandler,
   type RemoteEntry,
+  type TransferAddResult,
   type TransferJob,
 } from './transferApi'
 
@@ -105,6 +114,27 @@ export interface RemoteBrowserProps {
   onConflict?: ConflictHandler
   /** 跨栏拖拽入栏状态（DualPane 消费）。 */
   onDragOverChange?: (over: boolean) => void
+  /** 对侧（本地）当前路径；缺省表示不可用（批量下载禁用）。 */
+  peerPath?: string
+  /** 当前路径回传（DualPane 汇总后作为本地栏的 peerPath）。 */
+  onPathChange?: (path: string | null) => void
+  /** 对侧批量上传完成后的刷新信号（递增触发本栏重新拉取列表）。 */
+  refreshSignal?: number
+  /** 批量下载完成（DualPane 据此刷新本地栏）。 */
+  onBatchDownloaded?: () => void
+}
+
+/** 批量操作结果提示：成功/部分失败（含原始错误 title）。 */
+interface BatchNotice {
+  kind: 'success' | 'partial'
+  message: string
+  detail?: string
+}
+
+/** 批量删除失败项：路径 + 原始错误（汇总展示/title）。 */
+interface BatchDeleteFailure {
+  path: string
+  error: string
 }
 
 /** 本地源载荷守卫：字段缺失/类型不符/名称不安全均拒绝（上传侧防御）。 */
@@ -193,6 +223,10 @@ function RemoteBrowserView({
   sessionId,
   onConflict,
   onDragOverChange,
+  peerPath,
+  onPathChange,
+  refreshSignal,
+  onBatchDownloaded,
 }: RemoteBrowserViewProps) {
   const { t } = useTranslation()
   // 当前 contextKey 的初始视图：有保存路径直接加载，否则远端根 `/`。
@@ -227,6 +261,39 @@ function RemoteBrowserView({
     deleted: number
     failed: number
   } | null>(null)
+  // 多选与批量操作（F4 Task 1）：选择模式、进行态、结果提示与待删除快照。
+  const [selecting, setSelecting] = useState(
+    () => initialView.remoteSelectedPaths.length > 0,
+  )
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchNotice, setBatchNotice] = useState<BatchNotice | null>(null)
+  const [pendingBatchDelete, setPendingBatchDelete] = useState<
+    RemoteEntry[] | null
+  >(null)
+  // 选择只存路径；订阅当前 contextKey 的选择数组（滚动/列表更新不换引用）。
+  const selectedPaths = useSftpViewContextStore(
+    (state) =>
+      state.contexts[contextKey]?.remoteSelectedPaths ??
+      initialView.remoteSelectedPaths,
+  )
+  // 当前路径回传（ref 避免 DualPane 内联回调导致 effect 反复执行）。
+  const onPathChangeRef = useRef(onPathChange)
+  useEffect(() => {
+    onPathChangeRef.current = onPathChange
+  }, [onPathChange])
+  useEffect(() => {
+    onPathChangeRef.current?.(path)
+  }, [path])
+  // 对侧批量上传完成：递增信号触发当前目录重新拉取（保留路径/排序/选择）。
+  const refreshSignalRef = useRef(refreshSignal ?? 0)
+  useEffect(() => {
+    const signal = refreshSignal ?? 0
+    if (signal === refreshSignalRef.current) return
+    refreshSignalRef.current = signal
+    setLoading(true)
+    setError(null)
+    setReloadToken((token) => token + 1)
+  }, [refreshSignal])
 
   /** 重新拉取当前路径（动作成功后 / error 重试 / 工具栏刷新）：回到 loading
    * 态；不重置动作错误条（显式刷新用于动作结果不确定后的对账）。 */
@@ -331,6 +398,162 @@ function RemoteBrowserView({
   // 清理入口门控：会话号必须是正安全整数（断开/未建立时禁用并说明原因）。
   const sessionValid = Number.isSafeInteger(sessionId) && sessionId > 0
   const loadFailure: LoadFailureKind | null = error === null ? null : classifyLoadFailure(error)
+
+  // —— 多选（F4 Task 1）——
+  const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths])
+  const fileEntries = useMemo(
+    () => sortedEntries.filter((entry) => !entry.is_dir),
+    [sortedEntries],
+  )
+  // 批量动作只作用于当前目录中确实存在的已选文件；陈旧路径不参与动作。
+  const selectedFiles = useMemo(
+    () => fileEntries.filter((entry) => selectedSet.has(entry.path)),
+    [fileEntries, selectedSet],
+  )
+  const selectedCount = selectedFiles.length
+
+  /** 写入本侧选择（路径数组；不存条目对象）。 */
+  const writeSelection = (paths: readonly string[]): void => {
+    updateSftpViewContext(contextKey, { remoteSelectedPaths: paths })
+  }
+
+  /** 选择模式开关：退出时清空选择，避免隐藏选择继续参与批量动作。 */
+  const toggleSelecting = (): void => {
+    if (selecting) writeSelection([])
+    setSelecting((current) => !current)
+  }
+
+  const togglePath = (entryPath: string): void => {
+    writeSelection(
+      selectedSet.has(entryPath)
+        ? selectedPaths.filter((current) => current !== entryPath)
+        : [...selectedPaths, entryPath],
+    )
+  }
+
+  const selectAllFiles = (): void => {
+    setSelecting(true)
+    writeSelection(fileEntries.map((entry) => entry.path))
+  }
+
+  /** 下载选中文件：逐文件冲突解析入队；目标为本地当前路径。 */
+  const runBatchDownload = async (): Promise<void> => {
+    if (
+      batchBusy ||
+      !sessionValid ||
+      peerPath === undefined ||
+      selectedFiles.length === 0
+    ) {
+      return
+    }
+    setBatchBusy(true)
+    setBatchNotice(null)
+    setDropNotice(null)
+    setActionError(null)
+    const requests: EnqueueRequest[] = []
+    const results: TransferAddResult[] = []
+    let skipped = 0
+    let unhandled = 0
+    let invalid = 0
+    let failed = 0
+    let detail: string | undefined
+    for (const entry of selectedFiles) {
+      const job: TransferJob = {
+        session_id: sessionId,
+        direction: 'download',
+        local_path: joinLocalPath(peerPath, entry.name),
+        remote_path: entry.path,
+      }
+      try {
+        const resolution = await enqueueTransferWithConflict(job, onConflict)
+        if (resolution.outcome === 'queued' && resolution.results !== undefined) {
+          requests.push({
+            hostId,
+            sessionId,
+            direction: 'download',
+            localPath: job.local_path,
+            remotePath: job.remote_path,
+            size: Number.isFinite(entry.size) && entry.size > 0 ? entry.size : 0,
+          })
+          results.push(...resolution.results)
+        } else if (resolution.outcome === 'skipped') {
+          skipped += 1
+        } else if (resolution.outcome === 'conflict-unhandled') {
+          unhandled += 1
+        } else {
+          invalid += 1
+        }
+      } catch (reason) {
+        failed += 1
+        detail = errorText(reason)
+      }
+    }
+    if (requests.length > 0) {
+      await useTransferStore.getState().trackEnqueued(requests, results)
+    }
+    const queued = requests.length
+    setBatchBusy(false)
+    setBatchNotice({
+      kind:
+        failed + unhandled + invalid > 0 || skipped > 0 ? 'partial' : 'success',
+      message: t('sftp.batchDownloadSummary', {
+        queued,
+        skipped,
+        unhandled,
+        invalid,
+        failed,
+      }),
+      ...(detail === undefined ? {} : { detail }),
+    })
+    writeSelection([])
+    onBatchDownloaded?.()
+  }
+
+  /** 打开批量删除确认：快照当前已选文件（只包含文件条目）。 */
+  const requestBatchDelete = (): void => {
+    if (batchBusy || !sessionValid || selectedFiles.length === 0) return
+    setActionError(null)
+    setBatchNotice(null)
+    setPendingBatchDelete([...selectedFiles])
+  }
+
+  /** 确认批量删除：逐项 remote_remove(file)；部分失败保留失败项选择并刷新。 */
+  const confirmBatchDelete = async (): Promise<void> => {
+    const targets = pendingBatchDelete
+    setPendingBatchDelete(null)
+    if (targets === null || targets.length === 0) return
+    setBatchBusy(true)
+    setBatchNotice(null)
+    setActionError(null)
+    const failures: BatchDeleteFailure[] = []
+    let deleted = 0
+    for (const entry of targets) {
+      try {
+        await removeRemote(sessionId, entry.path, false)
+        deleted += 1
+      } catch (reason) {
+        failures.push({ path: entry.path, error: errorText(reason) })
+      }
+    }
+    // 失败项保持选中（路径），成功项从选择中移除；随后刷新列表。
+    writeSelection(failures.map((failure) => failure.path))
+    setBatchBusy(false)
+    setBatchNotice({
+      kind: failures.length > 0 ? 'partial' : 'success',
+      message: t('sftp.batchDeleteSummary', {
+        deleted,
+        failed: failures.length,
+      }),
+      ...(failures.length === 0
+        ? {}
+        : {
+            detail: failures
+              .map((failure) => `${failure.path}: ${failure.error}`)
+              .join('\n'),
+          }),
+    })
+    reload()
+  }
 
   /** 打开清理对话框：快照当前远端目录与传输 store 的非 done partPath。 */
   const openCleanup = (): void => {
@@ -587,14 +810,18 @@ function RemoteBrowserView({
 
   const renderRow = (entry: RemoteEntry): ReactNode => {
     const isDir = entry.is_dir
+    const selected = !isDir && selectedSet.has(entry.path)
     return (
       <div
         key={entry.path}
-        className={`sftp-row${isDir ? ' dir' : ''}`}
+        className={`sftp-row${isDir ? ' dir' : ''}${selecting ? ' selecting' : ''}${
+          selected ? ' selected' : ''
+        }`}
         data-testid={`remote-entry-${entry.name}`}
         data-name={entry.name}
         data-path={entry.path}
         data-is-dir={isDir ? '1' : '0'}
+        data-selected={selected ? '1' : '0'}
         // 目录行 v1 不可拖拽（其后由 Task 9 支持目录传输）；title 提示原因。
         draggable={!isDir}
         title={isDir ? t('sftp.dragDirHint') : undefined}
@@ -602,6 +829,27 @@ function RemoteBrowserView({
         onContextMenu={(event) => rowMenu(entry, event)}
         onDragStart={isDir ? undefined : startDrag(entry)}
       >
+        {selecting && (
+          <span className="sftp-row-check">
+            <input
+              type="checkbox"
+              checked={selected}
+              disabled={isDir}
+              aria-label={
+                isDir
+                  ? t('sftp.selectDirectoryDisabled', { name: entry.name })
+                  : t('sftp.selectFile', { name: entry.name })
+              }
+              title={
+                isDir ? t('sftp.directorySelectionUnsupported') : undefined
+              }
+              onChange={() => {
+                if (!isDir) togglePath(entry.path)
+              }}
+              onClick={(event) => event.stopPropagation()}
+            />
+          </span>
+        )}
         {isDir ? (
           <Folder size={14} strokeWidth={1.5} aria-hidden="true" className="sftp-icon" />
         ) : (
@@ -659,6 +907,7 @@ function RemoteBrowserView({
       data-host-id={hostId ?? ''}
       data-session-id={String(sessionId)}
       data-path={path}
+      data-peer-path={peerPath ?? ''}
       aria-busy={loading}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -749,6 +998,105 @@ function RemoteBrowserView({
       </div>
 
       <SortControls sort={sort} onChange={changeSort} testIdPrefix="remote" />
+
+      <div
+        className="sftp-selectbar"
+        role="toolbar"
+        aria-label={t('sftp.selectionToolbar')}
+      >
+        <button
+          type="button"
+          className="sftp-select-btn"
+          aria-pressed={selecting}
+          title={t('sftp.selectMode')}
+          onClick={toggleSelecting}
+        >
+          {t('sftp.selectMode')}
+        </button>
+        <button
+          type="button"
+          className="sftp-select-btn"
+          disabled={fileEntries.length === 0}
+          onClick={selectAllFiles}
+        >
+          {t('sftp.selectAllFiles')}
+        </button>
+        <button
+          type="button"
+          className="sftp-select-btn"
+          disabled={selectedPaths.length === 0}
+          onClick={() => writeSelection([])}
+        >
+          {t('sftp.clearSelection')}
+        </button>
+        <span
+          className="sftp-selection-count"
+          data-testid="remote-selection-count"
+          role="status"
+          aria-live="polite"
+        >
+          {t('sftp.selectedCount', { count: selectedCount })}
+        </span>
+        <span className="sftp-selectbar-spacer" aria-hidden="true" />
+        <button
+          type="button"
+          className="sftp-select-btn"
+          disabled={
+            batchBusy ||
+            !sessionValid ||
+            peerPath === undefined ||
+            selectedCount === 0
+          }
+          title={
+            !sessionValid
+              ? t('sftp.batchSessionDownloadUnavailable')
+              : peerPath === undefined
+                ? t('sftp.batchPeerUnavailableDownload')
+                : selectedCount === 0
+                  ? t('sftp.batchNoSelection')
+                  : batchBusy
+                    ? t('sftp.batchBusy')
+                    : t('sftp.downloadSelected')
+          }
+          onClick={() => {
+            void runBatchDownload()
+          }}
+        >
+          {t('sftp.downloadSelected')}
+        </button>
+        <button
+          type="button"
+          className="sftp-select-btn danger"
+          disabled={
+            batchBusy ||
+            !sessionValid ||
+            selectedCount === 0
+          }
+          title={
+            !sessionValid
+              ? t('sftp.batchSessionDeleteUnavailable')
+              : selectedCount === 0
+                ? t('sftp.batchNoSelection')
+                : batchBusy
+                  ? t('sftp.batchBusy')
+                  : t('sftp.deleteSelected')
+          }
+          onClick={requestBatchDelete}
+        >
+          {t('sftp.deleteSelected')}
+        </button>
+      </div>
+
+      {batchNotice !== null && (
+        <div
+          className={`sftp-batch-notice ${batchNotice.kind}`}
+          data-testid="remote-batch-notice"
+          role={batchNotice.kind === 'partial' ? 'alert' : 'status'}
+          title={batchNotice.detail ?? batchNotice.message}
+        >
+          {batchNotice.message}
+        </div>
+      )}
 
       {dropNotice !== null && (
         <div
@@ -850,6 +1198,23 @@ function RemoteBrowserView({
         }
         onConfirm={confirmDelete}
         onCancel={() => setPendingDelete(null)}
+      />
+
+      <ConfirmDialog
+        open={pendingBatchDelete !== null}
+        title={t('confirm.deleteTitle')}
+        message={
+          pendingBatchDelete === null
+            ? ''
+            : t('sftp.confirmDeleteSelected', {
+                count: pendingBatchDelete.length,
+                paths: pendingBatchDelete.map((entry) => entry.path).join('\n'),
+              })
+        }
+        onConfirm={() => {
+          void confirmBatchDelete()
+        }}
+        onCancel={() => setPendingBatchDelete(null)}
       />
 
       <ConfirmDialog

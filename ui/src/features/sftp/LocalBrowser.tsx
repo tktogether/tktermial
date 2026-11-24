@@ -22,6 +22,11 @@
 //! - 视图上下文（F3 Task 1）：按 contextKey 恢复/写回 localPath、localSort
 //!   与 `.sftp-list` 滚动位置；有保存路径直接加载，否则 homeDir；读取
 //!   失败保留该路径供重试；contextKey 变化由外层 key 重挂载，不串用。
+//! - 多选与批量上传（F4 Task 1）：选择模式显示逐行复选框（目录行禁用）；
+//!   工具栏全选文件/清空/已选数量；“上传选中”只对选中的文件逐项
+//!   enqueueTransferWithConflict（沿用 onConflict），目标为远端 peerPath；
+//!   完成后清空本侧选择并通知远端栏刷新。选择按 contextKey 隔离，路径
+//!   变化由 store 清空本侧选择。
 
 import {
   useEffect,
@@ -45,6 +50,7 @@ import {
   getSftpViewContext,
   normalizeContextKey,
   updateSftpViewContext,
+  useSftpViewContextStore,
 } from './sftpViewContext'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
@@ -54,6 +60,7 @@ import {
   hasDragMime,
   isSafeEntryName,
   joinLocalPath,
+  joinRemotePath,
   readDragPayload,
   useDragOverSignal,
   type DropNotice,
@@ -65,6 +72,7 @@ import {
   listLocalDirectory,
   type ConflictHandler,
   type LocalEntry,
+  type TransferAddResult,
   type TransferJob,
 } from './transferApi'
 
@@ -82,6 +90,21 @@ export interface LocalBrowserProps {
   onConflict?: ConflictHandler
   /** 跨栏拖拽入栏状态（DualPane 消费）。 */
   onDragOverChange?: (over: boolean) => void
+  /** 对侧（远端）当前路径；缺省表示不可用（批量上传禁用）。 */
+  peerPath?: string
+  /** 当前路径回传（DualPane 汇总后作为远端栏的 peerPath）。 */
+  onPathChange?: (path: string | null) => void
+  /** 对侧批量下载完成后的刷新信号（递增触发本栏重新拉取列表）。 */
+  refreshSignal?: number
+  /** 批量上传完成（DualPane 据此刷新远端栏）。 */
+  onBatchUploaded?: () => void
+}
+
+/** 批量操作结果提示：成功/部分失败（含原始错误 title）。 */
+interface BatchNotice {
+  kind: 'success' | 'partial'
+  message: string
+  detail?: string
 }
 
 /** 远端源载荷守卫：字段缺失/类型不符/名称不安全均拒绝（下载侧防护）。 */
@@ -182,6 +205,10 @@ function LocalBrowserView({
   sessionId,
   onConflict,
   onDragOverChange,
+  peerPath,
+  onPathChange,
+  refreshSignal,
+  onBatchUploaded,
 }: LocalBrowserViewProps) {
   const { t } = useTranslation()
   // 当前 contextKey 的初始视图：有保存路径直接以该路径加载，否则走 homeDir。
@@ -211,7 +238,39 @@ function LocalBrowserView({
     deleted: number
     failed: number
   } | null>(null)
+  // 多选（F4 Task 1）：选择模式 + 批量上传进行态/结果提示。
+  const [selecting, setSelecting] = useState(
+    () => initialView.localSelectedPaths.length > 0,
+  )
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchNotice, setBatchNotice] = useState<BatchNotice | null>(null)
+  // 选择只存路径；订阅当前 contextKey 的选择数组（滚动/列表更新不换引用）。
+  const selectedPaths = useSftpViewContextStore(
+    (state) =>
+      state.contexts[contextKey]?.localSelectedPaths ??
+      initialView.localSelectedPaths,
+  )
   const dragOver = useDragOverSignal(onDragOverChange)
+  // 当前路径回传（ref 避免 DualPane 内联回调导致 effect 反复执行）。
+  const onPathChangeRef = useRef(onPathChange)
+  useEffect(() => {
+    onPathChangeRef.current = onPathChange
+  }, [onPathChange])
+  useEffect(() => {
+    onPathChangeRef.current?.(path)
+  }, [path])
+  // 对侧批量下载完成：递增信号触发当前目录重新拉取（保留路径/排序/选择）。
+  const refreshSignalRef = useRef(refreshSignal ?? 0)
+  useEffect(() => {
+    const signal = refreshSignal ?? 0
+    if (signal === refreshSignalRef.current) return
+    refreshSignalRef.current = signal
+    setLoading(true)
+    setError(null)
+    setHomeError(null)
+    setReloadToken((token) => token + 1)
+  }, [refreshSignal])
+  const sessionValid = Number.isSafeInteger(sessionId) && sessionId > 0
 
   // 起始路径与列表：path 为 null 时先解析 homeDir；失败落到可重试错误。
   // 卸载或切换时丢弃晚到的结果（防止旧目录响应覆盖新目录）。
@@ -281,6 +340,117 @@ function LocalBrowserView({
     () => sortDirectoryEntries(entries, sort, (entry) => entry.mtime_secs),
     [entries, sort],
   )
+
+  // —— 多选（F4 Task 1）——
+  const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths])
+  const fileEntries = useMemo(
+    () => sortedEntries.filter((entry) => !entry.is_dir),
+    [sortedEntries],
+  )
+  // 批量动作只作用于当前目录中确实存在的已选文件；陈旧路径不参与入队。
+  const selectedFiles = useMemo(
+    () => fileEntries.filter((entry) => selectedSet.has(entry.path)),
+    [fileEntries, selectedSet],
+  )
+  const selectedCount = selectedFiles.length
+
+  /** 写入本侧选择（路径数组；不存条目对象）。 */
+  const writeSelection = (paths: readonly string[]): void => {
+    updateSftpViewContext(contextKey, { localSelectedPaths: paths })
+  }
+
+  /** 选择模式开关：退出时清空选择，避免隐藏选择继续参与批量动作。 */
+  const toggleSelecting = (): void => {
+    if (selecting) writeSelection([])
+    setSelecting((current) => !current)
+  }
+
+  const togglePath = (entryPath: string): void => {
+    writeSelection(
+      selectedSet.has(entryPath)
+        ? selectedPaths.filter((current) => current !== entryPath)
+        : [...selectedPaths, entryPath],
+    )
+  }
+
+  const selectAllFiles = (): void => {
+    setSelecting(true)
+    writeSelection(fileEntries.map((entry) => entry.path))
+  }
+
+  /** 上传选中文件：逐文件冲突解析入队；目标为远端当前路径。 */
+  const runBatchUpload = async (): Promise<void> => {
+    if (
+      batchBusy ||
+      !sessionValid ||
+      peerPath === undefined ||
+      selectedFiles.length === 0
+    ) {
+      return
+    }
+    setBatchBusy(true)
+    setBatchNotice(null)
+    setDropNotice(null)
+    const requests: EnqueueRequest[] = []
+    const results: TransferAddResult[] = []
+    let skipped = 0
+    let unhandled = 0
+    let invalid = 0
+    let failed = 0
+    let detail: string | undefined
+    for (const entry of selectedFiles) {
+      const job: TransferJob = {
+        session_id: sessionId,
+        direction: 'upload',
+        local_path: entry.path,
+        remote_path: joinRemotePath(peerPath, entry.name),
+      }
+      try {
+        const resolution = await enqueueTransferWithConflict(job, onConflict)
+        if (resolution.outcome === 'queued' && resolution.results !== undefined) {
+          requests.push({
+            hostId,
+            sessionId,
+            direction: 'upload',
+            localPath: job.local_path,
+            remotePath: job.remote_path,
+            size: Number.isFinite(entry.size) && entry.size > 0 ? entry.size : 0,
+          })
+          results.push(...resolution.results)
+        } else if (resolution.outcome === 'skipped') {
+          skipped += 1
+        } else if (resolution.outcome === 'conflict-unhandled') {
+          unhandled += 1
+        } else {
+          invalid += 1
+        }
+      } catch (reason) {
+        failed += 1
+        detail = errorText(reason)
+      }
+    }
+    if (requests.length > 0) {
+      // 队列视图按每文件后端结果登记（rename 目标由 trackEnqueued 落位）。
+      await useTransferStore.getState().trackEnqueued(requests, results)
+    }
+    const queued = requests.length
+    setBatchBusy(false)
+    setBatchNotice({
+      kind:
+        failed + unhandled + invalid > 0 || skipped > 0 ? 'partial' : 'success',
+      message: t('sftp.batchUploadSummary', {
+        queued,
+        skipped,
+        unhandled,
+        invalid,
+        failed,
+      }),
+      ...(detail === undefined ? {} : { detail }),
+    })
+    // 完成后清空选择（失败项也不保留，便于立即重选重试）。
+    writeSelection([])
+    onBatchUploaded?.()
+  }
 
   /** 切换目录（清空旧列表与错误；同路径点击不重复拉取）。 */
   const navigate = (next: string): void => {
@@ -438,19 +608,44 @@ function LocalBrowserView({
 
   const renderRow = (entry: LocalEntry): ReactNode => {
     const isDir = entry.is_dir
+    const selected = !isDir && selectedSet.has(entry.path)
     return (
       <div
         key={entry.path}
-        className={`sftp-row${isDir ? ' dir' : ''}`}
+        className={`sftp-row${isDir ? ' dir' : ''}${selecting ? ' selecting' : ''}${
+          selected ? ' selected' : ''
+        }`}
         data-testid={`local-entry-${entry.name}`}
         data-name={entry.name}
         data-path={entry.path}
         data-is-dir={isDir ? '1' : '0'}
+        data-selected={selected ? '1' : '0'}
         // 文件行为拖拽源；目录行保持可尝试但 dragstart 被阻止并提示。
         draggable
         onClick={isDir ? () => navigate(entry.path) : undefined}
         onDragStart={startDrag(entry)}
       >
+        {selecting && (
+          <span className="sftp-row-check">
+            <input
+              type="checkbox"
+              checked={selected}
+              disabled={isDir}
+              aria-label={
+                isDir
+                  ? t('sftp.selectDirectoryDisabled', { name: entry.name })
+                  : t('sftp.selectFile', { name: entry.name })
+              }
+              title={
+                isDir ? t('sftp.directorySelectionUnsupported') : undefined
+              }
+              onChange={() => {
+                if (!isDir) togglePath(entry.path)
+              }}
+              onClick={(event) => event.stopPropagation()}
+            />
+          </span>
+        )}
         {isDir ? (
           <Folder size={14} strokeWidth={1.5} aria-hidden="true" className="sftp-icon" />
         ) : (
@@ -478,6 +673,16 @@ function LocalBrowserView({
   const breadcrumb = path === null ? null : localPathCrumbs(path)
   const parent = path === null ? null : parentLocalPath(path)
   const failure = homeError ?? error
+  // 上传选中门控：会话有效 → 对侧路径可用 → 有选中文件 → 非批量进行中。
+  const uploadDisabledReason = !sessionValid
+    ? t('sftp.batchSessionUploadUnavailable')
+    : peerPath === undefined
+      ? t('sftp.batchPeerUnavailableUpload')
+      : selectedCount === 0
+        ? t('sftp.batchNoSelection')
+        : batchBusy
+          ? t('sftp.batchBusy')
+          : undefined
 
   return (
     <div
@@ -485,6 +690,7 @@ function LocalBrowserView({
       data-testid="local-browser"
       data-context-key={contextKey}
       data-path={path ?? ''}
+      data-peer-path={peerPath ?? ''}
       aria-busy={loading}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -554,6 +760,69 @@ function LocalBrowserView({
       </div>
 
       <SortControls sort={sort} onChange={changeSort} testIdPrefix="local" />
+
+      <div
+        className="sftp-selectbar"
+        role="toolbar"
+        aria-label={t('sftp.selectionToolbar')}
+      >
+        <button
+          type="button"
+          className="sftp-select-btn"
+          aria-pressed={selecting}
+          title={t('sftp.selectMode')}
+          onClick={toggleSelecting}
+        >
+          {t('sftp.selectMode')}
+        </button>
+        <button
+          type="button"
+          className="sftp-select-btn"
+          disabled={fileEntries.length === 0}
+          onClick={selectAllFiles}
+        >
+          {t('sftp.selectAllFiles')}
+        </button>
+        <button
+          type="button"
+          className="sftp-select-btn"
+          disabled={selectedPaths.length === 0}
+          onClick={() => writeSelection([])}
+        >
+          {t('sftp.clearSelection')}
+        </button>
+        <span
+          className="sftp-selection-count"
+          data-testid="local-selection-count"
+          role="status"
+          aria-live="polite"
+        >
+          {t('sftp.selectedCount', { count: selectedCount })}
+        </span>
+        <span className="sftp-selectbar-spacer" aria-hidden="true" />
+        <button
+          type="button"
+          className="sftp-select-btn"
+          disabled={uploadDisabledReason !== undefined}
+          title={uploadDisabledReason ?? t('sftp.uploadSelected')}
+          onClick={() => {
+            void runBatchUpload()
+          }}
+        >
+          {t('sftp.uploadSelected')}
+        </button>
+      </div>
+
+      {batchNotice !== null && (
+        <div
+          className={`sftp-batch-notice ${batchNotice.kind}`}
+          data-testid="local-batch-notice"
+          role={batchNotice.kind === 'partial' ? 'alert' : 'status'}
+          title={batchNotice.detail ?? batchNotice.message}
+        >
+          {batchNotice.message}
+        </div>
+      )}
 
       {dropNotice !== null && (
         <div
