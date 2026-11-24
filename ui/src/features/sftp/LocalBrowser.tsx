@@ -45,6 +45,7 @@ import {
   useRef,
   useState,
   type DragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type UIEvent,
 } from 'react'
@@ -295,6 +296,16 @@ function validateLocalPathInput(raw: string): LocalPathValidation {
     if (uncShareRoot(value) === null) return { ok: false, reason: 'uncInvalid' }
     return { ok: true, path: normalizeLocalPath(value) }
   }
+  // Windows 也接受 `//server/share` 形式的 UNC：统一归一为 `\\server\share`，
+  // 保证后续面包屑/上级/请求字符串与盘符菜单一致（POSIX 双斜杠路径的
+  // 差异属已知限制，Linux 非本任务交付目标）。
+  if (value.startsWith('//')) {
+    const normalized = value.replace(/\//g, '\\')
+    if (uncShareRoot(normalized) === null) {
+      return { ok: false, reason: 'uncInvalid' }
+    }
+    return { ok: true, path: normalizeLocalPath(normalized) }
+  }
   if (value.startsWith('/')) {
     return { ok: true, path: normalizeLocalPath(value) }
   }
@@ -393,6 +404,8 @@ function LocalBrowserView({
   const pathFocusedRef = useRef(false)
   const [pathError, setPathError] = useState<string | null>(null)
   const [pathBusy, setPathBusy] = useState(false)
+  // 同步镜像：同一事件循环内的重复 Enter 不能穿过 state 更新时序。
+  const pathBusyRef = useRef(false)
   const [rootsOpen, setRootsOpen] = useState(false)
   const [roots, setRoots] = useState<LocalRoot[]>([])
   const [rootsLoading, setRootsLoading] = useState(false)
@@ -408,6 +421,10 @@ function LocalBrowserView({
   )
   const rootButtonRef = useRef<HTMLButtonElement | null>(null)
   const rootMenuRef = useRef<HTMLDivElement | null>(null)
+  const pathInputRef = useRef<HTMLInputElement | null>(null)
+  // 菜单关闭后的焦点目标（Esc/选择→触发按钮；Tab→相邻控件；外点→无）；
+  // 在提交移除菜单后再聚焦，避免被移除的聚焦节点把 activeElement 落回 body。
+  const rootsRestoreFocusRef = useRef<'trigger' | 'input' | null>(null)
   // 选择只存路径；订阅当前 contextKey 的选择数组（滚动/列表更新不换引用）。
   const selectedPaths = useSftpViewContextStore(
     (state) =>
@@ -446,11 +463,12 @@ function LocalBrowserView({
       mountedRef.current = false
     }
   }, [])
-  // 盘符菜单打开期间：外部点击 / Esc 关闭，并丢弃晚到的盘符结果。
+  // 盘符菜单打开期间：外部点击取消焦点回填，Esc 关闭并把焦点交还触发按钮。
   useEffect(() => {
     if (!rootsOpen) return
-    const close = (): void => {
+    const close = (focusTarget: 'trigger' | 'input' | null): void => {
       rootsSeqRef.current += 1
+      rootsRestoreFocusRef.current = focusTarget
       setRootsOpen(false)
       setRootsLoading(false)
     }
@@ -459,10 +477,10 @@ function LocalBrowserView({
       if (!(target instanceof Node)) return
       if (rootMenuRef.current?.contains(target) === true) return
       if (rootButtonRef.current?.contains(target) === true) return
-      close()
+      close(null)
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') close()
+      if (event.key === 'Escape') close('trigger')
     }
     window.addEventListener('mousedown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
@@ -471,7 +489,37 @@ function LocalBrowserView({
       window.removeEventListener('keydown', onKeyDown)
     }
   }, [rootsOpen])
+  // 菜单关闭后按目标回焦（提交卸载完成后再聚焦）。
+  useEffect(() => {
+    if (rootsOpen) return
+    const target = rootsRestoreFocusRef.current
+    if (target === null) return
+    rootsRestoreFocusRef.current = null
+    if (target === 'trigger') rootButtonRef.current?.focus()
+    else pathInputRef.current?.focus()
+  }, [rootsOpen])
+  // 菜单打开后把焦点放到首个可用菜单项；加载中先聚焦菜单容器，列表到达
+  // 后再落到首项。用户已把焦点移入菜单（如刷新/方向键）时不抢占。
+  useEffect(() => {
+    if (!rootsOpen) return
+    const menu = rootMenuRef.current
+    if (menu === null) return
+    const active = document.activeElement
+    if (
+      active instanceof HTMLElement &&
+      active !== menu &&
+      menu.contains(active)
+    ) {
+      return
+    }
+    const first = menu.querySelector<HTMLElement>(
+      '[role="menuitem"]:not([disabled])',
+    )
+    if (first !== null) first.focus()
+    else menu.focus()
+  }, [rootsOpen, rootsLoading, rootsError, roots])
   const batchHintId = useId()
+  const rootMenuId = useId()
   const sessionValid = Number.isSafeInteger(sessionId) && sessionId > 0
 
   // 起始路径与列表：path 为 null 时先解析 homeDir；失败落到可重试错误。
@@ -831,6 +879,7 @@ function LocalBrowserView({
    * 任何导航都会使进行中的路径预检失效，防止晚到结果覆盖新目录。 */
   const navigate = (next: string, preloaded?: LocalEntry[]): void => {
     pathSubmitSeqRef.current += 1
+    pathBusyRef.current = false
     setPathBusy(false)
     const target = normalizeLocalPath(next)
     if (target === path) {
@@ -860,6 +909,8 @@ function LocalBrowserView({
    * 只有预检成功才切换路径（列表直接复用）；空/非法/不可读均在行内提示，
    * 保留当前目录、列表与选择。Esc 由输入框处理（恢复当前路径）。 */
   const submitPathInput = async (raw: string): Promise<void> => {
+    // 预检进行中禁用重复 Enter；草稿变化/导航/Esc 会先解除 busy 再允许提交。
+    if (pathBusyRef.current) return
     const validation = validateLocalPathInput(raw)
     if (!validation.ok) {
       setPathError(t(PATH_ERROR_KEYS[validation.reason]))
@@ -873,6 +924,7 @@ function LocalBrowserView({
     }
     const seq = pathSubmitSeqRef.current + 1
     pathSubmitSeqRef.current = seq
+    pathBusyRef.current = true
     setPathBusy(true)
     try {
       const list = await listLocalDirectory(target)
@@ -882,6 +934,7 @@ function LocalBrowserView({
         setPathError(t('sftp.invalidResponse'))
         return
       }
+      pathBusyRef.current = false
       setPathBusy(false)
       setPathDraft(target)
       navigate(target, list)
@@ -892,12 +945,21 @@ function LocalBrowserView({
       )
     } finally {
       if (mountedRef.current && seq === pathSubmitSeqRef.current) {
+        pathBusyRef.current = false
         setPathBusy(false)
       }
     }
   }
 
-  /** 盘符菜单读取/刷新：失败只写菜单错误，不阻塞当前目录列表。 */
+  /** 取消进行中的路径预检（Esc/草稿变化）：晚到结果不得导航或回写草稿。 */
+  const cancelPathSubmit = (): void => {
+    pathSubmitSeqRef.current += 1
+    pathBusyRef.current = false
+    setPathBusy(false)
+  }
+
+  /** 盘符菜单读取/刷新：失败只写菜单错误，保留上次成功列表并标记过期；
+   * 不阻塞当前目录列表。根枚举线格式错误使用专用文案。 */
   const refreshRoots = async (): Promise<void> => {
     const seq = rootsSeqRef.current + 1
     rootsSeqRef.current = seq
@@ -907,14 +969,13 @@ function LocalBrowserView({
       const list = await listLocalRoots()
       if (!mountedRef.current || seq !== rootsSeqRef.current) return
       if (!Array.isArray(list) || !list.every(isLocalRootEntry)) {
-        setRoots([])
-        setRootsError(t('sftp.invalidResponse'))
+        // 保留 roots：刷新失败不得丢弃上次成功列表。
+        setRootsError(t('sftp.localRootsInvalid'))
         return
       }
       setRoots(list)
     } catch (reason) {
       if (!mountedRef.current || seq !== rootsSeqRef.current) return
-      setRoots([])
       setRootsError(errorText(reason))
     } finally {
       if (mountedRef.current && seq === rootsSeqRef.current) {
@@ -923,9 +984,12 @@ function LocalBrowserView({
     }
   }
 
-  /** 关闭盘符菜单：作废进行中的读取，避免晚到结果写回已关闭菜单。 */
-  const closeRoots = (): void => {
+  /** 关闭盘符菜单：作废进行中的读取，避免晚到结果写回已关闭菜单。
+   * `focusTarget` 为关闭后的焦点目标：Esc/选择/再次点击触发按钮→trigger；
+   * Tab→input；外部点击→null（不抢焦点）。 */
+  const closeRoots = (focusTarget: 'trigger' | 'input' | null = null): void => {
     rootsSeqRef.current += 1
+    rootsRestoreFocusRef.current = focusTarget
     setRootsOpen(false)
     setRootsLoading(false)
   }
@@ -933,11 +997,55 @@ function LocalBrowserView({
   /** 盘符入口：每次打开都刷新（盘符可插拔/映射变化），关闭不写任何设置。 */
   const toggleRoots = (): void => {
     if (rootsOpen) {
-      closeRoots()
+      closeRoots('trigger')
       return
     }
+    rootsRestoreFocusRef.current = null
     setRootsOpen(true)
     void refreshRoots()
+  }
+
+  /** 菜单内方向键/Home/End 跳转（只认可用 menuitem，含刷新项）。 */
+  const handleRootMenuKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ): void => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeRoots('trigger')
+      return
+    }
+    if (event.key === 'Tab') {
+      // 菜单关闭后把焦点交给相邻控件（Tab→路径输入，Shift+Tab→触发按钮）。
+      event.preventDefault()
+      closeRoots(event.shiftKey ? 'trigger' : 'input')
+      return
+    }
+    const menu = rootMenuRef.current
+    if (menu === null) return
+    const items = Array.from(
+      menu.querySelectorAll<HTMLElement>(
+        '[role="menuitem"]:not([disabled])',
+      ),
+    )
+    if (items.length === 0) return
+    const active = document.activeElement
+    const index = items.findIndex((item) => item === active)
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      items[index < 0 ? 0 : (index + 1) % items.length].focus()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      const nextIndex =
+        index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length
+      items[nextIndex].focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      items[0].focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      items[items.length - 1].focus()
+    }
   }
 
   /** 排序变化：组件状态 + 当前上下文写回（两侧独立）。 */
@@ -1272,6 +1380,7 @@ function LocalBrowserView({
             title={t('sftp.localRootsLabel')}
             aria-haspopup="menu"
             aria-expanded={rootsOpen}
+            aria-controls={rootsOpen ? rootMenuId : undefined}
             onClick={toggleRoots}
           >
             <HardDrive size={13} strokeWidth={1.5} aria-hidden="true" />
@@ -1281,23 +1390,28 @@ function LocalBrowserView({
           {rootsOpen && (
             <div
               ref={rootMenuRef}
+              id={rootMenuId}
               className="sftp-root-menu"
               data-testid="local-root-menu"
               role="menu"
               aria-label={t('sftp.localRootsLabel')}
+              tabIndex={-1}
               onClick={(event) => event.stopPropagation()}
+              onKeyDown={handleRootMenuKeyDown}
             >
-              <div className="sftp-root-menu-title">
+              <div className="sftp-root-menu-title" role="presentation">
                 {t('sftp.localThisComputer')}
               </div>
-              {rootsLoading ? (
+              {rootsLoading && (
                 <div
                   className="sftp-root-menu-state"
                   data-testid="local-roots-loading"
+                  role="status"
                 >
                   {t('sftp.localRootsLoading')}
                 </div>
-              ) : rootsError !== null ? (
+              )}
+              {rootsError !== null && (
                 <div
                   className="sftp-root-menu-state error"
                   data-testid="local-roots-error"
@@ -1305,59 +1419,64 @@ function LocalBrowserView({
                   title={rootsError}
                 >
                   {t('sftp.localRootsError', { reason: rootsError })}
-                  <div className="sftp-root-menu-actions">
-                    <button
-                      type="button"
-                      className="sftp-select-btn"
-                      onClick={() => {
-                        void refreshRoots()
-                      }}
+                  {roots.length > 0 && (
+                    <span
+                      className="sftp-root-menu-stale"
+                      data-testid="local-roots-stale"
                     >
-                      {t('sftp.retry')}
-                    </button>
-                  </div>
+                      {t('sftp.localRootsStale')}
+                    </span>
+                  )}
                 </div>
-              ) : roots.length === 0 ? (
-                <div
-                  className="sftp-root-menu-state"
-                  data-testid="local-roots-empty"
-                >
-                  {t('sftp.localRootsEmpty')}
-                </div>
-              ) : (
-                roots.map((root) => {
-                  const isCurrent = localRootKey(root.path) === currentRootKey
-                  return (
-                    <button
-                      key={root.path}
-                      type="button"
-                      role="menuitem"
-                      className="sftp-root-item"
-                      data-testid={`local-root-item-${root.name}`}
-                      aria-current={isCurrent ? 'true' : undefined}
-                      title={root.path}
-                      onClick={() => {
-                        closeRoots()
-                        void submitPathInput(root.path)
-                      }}
-                    >
-                      <HardDrive
-                        size={12}
-                        strokeWidth={1.5}
-                        aria-hidden="true"
-                      />
-                      <span className="sftp-root-item-name">{root.name}</span>
-                      <span className="sftp-root-item-path">{root.path}</span>
-                      {isCurrent && (
-                        <Check size={12} strokeWidth={1.5} aria-hidden="true" />
-                      )}
-                    </button>
-                  )
-                })
               )}
-              <div className="sftp-root-menu-actions">
+              {roots.length > 0
+                ? roots.map((root) => {
+                    const isCurrent =
+                      localRootKey(root.path) === currentRootKey
+                    return (
+                      <button
+                        key={root.path}
+                        type="button"
+                        role="menuitem"
+                        className="sftp-root-item"
+                        data-testid={`local-root-item-${root.name}`}
+                        aria-current={isCurrent ? 'true' : undefined}
+                        title={root.path}
+                        onClick={() => {
+                          closeRoots('trigger')
+                          void submitPathInput(root.path)
+                        }}
+                      >
+                        <HardDrive
+                          size={12}
+                          strokeWidth={1.5}
+                          aria-hidden="true"
+                        />
+                        <span className="sftp-root-item-name">{root.name}</span>
+                        <span className="sftp-root-item-path">{root.path}</span>
+                        {isCurrent && (
+                          <Check
+                            size={12}
+                            strokeWidth={1.5}
+                            aria-hidden="true"
+                          />
+                        )}
+                      </button>
+                    )
+                  })
+                : !rootsLoading && rootsError === null && (
+                    <div
+                      className="sftp-root-menu-state"
+                      data-testid="local-roots-empty"
+                      role="status"
+                    >
+                      {t('sftp.localRootsEmpty')}
+                    </div>
+                  )}
+              <div className="sftp-root-menu-actions" role="presentation">
                 <button
                   type="button"
+                  role="menuitem"
                   className="sftp-select-btn"
                   data-testid="local-roots-refresh"
                   disabled={rootsLoading}
@@ -1372,6 +1491,7 @@ function LocalBrowserView({
           )}
         </div>
         <input
+          ref={pathInputRef}
           type="text"
           className={`sftp-path-input${pathError !== null ? ' invalid' : ''}`}
           data-testid="local-path-input"
@@ -1382,6 +1502,8 @@ function LocalBrowserView({
           autoComplete="off"
           value={pathDraft}
           onChange={(event) => {
+            // 草稿变化使进行中的预检失效：晚到成功不得导航或回写草稿。
+            cancelPathSubmit()
             setPathDraft(event.target.value)
             if (pathError !== null) setPathError(null)
           }}
@@ -1395,13 +1517,17 @@ function LocalBrowserView({
             if (pathError === null) setPathDraft(path ?? '')
           }}
           onKeyDown={(event) => {
+            // 输入法组合期间的 Enter/Esc 交给输入法（同 TextPromptDialog /
+            // useFormKeyboard 约定）。
+            if (event.nativeEvent.isComposing) return
             if (event.key === 'Enter') {
               event.preventDefault()
               void submitPathInput(event.currentTarget.value)
             } else if (event.key === 'Escape') {
-              // Esc 取消编辑：恢复当前路径并清除错误，不触发导航。
+              // Esc 取消编辑与进行中的预检：恢复当前路径并清除错误。
               event.preventDefault()
               event.stopPropagation()
+              cancelPathSubmit()
               setPathError(null)
               setPathDraft(path ?? '')
             }

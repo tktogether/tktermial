@@ -1030,9 +1030,18 @@ describe('盘符菜单与路径输入（F5 Task 0）', () => {
     )
     expect(localListMock.mock.calls.length).toBe(callCount)
     expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+
+    // 正斜杠形态缺少 share 同样按无效 UNC 拒绝。
+    submitLocalPath('//server')
+    await waitFor(() =>
+      expect(screen.getByTestId('local-path-error').textContent).toContain(
+        '网络路径格式无效',
+      ),
+    )
+    expect(localListMock.mock.calls.length).toBe(callCount)
   })
 
-  it('UNC 成功：共享根为面包屑根、上级禁用，可进入子目录并逐级返回', async () => {
+  it('UNC 成功：//server/share 归一为 \\\\server\\share，共享根为面包屑根、上级禁用', async () => {
     const share = '\\\\server\\share'
     const sub = `${share}\\docs`
     localListMock.mockImplementation(async (path) => {
@@ -1043,9 +1052,12 @@ describe('盘符菜单与路径输入（F5 Task 0）', () => {
     renderLocal()
     await screen.findByTestId('local-empty')
 
-    submitLocalPath(share)
+    // Windows 常见输入形态 `//server/share`：入口归一为 UNC 反斜杠形态。
+    submitLocalPath('//server/share')
     expect(await screen.findByTestId('local-entry-docs')).toBeTruthy()
+    expect(localListMock.mock.calls).toEqual([[HOME], [share]])
     expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(share)
+    expect(pathInput().value).toBe(share)
     expect(breadcrumbText()).toBe(share)
     const nav = screen.getByRole('navigation', { name: '本地路径' })
     expect(
@@ -1071,7 +1083,7 @@ describe('盘符菜单与路径输入（F5 Task 0）', () => {
     ).toBe(true)
   })
 
-  it('盘符列表加载失败：菜单内显示原因与重试，当前列表不被阻塞；重试成功后列出 roots', async () => {
+  it('盘符列表加载失败：菜单内显示原因与唯一刷新入口，当前列表不被阻塞；刷新成功后列出 roots', async () => {
     localListMock.mockResolvedValue([fileEntry('a.txt', 3)])
     localRootsMock.mockRejectedValueOnce(new Error('enum failed'))
     localRootsMock.mockResolvedValueOnce([
@@ -1088,10 +1100,276 @@ describe('盘符菜单与路径输入（F5 Task 0）', () => {
     )
     // 当前列表仍在，不被盘符枚举失败清空。
     expect(screen.getByTestId('local-entry-a.txt')).toBeTruthy()
+    // 错误态只有一个刷新入口（不再混入“重试”按钮），且为 menuitem。
+    expect(within(menu).getAllByTestId('local-roots-refresh')).toHaveLength(1)
+    expect(
+      within(menu).getByTestId('local-roots-refresh').getAttribute('role'),
+    ).toBe('menuitem')
+    expect(within(menu).queryByRole('button', { name: '重试' })).toBeNull()
 
-    fireEvent.click(within(menu).getByRole('button', { name: '重试' }))
+    fireEvent.click(within(menu).getByTestId('local-roots-refresh'))
     expect(await screen.findByTestId('local-root-item-D:')).toBeTruthy()
     expect(localRootsMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('R1-I1：输入法组合期间的 Enter/Esc 不提交、不取消草稿', async () => {
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    const input = pathInput()
+    fireEvent.focus(input)
+    fireEvent.change(input, { target: { value: 'D:/Work' } })
+    fireEvent(
+      input,
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+        isComposing: true,
+      }),
+    )
+    expect(localListMock.mock.calls).toEqual([[HOME]])
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+
+    fireEvent.change(input, { target: { value: 'D:/Work2' } })
+    fireEvent(
+      input,
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+        isComposing: true,
+      }),
+    )
+    expect(input.value).toBe('D:/Work2')
+    // 组合结束后的真实 Esc 才恢复当前路径。
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(input.value).toBe(HOME)
+  })
+
+  it('R1-I2：菜单打开聚焦首项，方向键/Home/End 循环，Esc/选择回焦，Tab/外点关闭', async () => {
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    const trigger = rootButton()
+    fireEvent.click(trigger)
+    const menu = await screen.findByTestId('local-root-menu')
+    const first = within(menu).getByTestId('local-root-item-C:')
+    const second = within(menu).getByTestId('local-root-item-D:')
+    const refresh = within(menu).getByTestId('local-roots-refresh')
+    await waitFor(() => expect(document.activeElement).toBe(first))
+
+    fireEvent.keyDown(menu, { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(second)
+    fireEvent.keyDown(menu, { key: 'End' })
+    expect(document.activeElement).toBe(refresh)
+    fireEvent.keyDown(menu, { key: 'Home' })
+    expect(document.activeElement).toBe(first)
+    fireEvent.keyDown(menu, { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(refresh)
+
+    fireEvent.keyDown(menu, { key: 'Escape' })
+    expect(screen.queryByTestId('local-root-menu')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+
+    // 选择盘符后关闭并回焦触发按钮。
+    fireEvent.click(trigger)
+    const selected = await screen.findByTestId('local-root-menu')
+    fireEvent.click(within(selected).getByTestId('local-root-item-D:'))
+    await waitFor(() =>
+      expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(
+        'D:\\',
+      ),
+    )
+    expect(screen.queryByTestId('local-root-menu')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+
+    // Tab 关闭（不抢回焦点）；外部点击关闭。
+    fireEvent.click(trigger)
+    const tabMenu = await screen.findByTestId('local-root-menu')
+    fireEvent.keyDown(tabMenu, { key: 'Tab' })
+    expect(screen.queryByTestId('local-root-menu')).toBeNull()
+    expect(document.activeElement).toBe(pathInput())
+
+    fireEvent.click(trigger)
+    await screen.findByTestId('local-root-menu')
+    fireEvent.mouseDown(document.body)
+    expect(screen.queryByTestId('local-root-menu')).toBeNull()
+  })
+
+  it('R1-M8：盘符加载中保留当前列表；空列表与格式错误有专用状态', async () => {
+    localListMock.mockResolvedValue([fileEntry('a.txt', 3)])
+    const pendingRoots = deferred<Array<{ name: string; path: string }>>()
+    localRootsMock.mockReturnValueOnce(pendingRoots.promise)
+    renderLocal()
+    await screen.findByTestId('local-entry-a.txt')
+
+    fireEvent.click(rootButton())
+    const menu = await screen.findByTestId('local-root-menu')
+    expect((await screen.findByTestId('local-roots-loading')).textContent).toBe(
+      '正在读取盘符…',
+    )
+    expect(within(menu).queryByTestId('local-root-item-C:')).toBeNull()
+    expect(screen.getByTestId('local-entry-a.txt')).toBeTruthy()
+
+    await act(async () => {
+      pendingRoots.resolve([{ name: 'C:', path: 'C:\\' }])
+      await pendingRoots.promise
+    })
+    expect(await screen.findByTestId('local-root-item-C:')).toBeTruthy()
+    fireEvent.keyDown(menu, { key: 'Escape' })
+
+    // 空列表。
+    localRootsMock.mockResolvedValueOnce([])
+    fireEvent.click(rootButton())
+    expect((await screen.findByTestId('local-roots-empty')).textContent).toBe(
+      '未发现可用盘符',
+    )
+    fireEvent.keyDown(screen.getByTestId('local-root-menu'), { key: 'Escape' })
+
+    // 线格式错误：专用“盘符列表”文案，不复用目录列表文案。
+    localRootsMock.mockResolvedValueOnce([{ name: '', path: '' }])
+    fireEvent.click(rootButton())
+    const invalid = await screen.findByTestId('local-roots-error')
+    expect(invalid.textContent).toContain('盘符列表返回格式异常')
+    expect(invalid.textContent).not.toContain('目录列表返回格式异常')
+  })
+
+  it('R1-M7：刷新失败保留上次成功盘符并标记过期，只保留一个刷新入口', async () => {
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    fireEvent.click(rootButton())
+    const menu = await screen.findByTestId('local-root-menu')
+    expect(await screen.findByTestId('local-root-item-C:')).toBeTruthy()
+    fireEvent.keyDown(menu, { key: 'Escape' })
+
+    localRootsMock.mockRejectedValueOnce(new Error('enum failed'))
+    fireEvent.click(rootButton())
+    const reopened = await screen.findByTestId('local-root-menu')
+    const error = await screen.findByTestId('local-roots-error')
+    expect(error.textContent).toContain('盘符列表读取失败：enum failed')
+    expect(
+      within(reopened).getByTestId('local-root-item-C:'),
+    ).toBeTruthy()
+    expect(
+      within(reopened).getByTestId('local-roots-stale').textContent,
+    ).toBe('当前显示上次成功读取的盘符')
+    expect(within(reopened).getAllByTestId('local-roots-refresh')).toHaveLength(1)
+
+    localRootsMock.mockResolvedValueOnce([{ name: 'E:', path: 'E:\\' }])
+    fireEvent.click(within(reopened).getByTestId('local-roots-refresh'))
+    expect(await within(reopened).findByTestId('local-root-item-E:')).toBeTruthy()
+    expect(within(reopened).queryByTestId('local-roots-error')).toBeNull()
+    expect(within(reopened).queryByTestId('local-root-item-C:')).toBeNull()
+  })
+
+  it('R1-M3：预检中 Esc 取消，晚到成功不导航、不回写草稿', async () => {
+    const pending = deferred<LocalEntry[]>()
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return []
+      return pending.promise
+    })
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    submitLocalPath('D:\\slow')
+    expect(pathInput().getAttribute('aria-busy')).toBe('true')
+
+    fireEvent.keyDown(pathInput(), { key: 'Escape' })
+    expect(pathInput().value).toBe(HOME)
+    expect(pathInput().getAttribute('aria-busy')).toBe('false')
+
+    await act(async () => {
+      pending.resolve([fileEntry('late', 9, 'D:\\slow\\late')])
+      await pending.promise
+    })
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+    expect(screen.queryByTestId('local-entry-late')).toBeNull()
+    expect(pathInput().value).toBe(HOME)
+  })
+
+  it('R1-M3：预检中修改草稿使旧请求失效，晚到结果不覆盖输入', async () => {
+    const pending = deferred<LocalEntry[]>()
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return []
+      return pending.promise
+    })
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    submitLocalPath('D:\\slow')
+    fireEvent.change(pathInput(), { target: { value: 'D:\\typed' } })
+
+    await act(async () => {
+      pending.resolve([fileEntry('late', 9, 'D:\\slow\\late')])
+      await pending.promise
+    })
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+    expect(screen.queryByTestId('local-entry-late')).toBeNull()
+    expect(pathInput().value).toBe('D:\\typed')
+  })
+
+  it('R1-M3：预检进行中重复 Enter 不重复发起读取', async () => {
+    const pending = deferred<LocalEntry[]>()
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return []
+      return pending.promise
+    })
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    submitLocalPath('D:\\slow')
+    const callCount = localListMock.mock.calls.length
+    fireEvent.keyDown(pathInput(), { key: 'Enter' })
+    expect(localListMock.mock.calls.length).toBe(callCount)
+
+    fireEvent.keyDown(pathInput(), { key: 'Escape' })
+    await act(async () => {
+      pending.resolve([])
+      await pending.promise
+    })
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+  })
+
+  it('R1-M8：预检中切换目录后，旧目录结果不覆盖新目录', async () => {
+    const pending = deferred<LocalEntry[]>()
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return [dirEntry('docs')]
+      if (path === `${HOME}/docs`) return []
+      return pending.promise
+    })
+    renderLocal()
+    await screen.findByTestId('local-entry-docs')
+    submitLocalPath('D:\\slow')
+    fireEvent.click(rowOf('docs'))
+    await waitFor(() =>
+      expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(
+        `${HOME}/docs`,
+      ),
+    )
+    expect(screen.getByTestId('local-empty')).toBeTruthy()
+
+    await act(async () => {
+      pending.resolve([fileEntry('late', 9, 'D:\\slow\\late')])
+      await pending.promise
+    })
+    expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(
+      `${HOME}/docs`,
+    )
+    expect(screen.queryByTestId('local-entry-late')).toBeNull()
+  })
+
+  it('R1-M8：预检未返回时卸载，晚到结果不产生导航或状态写入', async () => {
+    const pending = deferred<LocalEntry[]>()
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return []
+      return pending.promise
+    })
+    const view = renderLocal()
+    await screen.findByTestId('local-empty')
+    submitLocalPath('D:\\slow')
+    view.unmount()
+
+    await act(async () => {
+      pending.resolve([])
+      await pending.promise
+    })
+    expect(localListMock.mock.calls).toEqual([[HOME], ['D:\\slow']])
   })
 
   it('输入路径按 contextKey 隔离：另一上下文保持 home，切回后恢复已输入路径', async () => {

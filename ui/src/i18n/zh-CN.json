@@ -371,6 +371,8 @@
     "localThisComputer": "此电脑",
     "localRootsLoading": "正在读取盘符…",
     "localRootsError": "盘符列表读取失败：{{reason}}",
+    "localRootsInvalid": "盘符列表返回格式异常",
+    "localRootsStale": "当前显示上次成功读取的盘符",
     "localRootsEmpty": "未发现可用盘符",
     "localRootsRefresh": "刷新盘符列表",
     "partCleanup": "清理临时文件",

@@ -1501,6 +1501,13 @@ tr:hover .host-cell .copy-btn,
   word-break: break-all;
 }
 .sftp-root-menu-state.error { color: var(--danger-text); }
+.sftp-root-menu-stale {
+  display: block;
+  margin-top: 2px;
+  color: var(--dim-strong);
+  font: 11px/1.5 var(--font-note);
+}
+.sftp-root-menu:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .sftp-root-menu-actions { display: flex; justify-content: flex-end; padding: 4px 6px 2px; }
 .sftp-path-input {
   flex: 1;
