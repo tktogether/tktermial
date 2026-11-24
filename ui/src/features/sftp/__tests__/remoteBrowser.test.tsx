@@ -1,8 +1,10 @@
-//! 远端浏览器测试（M2a Task 7）：
+//! 远端浏览器测试（M2a Task 7/T15）：
 //!
 //! - 列表：`remote_list` 拉取当前路径；行 = 图标 + 名称（单行 ellipsis +
 //!   title 全名）+ 大小（等宽 dim，右对齐）+ 修改时间（完整日期，dim）；
-//!   目录优先顺序由后端给出，前端原序渲染不重排；
+//! - 排序（Task 15）：默认名称升序（大小写不敏感自然序，目录与文件混排）；
+//!   名称/修改时间升降序控件可访问，mtime 缺失固定末尾、同值按名称升序；
+//!   导航/刷新保留排序状态；
 //! - 懒加载：进入目录才拉取子内容，无预取；
 //! - 面包屑：`/` 根、路径段逐级、`..` 上级按钮；当前路径由组件维护；
 //! - 管理动作：新建目录/重命名走应用内输入对话框（非空/不含 `/` 校验）；
@@ -44,8 +46,8 @@ const removeMock = vi.mocked(removeRemote)
 
 const SESSION_ID = 7
 
-function dirEntry(name: string, path = `/${name}`): RemoteEntry {
-  return { name, path, is_dir: true, size: 0 }
+function dirEntry(name: string, path = `/${name}`, mtime?: number): RemoteEntry {
+  return { name, path, is_dir: true, size: 0, ...(mtime === undefined ? {} : { mtime }) }
 }
 
 function fileEntry(name: string, size: number, mtime?: number, path = `/${name}`): RemoteEntry {
@@ -96,13 +98,12 @@ afterEach(() => {
   cleanup()
 })
 
-describe('远端列表渲染（后端顺序透传，前端不重排）', () => {
-  it('图标/名称（ellipsis + title 全名）/大小（等宽右对齐）/修改时间；目录在前顺序原样', async () => {
+describe('远端列表渲染（默认名称升序，目录与文件混排）', () => {
+  it('图标/名称（ellipsis + title 全名）/大小（等宽右对齐）/修改时间；自然名称升序', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(2026, 10, 22, 12, 0, 0))
     const mtime = new Date(2026, 10, 22, 9, 5, 0).getTime() / 1000
-    // 后端已保证目录优先，文件按名称序；此处刻意给反字典序的 zeta/alpha，
-    // 断言前端完全按后端顺序渲染（不重排）。
+    // 后端给出目录优先的顺序；前端默认名称升序重新排列（alpha < docs < zeta）。
     listMock.mockResolvedValueOnce([
       dirEntry('docs'),
       fileEntry('zeta.txt', 1536, mtime),
@@ -113,21 +114,21 @@ describe('远端列表渲染（后端顺序透传，前端不重排）', () => {
     await screen.findByTestId('remote-entry-docs')
     const rows = Array.from(screen.getByTestId('remote-list').querySelectorAll('.sftp-row'))
     expect(rows.map((row) => row.querySelector('.sftp-name')?.textContent)).toEqual([
+      'alpha.txt',
       'docs',
       'zeta.txt',
-      'alpha.txt',
     ])
-    expect(rows[0].getAttribute('data-is-dir')).toBe('1')
-    expect(rows[1].getAttribute('data-is-dir')).toBe('0')
+    expect(rows[0].getAttribute('data-is-dir')).toBe('0')
+    expect(rows[1].getAttribute('data-is-dir')).toBe('1')
 
     // 名称单行 ellipsis 由名称元素承载 title 全名。
-    expect(rows[1].querySelector('.sftp-name')?.getAttribute('title')).toBe('zeta.txt')
+    expect(rows[2].querySelector('.sftp-name')?.getAttribute('title')).toBe('zeta.txt')
     // 大小：文件格式化为字节文本，目录以占位符呈现；修改时间显示完整日期
     // （同日 MM-DD HH:mm，跨年 YYYY-MM-DD HH:mm），不再显示裸时刻。
-    expect(rows[1].querySelector('.sftp-size')?.textContent).toBe('1.5 KB')
-    expect(rows[0].querySelector('.sftp-size')?.textContent).toBe('—')
-    expect(rows[1].querySelector('.sftp-mtime')?.textContent).toBe('11-22 09:05')
-    expect(rows[2].querySelector('.sftp-mtime')?.textContent).toBe('—')
+    expect(rows[2].querySelector('.sftp-size')?.textContent).toBe('1.5 KB')
+    expect(rows[1].querySelector('.sftp-size')?.textContent).toBe('—')
+    expect(rows[2].querySelector('.sftp-mtime')?.textContent).toBe('11-22 09:05')
+    expect(rows[0].querySelector('.sftp-mtime')?.textContent).toBe('—')
   })
 
   it('CSS：行高 36px、悬停 --sel、名称单行 ellipsis', () => {
@@ -135,6 +136,154 @@ describe('远端列表渲染（后端顺序透传，前端不重排）', () => {
     expect(styles).toMatch(/\.sftp-row\s*\{[^}]*height:\s*36px/)
     expect(styles).toMatch(/\.sftp-row:hover\s*\{[^}]*background:\s*var\(--sel\)/)
     expect(styles).toMatch(/\.sftp-name\s*\{[^}]*text-overflow:\s*ellipsis/)
+  })
+})
+
+describe('排序控件（远端侧：名称/修改时间）', () => {
+  const SORT_ENTRIES: RemoteEntry[] = [
+    dirEntry('zeta', '/zeta', 300),
+    fileEntry('file10.txt', 10, 200),
+    fileEntry('file2.txt', 20, 100),
+    fileEntry('Alpha.txt', 30, 100),
+    fileEntry('Missing.txt', 40),
+    fileEntry('zMissing.txt', 50),
+  ]
+
+  function names(): string[] {
+    return Array.from(screen.getByTestId('remote-list').querySelectorAll('.sftp-row')).map(
+      (row) => row.querySelector('.sftp-name')?.textContent ?? '',
+    )
+  }
+
+  function sortButton(key: 'name' | 'mtime'): HTMLElement {
+    return screen.getByTestId(`remote-sort-${key}`)
+  }
+
+  it('默认名称升序（自然序、大小写不敏感、文件夹参与）；控件可见并标注升序', async () => {
+    listMock.mockResolvedValueOnce(SORT_ENTRIES)
+    renderBrowser()
+    await screen.findByTestId('remote-entry-Alpha.txt')
+
+    expect(names()).toEqual([
+      'Alpha.txt',
+      'file2.txt',
+      'file10.txt',
+      'Missing.txt',
+      'zeta',
+      'zMissing.txt',
+    ])
+    expect(sortButton('name').getAttribute('aria-pressed')).toBe('true')
+    expect(sortButton('mtime').getAttribute('aria-pressed')).toBe('false')
+    expect(sortButton('name').getAttribute('aria-label')).toContain('名称')
+    expect(sortButton('name').getAttribute('aria-label')).toContain('升序')
+    expect(sortButton('name').textContent).toContain('↑')
+    expect(rowOf('zeta').getAttribute('data-is-dir')).toBe('1')
+  })
+
+  it('名称降序；切换修改时间后按 mtime 升降序（同值名称次级、缺失固定末尾）', async () => {
+    listMock.mockResolvedValue(SORT_ENTRIES)
+    renderBrowser()
+    await screen.findByTestId('remote-entry-Alpha.txt')
+
+    fireEvent.click(sortButton('name'))
+    expect(names()).toEqual([
+      'zMissing.txt',
+      'zeta',
+      'Missing.txt',
+      'file10.txt',
+      'file2.txt',
+      'Alpha.txt',
+    ])
+    expect(sortButton('name').getAttribute('aria-label')).toContain('降序')
+    expect(sortButton('name').textContent).toContain('↓')
+
+    fireEvent.click(sortButton('mtime'))
+    expect(names()).toEqual([
+      'Alpha.txt',
+      'file2.txt',
+      'file10.txt',
+      'zeta',
+      'Missing.txt',
+      'zMissing.txt',
+    ])
+    expect(sortButton('mtime').getAttribute('aria-pressed')).toBe('true')
+    expect(sortButton('name').getAttribute('aria-pressed')).toBe('false')
+    expect(sortButton('mtime').getAttribute('aria-label')).toContain('修改时间')
+    expect(sortButton('mtime').getAttribute('aria-label')).toContain('升序')
+
+    fireEvent.click(sortButton('mtime'))
+    expect(names()).toEqual([
+      'zeta',
+      'file10.txt',
+      'Alpha.txt',
+      'file2.txt',
+      'Missing.txt',
+      'zMissing.txt',
+    ])
+    expect(sortButton('mtime').getAttribute('aria-label')).toContain('降序')
+    expect(sortButton('mtime').textContent).toContain('↓')
+  })
+
+  it('工具栏刷新保留排序状态并重新应用', async () => {
+    listMock.mockResolvedValue(SORT_ENTRIES)
+    renderBrowser()
+    await screen.findByTestId('remote-entry-Alpha.txt')
+
+    fireEvent.click(sortButton('mtime'))
+    fireEvent.click(sortButton('mtime'))
+    expect(names()).toEqual([
+      'zeta',
+      'file10.txt',
+      'Alpha.txt',
+      'file2.txt',
+      'Missing.txt',
+      'zMissing.txt',
+    ])
+
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(names()).toHaveLength(6))
+    expect(names()).toEqual([
+      'zeta',
+      'file10.txt',
+      'Alpha.txt',
+      'file2.txt',
+      'Missing.txt',
+      'zMissing.txt',
+    ])
+    expect(sortButton('mtime').getAttribute('aria-pressed')).toBe('true')
+    expect(sortButton('mtime').getAttribute('aria-label')).toContain('降序')
+  })
+
+  it('导航进入子目录后保留排序状态并重新应用', async () => {
+    listMock.mockImplementation(async (_sessionId, path) => {
+      if (path === '/') {
+        return [
+          dirEntry('sub', '/sub', 10),
+          fileEntry('a.txt', 1, 20, '/a.txt'),
+          fileEntry('b.txt', 1, 30, '/b.txt'),
+        ]
+      }
+      if (path === '/sub') {
+        return [
+          fileEntry('y.txt', 1, 40, '/sub/y.txt'),
+          fileEntry('z.txt', 1, 50, '/sub/z.txt'),
+        ]
+      }
+      return []
+    })
+    renderBrowser()
+    await screen.findByTestId('remote-entry-sub')
+
+    fireEvent.click(sortButton('mtime'))
+    fireEvent.click(sortButton('mtime'))
+    expect(names()).toEqual(['b.txt', 'a.txt', 'sub'])
+
+    fireEvent.click(rowOf('sub'))
+    await screen.findByTestId('remote-entry-z.txt')
+    expect(names()).toEqual(['z.txt', 'y.txt'])
+    expect(sortButton('mtime').getAttribute('aria-pressed')).toBe('true')
+    expect(sortButton('mtime').getAttribute('aria-label')).toContain('降序')
   })
 })
 

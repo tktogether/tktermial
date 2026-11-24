@@ -1,8 +1,11 @@
-//! 本地浏览器 / 双栏测试（M2a Task 8，TDD）：
+//! 本地浏览器 / 双栏测试（M2a Task 8/T15，TDD）：
 //!
 //! - 本地列表：`homeDir()` 起始路径 + `local_list_dir` 拉取；行 = 图标 +
-//!   名称（单行 ellipsis + title 全名）+ 大小（目录占位）；目录优先顺序由
-//!   后端给出，前端原序渲染不重排；
+//!   名称（单行 ellipsis + title 全名）+ 大小（目录占位）+ 修改时间
+//!   （缺失 `—`，与远端同列样式）；
+//! - 排序（Task 15）：默认名称升序（大小写不敏感自然序，目录与文件混排）；
+//!   名称/修改时间升降序控件可访问，mtime 缺失固定末尾；两侧状态独立；
+//!   导航/刷新保留排序状态；
 //! - 导航：点击目录进入、`..` 返回上级、根路径上级按钮禁用；
 //! - 状态：loading 骨架、empty（此目录为空）、error（分类 i18n 原因 +
 //!   原始错误 title + 重试）；`homeDir()` 失败显示可重试错误且不静默空列表；
@@ -33,12 +36,34 @@ const remoteListMock = vi.mocked(listRemoteDirectory)
 
 const HOME = '/home/user'
 
-function dirEntry(name: string, path = `${HOME}/${name}`, size = 0): LocalEntry {
-  return { name, path, is_dir: true, size }
+function dirEntry(
+  name: string,
+  path = `${HOME}/${name}`,
+  size = 0,
+  mtimeSecs?: number,
+): LocalEntry {
+  return {
+    name,
+    path,
+    is_dir: true,
+    size,
+    ...(mtimeSecs === undefined ? {} : { mtime_secs: mtimeSecs }),
+  }
 }
 
-function fileEntry(name: string, size: number, path = `${HOME}/${name}`): LocalEntry {
-  return { name, path, is_dir: false, size }
+function fileEntry(
+  name: string,
+  size: number,
+  path = `${HOME}/${name}`,
+  mtimeSecs?: number,
+): LocalEntry {
+  return {
+    name,
+    path,
+    is_dir: false,
+    size,
+    ...(mtimeSecs === undefined ? {} : { mtime_secs: mtimeSecs }),
+  }
 }
 
 function renderLocal() {
@@ -86,11 +111,12 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   cleanup()
 })
 
-describe('本地列表渲染（homeDir 起始，后端顺序透传）', () => {
-  it('目录优先顺序原样渲染；名称 ellipsis + title 全名；文件大小格式化、目录占位', async () => {
+describe('本地列表渲染（默认名称升序，目录与文件混排）', () => {
+  it('自然名称升序渲染；名称 ellipsis + title 全名；文件大小格式化、目录占位；修改时间列', async () => {
     localListMock.mockResolvedValueOnce([
       dirEntry('docs'),
       fileEntry('zeta.txt', 1536),
@@ -104,23 +130,207 @@ describe('本地列表渲染（homeDir 起始，后端顺序透传）', () => {
     expect(homeMock).toHaveBeenCalledTimes(1)
     expect(localListMock).toHaveBeenCalledWith(HOME)
 
+    // 后端目录置顶顺序被前端名称升序取代：alpha.txt < docs < zeta.txt。
     const rows = Array.from(screen.getByTestId('local-list').querySelectorAll('.sftp-row'))
     expect(rows.map((row) => row.querySelector('.sftp-name')?.textContent)).toEqual([
+      'alpha.txt',
       'docs',
       'zeta.txt',
-      'alpha.txt',
     ])
-    expect(rows[0].getAttribute('data-is-dir')).toBe('1')
-    expect(rows[1].getAttribute('data-is-dir')).toBe('0')
+    expect(rows[0].getAttribute('data-is-dir')).toBe('0')
+    expect(rows[1].getAttribute('data-is-dir')).toBe('1')
 
     // 显示完整优先：名称单行 ellipsis 由名称元素承载 title 全名。
-    expect(rows[0].querySelector('.sftp-name')?.getAttribute('title')).toBe('docs')
-    expect(rows[1].querySelector('.sftp-name')?.getAttribute('title')).toBe('zeta.txt')
+    expect(rows[1].querySelector('.sftp-name')?.getAttribute('title')).toBe('docs')
+    expect(rows[2].querySelector('.sftp-name')?.getAttribute('title')).toBe('zeta.txt')
     // 大小：文件格式化，目录以占位符呈现。
-    expect(rows[0].querySelector('.sftp-size')?.textContent).toBe('—')
-    expect(rows[1].querySelector('.sftp-size')?.textContent).toBe('1.5 KB')
-    expect(rows[2].querySelector('.sftp-size')?.textContent).toBe('1 KB')
+    expect(rows[1].querySelector('.sftp-size')?.textContent).toBe('—')
+    expect(rows[2].querySelector('.sftp-size')?.textContent).toBe('1.5 KB')
+    expect(rows[0].querySelector('.sftp-size')?.textContent).toBe('1 KB')
+    // 修改时间列与远端同一样式；缺失显示占位符。
+    expect(rows[0].querySelector('.sftp-mtime')?.textContent).toBe('—')
+    expect(rows[1].querySelector('.sftp-mtime')?.textContent).toBe('—')
     expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(HOME)
+  })
+
+  it('修改时间列：有值按本地完整日期格式化，目录同样显示 mtime', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2026, 10, 22, 12, 0, 0))
+    const mtime = new Date(2026, 10, 22, 9, 5, 0).getTime() / 1000
+    localListMock.mockResolvedValueOnce([
+      fileEntry('a.txt', 10, `${HOME}/a.txt`, mtime),
+      dirEntry('docs', `${HOME}/docs`, 0, mtime),
+    ])
+    renderLocal()
+
+    await screen.findByTestId('local-entry-a.txt')
+    const rows = Array.from(screen.getByTestId('local-list').querySelectorAll('.sftp-row'))
+    expect(rows.map((row) => row.querySelector('.sftp-mtime')?.textContent)).toEqual([
+      '11-22 09:05',
+      '11-22 09:05',
+    ])
+  })
+})
+
+describe('排序控件（本地侧：名称/修改时间，独立状态）', () => {
+  const SORT_ENTRIES: LocalEntry[] = [
+    dirEntry('zeta', `${HOME}/zeta`, 0, 300),
+    fileEntry('file10.txt', 10, `${HOME}/file10.txt`, 200),
+    fileEntry('file2.txt', 20, `${HOME}/file2.txt`, 100),
+    fileEntry('Alpha.txt', 30, `${HOME}/Alpha.txt`, 100),
+    fileEntry('Missing.txt', 40, `${HOME}/Missing.txt`),
+    fileEntry('zMissing.txt', 50, `${HOME}/zMissing.txt`),
+  ]
+
+  function names(): string[] {
+    return Array.from(screen.getByTestId('local-list').querySelectorAll('.sftp-row')).map(
+      (row) => row.querySelector('.sftp-name')?.textContent ?? '',
+    )
+  }
+
+  function sortButton(key: 'name' | 'mtime'): HTMLElement {
+    return screen.getByTestId(`local-sort-${key}`)
+  }
+
+  it('默认名称升序（自然序、大小写不敏感、文件夹参与）；控件可见并标注升序', async () => {
+    localListMock.mockResolvedValueOnce(SORT_ENTRIES)
+    renderLocal()
+    await screen.findByTestId('local-entry-Alpha.txt')
+
+    expect(names()).toEqual([
+      'Alpha.txt',
+      'file2.txt',
+      'file10.txt',
+      'Missing.txt',
+      'zeta',
+      'zMissing.txt',
+    ])
+    const nameButton = sortButton('name')
+    const mtimeButton = sortButton('mtime')
+    expect(nameButton.getAttribute('aria-pressed')).toBe('true')
+    expect(mtimeButton.getAttribute('aria-pressed')).toBe('false')
+    expect(nameButton.getAttribute('aria-label')).toContain('名称')
+    expect(nameButton.getAttribute('aria-label')).toContain('升序')
+    expect(nameButton.textContent).toContain('↑')
+    // 文件夹与文件不分组：目录 zeta 按名称排在中部而非置顶。
+    expect(rowOf('zeta').getAttribute('data-is-dir')).toBe('1')
+  })
+
+  it('名称降序；切换修改时间后按 mtime 升降序（同值名称次级、缺失固定末尾）', async () => {
+    localListMock.mockResolvedValue(SORT_ENTRIES)
+    renderLocal()
+    await screen.findByTestId('local-entry-Alpha.txt')
+
+    fireEvent.click(sortButton('name'))
+    expect(names()).toEqual([
+      'zMissing.txt',
+      'zeta',
+      'Missing.txt',
+      'file10.txt',
+      'file2.txt',
+      'Alpha.txt',
+    ])
+    expect(sortButton('name').getAttribute('aria-pressed')).toBe('true')
+    expect(sortButton('name').getAttribute('aria-label')).toContain('降序')
+    expect(sortButton('name').textContent).toContain('↓')
+
+    // 切换排序键默认升序：Alpha/file2 同为 mtime=100，按名称升序；
+    // 两个缺失 mtime 的条目固定末尾且彼此按名称升序。
+    fireEvent.click(sortButton('mtime'))
+    expect(names()).toEqual([
+      'Alpha.txt',
+      'file2.txt',
+      'file10.txt',
+      'zeta',
+      'Missing.txt',
+      'zMissing.txt',
+    ])
+    expect(sortButton('mtime').getAttribute('aria-pressed')).toBe('true')
+    expect(sortButton('name').getAttribute('aria-pressed')).toBe('false')
+    expect(sortButton('mtime').getAttribute('aria-label')).toContain('修改时间')
+    expect(sortButton('mtime').getAttribute('aria-label')).toContain('升序')
+    expect(sortButton('mtime').textContent).toContain('↑')
+
+    // 再点同一键：降序；缺失 mtime 仍固定末尾，不随方向反转。
+    fireEvent.click(sortButton('mtime'))
+    expect(names()).toEqual([
+      'zeta',
+      'file10.txt',
+      'Alpha.txt',
+      'file2.txt',
+      'Missing.txt',
+      'zMissing.txt',
+    ])
+    expect(sortButton('mtime').getAttribute('aria-label')).toContain('降序')
+    expect(sortButton('mtime').textContent).toContain('↓')
+  })
+
+  it('导航进入子目录后保留排序状态并重新应用', async () => {
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) {
+        return [
+          dirEntry('sub', `${HOME}/sub`, 0, 10),
+          fileEntry('a.txt', 1, `${HOME}/a.txt`, 20),
+          fileEntry('b.txt', 1, `${HOME}/b.txt`, 30),
+        ]
+      }
+      if (path === `${HOME}/sub`) {
+        return [
+          fileEntry('y.txt', 1, `${HOME}/sub/y.txt`, 40),
+          fileEntry('z.txt', 1, `${HOME}/sub/z.txt`, 50),
+        ]
+      }
+      return []
+    })
+    renderLocal()
+    await screen.findByTestId('local-entry-sub')
+
+    fireEvent.click(sortButton('mtime'))
+    fireEvent.click(sortButton('mtime'))
+    expect(names()).toEqual(['b.txt', 'a.txt', 'sub'])
+
+    fireEvent.click(rowOf('sub'))
+    await screen.findByTestId('local-entry-z.txt')
+    expect(names()).toEqual(['z.txt', 'y.txt'])
+    expect(sortButton('mtime').getAttribute('aria-pressed')).toBe('true')
+    expect(sortButton('mtime').getAttribute('aria-label')).toContain('降序')
+  })
+
+  it('双栏两侧排序状态独立：本地切 mtime 不影响远端名称升序', async () => {
+    localListMock.mockResolvedValueOnce([
+      fileEntry('a.txt', 1, `${HOME}/a.txt`, 2),
+      fileEntry('b.txt', 1, `${HOME}/b.txt`, 1),
+    ])
+    remoteListMock.mockResolvedValueOnce([
+      { name: 'x.txt', path: '/x.txt', is_dir: false, size: 1, mtime: 2 },
+      { name: 'y.txt', path: '/y.txt', is_dir: false, size: 1, mtime: 1 },
+    ])
+    render(<DualPane hostId="bm-1" sessionId={7} />)
+    await screen.findByTestId('local-entry-a.txt')
+    await screen.findByTestId('remote-entry-x.txt')
+
+    const localSide = screen.getByTestId('dual-pane-local')
+    const remoteSide = screen.getByTestId('dual-pane-remote')
+    fireEvent.click(within(localSide).getByTestId('local-sort-mtime'))
+
+    const localNames = Array.from(
+      within(localSide).getByTestId('local-list').querySelectorAll('.sftp-row'),
+    ).map((row) => row.querySelector('.sftp-name')?.textContent)
+    const remoteNames = Array.from(
+      within(remoteSide).getByTestId('remote-list').querySelectorAll('.sftp-row'),
+    ).map((row) => row.querySelector('.sftp-name')?.textContent)
+    // 本地 mtime 升序：b(1) < a(2)；远端仍为名称升序 x < y。
+    expect(localNames).toEqual(['b.txt', 'a.txt'])
+    expect(remoteNames).toEqual(['x.txt', 'y.txt'])
+    expect(
+      within(localSide).getByTestId('local-sort-mtime').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(
+      within(remoteSide).getByTestId('remote-sort-name').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(
+      within(remoteSide).getByTestId('remote-sort-mtime').getAttribute('aria-pressed'),
+    ).toBe('false')
   })
 })
 
@@ -458,17 +668,23 @@ describe('DualPane（左本地右远端，固定 50/50 v1）', () => {
     await screen.findByTestId('local-entry-docs')
   })
 
-  it('本地浏览器 CSS：行高沿用 36px，名称 ellipsis（本地无修改时间列）', () => {
+  it('本地浏览器 CSS：行高沿用 36px，名称 ellipsis，mtime 与远端同列且悬停保持可见', () => {
     const styles = css()
     expect(styles).toMatch(/\.local-browser\s*\{[^}]*display:\s*flex/)
+    // 本地行与远端同网格：图标 + 名称 + 大小 + 修改时间。
     expect(styles).toMatch(
-      /\.local-browser\s+\.sftp-row\s*\{[^}]*grid-template-columns:\s*16px minmax\(0, 1fr\) 64px/,
+      /\.local-browser\s+\.sftp-row\s*\{[^}]*grid-template-columns:\s*16px minmax\(0, 1fr\) 64px auto/,
     )
-    // 本地行无悬停动作区：悬停时大小不得被远端规则隐藏。
+    // 本地行无悬停动作区：悬停时大小与 mtime 不得被远端规则隐藏。
     expect(styles).toMatch(
       /\.local-browser\s+\.sftp-row:hover\s+\.sftp-size\s*\{[^}]*visibility:\s*visible/,
     )
+    expect(styles).toMatch(
+      /\.local-browser\s+\.sftp-row:hover\s+\.sftp-mtime\s*\{[^}]*visibility:\s*visible/,
+    )
     // 行高沿用远端 36px 紧凑语法（用例标题的直接断言）。
     expect(styles).toMatch(/\.sftp-row\s*\{[^}]*height:\s*36px/)
+    // 排序栏独立一行，路径工具行不被挤压。
+    expect(styles).toMatch(/\.sftp-sortbar\s*\{[^}]*display:\s*flex/)
   })
 })

@@ -989,6 +989,41 @@ tr:hover .host-cell .copy-btn,
 .sftp-crumb:disabled:hover { background: transparent; }
 .sftp-new-folder { flex-shrink: 0; }
 
+/* 排序栏（Task 15）：独立 28px 行，名称/修改时间双按钮；不挤压路径
+ * 工具行。当前键以 aria-pressed 高亮，箭头显示方向（图标对读屏隐藏，
+ * 完整状态由按钮 aria-label/title 承载）。窄栏可横向滚动。 */
+.sftp-sortbar {
+  height: 28px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.sftp-sortbar::-webkit-scrollbar { display: none; }
+.sftp-sort-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: var(--dim-strong);
+  font: 12px/1 var(--font-ui);
+  cursor: pointer;
+}
+.sftp-sort-btn:hover { background: var(--cell); color: var(--text); }
+.sftp-sort-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-sort-btn[aria-pressed="true"] { background: var(--cell); color: var(--text); }
+.sftp-sort-btn[aria-pressed="false"] .sftp-sort-arrow { visibility: hidden; }
+.sftp-sort-arrow { font: 12px/1 var(--font-mono); color: var(--accent); }
+
 /* 动作失败条（新建/重命名/删除）：i18n 原因 + 原始错误 title。 */
 .sftp-action-error {
   flex-shrink: 0;
@@ -1066,14 +1101,17 @@ tr:hover .host-cell .copy-btn,
 .sftp-error-text { max-width: 100%; word-break: break-all; }
 .sftp-retry { min-height: 32px; padding: 0 14px; }
 
-/* ===== 本地浏览器（双栏左列，M2a Task 8） =====
+/* ===== 本地浏览器（双栏左列，M2a Task 8/T15） =====
  * 与远端浏览器同一行语法（36px、悬停 --sel、名称单行 ellipsis + title
- * 全名）；本地无修改时间列，行网格收为 图标 + 名称 + 大小 三列。 */
+ * 全名）；本地行与远端同网格：图标 + 名称 + 大小 + 修改时间。 */
 
 .local-browser { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.local-browser .sftp-row { grid-template-columns: 16px minmax(0, 1fr) 64px; }
-/* 本地行没有悬停动作区：覆盖远端行"悬停隐藏元数据"的规则，大小保持可见。 */
+.local-browser .sftp-row { grid-template-columns: 16px minmax(0, 1fr) 64px auto; }
+/* 本地行没有悬停动作区：覆盖远端行"悬停隐藏元数据"的规则，元数据保持可见。 */
 .local-browser .sftp-row:hover .sftp-size { visibility: visible; }
+.local-browser .sftp-row:hover .sftp-mtime { visibility: visible; }
+.local-browser .sftp-row:focus-within .sftp-size { visibility: visible; }
+.local-browser .sftp-row:focus-within .sftp-mtime { visibility: visible; }
 
 /* ===== 双栏布局（左本地、右远端，固定 50/50 v1，M2a Task 8） =====
  * 页签级文件栏内左右等分（flex 1 1 50%）；两栏间 1px --line。

@@ -3,8 +3,10 @@
 //!
 //! - 列表：`remote_list` 拉取当前路径；进入目录才拉取子内容（懒加载、无预取）；
 //!   行 = 图标（Folder/File）+ 名称（单行 ellipsis、title 全名）+ 大小
-//!   （等宽 dim、右对齐）+ 修改时间（完整日期，dim）。目录优先排序由后端
-//!   给出，前端原序渲染不重排；
+//!   （等宽 dim、右对齐）+ 修改时间（完整日期，dim）；
+//! - 排序（Task 15）：默认名称升序（大小写不敏感自然序，目录与文件混排）；
+//!   排序栏可切换名称/修改时间与升降序，状态为组件会话内状态，导航/刷新
+//!   保留、卸载重置；mtime 缺失固定末尾，同值以名称升序作次级键；
 //! - 导航：组件内维护当前路径；面包屑根 `/` 与路径段逐级可点，`..` 上级
 //!   按钮（根处禁用）；工具栏提供可编辑路径入口（权限拒绝等起始路径不可
 //!   读取时的恢复路径）；
@@ -24,7 +26,7 @@
 //!   入队；目标目录为 drop 所在目录行路径，文件行/空白区取当前远端路径；
 //!   入栏高亮经 `data-drag-over` 由 DualPane 呈现。
 
-import { useEffect, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   File as FileIcon,
@@ -37,7 +39,9 @@ import {
 } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import TextPromptDialog from '../../components/TextPromptDialog'
+import SortControls from './SortControls'
 import { formatBytes, formatRemoteMtime } from './format'
+import { DEFAULT_SORT, sortDirectoryEntries, type SortState } from './sorting'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
   LOCAL_DRAG_MIME,
@@ -169,6 +173,7 @@ export default function RemoteBrowser({
   const [actionError, setActionError] = useState<string | null>(null)
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
+  const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
   const dragOver = useDragOverSignal(onDragOverChange)
   const [prompt, setPrompt] = useState<PromptState | null>(null)
   const [pendingDelete, setPendingDelete] = useState<RemoteEntry | null>(null)
@@ -222,6 +227,13 @@ export default function RemoteBrowser({
       active = false
     }
   }, [sessionId, path, reloadToken, t])
+
+  // 排序只作用于当前目录视图：复制后排序，不修改 IPC 返回数组的顺序。
+  // 导航/刷新改变 entries 后自动重新应用；卸载即随组件状态重置。
+  const sortedEntries = useMemo(
+    () => sortDirectoryEntries(entries, sort, (entry) => entry.mtime),
+    [entries, sort],
+  )
 
   // 右键菜单打开期间：点击任意处 / Esc / 窗口尺寸变化关闭（同 BookmarkTree）。
   useEffect(() => {
@@ -628,6 +640,8 @@ export default function RemoteBrowser({
         </button>
       </div>
 
+      <SortControls sort={sort} onChange={setSort} testIdPrefix="remote" />
+
       {dropNotice !== null && (
         <div
           className="sftp-action-error"
@@ -667,7 +681,7 @@ export default function RemoteBrowser({
         </div>
       ) : (
         <div className="sftp-list" data-testid="remote-list" onContextMenu={blankMenu}>
-          {entries.map(renderRow)}
+          {sortedEntries.map(renderRow)}
         </div>
       )}
 

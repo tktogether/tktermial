@@ -2,9 +2,12 @@
 //!
 //! - 起始路径：`@tauri-apps/api/path` 的 `homeDir()`；失败时显示可重试
 //!   错误（不静默降级为空列表）；
-//! - 列表：`local_list_dir` 拉取当前路径；目录优先排序由后端给出，前端
-//!   原序渲染不重排；行 = 图标（Folder/File）+ 名称（单行 ellipsis、title
-//!   全名）+ 大小（等宽 dim、右对齐；目录为占位符）；
+//! - 列表：`local_list_dir` 拉取当前路径；行 = 图标（Folder/File）+ 名称
+//!   （单行 ellipsis、title 全名）+ 大小（等宽 dim、右对齐；目录为占位符）
+//!   + 修改时间（缺失 `—`，与远端同列样式）；
+//! - 排序（Task 15）：默认名称升序（大小写不敏感自然序，目录与文件混排）；
+//!   排序栏可切换名称/修改时间与升降序，状态为组件会话内状态，导航/刷新
+//!   保留、卸载重置；mtime 缺失固定末尾，同值以名称升序作次级键；
 //! - 导航：点击目录进入；工具栏 `..` 返回上级（根路径禁用）；面包屑根与
 //!   路径段逐级可点（Windows 盘符根 `C:\` 单列，POSIX 根 `/`）；
 //! - 拖拽源：文件行 draggable，dataTransfer 的 `application/x-tk-local`
@@ -14,11 +17,13 @@
 //!   Download 入队；目标目录为 drop 所在目录行路径，文件行/空白区取
 //!   当前本地路径；入栏高亮经 `data-drag-over` 由 DualPane 呈现。
 
-import { useEffect, useState, type DragEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { homeDir } from '@tauri-apps/api/path'
 import { File as FileIcon, Folder } from 'lucide-react'
-import { formatBytes } from './format'
+import SortControls from './SortControls'
+import { formatBytes, formatRemoteMtime } from './format'
+import { DEFAULT_SORT, sortDirectoryEntries, type SortState } from './sorting'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
   LOCAL_DRAG_MIME,
@@ -159,6 +164,7 @@ export default function LocalBrowser({
   const [error, setError] = useState<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
+  const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
   const dragOver = useDragOverSignal(onDragOverChange)
 
   // 起始路径与列表：path 为 null 时先解析 homeDir；失败落到可重试错误。
@@ -208,6 +214,13 @@ export default function LocalBrowser({
       active = false
     }
   }, [path, reloadToken, t])
+
+  // 排序只作用于当前目录视图：复制后排序，不修改 IPC 返回数组的顺序。
+  // 导航/刷新改变 entries 后自动重新应用；卸载即随组件状态重置。
+  const sortedEntries = useMemo(
+    () => sortDirectoryEntries(entries, sort, (entry) => entry.mtime_secs),
+    [entries, sort],
+  )
 
   /** 切换目录（清空旧列表与错误；同路径点击不重复拉取）。 */
   const navigate = (next: string): void => {
@@ -356,6 +369,7 @@ export default function LocalBrowser({
           {entry.name}
         </span>
         <span className="sftp-size">{isDir ? t('sftp.noSize') : formatBytes(entry.size)}</span>
+        <span className="sftp-mtime">{formatRemoteMtime(entry.mtime_secs)}</span>
       </div>
     )
   }
@@ -364,6 +378,7 @@ export default function LocalBrowser({
     <div key={index} className="sftp-row skeleton" aria-hidden="true">
       <span className="sftp-skel-icon" />
       <span className="sftp-skel-name" />
+      <span className="sftp-skel-meta short" />
       <span className="sftp-skel-meta short" />
     </div>
   ))
@@ -434,6 +449,8 @@ export default function LocalBrowser({
         </nav>
       </div>
 
+      <SortControls sort={sort} onChange={setSort} testIdPrefix="local" />
+
       {dropNotice !== null && (
         <div
           className="sftp-action-error"
@@ -465,7 +482,7 @@ export default function LocalBrowser({
         </div>
       ) : (
         <div className="sftp-list" data-testid="local-list">
-          {entries.map(renderRow)}
+          {sortedEntries.map(renderRow)}
         </div>
       )}
     </div>

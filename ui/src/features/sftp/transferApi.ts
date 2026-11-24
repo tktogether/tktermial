@@ -85,6 +85,8 @@ export interface LocalEntry {
   path: string
   is_dir: boolean
   size: number
+  /** 修改时间（Unix 秒）；无法读取或早于 Unix 纪元时缺省。 */
+  mtime_secs?: number
 }
 
 /** `transfer://progress/{id}` 载荷。 */
