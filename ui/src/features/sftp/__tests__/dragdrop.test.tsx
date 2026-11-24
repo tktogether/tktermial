@@ -249,7 +249,7 @@ describe('目录拖拽 v1 不支持', () => {
     expect(notPrevented).toBe(false)
     expect(dataTransfer.setData as unknown as ReturnType<typeof vi.fn>).not.toHaveBeenCalled()
     expect(screen.getByTestId('local-drop-notice').textContent).toContain(
-      '目录拖拽暂不支持，请拖拽文件',
+      '目录拖拽暂不支持，请勾选目录后使用批量上传/下载',
     )
   })
 
@@ -265,7 +265,7 @@ describe('目录拖拽 v1 不支持', () => {
 
     await screen.findByTestId('remote-drop-notice')
     expect(screen.getByTestId('remote-drop-notice').textContent).toContain(
-      '目录拖拽暂不支持，请拖拽文件',
+      '目录拖拽暂不支持，请勾选目录后使用批量上传/下载',
     )
     await waitFor(() => expect(addCalls()).toHaveLength(0))
   })
@@ -567,7 +567,7 @@ describe('评审 M4：补充覆盖', () => {
     fireEvent.drop(screen.getByTestId('local-list'), { dataTransfer })
 
     const notice = await screen.findByTestId('local-drop-notice')
-    expect(notice.textContent).toContain('目录拖拽暂不支持，请拖拽文件')
+    expect(notice.textContent).toContain('目录拖拽暂不支持，请勾选目录后使用批量上传/下载')
     expect(addCalls()).toHaveLength(0)
   })
 

@@ -81,6 +81,8 @@ pub fn run() {
       commands::remote_rename,
       commands::remote_remove,
       commands::local_list_dir,
+      // 本地目录创建（F4 Task 2：递归下载建目录）
+      commands::local_create_dir,
       // 临时文件（.part）扫描与受保护删除（F2b Task 1）
       commands::local_scan_parts,
       commands::local_delete_parts,

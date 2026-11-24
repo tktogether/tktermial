@@ -7,11 +7,15 @@ import { listen } from '@tauri-apps/api/event'
 import {
   addTransfers,
   cancelTransfer,
+  createBatchConflictHandler,
+  createLocalDirectory,
   doneEventName,
+  enqueueTransferWithConflict,
   listLocalDirectory,
   listRemoteDirectory,
   listTransfers,
   mkdirRemote,
+  normalizeConflictDecision,
   pauseTransfer,
   progressEventName,
   remotePathExists,
@@ -20,6 +24,7 @@ import {
   resumeTransfer,
   retryTransfer,
   watchTransfer,
+  type ConflictHandler,
 } from '../transferApi'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -116,6 +121,119 @@ describe('队列命令', () => {
   })
 })
 
+describe('冲突决策与批量包装（F4 Task 2）', () => {
+  const job = {
+    session_id: 3,
+    direction: 'upload' as const,
+    local_path: 'C:/tmp/a.bin',
+    remote_path: '/home/user/a.bin',
+  }
+
+  it('enqueueTransferWithConflict 接受 {strategy, applyToAll} 并归一为后端策略', async () => {
+    invokeMock
+      .mockResolvedValueOnce([{ conflict: true, rename_candidate: 'a (1).bin' }])
+      .mockResolvedValueOnce([{ id: 9 }])
+    const onConflict = vi.fn<ConflictHandler>(async () => ({
+      strategy: 'overwrite' as const,
+      applyToAll: true,
+    }))
+
+    const resolution = await enqueueTransferWithConflict(job, onConflict)
+
+    expect(resolution).toEqual({ outcome: 'queued', results: [{ id: 9 }] })
+    expect(onConflict).toHaveBeenCalledWith(job, 'a (1).bin')
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'transfer_add', {
+      jobs: [{ ...job, conflict: 'overwrite' }],
+    })
+  })
+
+  it('normalizeConflictDecision：字符串保持兼容，对象归一，非法策略拒绝', () => {
+    expect(normalizeConflictDecision('skip')).toEqual({
+      strategy: 'skip',
+      applyToAll: false,
+    })
+    expect(
+      normalizeConflictDecision({ strategy: 'rename', applyToAll: true }),
+    ).toEqual({ strategy: 'rename', applyToAll: true })
+    expect(() =>
+      normalizeConflictDecision({ strategy: 'invalid' as never }),
+    ).toThrow(/invalid conflict strategy/i)
+  })
+
+  it('批量包装器首次询问并携带 allowApplyToAll，勾选后本批后续冲突自动同策略', async () => {
+    const base = vi.fn<ConflictHandler>(async () => ({
+      strategy: 'overwrite' as const,
+      applyToAll: true,
+    }))
+    const handler = createBatchConflictHandler(base)
+    const first = await handler(job, 'a (1).bin')
+    const second = await handler({ ...job, remote_path: '/home/user/b.bin' }, 'b (1).bin')
+
+    expect(base).toHaveBeenCalledTimes(1)
+    expect(base).toHaveBeenCalledWith(job, 'a (1).bin', {
+      allowApplyToAll: true,
+    })
+    expect(normalizeConflictDecision(first)).toEqual({
+      strategy: 'overwrite',
+      applyToAll: true,
+    })
+    expect(normalizeConflictDecision(second)).toEqual({
+      strategy: 'overwrite',
+      applyToAll: true,
+    })
+  })
+
+  it.each(['overwrite', 'skip', 'rename'] as const)(
+    '批量包装器 applyToAll 对三种策略均在本批后续生效（%s）',
+    async (strategy) => {
+      const base = vi.fn<ConflictHandler>(async () => ({
+        strategy,
+        applyToAll: true,
+      }))
+      const handler = createBatchConflictHandler(base)
+      await handler(job, 'a (1).bin')
+      const next = normalizeConflictDecision(await handler(job, 'b (1).bin'))
+      expect(base).toHaveBeenCalledTimes(1)
+      expect(next).toEqual({ strategy, applyToAll: true })
+    },
+  )
+
+  it('单文件冲突仍接受字符串策略（既有 handler 兼容）', async () => {
+    invokeMock
+      .mockResolvedValueOnce([{ conflict: true, rename_candidate: 'a (1).bin' }])
+    const onConflict = vi.fn<ConflictHandler>(async () => 'skip')
+
+    const resolution = await enqueueTransferWithConflict(job, onConflict)
+
+    expect(resolution).toEqual({ outcome: 'skipped' })
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('批量包装器未勾选时逐条询问；不同批次互不泄漏', async () => {
+    const base = vi
+      .fn<ConflictHandler>()
+      .mockResolvedValueOnce({ strategy: 'skip' as const, applyToAll: false })
+      .mockResolvedValueOnce({ strategy: 'overwrite' as const, applyToAll: true })
+      .mockResolvedValueOnce({ strategy: 'rename' as const, applyToAll: false })
+    const firstBatch = createBatchConflictHandler(base)
+    await firstBatch(job, 'a (1).bin')
+    expect(base).toHaveBeenCalledTimes(1)
+    // 第一项未勾选：第二项继续询问（不缓存）。
+    expect(
+      normalizeConflictDecision(await firstBatch(job, 'b (1).bin')).strategy,
+    ).toBe('overwrite')
+    expect(base).toHaveBeenCalledTimes(2)
+
+    // 新批次（新操作）不复用上一批的 applyToAll。
+    const secondBatch = createBatchConflictHandler(base)
+    expect(
+      normalizeConflictDecision(await secondBatch(job, 'c (1).bin')).strategy,
+    ).toBe('rename')
+    expect(base).toHaveBeenCalledTimes(3)
+    expect(base.mock.calls[2]?.[2]).toEqual({ allowApplyToAll: true })
+  })
+})
+
 describe('SFTP 浏览命令', () => {
   it('远端目录/存在性/本地目录参数与返回', async () => {
     invokeMock.mockResolvedValueOnce([
@@ -141,6 +259,12 @@ describe('SFTP 浏览命令', () => {
     const local = await listLocalDirectory('C:/tmp')
     expect(invokeMock).toHaveBeenNthCalledWith(3, 'local_list_dir', { path: 'C:/tmp' })
     expect(local[0]).toMatchObject({ name: 'a.bin', is_dir: false, size: 12 })
+
+    invokeMock.mockResolvedValueOnce(undefined)
+    await createLocalDirectory('C:/tmp/新建 目录/deep')
+    expect(invokeMock).toHaveBeenNthCalledWith(4, 'local_create_dir', {
+      path: 'C:/tmp/新建 目录/deep',
+    })
   })
 })
 

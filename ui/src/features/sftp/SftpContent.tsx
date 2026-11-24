@@ -117,7 +117,10 @@ export default function SftpContent({
               : conflictCurrent.job.local_path
           }
           renameCandidate={conflictCurrent.renameCandidate}
-          onResolve={(strategy) => settleConflict(conflictCurrent, strategy)}
+          allowApplyToAll={conflictCurrent.allowApplyToAll}
+          onResolve={(strategy, applyToAll) =>
+            settleConflict(conflictCurrent, strategy, applyToAll === true)
+          }
         />
       )}
     </>

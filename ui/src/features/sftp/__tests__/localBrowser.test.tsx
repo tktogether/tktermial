@@ -27,10 +27,14 @@ import { useSftpViewContextStore } from '../sftpViewContext'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
-vi.mock('../transferApi', () => ({
-  listLocalDirectory: vi.fn(),
-  listRemoteDirectory: vi.fn(),
-}))
+vi.mock('../transferApi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../transferApi')>()
+  return {
+    ...actual,
+    listLocalDirectory: vi.fn(),
+    listRemoteDirectory: vi.fn(),
+  }
+})
 vi.mock('../partCleanup', () => ({
   PART_DELETE_BATCH_LIMIT: 2000,
   scanLocalParts: vi.fn(),
@@ -628,7 +632,7 @@ describe('拖拽源（Task 9）', () => {
     ).toBe(false)
     expect(dirDataTransfer.setData).not.toHaveBeenCalled()
     expect(screen.getByTestId('local-drop-notice').textContent).toContain(
-      '目录拖拽暂不支持，请拖拽文件',
+      '目录拖拽暂不支持，请勾选目录后使用批量上传/下载',
     )
 
     const fileDataTransfer = {

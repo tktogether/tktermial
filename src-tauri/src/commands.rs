@@ -2177,6 +2177,13 @@ pub fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
     crate::local_fs::list_dir(&path).map_err(AppError::Io)
 }
 
+/// 创建本地目录（F4 Task 2 递归下载用）：递归创建父目录，已存在视为成功；
+/// 空路径与“路径已存在但不是目录”以 IO 错误上抛（不静默创建失败）。
+#[tauri::command]
+pub fn local_create_dir(path: String) -> Result<(), AppError> {
+    crate::local_fs::create_dir_all(&path).map_err(AppError::Io)
+}
+
 // —— 临时文件（.part）扫描与受保护删除（F2b Task 1） ——
 //
 // 传输临时文件命名为 `{目标路径}.{transferId}.part`（见 [`part_path_for`]）。
@@ -4529,5 +4536,51 @@ mod part_cleanup_tests {
         session.disconnect().await.expect("disconnect");
         let _ = std::fs::remove_dir_all(&local_dir);
         let _ = std::fs::remove_dir_all(&known_hosts_dir);
+    }
+}
+
+// —— F4 Task 2：本地目录创建（递归下载） ——
+
+#[cfg(test)]
+mod local_create_dir_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-local-create-dir-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn local_create_dir_creates_nested_dirs_and_maps_errors() {
+        let dir = temp_dir("command");
+        let nested = dir.join("中文 目录").join("a").join("b");
+        local_create_dir(nested.to_string_lossy().into_owned()).expect("create nested dirs");
+        assert!(nested.is_dir(), "nested path exists");
+        // 幂等：递归下载目标目录已存在时视为成功。
+        local_create_dir(nested.to_string_lossy().into_owned()).expect("existing dir accepted");
+
+        let empty = local_create_dir(String::new()).expect_err("empty path rejected");
+        assert!(empty.to_string().contains("io error"), "error mapped: {empty}");
+
+        let file = dir.join("occupied.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        let occupied =
+            local_create_dir(file.to_string_lossy().into_owned()).expect_err("file target rejected");
+        assert!(
+            occupied.to_string().contains("io error"),
+            "non-directory error mapped: {occupied}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

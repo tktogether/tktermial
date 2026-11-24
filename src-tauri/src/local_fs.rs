@@ -15,7 +15,7 @@ pub struct LocalEntryDto {
     pub name: String,
     /// 条目完整路径。
     pub path: String,
-    /// 是否为目录。
+    /// 是否为目录（符号链接目录按链接目标判定，保持浏览行为）。
     pub is_dir: bool,
     /// 文件大小（字节）；目录为平台元数据值（通常 0 或目录项大小）。
     pub size: u64,
@@ -23,6 +23,9 @@ pub struct LocalEntryDto {
     /// 无法读取或早于 Unix 纪元时缺省（前端显示 `—` 并排在末尾）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtime_secs: Option<u64>,
+    /// 是否为符号链接（`symlink_metadata` 判定）。递归上传不跟随/不传输
+    /// 任何符号链接条目（文件或目录均跳过），避免环路与越界读取。
+    pub is_symlink: bool,
 }
 
 /// 系统时间 → Unix 秒；早于纪元（或平台无法表示）时 None。
@@ -48,13 +51,22 @@ pub fn list_dir(path: impl AsRef<Path>) -> std::io::Result<Vec<LocalEntryDto>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
-        let metadata = entry.metadata()?;
+        let link_metadata = std::fs::symlink_metadata(entry.path())?;
+        let is_symlink = link_metadata.file_type().is_symlink();
+        // 符号链接：优先按链接目标展示（保持既有目录浏览行为）；目标不可
+        // 读取（断链/权限）时退回链接自身元数据，不让单个坏链导致整目录失败。
+        let metadata = if is_symlink {
+            std::fs::metadata(entry.path()).unwrap_or(link_metadata)
+        } else {
+            link_metadata
+        };
         entries.push(LocalEntryDto {
             name: entry.file_name().to_string_lossy().into_owned(),
             path: entry.path().to_string_lossy().into_owned(),
             is_dir: metadata.is_dir(),
             size: metadata.len(),
             mtime_secs: modified_secs(&metadata),
+            is_symlink,
         });
     }
     entries.sort_by(|a, b| {
@@ -63,6 +75,34 @@ pub fn list_dir(path: impl AsRef<Path>) -> std::io::Result<Vec<LocalEntryDto>> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(entries)
+}
+
+/// 创建本地目录（含所有父目录；已存在视为成功）。
+///
+/// 空路径与“路径已存在但不是目录”显式映射为清晰的 IO 错误；其余错误
+/// 原样上抛，由命令层映射为 `AppError::Io`（前端保留原始原因）。
+pub fn create_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
+    let path = path.as_ref();
+    if path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path is empty",
+        ));
+    }
+    if path.exists() && !path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "path exists and is not a directory",
+        ));
+    }
+    std::fs::create_dir_all(path)?;
+    if !path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "path exists and is not a directory",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -81,6 +121,28 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// 尝试建立符号链接；Windows 未启用开发者模式时可能失败（跳过链接断言）。
+    fn try_symlink(original: &Path, link: &Path, is_dir: bool) -> bool {
+        #[cfg(windows)]
+        {
+            if is_dir {
+                std::os::windows::fs::symlink_dir(original, link).is_ok()
+            } else {
+                std::os::windows::fs::symlink_file(original, link).is_ok()
+            }
+        }
+        #[cfg(unix)]
+        {
+            let _ = is_dir;
+            std::os::unix::fs::symlink(original, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (original, link, is_dir);
+            false
+        }
     }
 
     #[test]
@@ -130,8 +192,84 @@ mod tests {
             is_dir: false,
             size: 3,
             mtime_secs: Some(1_700_000_000),
+            is_symlink: false,
         };
         let value = serde_json::to_value(dto).expect("serialize dto");
         assert_eq!(value["mtime_secs"], 1_700_000_000_u64);
+        assert_eq!(value["is_symlink"], false);
+    }
+
+    #[test]
+    fn list_dir_marks_file_and_directory_symlinks() {
+        let dir = temp_dir("symlink");
+        std::fs::write(dir.join("a.txt"), b"payload").expect("write file");
+        std::fs::create_dir(dir.join("real-dir")).expect("create dir");
+        let file_link = dir.join("link.txt");
+        let dir_link = dir.join("link-dir");
+        let file_ok = try_symlink(&dir.join("a.txt"), &file_link, false);
+        let dir_ok = try_symlink(&dir.join("real-dir"), &dir_link, true);
+        if !file_ok || !dir_ok {
+            // Windows 未启用开发者模式：无法创建符号链接，行为由纯规则测试覆盖。
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let entries = list_dir(&dir).expect("list dir");
+        let link = entries
+            .iter()
+            .find(|entry| entry.name == "link.txt")
+            .expect("file symlink present");
+        assert!(link.is_symlink, "file symlink flagged");
+        assert!(!link.is_dir, "file symlink is not a directory");
+        // 展示元数据来自链接目标（保持既有浏览语义）。
+        assert_eq!(link.size, 7);
+
+        let link_dir = entries
+            .iter()
+            .find(|entry| entry.name == "link-dir")
+            .expect("directory symlink present");
+        assert!(link_dir.is_symlink, "directory symlink flagged");
+        assert!(link_dir.is_dir, "directory symlink browsable as directory");
+
+        let plain = entries
+            .iter()
+            .find(|entry| entry.name == "a.txt")
+            .expect("plain file present");
+        assert!(!plain.is_symlink, "plain file not flagged");
+
+        // 断链：不使整目录失败，仍标记为符号链接。
+        let broken = dir.join("broken-link");
+        if try_symlink(&dir.join("missing-target"), &broken, false) {
+            let entries = list_dir(&dir).expect("list dir with broken link");
+            let broken = entries
+                .iter()
+                .find(|entry| entry.name == "broken-link")
+                .expect("broken link present");
+            assert!(broken.is_symlink, "broken symlink flagged");
+            assert!(!broken.is_dir, "broken symlink not a directory");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_dir_all_builds_nested_directories_and_is_idempotent() {
+        let dir = temp_dir("create");
+        let nested = dir.join("中文 目录").join("deep").join("empty");
+        create_dir_all(&nested).expect("create nested dirs");
+        assert!(nested.is_dir(), "nested directory exists");
+
+        // 已存在目录视为成功（递归下载/上传合并语义）。
+        create_dir_all(&nested).expect("existing dir is accepted");
+
+        let file = dir.join("occupied.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        let error = create_dir_all(&file).expect_err("file target rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+
+        let error = create_dir_all("").expect_err("empty path rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,6 +50,7 @@ import {
   addTransfers,
   cancelTransfer,
   listTransfers,
+  normalizeConflictDecision,
   pauseTransfer,
   resumeTransfer,
   retryTransfer,
@@ -802,7 +803,9 @@ async function rebindAcrossSession(
   if (first?.conflict === true) {
     // 目标已存在：由上层 ConflictDialog/onConflict 队列决定策略。
     if (onConflict === undefined) return 'conflict-unhandled'
-    const strategy = await onConflict(job, first.rename_candidate)
+    const { strategy } = normalizeConflictDecision(
+      await onConflict(job, first.rename_candidate),
+    )
     if (strategy === 'skip') {
       // 用户选择跳过：不重入队，行保持原状态（可提示后取消重拖）。
       return 'skipped'
@@ -1216,7 +1219,9 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
         // 目标已存在：由上层 ConflictDialog/onConflict 队列决定策略。
         // 无处理器时保持 restore-pending，等待用户下一次显式操作。
         if (onConflict === undefined) return null
-        const strategy = await onConflict(job, first.rename_candidate)
+        const { strategy } = normalizeConflictDecision(
+          await onConflict(job, first.rename_candidate),
+        )
         if (strategy === 'skip') {
           // 用户选择跳过：不重入队，行保持 restore-pending（可提示）。
           return 'skipped'

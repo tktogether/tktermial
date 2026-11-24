@@ -19,6 +19,12 @@ export type TransferDirection = 'upload' | 'download'
 /** 冲突策略（与后端 `ConflictStrategy` 的小写线格式一致）。 */
 export type ConflictStrategy = 'overwrite' | 'skip' | 'rename'
 
+const CONFLICT_STRATEGIES: readonly ConflictStrategy[] = [
+  'overwrite',
+  'skip',
+  'rename',
+]
+
 /** 后端队列状态（restore-pending 只存在于前端视图，不在线格式中）。 */
 export type TransferState = 'queued' | 'running' | 'paused' | 'done' | 'failed'
 
@@ -77,6 +83,8 @@ export interface RemoteEntry {
   size: number
   /** 修改时间（Unix 秒）；服务器未提供时缺省。 */
   mtime?: number
+  /** 符号链接标记（当前后端不返回；递归逻辑防御性识别，未来可扩展）。 */
+  is_symlink?: boolean
 }
 
 /** 本地目录条目（`local_list_dir` 行）。 */
@@ -87,6 +95,9 @@ export interface LocalEntry {
   size: number
   /** 修改时间（Unix 秒）；无法读取或早于 Unix 纪元时缺省。 */
   mtime_secs?: number
+  /** 是否为符号链接（后端 `symlink_metadata` 判定；递归传输跳过）。
+   * 旧载荷/测试夹具可缺省，视为非链接。 */
+  is_symlink?: boolean
 }
 
 /** `transfer://progress/{id}` 载荷。 */
@@ -133,11 +144,58 @@ export async function addTransfers(jobs: TransferJob[]): Promise<TransferAddResu
   return invoke<TransferAddResult[]>('transfer_add', { jobs })
 }
 
-/** 冲突处理回调（Task 9 契约）：由上层以对话框注入，A10 接入实现。 */
+/** 冲突决策：字符串策略（单文件兼容形态）或携带“本批剩余冲突同策略”。 */
+export interface ConflictDecision {
+  strategy: ConflictStrategy
+  /** 用户勾选“对本次批量剩余冲突应用同一策略”（缺省/单文件为 false）。 */
+  applyToAll?: boolean
+}
+
+/** 冲突请求元数据：批量操作要求对话框展示“剩余冲突同策略”复选框。 */
+export interface ConflictRequestOptions {
+  allowApplyToAll?: boolean
+}
+
+/** 冲突处理回调（Task 9 契约）：由上层以对话框注入，A10 接入实现。
+ * 返回字符串保持既有单文件语义；返回 `ConflictDecision` 可携带 applyToAll。 */
 export type ConflictHandler = (
   job: TransferJob,
   renameCandidate?: string,
-) => Promise<ConflictStrategy>
+  options?: ConflictRequestOptions,
+) => Promise<ConflictStrategy | ConflictDecision>
+
+/** 归一冲突决策：字符串视为 applyToAll=false；非法策略拒绝（不做静默降级）。 */
+export function normalizeConflictDecision(
+  decision: ConflictStrategy | ConflictDecision,
+): Required<ConflictDecision> {
+  const strategy =
+    typeof decision === 'string' ? decision : decision?.strategy
+  if (!CONFLICT_STRATEGIES.includes(strategy)) {
+    throw new Error(`invalid conflict strategy: "${String(strategy)}"`)
+  }
+  return {
+    strategy,
+    applyToAll:
+      typeof decision === 'object' && decision !== null && decision.applyToAll === true,
+  }
+}
+
+/**
+ * 批量冲突包装器（F4 Task 2）：首次冲突交上层对话框并允许勾选 applyToAll；
+ * 勾选后本批剩余冲突直接复用该策略（不再弹窗）。包装器实例即批次边界：
+ * 每批新建，策略不跨批/跨操作泄漏；未勾选时逐条询问。
+ */
+export function createBatchConflictHandler(onConflict: ConflictHandler): ConflictHandler {
+  let applyAll: ConflictStrategy | null = null
+  return async (job, renameCandidate) => {
+    if (applyAll !== null) return { strategy: applyAll, applyToAll: true }
+    const decision = normalizeConflictDecision(
+      await onConflict(job, renameCandidate, { allowApplyToAll: true }),
+    )
+    if (decision.applyToAll) applyAll = decision.strategy
+    return decision
+  }
+}
 
 /** 单项入队结果：已入队 / 按用户选择跳过 / 冲突但无处理入口 / 响应无效。 */
 export type EnqueueOutcome =
@@ -178,10 +236,14 @@ export async function enqueueTransferWithConflict(
   const first = (await addTransfers([job]))[0]
   if (first !== undefined && first.conflict === true) {
     if (onConflict === undefined) return { outcome: 'conflict-unhandled' }
-    const strategy = await onConflict(job, first.rename_candidate)
-    if (strategy === 'skip') return { outcome: 'skipped' }
+    const decision = normalizeConflictDecision(
+      await onConflict(job, first.rename_candidate),
+    )
+    if (decision.strategy === 'skip') return { outcome: 'skipped' }
     // overwrite/rename 由后端在指定策略下选目标（rename 用后端空闲候选名）。
-    const confirmed = (await addTransfers([{ ...job, conflict: strategy }]))[0]
+    const confirmed = (await addTransfers([
+      { ...job, conflict: decision.strategy },
+    ]))[0]
     if (confirmed !== undefined && confirmed.conflict === true) {
       return { outcome: 'conflict-unhandled' }
     }
@@ -269,6 +331,11 @@ export async function removeRemote(
 /** 列出本地目录（不存在/不可读以错误返回，不当作空目录）。 */
 export async function listLocalDirectory(path: string): Promise<LocalEntry[]> {
   return invoke<LocalEntry[]>('local_list_dir', { path })
+}
+
+/** 创建本地目录（递归创建父目录；已存在视为成功）。 */
+export async function createLocalDirectory(path: string): Promise<void> {
+  await invoke('local_create_dir', { path })
 }
 
 // —— 事件 ——

@@ -7,7 +7,12 @@
 //! - `onConflictHandlerReady` 为测试/集成诊断缝（生产不传）。
 
 import { useEffect, useRef, useState } from 'react'
-import type { ConflictHandler, ConflictStrategy, TransferJob } from './transferApi'
+import type {
+  ConflictDecision,
+  ConflictHandler,
+  ConflictStrategy,
+  TransferJob,
+} from './transferApi'
 
 /** 待处理冲突请求（Promise 由 ConflictDialog 选择后 resolve）。 */
 export interface PendingConflict {
@@ -15,7 +20,9 @@ export interface PendingConflict {
   id: number
   job: TransferJob
   renameCandidate?: string
-  resolve: (strategy: ConflictStrategy) => void
+  /** 批量请求：对话框展示“本批剩余冲突同策略”复选框。 */
+  allowApplyToAll: boolean
+  resolve: (decision: ConflictStrategy | ConflictDecision) => void
   settled: boolean
 }
 
@@ -25,7 +32,11 @@ export interface SftpConflictQueue {
   /** DualPane/恢复动作共用的冲突回调。 */
   handleConflict: ConflictHandler
   /** 用户选择（含 Esc/背板 → skip）：resolve 当前请求并推进队首。 */
-  settleConflict: (request: PendingConflict, strategy: ConflictStrategy) => void
+  settleConflict: (
+    request: PendingConflict,
+    strategy: ConflictStrategy,
+    applyToAll?: boolean,
+  ) => void
 }
 
 export function useSftpConflictQueue(
@@ -53,14 +64,15 @@ export function useSftpConflictQueue(
     }
   }, [])
 
-  const handleConflict: ConflictHandler = (job, renameCandidate) => {
+  const handleConflict: ConflictHandler = (job, renameCandidate, options) => {
     if (!mountedRef.current) return Promise.resolve('skip')
-    return new Promise<ConflictStrategy>((resolve) => {
+    return new Promise<ConflictStrategy | ConflictDecision>((resolve) => {
       conflictIdRef.current += 1
       const request: PendingConflict = {
         id: conflictIdRef.current,
         job,
         renameCandidate,
+        allowApplyToAll: options?.allowApplyToAll === true,
         resolve,
         settled: false,
       }
@@ -73,12 +85,13 @@ export function useSftpConflictQueue(
   const settleConflict = (
     request: PendingConflict,
     strategy: ConflictStrategy,
+    applyToAll = false,
   ): void => {
     if (request.settled) return
     request.settled = true
     const index = conflictQueueRef.current.indexOf(request)
     if (index >= 0) conflictQueueRef.current.splice(index, 1)
-    request.resolve(strategy)
+    request.resolve(applyToAll ? { strategy, applyToAll: true } : strategy)
     setConflictCurrent(conflictQueueRef.current[0] ?? null)
   }
 

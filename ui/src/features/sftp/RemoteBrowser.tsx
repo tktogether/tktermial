@@ -31,12 +31,14 @@
 //! - 视图上下文（F3 Task 1）：按 contextKey 恢复/写回 remotePath、
 //!   remoteSort 与 `.sftp-list` 滚动位置；有保存路径直接加载，否则 `/`；
 //!   读取失败保留该路径供重试；contextKey/sessionId 变化由外层 key 重挂载。
-//! - 多选与批量操作（F4 Task 1）：选择模式显示逐行复选框（目录行禁用）；
-//!   工具栏全选文件/清空/已选数量；“下载选中”只对选中的文件逐项
-//!   enqueueTransferWithConflict（沿用 onConflict），目标为本地 peerPath；
-//!   “删除选中”仅文件，应用内 ConfirmDialog（数量 + 路径）后逐项
-//!   remote_remove(isDir=false)，部分失败保留失败项选中并刷新列表。
-//!   选择按 contextKey 隔离，路径变化由 store 清空本侧选择。
+//! - 多选与批量操作（F4 Task 1/2）：选择模式显示逐行复选框（文件与目录
+//!   均可勾选）；工具栏全选/清空/已选数量；“下载选中”对文件逐项
+//!   enqueueTransferWithConflict（沿用 onConflict），对目录递归收集后先建
+//!   本地目录（父先建、空目录建）再按相对结构逐文件入队（整批共用一次性
+//!   applyToAll 包装器）；不处理远端 symlink 边界（无元数据，按列表类型
+//!   展开，深度/节点超限兜底）；“删除选中”仅文件，应用内 ConfirmDialog
+//!   （数量 + 路径）后逐项 remote_remove(isDir=false)，部分失败保留失败项
+//!   选中并刷新列表。选择按 contextKey 隔离，路径变化由 store 清空本侧选择。
 
 import {
   useEffect,
@@ -89,6 +91,8 @@ import {
   type LocalDragPayload,
 } from './dragDrop'
 import {
+  createBatchConflictHandler,
+  createLocalDirectory,
   enqueueTransferWithConflict,
   listRemoteDirectory,
   mkdirRemote,
@@ -100,6 +104,14 @@ import {
   type TransferAddResult,
   type TransferJob,
 } from './transferApi'
+import {
+  MAX_RECURSION_DEPTH,
+  MAX_RECURSION_NODES,
+  RECURSIVE_INVALID_LISTING,
+  RecursionLimitError,
+  collectDirectoryTree,
+  resolveLocalTarget,
+} from './directoryTransfer'
 
 /** 拖拽源 MIME（Task 9 契约；定义在 dragDrop，保留此导出供既有引用）。 */
 export { REMOTE_DRAG_MIME } from './dragDrop'
@@ -407,18 +419,17 @@ function RemoteBrowserView({
   const sessionValid = Number.isSafeInteger(sessionId) && sessionId > 0
   const loadFailure: LoadFailureKind | null = error === null ? null : classifyLoadFailure(error)
 
-  // —— 多选（F4 Task 1）——
+  // —— 多选与目录递归（F4 Task 1/2）——
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths])
-  const fileEntries = useMemo(
-    () => sortedEntries.filter((entry) => !entry.is_dir),
-    [sortedEntries],
+  // 批量动作只作用于当前目录中确实存在的已选项；陈旧路径不参与动作。
+  // F4 Task 2：目录与文件同样可勾选（目录按递归展开为文件任务）。
+  const selectedEntries = useMemo(
+    () => sortedEntries.filter((entry) => selectedSet.has(entry.path)),
+    [sortedEntries, selectedSet],
   )
-  // 批量动作只作用于当前目录中确实存在的已选文件；陈旧路径不参与动作。
-  const selectedFiles = useMemo(
-    () => fileEntries.filter((entry) => selectedSet.has(entry.path)),
-    [fileEntries, selectedSet],
-  )
-  const selectedCount = selectedFiles.length
+  const selectedCount = selectedEntries.length
+  /** 批量删除仍仅支持文件（目录递归删除不在 Task 2 范围）。 */
+  const selectedFileCount = selectedEntries.filter((entry) => !entry.is_dir).length
   // 下载/删除门控原因（M5：aria-describedby 提供读屏可读说明）。
   const downloadDisabledReason = !sessionValid
     ? t('sftp.batchSessionDownloadUnavailable')
@@ -431,8 +442,8 @@ function RemoteBrowserView({
           : undefined
   const deleteDisabledReason = !sessionValid
     ? t('sftp.batchSessionDeleteUnavailable')
-    : selectedCount === 0
-      ? t('sftp.batchNoSelection')
+    : selectedFileCount === 0
+      ? t('sftp.batchNoFileSelection')
       : batchBusy
         ? t('sftp.batchBusy')
         : undefined
@@ -456,18 +467,21 @@ function RemoteBrowserView({
     )
   }
 
-  const selectAllFiles = (): void => {
+  /** 全选：文件与目录都进入选择（目录由批量下载递归展开）。 */
+  const selectAllEntries = (): void => {
     setSelecting(true)
-    writeSelection(fileEntries.map((entry) => entry.path))
+    writeSelection(sortedEntries.map((entry) => entry.path))
   }
 
-  /** 下载选中文件：逐文件冲突解析入队；目标为本地当前路径。 */
+  /** 批量下载（F4 Task 2）：文件直接入队，目录递归展开为本地目录 + 文件。
+   * 目录按父先建（本地已存在则合并），文件逐项冲突解析；整批共用一次性
+   * applyToAll 包装器（每批独立）。目标为本地当前路径。 */
   const runBatchDownload = async (): Promise<void> => {
     if (
       batchBusy ||
       !sessionValid ||
       peerPath === undefined ||
-      selectedFiles.length === 0
+      selectedEntries.length === 0
     ) {
       return
     }
@@ -481,27 +495,38 @@ function RemoteBrowserView({
     const results: TransferAddResult[] = []
     // M4：失败/未处理项保留选中；成功入队与用户跳过项从选择中移除。
     const failedPaths = new Set<string>()
+    // 未注入冲突入口时保持原语义：冲突返回 conflict-unhandled（不静默覆盖）。
+    const batchOnConflict =
+      onConflict === undefined ? undefined : createBatchConflictHandler(onConflict)
+    const details: string[] = []
+    let directories = 0
+    let files = 0
     let skipped = 0
+    let symlinks = 0
+    let limited = 0
     let unhandled = 0
     let unsafe = 0
     let invalid = 0
     let failed = 0
-    let detail: string | undefined
-    for (const entry of selectedFiles) {
-      // C1：远端名称可控；不安全的名称不得拼接本地目标路径或发起入队。
-      if (!isSafeEntryName(entry.name)) {
-        unsafe += 1
-        failedPaths.add(entry.path)
-        continue
-      }
+    const noteFailure = (path: string, error: string): void => {
+      if (details.length < 20) details.push(`${path}: ${error}`)
+    }
+
+    /** 单项文件入队；返回是否已完成（入队或用户跳过）。 */
+    const enqueueDownloadFile = async (
+      remotePath: string,
+      name: string,
+      size: number,
+      localDir: string,
+    ): Promise<boolean> => {
       const job: TransferJob = {
         session_id: sessionId,
         direction: 'download',
-        local_path: joinLocalPath(peerPath, entry.name),
-        remote_path: entry.path,
+        local_path: joinLocalPath(localDir, name),
+        remote_path: remotePath,
       }
       try {
-        const resolution = await enqueueTransferWithConflict(job, onConflict)
+        const resolution = await enqueueTransferWithConflict(job, batchOnConflict)
         if (resolution.outcome === 'queued' && resolution.results !== undefined) {
           requests.push({
             hostId,
@@ -509,47 +534,163 @@ function RemoteBrowserView({
             direction: 'download',
             localPath: job.local_path,
             remotePath: job.remote_path,
-            size: Number.isFinite(entry.size) && entry.size > 0 ? entry.size : 0,
+            size: Number.isFinite(size) && size > 0 ? size : 0,
           })
           results.push(...resolution.results)
-        } else if (resolution.outcome === 'skipped') {
-          skipped += 1
-        } else if (resolution.outcome === 'conflict-unhandled') {
-          unhandled += 1
-          failedPaths.add(entry.path)
-        } else {
-          invalid += 1
-          failedPaths.add(entry.path)
+          return true
         }
+        if (resolution.outcome === 'skipped') {
+          skipped += 1
+          return true
+        }
+        if (resolution.outcome === 'conflict-unhandled') {
+          unhandled += 1
+          return false
+        }
+        invalid += 1
+        return false
       } catch (reason) {
         failed += 1
-        failedPaths.add(entry.path)
-        detail = errorText(reason)
+        noteFailure(job.local_path, errorText(reason))
+        return false
       }
     }
+
+    for (const entry of selectedEntries) {
+      // C1：远端名称可控；不安全的名称不得拼接本地目标路径或发起入队。
+      if (!isSafeEntryName(entry.name)) {
+        unsafe += 1
+        failedPaths.add(entry.path)
+        noteFailure(entry.path, t('sftp.unsafeEntryName'))
+        continue
+      }
+      // 远端无 symlink 元数据：条目按列表的 is_dir 判定；若服务端未把链接
+      // 目录标记为目录，则按文件入队（不进入递归，边界在报告中记录）。
+      if (entry.is_symlink === true) {
+        symlinks += 1
+        continue
+      }
+      if (!entry.is_dir) {
+        files += 1
+        if (!(await enqueueDownloadFile(entry.path, entry.name, entry.size, peerPath))) {
+          failedPaths.add(entry.path)
+        }
+        continue
+      }
+
+      let tree
+      try {
+        tree = await collectDirectoryTree(
+          { path: entry.path, name: entry.name },
+          (path) => listRemoteDirectory(sessionId, path),
+        )
+      } catch (reason) {
+        if (reason instanceof RecursionLimitError) {
+          limited += 1
+          failedPaths.add(entry.path)
+          noteFailure(
+            entry.path,
+            t(
+              reason.kind === 'depth'
+                ? 'sftp.recursionDepthExceeded'
+                : 'sftp.recursionNodesExceeded',
+              {
+                max:
+                  reason.kind === 'depth'
+                    ? MAX_RECURSION_DEPTH
+                    : MAX_RECURSION_NODES,
+              },
+            ),
+          )
+        } else {
+          failed += 1
+          failedPaths.add(entry.path)
+          noteFailure(entry.path, errorText(reason))
+        }
+        continue
+      }
+      directories += tree.directories.length
+      files += tree.files.length
+      symlinks += tree.symlinks
+      unsafe += tree.unsafe
+      let entryFailed = tree.failures.length > 0 || tree.unsafe > 0
+      for (const failure of tree.failures) {
+        failed += 1
+        noteFailure(
+          failure.path,
+          failure.error === RECURSIVE_INVALID_LISTING
+            ? t('sftp.invalidResponse')
+            : failure.error,
+        )
+      }
+
+      // 本地目标：父目录先建（create_dir_all 幂等，已存在合并）。
+      const rootTarget = joinLocalPath(peerPath, entry.name)
+      const failedRelative = new Set<string>()
+      const hasFailedAncestor = (relative: string): boolean => {
+        if (failedRelative.has('')) return true
+        const parts = relative.split('/')
+        for (let index = 1; index <= parts.length; index += 1) {
+          if (failedRelative.has(parts.slice(0, index).join('/'))) return true
+        }
+        return false
+      }
+      for (const directory of tree.directories) {
+        if (hasFailedAncestor(directory.relative)) {
+          failedRelative.add(directory.relative)
+          continue
+        }
+        const target = resolveLocalTarget(rootTarget, directory.relative)
+        try {
+          await createLocalDirectory(target)
+        } catch (reason) {
+          failedRelative.add(directory.relative)
+          entryFailed = true
+          failed += 1
+          noteFailure(target, errorText(reason))
+        }
+      }
+      for (const file of tree.files) {
+        if (hasFailedAncestor(file.relative)) {
+          entryFailed = true
+          failed += 1
+          continue
+        }
+        const parent = resolveLocalTarget(rootTarget, file.relative)
+        if (!(await enqueueDownloadFile(file.sourcePath, file.name, file.size, parent))) {
+          entryFailed = true
+        }
+      }
+      if (entryFailed) failedPaths.add(entry.path)
+    }
+
     if (requests.length > 0) {
       await useTransferStore.getState().trackEnqueued(requests, results)
     }
     const queued = requests.length
-    const remainingSelection = selectedFiles
+    const remainingSelection = selectedEntries
       .filter((entry) => failedPaths.has(entry.path))
       .map((entry) => entry.path)
     setBatchBusy(false)
     if (pathRef.current === startPath) {
       setBatchNotice({
         kind:
-          failed + unhandled + unsafe + invalid > 0 || skipped > 0
+          failed + unhandled + unsafe + invalid + skipped + symlinks + limited > 0
             ? 'partial'
             : 'success',
         message: t('sftp.batchDownloadSummary', {
           queued,
+          directories,
+          files,
           skipped,
+          symlinks,
+          limited,
           unhandled,
           unsafe,
           invalid,
           failed,
         }),
-        ...(detail === undefined ? {} : { detail }),
+        ...(details.length === 0 ? {} : { detail: details.join('\n') }),
       })
       writeSelection(remainingSelection)
     }
@@ -558,6 +699,7 @@ function RemoteBrowserView({
 
   /** 打开批量删除确认：快照当前已选文件（只包含文件条目）。 */
   const requestBatchDelete = (): void => {
+    const selectedFiles = selectedEntries.filter((entry) => !entry.is_dir)
     if (batchBusy || !sessionValid || selectedFiles.length === 0) return
     setActionError(null)
     setBatchNotice(null)
@@ -569,6 +711,10 @@ function RemoteBrowserView({
     const targets = pendingBatchDelete
     setPendingBatchDelete(null)
     if (targets === null || targets.length === 0) return
+    // 目录选择不参与删除，完成后保留（不被“仅失败项”结果覆盖）。
+    const preservedSelection = selectedEntries
+      .filter((entry) => entry.is_dir)
+      .map((entry) => entry.path)
     // M3：批量期间导航后不写回旧目录的失败选择/结果条。
     const startPath = pathRef.current
     setBatchBusy(true)
@@ -586,8 +732,11 @@ function RemoteBrowserView({
     }
     setBatchBusy(false)
     if (pathRef.current === startPath) {
-      // 失败项保持选中（路径），成功项从选择中移除；随后刷新列表。
-      writeSelection(failures.map((failure) => failure.path))
+      // 失败项保持选中（路径），成功项从选择中移除；目录选择保留；随后刷新列表。
+      writeSelection([
+        ...preservedSelection,
+        ...failures.map((failure) => failure.path),
+      ])
       setBatchNotice({
         kind: failures.length > 0 ? 'partial' : 'success',
         message: t('sftp.batchDeleteSummary', {
@@ -861,7 +1010,7 @@ function RemoteBrowserView({
 
   const renderRow = (entry: RemoteEntry): ReactNode => {
     const isDir = entry.is_dir
-    const selected = !isDir && selectedSet.has(entry.path)
+    const selected = selectedSet.has(entry.path)
     return (
       <div
         key={entry.path}
@@ -873,14 +1022,14 @@ function RemoteBrowserView({
         data-path={entry.path}
         data-is-dir={isDir ? '1' : '0'}
         data-selected={selected ? '1' : '0'}
-        // 目录行 v1 不可拖拽（其后由 Task 9 支持目录传输）；title 提示原因。
+        // 目录行 v1 不可拖拽（目录传输经选择后批量执行）；title 提示原因。
         draggable={!isDir}
         title={isDir ? t('sftp.dragDirHint') : undefined}
         onClick={
-          isDir
-            ? () => navigate(entry.path)
-            : selecting
-              ? () => togglePath(entry.path)
+          selecting
+            ? () => togglePath(entry.path)
+            : isDir
+              ? () => navigate(entry.path)
               : undefined
         }
         onContextMenu={(event) => rowMenu(entry, event)}
@@ -891,18 +1040,12 @@ function RemoteBrowserView({
             <input
               type="checkbox"
               checked={selected}
-              disabled={isDir}
               aria-label={
                 isDir
-                  ? t('sftp.selectDirectoryDisabled', { name: entry.name })
+                  ? t('sftp.selectDirectory', { name: entry.name })
                   : t('sftp.selectFile', { name: entry.name })
               }
-              title={
-                isDir ? t('sftp.directorySelectionUnsupported') : undefined
-              }
-              onChange={() => {
-                if (!isDir) togglePath(entry.path)
-              }}
+              onChange={() => togglePath(entry.path)}
               onClick={(event) => event.stopPropagation()}
             />
           </span>
@@ -1075,10 +1218,10 @@ function RemoteBrowserView({
           <button
             type="button"
             className="sftp-select-btn"
-            disabled={fileEntries.length === 0}
-            onClick={selectAllFiles}
+            disabled={sortedEntries.length === 0}
+            onClick={selectAllEntries}
           >
-            {t('sftp.selectAllFiles')}
+            {t('sftp.selectAll')}
           </button>
           <button
             type="button"

@@ -32,13 +32,17 @@ import { deleteRemoteParts, protectedPartPaths, scanRemoteParts } from '../partC
 import { useSftpViewContextStore } from '../sftpViewContext'
 import '../../../i18n'
 
-vi.mock('../transferApi', () => ({
-  listRemoteDirectory: vi.fn(),
-  mkdirRemote: vi.fn(),
-  renameRemote: vi.fn(),
-  removeRemote: vi.fn(),
-  remotePathExists: vi.fn(),
-}))
+vi.mock('../transferApi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../transferApi')>()
+  return {
+    ...actual,
+    listRemoteDirectory: vi.fn(),
+    mkdirRemote: vi.fn(),
+    renameRemote: vi.fn(),
+    removeRemote: vi.fn(),
+    remotePathExists: vi.fn(),
+  }
+})
 vi.mock('../partCleanup', () => ({
   PART_DELETE_BATCH_LIMIT: 2000,
   scanLocalParts: vi.fn(),
@@ -696,7 +700,7 @@ describe('拖拽源（Task 9 交接）', () => {
 
     const dirRow = rowOf('docs')
     expect(dirRow.getAttribute('draggable')).toBe('false')
-    expect(dirRow.getAttribute('title')).toBe('目录传输暂不支持')
+    expect(dirRow.getAttribute('title')).toBe('目录请使用复选框选择后批量传输')
   })
 })
 

@@ -1,15 +1,17 @@
-//! 多选与批量文件操作测试（F4 Task 1，TDD）：
+//! 多选与批量文件操作测试（F4 Task 1/2，TDD）：
 //!
-//! - 选择栏：选择模式开关、逐行复选框（目录行禁用并提示）、全选文件
-//!   （只选文件）、清空、已选数量与 aria；
+//! - 选择栏：选择模式开关、逐行复选框（文件与目录均可勾选）、全选
+//!   （文件 + 目录）、清空、已选数量与 aria；
 //! - 选择按 contextKey 隔离并写回 sftpViewContext；导航换路径清空本侧；
 //! - peerPath：DualPane 汇总两侧 onPathChange，本地收到远端当前路径、
 //!   远端收到本地当前路径；
-//! - 批量上传/下载：只对选中的文件逐文件 enqueueTransferWithConflict，
-//!   目标为对侧当前路径；汇总 queued/skipped/冲突未处理/结果异常/失败；
-//!   完成后清空选择并刷新对侧列表、登记队列；
-//! - 批量删除（远端）：应用内 ConfirmDialog（数量 + 路径）；逐项
-//!   remote_remove(isDir=false)；部分失败保留失败项选中并刷新；
+//! - 批量上传/下载：只对选中的条目运行；文件逐项、目录递归展开为
+//!   “父目录先建 + 文件任务”，目标为对侧当前路径；汇总目录/文件数、
+//!   queued/skipped/符号链接/超限/冲突未处理/结果异常/失败；完成后清空
+//!   选择并刷新对侧列表、登记队列；
+//! - 批量删除（远端）：应用内 ConfirmDialog（数量 + 路径）；仅文件逐项
+//!   remote_remove(isDir=false)；部分失败保留失败项选中并刷新；目录
+//!   选择不参与删除且保留；
 //! - 禁用态：空选择、peerPath 不可用、会话无效。
 
 import { readFileSync } from 'node:fs'
@@ -30,10 +32,13 @@ import DualPane from '../DualPane'
 import LocalBrowser from '../LocalBrowser'
 import RemoteBrowser from '../RemoteBrowser'
 import {
+  createLocalDirectory,
   enqueueTransferWithConflict,
   listLocalDirectory,
   listRemoteDirectory,
   listTransfers,
+  mkdirRemote,
+  remotePathExists,
   removeRemote,
   type EnqueueResolution,
   type LocalEntry,
@@ -48,22 +53,27 @@ import {
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
-vi.mock('../transferApi', () => ({
-  addTransfers: vi.fn(),
-  cancelTransfer: vi.fn(),
-  listTransfers: vi.fn(),
-  pauseTransfer: vi.fn(),
-  resumeTransfer: vi.fn(),
-  retryTransfer: vi.fn(),
-  watchTransfer: vi.fn(),
-  listLocalDirectory: vi.fn(),
-  listRemoteDirectory: vi.fn(),
-  enqueueTransferWithConflict: vi.fn(),
-  remotePathExists: vi.fn(),
-  mkdirRemote: vi.fn(),
-  renameRemote: vi.fn(),
-  removeRemote: vi.fn(),
-}))
+vi.mock('../transferApi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../transferApi')>()
+  return {
+    ...actual,
+    addTransfers: vi.fn(),
+    cancelTransfer: vi.fn(),
+    listTransfers: vi.fn(),
+    pauseTransfer: vi.fn(),
+    resumeTransfer: vi.fn(),
+    retryTransfer: vi.fn(),
+    watchTransfer: vi.fn(),
+    listLocalDirectory: vi.fn(),
+    listRemoteDirectory: vi.fn(),
+    enqueueTransferWithConflict: vi.fn(),
+    remotePathExists: vi.fn(),
+    mkdirRemote: vi.fn(),
+    renameRemote: vi.fn(),
+    removeRemote: vi.fn(),
+    createLocalDirectory: vi.fn(),
+  }
+})
 
 const homeMock = vi.mocked(homeDir)
 const localListMock = vi.mocked(listLocalDirectory)
@@ -71,6 +81,9 @@ const remoteListMock = vi.mocked(listRemoteDirectory)
 const listTransfersMock = vi.mocked(listTransfers)
 const enqueueMock = vi.mocked(enqueueTransferWithConflict)
 const removeMock = vi.mocked(removeRemote)
+const mkdirMock = vi.mocked(mkdirRemote)
+const existsMock = vi.mocked(remotePathExists)
+const createLocalMock = vi.mocked(createLocalDirectory)
 
 const HOME = '/home/user'
 const SESSION_ID = 7
@@ -167,6 +180,12 @@ beforeEach(() => {
   listTransfersMock.mockResolvedValue([])
   removeMock.mockReset()
   removeMock.mockResolvedValue(undefined)
+  mkdirMock.mockReset()
+  mkdirMock.mockResolvedValue(undefined)
+  existsMock.mockReset()
+  existsMock.mockResolvedValue(false)
+  createLocalMock.mockReset()
+  createLocalMock.mockResolvedValue(undefined)
   nextTransferId = 1
   enqueueMock.mockReset()
   enqueueMock.mockImplementation(async () => ({
@@ -189,7 +208,7 @@ afterEach(() => {
 })
 
 describe('选择模式与工具栏', () => {
-  it('选择模式显示每行复选框；目录禁用并提示；全选只选文件、清空与数量正确', async () => {
+  it('选择模式显示每行复选框；目录可勾选；全选包含文件与目录、清空与数量正确', async () => {
     localListMock.mockResolvedValueOnce([
       dirEntry('docs'),
       fileEntry('a.txt'),
@@ -206,16 +225,29 @@ describe('选择模式与工具栏', () => {
       screen.getByRole('toolbar').querySelector('.sftp-select-actions'),
     ).toBeTruthy()
 
+    // F4 Task 2：目录行复选框启用，选择后进入批量递归范围。
     const dirCheckbox = screen.getByRole('checkbox', {
-      name: '选择目录 docs（目录递归将在后续支持）',
+      name: '选择目录 docs',
     }) as HTMLInputElement
-    expect(dirCheckbox.disabled).toBe(true)
-    expect(dirCheckbox.title).toBe('目录递归将在后续支持')
+    expect(dirCheckbox.disabled).toBe(false)
     const aCheckbox = screen.getByRole('checkbox', {
       name: '选择文件 a.txt',
     }) as HTMLInputElement
     expect(aCheckbox.checked).toBe(false)
     expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 0 项')
+
+    fireEvent.click(dirCheckbox)
+    expect(selectedPaths()).toEqual([`${HOME}/docs`])
+    expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 1 项')
+    expect(
+      screen.getByTestId('local-entry-docs').className,
+    ).toContain('selected')
+    // 选择模式下点击目录行是勾选，不导航。
+    fireEvent.click(screen.getByTestId('local-entry-docs'))
+    expect(selectedPaths()).toEqual([])
+    expect(
+      screen.getByTestId('local-browser').getAttribute('data-path'),
+    ).toBe(HOME)
 
     fireEvent.click(aCheckbox)
     expect(selectedPaths()).toEqual([`${HOME}/a.txt`])
@@ -224,19 +256,22 @@ describe('选择模式与工具栏', () => {
       screen.getByTestId('local-entry-a.txt').className,
     ).toContain('selected')
 
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
-    expect(selectedPaths()).toEqual([`${HOME}/a.txt`, `${HOME}/b.txt`])
+    // 全选：文件 + 目录。
+    fireEvent.click(screen.getByRole('button', { name: '全选' }))
+    expect(selectedPaths()).toEqual([
+      `${HOME}/a.txt`,
+      `${HOME}/b.txt`,
+      `${HOME}/docs`,
+    ])
     expect(
       (screen.getByRole('checkbox', { name: '选择文件 b.txt' }) as HTMLInputElement)
         .checked,
     ).toBe(true)
-    // 目录始终不进入选择。
     expect(
-      (screen.getByRole('checkbox', {
-        name: '选择目录 docs（目录递归将在后续支持）',
-      }) as HTMLInputElement).checked,
-    ).toBe(false)
-    expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 2 项')
+      (screen.getByRole('checkbox', { name: '选择目录 docs' }) as HTMLInputElement)
+        .checked,
+    ).toBe(true)
+    expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 3 项')
 
     fireEvent.click(screen.getByRole('button', { name: '清空' }))
     expect(selectedPaths()).toEqual([])
@@ -261,8 +296,9 @@ describe('选择模式与工具栏', () => {
     )
     expect(selectedPaths('select-nav')).toEqual([`${HOME}/a.txt`])
 
-    fireEvent.click(screen.getByTestId('local-entry-sub'))
-    await screen.findByTestId('local-entry-inside.txt')
+    // 选择模式下目录行只切换选择；导航经面包屑根完成（路径变化清空选择）。
+    fireEvent.click(screen.getByRole('button', { name: '/' }))
+    await screen.findByTestId('local-empty')
     expect(selectedPaths('select-nav')).toEqual([])
     // 另一上下文从未写入，读取默认空选择。
     expect(selectedPaths('other-context')).toEqual([])
@@ -346,13 +382,15 @@ describe('批量上传（本地选中文件 → 远端 current path）', () => {
     renderLocal({ peerPath: '/target', onConflict })
     await screen.findByTestId('local-entry-a.txt')
     enterSelectionMode()
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
+    selectFile('a.txt')
+    selectFile('b.txt')
     fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
 
     await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(2))
-    // 冲突处理沿用上层注入的 onConflict（逐文件询问，不静默覆盖）。
-    expect(enqueueMock.mock.calls[0]?.[1]).toBe(onConflict)
-    expect(enqueueMock.mock.calls[1]?.[1]).toBe(onConflict)
+    // 冲突处理沿用上层注入的 onConflict（整批共用一个批处理包装器）。
+    const handlers = enqueueMock.mock.calls.map((call) => call[1])
+    expect(handlers.every((handler) => typeof handler === 'function')).toBe(true)
+    expect(handlers[0]).toBe(handlers[1])
     const jobs = enqueueMock.mock.calls.map(([job]) => job as TransferJob)
     expect(jobs).toEqual([
       {
@@ -384,6 +422,7 @@ describe('批量上传（本地选中文件 → 远端 current path）', () => {
     expect(screen.getByTestId('local-selection-count').textContent).toBe('已选 0 项')
 
     // M6：导航/切换目录清除批量结果条，结果不串到新目录。
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
     fireEvent.click(screen.getByTestId('local-entry-docs'))
     await waitFor(() =>
       expect(screen.getByTestId('local-browser').getAttribute('data-path')).toBe(
@@ -408,7 +447,7 @@ describe('批量上传（本地选中文件 → 远端 current path）', () => {
     renderLocal({ peerPath: '/target' })
     await screen.findByTestId('local-entry-a.txt')
     enterSelectionMode()
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
+    fireEvent.click(screen.getByRole('button', { name: '全选' }))
     fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
 
     const notice = await screen.findByTestId('local-batch-notice')
@@ -431,7 +470,7 @@ describe('批量上传（本地选中文件 → 远端 current path）', () => {
     renderLocal({ peerPath: '/target' })
     await screen.findByTestId('local-entry-a.txt')
     enterSelectionMode()
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
+    fireEvent.click(screen.getByRole('button', { name: '全选' }))
     fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
 
     const notice = await screen.findByTestId('local-batch-notice')
@@ -454,7 +493,7 @@ describe('批量上传（本地选中文件 → 远端 current path）', () => {
     renderLocal({ peerPath: '/target' })
     await screen.findByTestId('local-entry-ok.txt')
     enterSelectionMode()
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
+    fireEvent.click(screen.getByRole('button', { name: '全选' }))
     fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
 
     const notice = await screen.findByTestId('local-batch-notice')
@@ -490,9 +529,11 @@ describe('批量上传（本地选中文件 → 远端 current path）', () => {
     fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
     await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(1))
 
-    // 批量未完成时导航到子目录并选择新文件。
+    // 批量未完成时退出选择模式、导航到子目录并选择新文件。
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
     fireEvent.click(screen.getByTestId('local-entry-sub'))
     await screen.findByTestId('local-entry-b.txt')
+    enterSelectionMode()
     selectFile('b.txt')
     expect(selectedPaths()).toEqual([`${HOME}/sub/b.txt`])
 
@@ -517,12 +558,12 @@ describe('批量上传（本地选中文件 → 远端 current path）', () => {
     const button = (): HTMLButtonElement =>
       screen.getByRole('button', { name: '上传选中' }) as HTMLButtonElement
     expect(button().disabled).toBe(true)
-    expect(button().title).toBe('请先选择文件')
+    expect(button().title).toBe('请先选择文件或目录')
     // M5：禁用原因进入 aria-describedby 的读屏说明。
     const describedBy = button().getAttribute('aria-describedby')
     expect(describedBy).toBeTruthy()
     expect(document.getElementById(describedBy as string)?.textContent).toBe(
-      '请先选择文件',
+      '请先选择文件或目录',
     )
     fireEvent.click(button())
     expect(enqueueMock).not.toHaveBeenCalled()
@@ -561,7 +602,8 @@ describe('批量下载（远端选中文件 → 本地 current path）', () => {
     renderRemote({ peerPath: HOME })
     await screen.findByTestId('remote-entry-a.txt')
     enterSelectionMode()
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
+    selectFile('a.txt')
+    selectFile('b.txt')
     fireEvent.click(screen.getByRole('button', { name: '下载选中' }))
 
     await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(2))
@@ -598,7 +640,7 @@ describe('批量下载（远端选中文件 → 本地 current path）', () => {
     renderRemote({ peerPath: HOME })
     await screen.findByTestId('remote-entry-ok.txt')
     enterSelectionMode()
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
+    fireEvent.click(screen.getByRole('button', { name: '全选' }))
     fireEvent.click(screen.getByRole('button', { name: '下载选中' }))
 
     const notice = await screen.findByTestId('remote-batch-notice')
@@ -630,7 +672,8 @@ describe('批量下载（远端选中文件 → 本地 current path）', () => {
     renderRemote({ peerPath: HOME })
     await screen.findByTestId('remote-entry-a.txt')
     enterSelectionMode()
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
+    selectFile('a.txt')
+    selectFile('b.txt')
     fireEvent.click(screen.getByRole('button', { name: '下载选中' }))
 
     const notice = await screen.findByTestId('remote-batch-notice')
@@ -651,12 +694,12 @@ describe('批量下载（远端选中文件 → 本地 current path）', () => {
     const button = (): HTMLButtonElement =>
       screen.getByRole('button', { name: '下载选中' }) as HTMLButtonElement
     expect(button().disabled).toBe(true)
-    expect(button().title).toBe('请先选择文件')
+    expect(button().title).toBe('请先选择文件或目录')
     // M5：禁用原因可读。
     const describedBy = button().getAttribute('aria-describedby')
     expect(describedBy).toBeTruthy()
     expect(document.getElementById(describedBy as string)?.textContent).toBe(
-      '请先选择文件',
+      '请先选择文件或目录',
     )
 
     view.rerender(
@@ -681,6 +724,265 @@ describe('批量下载（远端选中文件 → 本地 current path）', () => {
   })
 })
 
+describe('目录递归上传（F4 Task 2）', () => {
+  it('父目录先建、空目录建、文件按相对结构入队、符号链接跳过', async () => {
+    const root = `${HOME}/项目 目录`
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return [dirEntry('项目 目录')]
+      if (path === root) {
+        return [
+          fileEntry('a.txt', 5, `${root}/a.txt`),
+          { name: '空 目录', path: `${root}/空 目录`, is_dir: true, size: 0 },
+          {
+            name: '链接',
+            path: `${root}/链接`,
+            is_dir: true,
+            size: 0,
+            is_symlink: true,
+          },
+          {
+            name: '链接文件',
+            path: `${root}/链接文件`,
+            is_dir: false,
+            size: 2,
+            is_symlink: true,
+          },
+          { name: '子 目录', path: `${root}/子 目录`, is_dir: true, size: 0 },
+        ]
+      }
+      if (path === `${root}/空 目录`) return []
+      if (path === `${root}/子 目录`) {
+        return [fileEntry('b.txt', 7, `${root}/子 目录/b.txt`)]
+      }
+      return []
+    })
+    renderLocal({ peerPath: '/target' })
+    await screen.findByTestId('local-entry-项目 目录')
+    enterSelectionMode()
+    fireEvent.click(
+      screen.getByRole('checkbox', { name: '选择目录 项目 目录' }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
+
+    await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(2))
+    // 父目录先建（BFS）：根、空目录、子目录各一次；空目录也创建。
+    expect(mkdirMock.mock.calls.map(([, path]) => path)).toEqual([
+      '/target/项目 目录',
+      '/target/项目 目录/空 目录',
+      '/target/项目 目录/子 目录',
+    ])
+    expect(existsMock).toHaveBeenCalledTimes(3)
+    expect(enqueueMock.mock.calls.map(([job]) => job)).toEqual([
+      {
+        session_id: SESSION_ID,
+        direction: 'upload',
+        local_path: `${root}/a.txt`,
+        remote_path: '/target/项目 目录/a.txt',
+      },
+      {
+        session_id: SESSION_ID,
+        direction: 'upload',
+        local_path: `${root}/子 目录/b.txt`,
+        remote_path: '/target/项目 目录/子 目录/b.txt',
+      },
+    ])
+    const notice = await screen.findByTestId('local-batch-notice')
+    await waitFor(() =>
+      expect(notice.textContent).toContain('批量上传：已入队 2'),
+    )
+    expect(notice.textContent).toContain('目录 3')
+    expect(notice.textContent).toContain('文件 2')
+    expect(notice.textContent).toContain('符号链接 2')
+    // 成功的目录整体移出选择。
+    expect(selectedPaths()).toEqual([])
+  })
+
+  it('目录创建失败：跳过其下文件、保留选中目录并汇总失败原因', async () => {
+    const root = `${HOME}/docs`
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return [dirEntry('docs')]
+      if (path === root) {
+        return [
+          fileEntry('a.txt', 1, `${root}/a.txt`),
+          { name: 'sub', path: `${root}/sub`, is_dir: true, size: 0 },
+        ]
+      }
+      if (path === `${root}/sub`) return [fileEntry('b.txt', 1, `${root}/sub/b.txt`)]
+      return []
+    })
+    existsMock.mockImplementation(
+      async (_sessionId, target) => target === '/target/docs',
+    )
+    mkdirMock.mockRejectedValue(new Error('mkdir denied'))
+    renderLocal({ peerPath: '/target' })
+    await screen.findByTestId('local-entry-docs')
+    enterSelectionMode()
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择目录 docs' }))
+    fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
+
+    const notice = await screen.findByTestId('local-batch-notice')
+    await waitFor(() => expect(notice.textContent).toContain('失败 2'))
+    // 只入队根目录文件；失败目录下的文件不发起入队。
+    expect(enqueueMock).toHaveBeenCalledTimes(1)
+    expect(enqueueMock.mock.calls[0]?.[0]).toMatchObject({
+      local_path: `${root}/a.txt`,
+      remote_path: '/target/docs/a.txt',
+    })
+    expect(notice.getAttribute('title')).toContain('mkdir denied')
+    expect(notice.className).toContain('partial')
+    expect(selectedPaths()).toEqual([root])
+  })
+
+  it('超过深度上限：中止该目录、不产生部分入队并保留选择', async () => {
+    const root = `${HOME}/deep`
+    localListMock.mockImplementation(async (path) => {
+      if (path === HOME) return [dirEntry('deep')]
+      const depth = path.slice(root.length).split('/').filter(Boolean).length
+      if (depth > 33) return []
+      return [{ name: `d${depth}`, path: `${path}/d${depth}`, is_dir: true, size: 0 }]
+    })
+    renderLocal({ peerPath: '/target' })
+    await screen.findByTestId('local-entry-deep')
+    enterSelectionMode()
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择目录 deep' }))
+    fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
+
+    const notice = await screen.findByTestId('local-batch-notice')
+    await waitFor(() => expect(notice.textContent).toContain('超限 1'))
+    expect(notice.textContent).toContain('已入队 0')
+    expect(enqueueMock).not.toHaveBeenCalled()
+    expect(mkdirMock).not.toHaveBeenCalled()
+    expect(notice.getAttribute('title')).toContain('目录层级超过 32 层上限')
+    expect(selectedPaths()).toEqual([root])
+  })
+
+  it('每批上传创建独立冲突包装器，不跨批复用', async () => {
+    localListMock.mockResolvedValue([fileEntry('a.txt'), fileEntry('b.txt')])
+    const onConflict = vi.fn(async () => 'skip' as const)
+    renderLocal({ peerPath: '/target', onConflict })
+    await screen.findByTestId('local-entry-a.txt')
+    enterSelectionMode()
+    selectFile('a.txt')
+    fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
+    await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(1))
+    const firstHandler = enqueueMock.mock.calls[0]?.[1]
+
+    selectFile('b.txt')
+    fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
+    await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(2))
+    const secondHandler = enqueueMock.mock.calls[1]?.[1]
+    expect(typeof firstHandler).toBe('function')
+    expect(typeof secondHandler).toBe('function')
+    expect(firstHandler).not.toBe(secondHandler)
+  })
+})
+
+describe('目录递归下载（F4 Task 2）', () => {
+  it('远端目录结构映射到本地 peerPath：父目录先建、空目录建、中文/空格保留', async () => {
+    remoteListMock.mockImplementation(async (_sessionId, path) => {
+      if (path === '/') return [remoteDir('docs')]
+      if (path === '/docs') {
+        return [
+          remoteFile('a b.txt', '/docs/a b.txt'),
+          remoteDir('空 目录', '/docs/空 目录'),
+          remoteDir('子', '/docs/子'),
+        ]
+      }
+      if (path === '/docs/子') return [remoteFile('中文.txt', '/docs/子/中文.txt')]
+      return []
+    })
+    renderRemote({ peerPath: HOME })
+    await screen.findByTestId('remote-entry-docs')
+    enterSelectionMode()
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择目录 docs' }))
+    fireEvent.click(screen.getByRole('button', { name: '下载选中' }))
+
+    await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(2))
+    expect(createLocalMock.mock.calls.map(([path]) => path)).toEqual([
+      `${HOME}/docs`,
+      `${HOME}/docs/空 目录`,
+      `${HOME}/docs/子`,
+    ])
+    expect(enqueueMock.mock.calls.map(([job]) => job)).toEqual([
+      {
+        session_id: SESSION_ID,
+        direction: 'download',
+        local_path: `${HOME}/docs/a b.txt`,
+        remote_path: '/docs/a b.txt',
+      },
+      {
+        session_id: SESSION_ID,
+        direction: 'download',
+        local_path: `${HOME}/docs/子/中文.txt`,
+        remote_path: '/docs/子/中文.txt',
+      },
+    ])
+    const notice = await screen.findByTestId('remote-batch-notice')
+    await waitFor(() =>
+      expect(notice.textContent).toContain('批量下载：已入队 2'),
+    )
+    expect(notice.textContent).toContain('目录 3')
+    expect(notice.textContent).toContain('文件 2')
+    expect(remoteSelectedPaths()).toEqual([])
+  })
+
+  it('本地建目录失败：失败目录下的文件不入队、保留选中并汇总', async () => {
+    remoteListMock.mockImplementation(async (_sessionId, path) => {
+      if (path === '/') return [remoteDir('docs')]
+      if (path === '/docs') {
+        return [
+          remoteFile('a.txt', '/docs/a.txt'),
+          remoteDir('sub', '/docs/sub'),
+        ]
+      }
+      if (path === '/docs/sub') return [remoteFile('b.txt', '/docs/sub/b.txt')]
+      return []
+    })
+    createLocalMock.mockImplementation(async (path) => {
+      if (path.endsWith('/sub')) throw new Error('mkdir denied')
+    })
+    renderRemote({ peerPath: HOME })
+    await screen.findByTestId('remote-entry-docs')
+    enterSelectionMode()
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择目录 docs' }))
+    fireEvent.click(screen.getByRole('button', { name: '下载选中' }))
+
+    const notice = await screen.findByTestId('remote-batch-notice')
+    await waitFor(() => expect(notice.textContent).toContain('失败 2'))
+    expect(enqueueMock).toHaveBeenCalledTimes(1)
+    expect(enqueueMock.mock.calls[0]?.[0]).toMatchObject({
+      local_path: `${HOME}/docs/a.txt`,
+      remote_path: '/docs/a.txt',
+    })
+    expect(notice.getAttribute('title')).toContain('mkdir denied')
+    expect(remoteSelectedPaths()).toEqual(['/docs'])
+  })
+
+  it('批量删除仍只处理选中文件，目录选择保留', async () => {
+    remoteListMock.mockImplementation(async (_sessionId, path) => {
+      if (path === '/') return [remoteDir('docs'), remoteFile('a.txt', '/a.txt')]
+      return []
+    })
+    renderRemote({ peerPath: HOME })
+    await screen.findByTestId('remote-entry-a.txt')
+    enterSelectionMode()
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择目录 docs' }))
+    selectFile('a.txt')
+    fireEvent.click(screen.getByRole('button', { name: '删除选中' }))
+
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog.textContent).toContain('删除选中的 1 个文件')
+    expect(dialog.textContent).not.toContain('/docs')
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: '删除' }),
+    )
+    await waitFor(() => expect(removeMock).toHaveBeenCalledTimes(1))
+    expect(removeMock.mock.calls[0]).toEqual([SESSION_ID, '/a.txt', false])
+    expect(remoteSelectedPaths()).toEqual(['/docs'])
+    expect(screen.getByTestId('remote-selection-count').textContent).toBe('已选 1 项')
+  })
+})
+
 describe('批量删除（远端选中文件）', () => {
   it('应用内确认展示数量与路径；取消不变更，确认后逐项 remote_remove 并刷新', async () => {
     remoteListMock.mockResolvedValue([
@@ -692,7 +994,8 @@ describe('批量删除（远端选中文件）', () => {
     renderRemote({ peerPath: HOME })
     await screen.findByTestId('remote-entry-a.txt')
     enterSelectionMode()
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
+    selectFile('a.txt')
+    selectFile('b.txt')
     fireEvent.click(screen.getByRole('button', { name: '删除选中' }))
 
     const dialog = screen.getByRole('alertdialog')
@@ -727,7 +1030,8 @@ describe('批量删除（远端选中文件）', () => {
     )
     expect(nativeConfirm).not.toHaveBeenCalled()
 
-    // M6：切换目录清除批量结果条。
+    // M6：切换目录清除批量结果条（先退出选择模式，目录行恢复导航）。
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
     fireEvent.click(await screen.findByTestId('remote-entry-docs'))
     await waitFor(() =>
       expect(screen.getByTestId('remote-browser').getAttribute('data-path')).toBe(
@@ -748,7 +1052,8 @@ describe('批量删除（远端选中文件）', () => {
     renderRemote({ peerPath: HOME })
     await screen.findByTestId('remote-entry-a.txt')
     enterSelectionMode()
-    fireEvent.click(screen.getByRole('button', { name: '全选文件' }))
+    selectFile('a.txt')
+    selectFile('b.txt')
     fireEvent.click(screen.getByRole('button', { name: '删除选中' }))
     fireEvent.click(
       within(screen.getByRole('alertdialog')).getByRole('button', {

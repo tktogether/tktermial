@@ -1348,6 +1348,20 @@ tr:hover .host-cell .copy-btn,
   word-break: break-all;
   user-select: text;
 }
+/* 批量冲突一次性选项：常规 12px 正文、复选框与文字同一行基线。 */
+.conflict-apply-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font: 12px/1.5 var(--font-note);
+  cursor: pointer;
+}
+.conflict-apply-all input[type='checkbox'] { margin: 0; accent-color: var(--accent); }
+.conflict-apply-all input[type='checkbox']:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
 
 /* ===== 远端浏览器（SFTP 面板内容区，M2a Task 7） =====
  * 工具行（面包屑 + 新建目录）+ 列表/状态区。行 36px 紧凑、悬停 --sel；
@@ -1756,7 +1770,8 @@ tr:hover .host-cell .copy-btn,
 
 /* 选择模式行：最左新增 16px 复选框列（仅选择模式，浏览态网格不变）。 */
 .sftp-row.selecting { grid-template-columns: 16px 16px minmax(0, 1fr) 64px auto; }
-.sftp-row.selecting:not(.dir) { cursor: pointer; }
+/* 选择模式下文件与目录行点击均切换勾选（不再导航），统一手型光标。 */
+.sftp-row.selecting { cursor: pointer; }
 .local-browser .sftp-row.selecting {
   grid-template-columns: 16px 16px minmax(0, 1fr) 64px auto;
 }

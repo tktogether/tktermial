@@ -12,7 +12,7 @@
 //! - 与 ConfirmDialog 同一 overlay 语法与 alertdialog 顶层栈（后开者唯一
 //!   顶层，只有顶层响应 Esc/初始焦点；表单键盘动作不冒泡至全局快捷键）。
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlertDialogLayer } from '../../components/alertDialogStack'
 import type { ConflictStrategy } from './transferApi'
@@ -28,8 +28,11 @@ export interface ConflictDialogProps {
   hostLabel?: string
   /** 后端生成的重命名候选（裸文件名，如 `a (1).txt`；缺省时按钮用通用文案）。 */
   renameCandidate?: string
-  /** 用户选择（Esc/背板 → skip）；调用方负责关闭并推进下一个冲突请求。 */
-  onResolve: (strategy: ConflictStrategy) => void
+  /** 批量操作请求：展示“对本次批量剩余冲突应用同一策略”复选框。 */
+  allowApplyToAll?: boolean
+  /** 用户选择（Esc/背板 → skip）；第二参数仅勾选 applyToAll 时为 true。
+   * 调用方负责关闭并推进下一个冲突请求。 */
+  onResolve: (strategy: ConflictStrategy, applyToAll?: boolean) => void
   /** 输入闸门时长（默认 `CONFLICT_ARM_WINDOW_MS`；测试传 0 关闭）。 */
   armWindowMs?: number
 }
@@ -48,6 +51,7 @@ export default function ConflictDialog({
   targetPath,
   hostLabel,
   renameCandidate,
+  allowApplyToAll = false,
   onResolve,
   armWindowMs = CONFLICT_ARM_WINDOW_MS,
 }: ConflictDialogProps) {
@@ -59,6 +63,15 @@ export default function ConflictDialog({
   const resolveRef = useRef(onResolve)
   // 单次打开只接受一个选择（防双击/快捷键重复 resolve 推进下一条请求）。
   const settledRef = useRef(false)
+  // applyToAll 仅当前冲突实例有效：以 open+目标+候选为键，重开/换目标自动
+  // 视为未勾选（批次边界由上层包装器）。
+  const conflictKey = `${open ? '1' : '0'}\u0000${targetPath}\u0000${renameCandidate ?? ''}`
+  const [applyToAllState, setApplyToAllState] = useState({
+    key: conflictKey,
+    checked: false,
+  })
+  const applyToAllChecked =
+    applyToAllState.key === conflictKey && applyToAllState.checked
   // 输入闸门截止时间：新实例（或目标切换）后的 ARM 窗口内忽略激活。
   // 初始值 0，挂载 effect 设置截止时间（渲染期间不调用 Date.now）。
   const armedAtRef = useRef(0)
@@ -72,12 +85,15 @@ export default function ConflictDialog({
     armedAtRef.current = Date.now() + armWindowMs
   }, [open, targetPath, renameCandidate, armWindowMs])
 
-  /** 激活（指针/Enter/Space）在闸门窗口内忽略；Esc 取消不受闸门限制。 */
+  /** 激活（指针/Enter/Space）在闸门窗口内忽略；Esc 取消不受闸门限制。
+   * Esc/背板（immediate）始终只跳过当前冲突，不扩散 applyToAll。 */
   const choose = (strategy: ConflictStrategy, immediate = false): void => {
     if (settledRef.current) return
     if (!immediate && Date.now() < armedAtRef.current) return
     settledRef.current = true
-    resolveRef.current(strategy)
+    const applyToAll = !immediate && allowApplyToAll && applyToAllChecked
+    if (applyToAll) resolveRef.current(strategy, true)
+    else resolveRef.current(strategy)
   }
 
   // 顶层：初始焦点在跳过（安全侧）；Esc = 跳过（立即生效）。被上层覆盖
@@ -186,6 +202,21 @@ export default function ConflictDialog({
         >
           {t('transfer.conflictRenameNote')}
         </p>
+        {allowApplyToAll && (
+          <label className="conflict-apply-all">
+            <input
+              type="checkbox"
+              checked={applyToAllChecked}
+              onChange={(event) =>
+                setApplyToAllState({
+                  key: conflictKey,
+                  checked: event.target.checked,
+                })
+              }
+            />
+            <span>{t('transfer.conflictApplyToAll')}</span>
+          </label>
+        )}
         <div className="overlay-actions">
           <button
             ref={skipRef}

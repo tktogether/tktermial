@@ -46,13 +46,13 @@ export interface SftpViewContext {
   localPath?: string
   localSort: SortState
   localScrollTop: number
-  /** 本地已选文件路径（F4 Task 1；目录不进入本任务批量动作）。 */
+  /** 本地已选路径（F4 Task 1/2；目录与文件均可选择，目录由批量操作递归展开）。 */
   localSelectedPaths: readonly string[]
   /** 远端当前路径；undefined 表示尚未导航（回落到 `/`）。 */
   remotePath?: string
   remoteSort: SortState
   remoteScrollTop: number
-  /** 远端已选文件路径（F4 Task 1；目录不进入本任务批量动作）。 */
+  /** 远端已选路径（F4 Task 1/2；目录与文件均可选择，目录由批量操作递归展开）。 */
   remoteSelectedPaths: readonly string[]
 }
 
