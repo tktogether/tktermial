@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -2299,14 +2299,35 @@ fn require_local_directory(dir: &str) -> Result<PathBuf, AppError> {
     Ok(path)
 }
 
-/// 远端目录入参校验（存在性/可读性由 list_dir 的 SFTP 错误给出）。
-fn require_remote_directory(dir: &str) -> Result<(), AppError> {
+/// 远端 stat 结果的目录判定（M2）：不存在与“非目录”均为明确错误，
+/// 不能把不可列目录当作空列表展示。
+fn validate_remote_directory_stat(
+    dir: &str,
+    entry: Option<&RemoteEntry>,
+) -> Result<(), AppError> {
+    match entry {
+        None => Err(AppError::Transfer(format!(
+            "remote directory does not exist: {dir}"
+        ))),
+        Some(entry) if !entry.is_dir => {
+            Err(AppError::Transfer(format!("not a directory: {dir}")))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// 远端目录前置校验：先 stat 确认存在且为目录，再由调用方 list_dir。
+async fn require_remote_directory(sftp: &SftpSession, dir: &str) -> Result<(), AppError> {
     if dir.is_empty() {
         return Err(AppError::Transfer(String::from(
             "directory path is empty",
         )));
     }
-    Ok(())
+    let entry = sftp
+        .stat(dir)
+        .await
+        .map_err(|error| AppError::Ssh(error.to_string()))?;
+    validate_remote_directory_stat(dir, entry.as_ref())
 }
 
 /// 远端目录拼接（与 `SftpSession::list_dir` 的 `entry.path()` 规则一致）。
@@ -2320,7 +2341,21 @@ fn remote_join(dir: &str, name: &str) -> String {
     }
 }
 
-/// 删除请求的 basename 校验：拒绝空、`.`/`..`、路径分隔符、NUL 与超长名称。
+/// C0/C1 控制字符与双向控制符（M3）：含这些字符的名称不进入候选/删除集，
+/// 避免终端/UI 中的显示欺骗或不可见名称。
+fn is_forbidden_part_name_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// 删除请求的 basename 校验：拒绝空、`.`/`..`、路径分隔符、控制字符与超长名称。
 fn validate_part_basename(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err(String::from("part file name is empty"));
@@ -2328,7 +2363,12 @@ fn validate_part_basename(name: &str) -> Result<(), String> {
     if name == "." || name == ".." {
         return Err(format!("part file name is a directory reference: {name}"));
     }
-    if name.contains(['/', '\\', '\0']) {
+    if name.chars().any(is_forbidden_part_name_char) {
+        return Err(format!(
+            "part file name contains control or bidirectional control characters: {name:?}"
+        ));
+    }
+    if name.contains(['/', '\\']) {
         return Err(format!(
             "part file name must be a single path segment: {name}"
         ));
@@ -2341,8 +2381,47 @@ fn validate_part_basename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 整批删除请求校验：数量上限、逐项 basename 安全校验、按请求顺序去重。
-fn validate_part_delete_request(names: &[String]) -> Result<Vec<String>, AppError> {
+/// 本地名称的额外约束（I1）：Windows 下拒绝盘符相对/ADS 冒号前缀；名称必须
+/// 是单一普通路径组件（恰好一个 [`Component::Normal`]）。远端 POSIX 名称不走
+/// 本函数，冒号不受影响。
+fn validate_local_part_basename(name: &str) -> Result<(), String> {
+    validate_part_basename(name)?;
+    #[cfg(windows)]
+    {
+        if name.contains(':') {
+            return Err(format!(
+                "part file name must not contain a drive or alternate stream prefix: {name}"
+            ));
+        }
+    }
+    let mut components = Path::new(name).components();
+    let first = components.next();
+    if !matches!(first, Some(Component::Normal(_))) || components.next().is_some() {
+        return Err(format!(
+            "part file name is not a single path component: {name}"
+        ));
+    }
+    Ok(())
+}
+
+/// 本地删除名称的目录归属：basename 规则 + `dir.join(name)` 的父路径必须仍
+/// 是原目录（字面比较；`Path` 按组件比较，尾分隔符不影响）。
+fn ensure_local_part_name_in_dir(dir: &Path, name: &str) -> Result<(), String> {
+    validate_local_part_basename(name)?;
+    let joined = dir.join(name);
+    if joined.parent() != Some(dir) {
+        return Err(format!(
+            "part file name escapes the target directory: {name}"
+        ));
+    }
+    Ok(())
+}
+
+/// 整批删除请求校验：数量上限、逐项 basename 校验、按请求顺序去重。
+fn validate_part_delete_request_with(
+    names: &[String],
+    mut validate: impl FnMut(&str) -> Result<(), String>,
+) -> Result<Vec<String>, AppError> {
     if names.len() > MAX_PART_DELETE_NAMES {
         return Err(AppError::Transfer(format!(
             "too many part names in one request: {} (max {MAX_PART_DELETE_NAMES})",
@@ -2352,12 +2431,27 @@ fn validate_part_delete_request(names: &[String]) -> Result<Vec<String>, AppErro
     let mut seen = HashSet::new();
     let mut validated = Vec::with_capacity(names.len());
     for name in names {
-        validate_part_basename(name).map_err(AppError::Transfer)?;
+        validate(name).map_err(AppError::Transfer)?;
         if seen.insert(name.as_str()) {
             validated.push(name.clone());
         }
     }
     Ok(validated)
+}
+
+/// 远端删除请求校验（POSIX 名称，允许冒号；拒绝控制字符与路径分隔符）。
+fn validate_part_delete_request(names: &[String]) -> Result<Vec<String>, AppError> {
+    validate_part_delete_request_with(names, validate_part_basename)
+}
+
+/// 本地删除请求校验：额外保证名称属于目标目录的单一普通组件。
+fn validate_local_part_delete_request(
+    dir: &Path,
+    names: &[String],
+) -> Result<Vec<String>, AppError> {
+    validate_part_delete_request_with(names, |name| {
+        ensure_local_part_name_in_dir(dir, name)
+    })
 }
 
 /// 扫描本地目录直接子项：仅普通文件 + 应用模式 + 非保护项；不递归、不跟随链接。
@@ -2372,8 +2466,8 @@ fn scan_local_parts_with(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        // 与删除侧同一 basename 规则：无法删除的名称不进入候选。
-        if !is_part_name(&name) || validate_part_basename(&name).is_err() {
+        // 与删除侧同一本地 basename 规则：无法删除/不可见名称不进入候选。
+        if !is_part_name(&name) || validate_local_part_basename(&name).is_err() {
             continue;
         }
         let path = entry.path();
@@ -2408,8 +2502,13 @@ fn delete_local_parts_with(
     names: Vec<String>,
     protected: &HashSet<String>,
 ) -> Result<PartDeleteReport, AppError> {
-    let names = validate_part_delete_request(&names)?;
     let dir = require_local_directory(dir)?;
+    let names = validate_local_part_delete_request(&dir, &names)?;
+    if names.is_empty() {
+        // M5：空请求也打开目录验证可读性（与扫描一致）；非空请求语义不变。
+        std::fs::read_dir(&dir)?;
+        return Ok(PartDeleteReport::default());
+    }
     let mut report = PartDeleteReport::default();
     for name in names {
         if !is_part_name(&name) {
@@ -2420,6 +2519,14 @@ fn delete_local_parts_with(
             continue;
         }
         let path = dir.join(&name);
+        // I1 删除前复核：拼接结果的父路径必须仍是目标目录。
+        if path.parent() != Some(dir.as_path()) {
+            report.failed.push(PartDeleteFailure {
+                name,
+                error: String::from("part file name escapes the target directory"),
+            });
+            continue;
+        }
         if protected.contains(&normalize_local_path(&path.to_string_lossy())) {
             report.failed.push(PartDeleteFailure {
                 name,
@@ -2487,7 +2594,7 @@ async fn scan_remote_parts_with(
     dir: &str,
     protected: &HashSet<String>,
 ) -> Result<Vec<PartFileDto>, AppError> {
-    require_remote_directory(dir)?;
+    require_remote_directory(sftp, dir).await?;
     let entries = sftp
         .list_dir(dir)
         .await
@@ -2503,7 +2610,7 @@ async fn delete_remote_parts_with(
     names: Vec<String>,
     protected: &HashSet<String>,
 ) -> Result<PartDeleteReport, AppError> {
-    require_remote_directory(dir)?;
+    require_remote_directory(sftp, dir).await?;
     let names = validate_part_delete_request(&names)?;
     let entries = sftp
         .list_dir(dir)
@@ -3892,6 +3999,7 @@ mod part_cleanup_tests {
         std::fs::write(dir.join("plain.txt"), b"plain").expect("write plain file");
         std::fs::create_dir(dir.join("folder.4.part")).expect("create matching dir");
         std::fs::write(dir.join("Keep.9.part"), b"keep").expect("write protected part");
+        std::fs::write(dir.join("evil\u{202E}name.5.part"), b"bidi").expect("write bidi part");
         // 子目录中的合法 part 不在当前目录扫描范围（不递归）。
         std::fs::create_dir(dir.join("nested")).expect("create nested dir");
         std::fs::write(dir.join("nested").join("deep.5.part"), b"deep").expect("write nested part");
@@ -3944,6 +4052,14 @@ mod part_cleanup_tests {
             String::from("a/b.1.part"),
             String::from("a\\b.1.part"),
             String::from("a\0b.1.part"),
+            String::from("a\tb.1.part"),
+            String::from("a\u{7f}b.1.part"),
+            String::from("a\u{85}b.1.part"),
+            String::from("a\u{061c}b.1.part"),
+            String::from("a\u{200e}b.1.part"),
+            String::from("a\u{200f}b.1.part"),
+            String::from("a\u{202e}b.1.part"),
+            String::from("a\u{2066}b.1.part"),
         ] {
             assert!(
                 validate_part_delete_request(std::slice::from_ref(&bad)).is_err(),
@@ -4052,9 +4168,56 @@ mod part_cleanup_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// I1：本地 name 必须是目录内单一普通路径组件；盘符相对/ADS/绝对/父级
+    /// 引用整体拒绝，正常 basename 仍可删除。
+    #[test]
+    fn local_delete_rejects_foreign_path_components_and_keeps_normal_basename() {
+        let dir = temp_dir("containment");
+        std::fs::write(dir.join("normal.7.part"), b"ok").expect("write normal part");
+        let mut unsafe_names = vec![
+            String::from("/foo.1.part"),
+            String::from("\\foo.1.part"),
+            String::from("sub/foo.1.part"),
+            String::from("sub\\foo.1.part"),
+            String::from("../foo.1.part"),
+            String::from("..\\foo.1.part"),
+        ];
+        #[cfg(windows)]
+        unsafe_names.extend([
+            String::from("C:foo.1.part"),
+            String::from("D:foo.1.part"),
+            String::from("a:stream.1.part"),
+        ]);
+        for name in unsafe_names {
+            let error = delete_local_parts_with(
+                dir.to_str().expect("utf-8 temp dir"),
+                vec![name.clone()],
+                &HashSet::new(),
+            )
+            .expect_err("foreign path component must reject the whole request");
+            assert!(!error.to_string().is_empty());
+            assert!(
+                dir.join("normal.7.part").exists(),
+                "rejection must not delete files: {name}"
+            );
+        }
+
+        let report = delete_local_parts_with(
+            dir.to_str().expect("utf-8 temp dir"),
+            vec![String::from("normal.7.part")],
+            &HashSet::new(),
+        )
+        .expect("plain basename is accepted");
+        assert_eq!(report.deleted, vec!["normal.7.part"]);
+        assert!(!dir.join("normal.7.part").exists(), "plain basename deleted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn local_scan_and_delete_reject_missing_or_non_directory_paths() {
-        let missing = temp_dir("missing").join("gone");
+        let missing_parent = temp_dir("missing");
+        let missing = missing_parent.join("gone");
         let protected = HashSet::new();
         let missing_text = path_text(&missing);
         let scan_err =
@@ -4075,6 +4238,7 @@ mod part_cleanup_tests {
             .expect_err("regular file is not a directory");
         assert!(err.to_string().contains("not a directory"), "got {err}");
 
+        let _ = std::fs::remove_dir_all(&missing_parent);
         let _ = std::fs::remove_dir_all(&file_dir);
     }
 
@@ -4111,6 +4275,25 @@ mod part_cleanup_tests {
         }
     }
 
+    /// M2：远端目录必须先 stat 确认存在且为目录；缺失/普通文件不得当空目录。
+    #[test]
+    fn remote_directory_stat_requires_existing_directory() {
+        let missing = validate_remote_directory_stat("/srv/up/missing", None)
+            .expect_err("missing remote dir is an error");
+        assert!(
+            missing.to_string().contains("does not exist"),
+            "got {missing}"
+        );
+
+        let file = remote_entry("/srv/up", "plain.txt", false, 0);
+        let not_dir = validate_remote_directory_stat("/srv/up/plain.txt", Some(&file))
+            .expect_err("remote file is not a directory");
+        assert!(not_dir.to_string().contains("not a directory"), "got {not_dir}");
+
+        let directory = remote_entry("/srv/up", "sub", true, 0);
+        assert!(validate_remote_directory_stat("/srv/up", Some(&directory)).is_ok());
+    }
+
     #[test]
     fn remote_candidates_skip_directories_unknown_names_and_protected_paths() {
         let dir = "/srv/up";
@@ -4120,6 +4303,8 @@ mod part_cleanup_tests {
             remote_entry(dir, "notes.part", false, 0),
             remote_entry(dir, "a.x.part", false, 0),
             remote_entry(dir, "weird\\name.6.part", false, 0),
+            remote_entry(dir, "evil\u{202E}name.8.part", false, 0),
+            remote_entry(dir, "colon:name.6.part", false, 0),
             remote_entry(dir, "dir.4.part", true, 0),
             remote_entry(dir, "keep.9.part", false, 0),
             remote_entry(dir, "active.5.part", false, 0),
@@ -4129,7 +4314,15 @@ mod part_cleanup_tests {
             &[String::from("/srv/up/active.5.part")],
         );
         let parts = remote_part_candidates(dir, entries, &protected);
-        assert_eq!(names(&parts), vec!["a.b.12.part", "报告 v2.7.part"]);
+        assert_eq!(
+            names(&parts),
+            vec!["a.b.12.part", "报告 v2.7.part", "colon:name.6.part"],
+            "bidi controls are excluded; POSIX colon names are not local path components"
+        );
+        assert!(
+            validate_part_delete_request(&[String::from("colon:name.6.part")]).is_ok(),
+            "remote POSIX delete names may contain colons"
+        );
         assert_eq!(parts[0].size, 10);
         assert_eq!(parts[1].path, "/srv/up/报告 v2.7.part");
 
@@ -4202,7 +4395,8 @@ mod part_cleanup_tests {
             eprintln!("TKTERMIAL_SSH_TEST_PATH/KEY 均未设置，跳过");
             return;
         };
-        let known_hosts = temp_dir("known-hosts").join("known_hosts");
+        let known_hosts_dir = temp_dir("known-hosts");
+        let known_hosts = known_hosts_dir.join("known_hosts");
         let cfg = SshConfig {
             host,
             port,
@@ -4249,6 +4443,30 @@ mod part_cleanup_tests {
         sftp.mkdir(&remote_join(&dir, "dir.4.part"))
             .await
             .expect("create matching remote dir");
+
+        // M2：普通文件与缺失路径都必须明确报错，不得返回空候选。
+        let file_dir_error = scan_remote_parts_with(
+            &sftp,
+            &remote_join(&dir, "notes.part"),
+            &HashSet::new(),
+        )
+        .await
+        .expect_err("remote file is not a directory");
+        assert!(
+            file_dir_error.to_string().contains("not a directory"),
+            "got {file_dir_error}"
+        );
+        let missing_dir_error = scan_remote_parts_with(
+            &sftp,
+            &remote_join(&dir, "missing-directory"),
+            &HashSet::new(),
+        )
+        .await
+        .expect_err("missing remote dir is an error");
+        assert!(
+            missing_dir_error.to_string().contains("does not exist"),
+            "got {missing_dir_error}"
+        );
 
         let protected =
             remote_protected_set(&[remote_join(&dir, "keep.9.part")], &[]);
@@ -4310,5 +4528,6 @@ mod part_cleanup_tests {
         sftp.close().await.expect("close sftp");
         session.disconnect().await.expect("disconnect");
         let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&known_hosts_dir);
     }
 }
