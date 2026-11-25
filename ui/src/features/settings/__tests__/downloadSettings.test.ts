@@ -144,6 +144,8 @@ describe('resolveSystemDownloadDir', () => {
   it('返回系统下载目录并去除首尾空白', async () => {
     downloadDirMock.mockResolvedValue(' C:\\Users\\me\\Downloads ')
     await expect(resolveSystemDownloadDir()).resolves.toBe('C:\\Users\\me\\Downloads')
+    // 5-1b minor：解析结果只用于展示，不得把系统路径写入设置 store。
+    expect(useDownloadSettingsStore.getState().settings).toEqual({ downloadDir: null })
   })
 
   it('空串/纯空白返回 null', async () => {

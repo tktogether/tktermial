@@ -1,0 +1,1018 @@
+//! 应用内设置覆盖层（F5 Task 5-1b；设计方向变体 A：单列参数表）。
+//!
+//! 结构：标题行 56px（左“设置”h2 + 右 44px 关闭）→ 内容滚动区（role=region，
+//! 可聚焦，键盘翻页）→ 外观 → 终端 → 下载 → 历史 → 关于。面板固定尺寸
+//! `min(640px, calc(100vw - 48px))` × `min(640px, calc(100vh - 96px))`，
+//! 0 圆角、1px 线、44px 控件；不参与主布局，不改变文件栏/终端尺寸。
+//!
+//! 行为边界：
+//! - 外观/终端即时生效：只调用 `useTheme`/`useTerminalSettingsStore`，
+//!   终端热更新由 5-1a 的 TerminalView 承担（不重建终端）；
+//! - 下载：空输入 = 系统下载目录（store 保持 null，不写入解析路径）；非空只
+//!   做前端绝对路径形态检查，再调用 `local_check_writable_dir` 探测存在/目录/
+//!   可写；错误码由前端映射为 i18n 文案，失败不写 store、输入保留；
+//! - 历史：复用 `useTransferHistoryStore`、`parseRetentionInput` 与
+//!   `transfer.retention*` 文案，不新建范围/键；保存后 store 立即裁剪；
+//! - 关闭：关闭按钮/Esc/背板（mousedown+mouseup 双确认）三条路径都先归还
+//!   入口焦点；关闭丢弃草稿，不弹确认；中文输入法组合期间 Esc 不关闭。
+//!
+//! 明确不显示：传输并发/带宽/SHA256、同步、更新、语言、快捷键等未实现项。
+
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react'
+import { useTranslation } from 'react-i18next'
+import { getVersion } from '@tauri-apps/api/app'
+import { invoke } from '@tauri-apps/api/core'
+import { Minus, Plus, X } from 'lucide-react'
+import OverlayBackdrop from '../../components/OverlayBackdrop'
+import { useModalFocusTrap } from '../../components/useModalFocusTrap'
+import { useTheme } from '../../theme/theme-utils'
+import {
+  TERMINAL_FONT_SIZE_MAX,
+  TERMINAL_FONT_SIZE_MIN,
+  useTerminalSettingsStore,
+} from './terminalSettings'
+import {
+  resolveSystemDownloadDir,
+  useDownloadSettingsStore,
+} from './downloadSettings'
+import {
+  RETENTION_COUNT_MAX,
+  RETENTION_COUNT_MIN,
+  RETENTION_DAYS_MAX,
+  RETENTION_DAYS_MIN,
+  parseRetentionInput,
+} from '../sftp/retentionSettings'
+import {
+  DEFAULT_TRANSFER_HISTORY_SETTINGS,
+  useTransferHistoryStore,
+} from '../sftp/transferHistory'
+import { detectPathPlatform, isAbsoluteDirectoryPath } from './pathCheck'
+
+export interface SettingsDialogProps {
+  /** 是否打开；关闭即卸载并丢弃草稿。 */
+  open: boolean
+  /** 关闭请求（关闭按钮/Esc/背板）。 */
+  onClose: () => void
+}
+
+/** 设置覆盖层：关闭即卸载，避免草稿/异步状态跨会话残留。 */
+export default function SettingsDialog({ open, onClose }: SettingsDialogProps) {
+  if (!open) return null
+  return <SettingsDialogPanel onClose={onClose} />
+}
+
+interface SettingsSectionProps {
+  id: string
+  title: string
+  effect: string
+  effectClassName?: string
+  children: ReactNode
+}
+
+/** 分区外壳：标题 + 生效说明 + 参数行。 */
+function SettingsSection({
+  id,
+  title,
+  effect,
+  effectClassName,
+  children,
+}: SettingsSectionProps) {
+  const titleId = `settings-section-${id}-title`
+  return (
+    <section
+      className="settings-section"
+      data-testid={`settings-section-${id}`}
+      aria-labelledby={titleId}
+    >
+      <div className="settings-section-head">
+        <h3 className="settings-section-title" id={titleId}>
+          {title}
+        </h3>
+        <span
+          className={`settings-section-effect${effectClassName === undefined ? '' : ` ${effectClassName}`}`}
+          aria-live="polite"
+        >
+          {effect}
+        </span>
+      </div>
+      {children}
+    </section>
+  )
+}
+
+/** 后端探测错误 → 稳定码 → i18n key；未知错误按探测失败处理。 */
+function downloadProbeErrorKey(raw: string): string {
+  const code = raw.trim()
+  if (code === 'invalid-path') return 'settings.downloadErrorInvalidPath'
+  if (code === 'not-found') return 'settings.downloadErrorNotFound'
+  if (code === 'not-directory') return 'settings.downloadErrorNotDirectory'
+  if (code === 'not-writable') return 'settings.downloadErrorNotWritable'
+  if (code === 'access-denied') return 'settings.downloadErrorAccessDenied'
+  if (code === 'timeout') return 'settings.downloadErrorTimeout'
+  return 'settings.downloadErrorProbeFailed'
+}
+
+/** 命令错误规整为文本（AppError 序列化字符串 / Error / 其余）。 */
+function errorText(error: unknown): string {
+  if (typeof error === 'string') return error
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
+  const { t } = useTranslation()
+  const { theme, setTheme } = useTheme()
+  const idSeed = useId()
+  const titleId = `${idSeed}-title`
+  const panelRef = useRef<HTMLDivElement>(null)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const aliveRef = useRef(true)
+  const onCloseRef = useRef(onClose)
+  useEffect(() => {
+    onCloseRef.current = onClose
+  })
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
+  useModalFocusTrap({
+    open: true,
+    panelRef,
+    initialFocusRef: closeRef,
+  })
+
+  // Esc 关闭：中文输入法组合中（isComposing）不关闭；alertdialog 打开时
+  // 让出（由上层对话框处理 Esc 与焦点）。
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      if (event.isComposing) return
+      if (document.querySelector('[role="alertdialog"]') !== null) return
+      event.preventDefault()
+      onCloseRef.current()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  /** 面板 keydown：Enter/Ctrl/Meta/Alt 不冒泡到全局快捷键；Tab/Esc 保留。 */
+  const onPanelKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ): void => {
+    if (event.key === 'Enter' || event.ctrlKey || event.metaKey || event.altKey) {
+      event.stopPropagation()
+    }
+  }
+
+  // —— 外观 ——
+
+  const darkRadioRef = useRef<HTMLInputElement>(null)
+  const lightRadioRef = useRef<HTMLInputElement>(null)
+  const themeGroupLabelId = `${idSeed}-theme-label`
+  const themeRadioName = `${idSeed}-theme`
+
+  const onThemeKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ): void => {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'ArrowUp' &&
+      event.key !== 'ArrowDown'
+    ) {
+      return
+    }
+    event.preventDefault()
+    const next =
+      event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? 'dark' : 'light'
+    setTheme(next)
+    const target = next === 'dark' ? darkRadioRef : lightRadioRef
+    target.current?.focus()
+  }
+
+  // —— 终端 ——
+
+  const terminalSettings = useTerminalSettingsStore((state) => state.settings)
+  const setFontSize = useTerminalSettingsStore((state) => state.setFontSize)
+  const setCursorBlink = useTerminalSettingsStore(
+    (state) => state.setCursorBlink,
+  )
+  const fontLabelId = `${idSeed}-font-label`
+  const blinkLabelId = `${idSeed}-blink-label`
+  const blinkRadioName = `${idSeed}-blink`
+  const decreaseDisabled =
+    terminalSettings.fontSize <= TERMINAL_FONT_SIZE_MIN
+  const increaseDisabled =
+    terminalSettings.fontSize >= TERMINAL_FONT_SIZE_MAX
+
+  // —— 下载 ——
+
+  const downloadDir = useDownloadSettingsStore((state) => state.settings.downloadDir)
+  const [dirDraft, setDirDraft] = useState(downloadDir ?? '')
+  const dirDraftRef = useRef(dirDraft)
+  const [systemDir, setSystemDir] = useState<
+    { status: 'loading' } | { status: 'resolved'; path: string } | { status: 'unresolved' }
+  >({ status: 'loading' })
+  const [savedProbeError, setSavedProbeError] = useState<string | null>(null)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
+  const [downloadErrorDetail, setDownloadErrorDetail] = useState<string | null>(
+    null,
+  )
+  const [downloadSaving, setDownloadSaving] = useState(false)
+  const [downloadSaved, setDownloadSaved] = useState(false)
+  const downloadInputRef = useRef<HTMLInputElement>(null)
+  const downloadLabelId = `${idSeed}-download-label`
+  const downloadInputId = `${idSeed}-download-input`
+  const downloadErrorId = `${idSeed}-download-error`
+
+  // 系统下载目录只展示、不写入 store（系统目录变化后仍应跟随）。
+  useEffect(() => {
+    if (downloadDir !== null) return
+    let active = true
+    void resolveSystemDownloadDir().then((path) => {
+      if (!active) return
+      setSystemDir(
+        path === null
+          ? { status: 'unresolved' }
+          : { status: 'resolved', path },
+      )
+    })
+    return () => {
+      active = false
+    }
+  }, [downloadDir])
+
+  // 打开时对已保存的自定义目录做一次探测；失败只提示，不清空/不回退。
+  // 异步结果只回填与发起时相同的已保存路径（期间保存了新值时丢弃）。
+  useEffect(() => {
+    if (downloadDir === null) return
+    let active = true
+    const target = downloadDir
+    void invoke('local_check_writable_dir', { path: target }).then(
+      () => {
+        if (!active) return
+        if (useDownloadSettingsStore.getState().settings.downloadDir !== target) {
+          return
+        }
+        setSavedProbeError(null)
+      },
+      (error: unknown) => {
+        if (!active) return
+        if (useDownloadSettingsStore.getState().settings.downloadDir !== target) {
+          return
+        }
+        setSavedProbeError(t(downloadProbeErrorKey(errorText(error))))
+      },
+    )
+    return () => {
+      active = false
+    }
+  }, [downloadDir, t])
+
+  const normalizedDraft = dirDraft.trim()
+  // 探测结果只对当前已保存的自定义目录有效（系统默认时不沿用旧警告）。
+  const savedProbeFailure = downloadDir === null ? null : savedProbeError
+  const downloadDirty = normalizedDraft !== (downloadDir ?? '')
+  const downloadSaveDisabled = !downloadDirty && savedProbeFailure === null
+  const downloadResetDisabled = normalizedDraft === ''
+
+  const downloadEffect = downloadSaved
+    ? { text: t('settings.effectSaved'), className: 'settings-effect-saved' }
+    : downloadDirty
+      ? { text: t('settings.effectUnsaved'), className: 'settings-effect-unsaved' }
+      : { text: t('settings.effectAfterSave'), className: undefined }
+
+  let downloadStatus: ReactNode
+  let downloadStatusWarn = false
+  if (downloadDir === null) {
+    if (systemDir.status === 'resolved') {
+      downloadStatus = (
+        <>
+          {t('settings.downloadCurrentPrefix')}
+          {t('settings.downloadSystemDir')}
+          <span className="settings-status-path">
+            {t('settings.downloadSystemDirPath', { path: systemDir.path })}
+          </span>
+        </>
+      )
+    } else if (systemDir.status === 'unresolved') {
+      downloadStatus = (
+        <>
+          {t('settings.downloadCurrentPrefix')}
+          {t('settings.downloadSystemUnresolved')}
+        </>
+      )
+      downloadStatusWarn = true
+    } else {
+      downloadStatus = (
+        <>
+          {t('settings.downloadCurrentPrefix')}
+          {t('settings.downloadSystemDir')}
+        </>
+      )
+    }
+  } else if (savedProbeFailure !== null) {
+    downloadStatus = t('settings.downloadCurrentUnavailable', {
+      reason: savedProbeFailure,
+    })
+    downloadStatusWarn = true
+  } else {
+    downloadStatus = (
+      <>
+        {t('settings.downloadCurrentPrefix')}
+        <span className="settings-status-path">{downloadDir}</span>
+      </>
+    )
+  }
+
+  const handleDirChange = (value: string): void => {
+    dirDraftRef.current = value
+    setDirDraft(value)
+    setDownloadError(null)
+    setDownloadErrorDetail(null)
+    setDownloadSaved(false)
+  }
+
+  const resetDownloadDraft = (): void => {
+    dirDraftRef.current = ''
+    setDirDraft('')
+    setDownloadError(null)
+    setDownloadErrorDetail(null)
+    setDownloadSaved(false)
+  }
+
+  const showDownloadError = (message: string, detail: string | null): void => {
+    setDownloadError(message)
+    setDownloadErrorDetail(detail)
+    setDownloadSaved(false)
+    downloadInputRef.current?.focus()
+  }
+
+  const submitDownload = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    if (downloadSaving) return
+    const trimmed = dirDraft.trim()
+    if (trimmed === '') {
+      if (downloadDir === null) return
+      useDownloadSettingsStore.getState().setDownloadDir(null)
+      dirDraftRef.current = ''
+      setDirDraft('')
+      setDownloadError(null)
+      setDownloadErrorDetail(null)
+      setSavedProbeError(null)
+      setDownloadSaved(true)
+      downloadInputRef.current?.focus()
+      return
+    }
+    const platform = detectPathPlatform(navigator.userAgent)
+    if (!isAbsoluteDirectoryPath(trimmed, platform)) {
+      showDownloadError(t('settings.downloadPathInvalid'), trimmed)
+      return
+    }
+    setDownloadSaving(true)
+    setDownloadError(null)
+    setDownloadErrorDetail(null)
+    setDownloadSaved(false)
+    void invoke('local_check_writable_dir', { path: trimmed }).then(
+      () => {
+        if (!aliveRef.current || dirDraftRef.current.trim() !== trimmed) {
+          setDownloadSaving(false)
+          return
+        }
+        useDownloadSettingsStore.getState().setDownloadDir(trimmed)
+        dirDraftRef.current = trimmed
+        setDirDraft(trimmed)
+        setDownloadSaving(false)
+        setDownloadSaved(true)
+        setSavedProbeError(null)
+        downloadInputRef.current?.focus()
+      },
+      (error: unknown) => {
+        setDownloadSaving(false)
+        if (!aliveRef.current || dirDraftRef.current.trim() !== trimmed) return
+        const detail = errorText(error)
+        showDownloadError(t(downloadProbeErrorKey(detail)), detail)
+      },
+    )
+  }
+
+  /** 表单 Enter 在中文输入法组合期间不提交。 */
+  const onFormKeyDown = (event: ReactKeyboardEvent<HTMLFormElement>): void => {
+    if (event.key === 'Enter' && event.nativeEvent.isComposing) {
+      event.preventDefault()
+    }
+  }
+
+  // —— 历史 ——
+
+  const historySettings = useTransferHistoryStore((state) => state.settings)
+  const [daysDraft, setDaysDraft] = useState(
+    String(historySettings.retentionDays),
+  )
+  const [countDraft, setCountDraft] = useState(
+    String(historySettings.retentionCount),
+  )
+  const [historyErrors, setHistoryErrors] = useState<{
+    days?: string
+    count?: string
+  }>({})
+  const [historySaved, setHistorySaved] = useState(false)
+  const daysInputRef = useRef<HTMLInputElement>(null)
+  const countInputRef = useRef<HTMLInputElement>(null)
+  const daysInputId = `${idSeed}-history-days`
+  const countInputId = `${idSeed}-history-count`
+  const daysErrorId = `${idSeed}-history-days-error`
+  const countErrorId = `${idSeed}-history-count-error`
+
+  const historyDirty =
+    daysDraft.trim() !== String(historySettings.retentionDays) ||
+    countDraft.trim() !== String(historySettings.retentionCount)
+  const historySaveDisabled = !historyDirty
+  const historyResetDisabled =
+    daysDraft.trim() === String(DEFAULT_TRANSFER_HISTORY_SETTINGS.retentionDays) &&
+    countDraft.trim() ===
+      String(DEFAULT_TRANSFER_HISTORY_SETTINGS.retentionCount)
+
+  const historyEffect = historySaved
+    ? { text: t('settings.effectSaved'), className: 'settings-effect-saved' }
+    : historyDirty
+      ? { text: t('settings.effectUnsaved'), className: 'settings-effect-unsaved' }
+      : { text: t('settings.effectAfterSave'), className: undefined }
+
+  const submitHistory = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    const days = parseRetentionInput(
+      daysDraft,
+      RETENTION_DAYS_MIN,
+      RETENTION_DAYS_MAX,
+    )
+    const count = parseRetentionInput(
+      countDraft,
+      RETENTION_COUNT_MIN,
+      RETENTION_COUNT_MAX,
+    )
+    const errors: { days?: string; count?: string } = {}
+    if (days === null) errors.days = t('transfer.retentionDaysInvalid')
+    if (count === null) errors.count = t('transfer.retentionCountInvalid')
+    setHistoryErrors(errors)
+    if (days === null) {
+      daysInputRef.current?.focus()
+    } else if (count === null) {
+      countInputRef.current?.focus()
+    }
+    if (days === null || count === null) {
+      setHistorySaved(false)
+      return
+    }
+    useTransferHistoryStore.getState().setSettings({
+      retentionDays: days,
+      retentionCount: count,
+    })
+    setDaysDraft(String(days))
+    setCountDraft(String(count))
+    setHistorySaved(true)
+  }
+
+  const handleDaysChange = (value: string): void => {
+    setDaysDraft(value)
+    setHistorySaved(false)
+    setHistoryErrors((previous) =>
+      previous.days === undefined ? previous : { ...previous, days: undefined },
+    )
+  }
+
+  const handleCountChange = (value: string): void => {
+    setCountDraft(value)
+    setHistorySaved(false)
+    setHistoryErrors((previous) =>
+      previous.count === undefined
+        ? previous
+        : { ...previous, count: undefined },
+    )
+  }
+
+  const resetHistoryDraft = (): void => {
+    setDaysDraft(String(DEFAULT_TRANSFER_HISTORY_SETTINGS.retentionDays))
+    setCountDraft(String(DEFAULT_TRANSFER_HISTORY_SETTINGS.retentionCount))
+    setHistoryErrors({})
+    setHistorySaved(false)
+  }
+
+  // —— 关于 ——
+
+  const [version, setVersion] = useState<string | null | undefined>(undefined)
+  useEffect(() => {
+    let active = true
+    void getVersion().then(
+      (value) => {
+        if (!active) return
+        setVersion(
+          typeof value === 'string' && value.trim() !== '' ? value : null,
+        )
+      },
+      () => {
+        if (active) setVersion(null)
+      },
+    )
+    return () => {
+      active = false
+    }
+  }, [])
+  const versionText =
+    version === undefined
+      ? '—'
+      : (version ?? t('settings.aboutVersionUnknown'))
+
+  return (
+    <OverlayBackdrop onCancel={onClose}>
+      <div
+        ref={panelRef}
+        className="overlay-panel settings-dialog"
+        data-testid="settings-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        onKeyDown={onPanelKeyDown}
+      >
+        <div className="settings-dialog-header">
+          <h2 className="settings-dialog-title" id={titleId}>
+            {t('settings.title')}
+          </h2>
+          <button
+            ref={closeRef}
+            type="button"
+            className="icon-btn settings-dialog-close"
+            data-testid="settings-close"
+            aria-label={t('settings.close')}
+            title={t('settings.close')}
+            onClick={onClose}
+          >
+            <X size={16} strokeWidth={1.5} />
+          </button>
+        </div>
+
+        <div
+          className="settings-dialog-content"
+          role="region"
+          aria-label={t('settings.contentLabel')}
+          tabIndex={0}
+          data-testid="settings-content"
+        >
+          <SettingsSection
+            id="appearance"
+            title={t('settings.appearanceTitle')}
+            effect={t('settings.effectImmediate')}
+          >
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-label" id={themeGroupLabelId}>
+                  {t('settings.appearanceTheme')}
+                </span>
+                <p className="settings-description">
+                  {t('settings.appearanceThemeHint')}
+                </p>
+              </div>
+              <div
+                role="radiogroup"
+                aria-labelledby={themeGroupLabelId}
+                className="settings-choice-group settings-theme-group"
+                onKeyDown={onThemeKeyDown}
+              >
+                <label
+                  className={`settings-choice${theme === 'dark' ? ' selected' : ''}`}
+                >
+                  <input
+                    ref={darkRadioRef}
+                    type="radio"
+                    name={themeRadioName}
+                    value="dark"
+                    className="settings-radio-input"
+                    checked={theme === 'dark'}
+                    tabIndex={theme === 'dark' ? 0 : -1}
+                    onChange={() => setTheme('dark')}
+                    data-testid="settings-theme-dark"
+                  />
+                  <span
+                    className="settings-choice-swatch settings-choice-swatch-dark"
+                    aria-hidden="true"
+                  />
+                  <span>{t('settings.appearanceDark')}</span>
+                </label>
+                <label
+                  className={`settings-choice${theme === 'light' ? ' selected' : ''}`}
+                >
+                  <input
+                    ref={lightRadioRef}
+                    type="radio"
+                    name={themeRadioName}
+                    value="light"
+                    className="settings-radio-input"
+                    checked={theme === 'light'}
+                    tabIndex={theme === 'light' ? 0 : -1}
+                    onChange={() => setTheme('light')}
+                    data-testid="settings-theme-light"
+                  />
+                  <span
+                    className="settings-choice-swatch settings-choice-swatch-light"
+                    aria-hidden="true"
+                  />
+                  <span>{t('settings.appearanceLight')}</span>
+                </label>
+              </div>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
+            id="terminal"
+            title={t('settings.terminalTitle')}
+            effect={t('settings.effectImmediate')}
+          >
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-label" id={fontLabelId}>
+                  {t('settings.terminalFontSize')}
+                </span>
+                <p className="settings-description">
+                  {t('settings.terminalFontSizeHint')}
+                </p>
+              </div>
+              <div
+                role="group"
+                aria-labelledby={fontLabelId}
+                className="settings-stepper"
+              >
+                <button
+                  type="button"
+                  className="settings-stepper-btn"
+                  aria-label={t('settings.terminalFontDecrease')}
+                  aria-disabled={decreaseDisabled}
+                  data-testid="settings-font-decrease"
+                  onClick={() => {
+                    if (decreaseDisabled) return
+                    setFontSize(terminalSettings.fontSize - 1)
+                  }}
+                >
+                  <Minus size={16} strokeWidth={1.5} />
+                </button>
+                <output
+                  className="settings-stepper-value"
+                  data-testid="settings-font-value"
+                  aria-live="polite"
+                >
+                  {terminalSettings.fontSize}
+                  <span className="settings-unit">{t('settings.unitPx')}</span>
+                </output>
+                <button
+                  type="button"
+                  className="settings-stepper-btn"
+                  aria-label={t('settings.terminalFontIncrease')}
+                  aria-disabled={increaseDisabled}
+                  data-testid="settings-font-increase"
+                  onClick={() => {
+                    if (increaseDisabled) return
+                    setFontSize(terminalSettings.fontSize + 1)
+                  }}
+                >
+                  <Plus size={16} strokeWidth={1.5} />
+                </button>
+              </div>
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-label" id={blinkLabelId}>
+                  {t('settings.terminalCursorBlink')}
+                </span>
+                <p className="settings-description">
+                  {t('settings.terminalCursorBlinkHint')}
+                </p>
+              </div>
+              <div
+                role="radiogroup"
+                aria-labelledby={blinkLabelId}
+                className="settings-choice-group settings-blink-group"
+              >
+                <label
+                  className={`settings-choice${terminalSettings.cursorBlink ? ' selected' : ''}`}
+                >
+                  <input
+                    type="radio"
+                    name={blinkRadioName}
+                    value="on"
+                    className="settings-radio-input"
+                    checked={terminalSettings.cursorBlink}
+                    tabIndex={terminalSettings.cursorBlink ? 0 : -1}
+                    onChange={() => setCursorBlink(true)}
+                  />
+                  <span>{t('settings.terminalCursorBlinkOn')}</span>
+                </label>
+                <label
+                  className={`settings-choice${terminalSettings.cursorBlink ? '' : ' selected'}`}
+                >
+                  <input
+                    type="radio"
+                    name={blinkRadioName}
+                    value="off"
+                    className="settings-radio-input"
+                    checked={!terminalSettings.cursorBlink}
+                    tabIndex={terminalSettings.cursorBlink ? -1 : 0}
+                    onChange={() => setCursorBlink(false)}
+                  />
+                  <span>{t('settings.terminalCursorBlinkOff')}</span>
+                </label>
+              </div>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
+            id="download"
+            title={t('settings.downloadTitle')}
+            effect={downloadEffect.text}
+            effectClassName={downloadEffect.className}
+          >
+            <form
+              className="settings-block-form"
+              noValidate
+              onSubmit={submitDownload}
+              onKeyDown={onFormKeyDown}
+            >
+              <div className="settings-row settings-row-block">
+                <div className="settings-row-text">
+                  <label
+                    className="settings-label"
+                    id={downloadLabelId}
+                    htmlFor={downloadInputId}
+                  >
+                    {t('settings.downloadDir')}
+                  </label>
+                  <p className="settings-description">
+                    {t('settings.downloadDirHint')}
+                  </p>
+                </div>
+                <input
+                  ref={downloadInputRef}
+                  id={downloadInputId}
+                  className="input settings-download-input"
+                  type="text"
+                  value={dirDraft}
+                  placeholder={t('settings.downloadPlaceholder')}
+                  aria-invalid={downloadError !== null ? true : undefined}
+                  aria-describedby={
+                    downloadError !== null ? downloadErrorId : undefined
+                  }
+                  onChange={(event) => handleDirChange(event.target.value)}
+                  data-testid="settings-download-input"
+                />
+              </div>
+              {downloadError !== null && (
+                <p
+                  className="settings-field-error"
+                  id={downloadErrorId}
+                  role="alert"
+                  data-testid="settings-download-error"
+                  title={downloadErrorDetail ?? undefined}
+                >
+                  {downloadError}
+                </p>
+              )}
+              <div className="settings-action-row">
+                <span
+                  className="settings-action-status"
+                  role="status"
+                  data-testid="settings-download-saved"
+                >
+                  {downloadSaved ? t('settings.saved') : ''}
+                </span>
+                <button
+                  type="submit"
+                  className="btn btn-primary settings-action-primary"
+                  data-testid="settings-download-save"
+                  disabled={downloadSaveDisabled}
+                  aria-disabled={downloadSaving ? true : undefined}
+                >
+                  {downloadSaving
+                    ? t('settings.downloadSaving')
+                    : t('settings.save')}
+                </button>
+                <button
+                  type="button"
+                  className="btn settings-action-secondary"
+                  data-testid="settings-download-reset"
+                  disabled={downloadResetDisabled || downloadSaving}
+                  onClick={resetDownloadDraft}
+                >
+                  {t('settings.resetDefault')}
+                </button>
+              </div>
+              <p
+                className={`settings-status-line${downloadStatusWarn ? ' settings-status-warn' : ''}`}
+                data-testid="settings-download-status"
+              >
+                {downloadStatus}
+              </p>
+            </form>
+          </SettingsSection>
+
+          <SettingsSection
+            id="history"
+            title={t('settings.historyTitle')}
+            effect={historyEffect.text}
+            effectClassName={historyEffect.className}
+          >
+            <form
+              className="settings-block-form"
+              noValidate
+              onSubmit={submitHistory}
+              onKeyDown={onFormKeyDown}
+            >
+              <div className="settings-row settings-row-block">
+                <div className="settings-row-text">
+                  <span className="settings-label">
+                    {t('settings.historyRetention')}
+                  </span>
+                  <p className="settings-description">
+                    {t('settings.historyRetentionHint')}
+                  </p>
+                </div>
+                <div className="settings-history-fields">
+                  <div className="settings-history-field">
+                    <label
+                      className="settings-history-label"
+                      htmlFor={daysInputId}
+                    >
+                      {t('transfer.retentionDays')}
+                    </label>
+                    <div className="settings-history-input-row">
+                      <input
+                        ref={daysInputRef}
+                        id={daysInputId}
+                        className="input settings-history-input"
+                        type="text"
+                        inputMode="numeric"
+                        value={daysDraft}
+                        aria-invalid={
+                          historyErrors.days === undefined ? undefined : true
+                        }
+                        aria-describedby={
+                          historyErrors.days === undefined
+                            ? undefined
+                            : daysErrorId
+                        }
+                        onChange={(event) =>
+                          handleDaysChange(event.target.value)
+                        }
+                      />
+                      <span className="settings-history-suffix">
+                        {t('settings.historyDaysSuffix')}
+                      </span>
+                    </div>
+                    {historyErrors.days !== undefined && (
+                      <p
+                        className="settings-field-error"
+                        id={daysErrorId}
+                        role="alert"
+                        data-testid="settings-history-days-error"
+                      >
+                        {historyErrors.days}
+                      </p>
+                    )}
+                  </div>
+                  <div className="settings-history-field">
+                    <label
+                      className="settings-history-label"
+                      htmlFor={countInputId}
+                    >
+                      {t('transfer.retentionCount')}
+                    </label>
+                    <div className="settings-history-input-row">
+                      <input
+                        ref={countInputRef}
+                        id={countInputId}
+                        className="input settings-history-input"
+                        type="text"
+                        inputMode="numeric"
+                        value={countDraft}
+                        aria-invalid={
+                          historyErrors.count === undefined ? undefined : true
+                        }
+                        aria-describedby={
+                          historyErrors.count === undefined
+                            ? undefined
+                            : countErrorId
+                        }
+                        onChange={(event) =>
+                          handleCountChange(event.target.value)
+                        }
+                      />
+                      <span className="settings-history-suffix">
+                        {t('settings.historyCountSuffix')}
+                      </span>
+                    </div>
+                    {historyErrors.count !== undefined && (
+                      <p
+                        className="settings-field-error"
+                        id={countErrorId}
+                        role="alert"
+                        data-testid="settings-history-count-error"
+                      >
+                        {historyErrors.count}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="settings-action-row">
+                <span
+                  className="settings-action-status"
+                  role="status"
+                  data-testid="settings-history-saved"
+                >
+                  {historySaved ? t('settings.saved') : ''}
+                </span>
+                <button
+                  type="submit"
+                  className="btn btn-primary settings-action-primary"
+                  data-testid="settings-history-save"
+                  disabled={historySaveDisabled}
+                >
+                  {t('settings.save')}
+                </button>
+                <button
+                  type="button"
+                  className="btn settings-action-secondary"
+                  data-testid="settings-history-reset"
+                  disabled={historyResetDisabled}
+                  onClick={resetHistoryDraft}
+                >
+                  {t('settings.resetDefault')}
+                </button>
+              </div>
+              <p
+                className="settings-status-line"
+                data-testid="settings-history-status"
+              >
+                {t('settings.historyCurrentPrefix')}
+                <span className="settings-status-value">
+                  {historySettings.retentionDays}
+                </span>{' '}
+                {t('settings.historyDaysSuffix')}
+                {t('settings.historyCurrentSeparator')}
+                <span className="settings-status-value">
+                  {historySettings.retentionCount}
+                </span>{' '}
+                {t('settings.historyCountSuffix')}
+              </p>
+              <p className="settings-status-line">
+                {t('settings.historyIrreversible')}
+              </p>
+            </form>
+          </SettingsSection>
+
+          <SettingsSection
+            id="about"
+            title={t('settings.aboutTitle')}
+            effect={t('settings.aboutReadonly')}
+          >
+            <dl className="settings-about-list">
+              <div className="settings-about-row">
+                <dt>{t('settings.aboutApp')}</dt>
+                <dd>{t('settings.aboutAppValue')}</dd>
+              </div>
+              <div className="settings-about-row">
+                <dt>{t('settings.aboutVersion')}</dt>
+                <dd
+                  className="settings-about-mono"
+                  data-testid="settings-version"
+                >
+                  {versionText}
+                </dd>
+              </div>
+              <div className="settings-about-row">
+                <dt>{t('settings.aboutLicense')}</dt>
+                <dd>{t('settings.aboutLicenseValue')}</dd>
+              </div>
+              <div className="settings-about-row settings-about-row-summary">
+                <dt>{t('settings.aboutSummary')}</dt>
+                <dd className="settings-about-summary">
+                  {t('settings.aboutSummaryValue')}
+                </dd>
+              </div>
+            </dl>
+          </SettingsSection>
+        </div>
+      </div>
+    </OverlayBackdrop>
+  )
+}

@@ -1,0 +1,1064 @@
+//! F5 Task 5-1b：应用内设置覆盖层（TDD）。
+//!
+//! 覆盖：
+//! - 默认渲染：五个分区（外观/终端/下载/历史/关于）、当前主题/字号/闪烁/
+//!   历史保留策略/版本/许可，且不出现传输、同步、更新、语言、快捷键等未
+//!   实现分区；
+//! - 外观：主题单选即时生效、方向键切换、焦点保留；
+//! - 终端：字号步进（12–18，边界 aria-disabled 保留焦点）、光标闪烁即时
+//!   写入共享 store；
+//! - 下载：系统默认解析/无法解析、空输入禁用、相对路径前端拦截、合法路径
+//!   后端探测成功写入、后端错误码映射、恢复默认只改草稿、打开时探测失败
+//!   警告；
+//! - 历史：非法值（空/0/3651/5001/小数/科学计数法）不写 store、双错误与
+//!   首错聚焦、合法保存共享 useTransferHistoryStore 并立即裁剪、恢复默认；
+//! - 焦点/关闭：初始焦点关闭按钮、Tab 循环、焦点外逃收回、Esc（isComposing
+//!   不关闭）、背板 mousedown/mouseup 双确认、alertdialog 让出、关闭回入口；
+//! - 关于：getVersion 成功/失败（未知）；
+//! - App 入口：Settings 按钮非禁用、点击打开、设置打开期间全局快捷键不生效；
+//! - CSS：面板尺寸、标题行 56、内容滚动、44px 关闭按钮。
+
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { useState } from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { getVersion } from '@tauri-apps/api/app'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { downloadDir } from '@tauri-apps/api/path'
+import SettingsDialog from '../SettingsDialog'
+import { ThemeProvider } from '../../../theme/ThemeProvider'
+import {
+  DEFAULT_TERMINAL_SETTINGS,
+  useTerminalSettingsStore,
+} from '../terminalSettings'
+import {
+  DEFAULT_DOWNLOAD_SETTINGS,
+  useDownloadSettingsStore,
+} from '../downloadSettings'
+import {
+  DEFAULT_TRANSFER_HISTORY_SETTINGS,
+  TRANSFER_HISTORY_SETTINGS_KEY,
+  useTransferHistoryStore,
+  type TransferHistoryRecord,
+} from '../../sftp/transferHistory'
+import App from '../../../App'
+import { useWorkspace } from '../../../stores/workspace'
+import type { Bookmark } from '../../connections/store'
+import '../../../i18n'
+
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+vi.mock('@tauri-apps/api/path', () => ({
+  downloadDir: vi.fn(),
+  homeDir: vi.fn().mockResolvedValue('/home/user'),
+}))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown> = {}
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class {
+    onContextLoss = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+
+const invokeMock = vi.mocked(invoke)
+const listenMock = vi.mocked(listen)
+const downloadDirMock = vi.mocked(downloadDir)
+const getVersionMock = vi.mocked(getVersion)
+
+const WINDOWS_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)'
+
+/** 设置页测试宿主：入口按钮 + 条件渲染的覆盖层（关闭即卸载并归还焦点）。 */
+function Harness({ onClose }: { onClose: () => void }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <>
+      <button
+        type="button"
+        data-testid="settings-opener"
+        onClick={() => setOpen(true)}
+      >
+        打开设置
+      </button>
+      {open && (
+        <SettingsDialog
+          open
+          onClose={() => {
+            setOpen(false)
+            onClose()
+          }}
+        />
+      )}
+    </>
+  )
+}
+
+interface OpenedDialog {
+  opener: HTMLButtonElement
+  onClose: ReturnType<typeof vi.fn>
+}
+
+function openDialog(): OpenedDialog {
+  const onClose = vi.fn()
+  render(
+    <ThemeProvider>
+      <Harness onClose={onClose} />
+    </ThemeProvider>,
+  )
+  const opener = screen.getByTestId('settings-opener') as HTMLButtonElement
+  opener.focus()
+  fireEvent.click(opener)
+  return { opener, onClose }
+}
+
+function dialog(): HTMLElement {
+  return screen.getByTestId('settings-dialog')
+}
+
+function section(id: 'appearance' | 'terminal' | 'download' | 'history' | 'about'): HTMLElement {
+  return screen.getByTestId(`settings-section-${id}`)
+}
+
+function storedJson(key: string): unknown {
+  const raw = window.localStorage.getItem(key)
+  return raw === null ? null : (JSON.parse(raw) as unknown)
+}
+
+function historyRecord(
+  patch: Partial<TransferHistoryRecord> = {},
+): TransferHistoryRecord {
+  return {
+    historyKey: 'hk-1',
+    id: 1,
+    sessionId: 7,
+    hostId: 'host-a',
+    direction: 'download',
+    localPath: 'C:\\下载\\a.bin',
+    remotePath: '/home/user/a.bin',
+    size: 1024,
+    result: 'done',
+    finishedAt: Date.now(),
+    ...patch,
+  }
+}
+
+/** 读取组件样式表并返回指定选择器规则体（支持逗号选择器组；CSS 断言用）。 */
+function cssRule(selector: string): string {
+  const styles = readFileSync(
+    join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
+    'utf-8',
+  ).replace(/\/\*[\s\S]*?\*\//g, '')
+  for (const match of styles.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = match[1].split(',').map((entry) => entry.trim())
+    if (selectors.includes(selector)) return match[2]
+  }
+  throw new Error(`CSS rule not found: ${selector}`)
+}
+
+beforeEach(() => {
+  Object.defineProperty(window.navigator, 'userAgent', {
+    configurable: true,
+    value: WINDOWS_UA,
+  })
+  window.localStorage.clear()
+  document.documentElement.removeAttribute('data-theme')
+  act(() => {
+    useTerminalSettingsStore.setState({
+      settings: { ...DEFAULT_TERMINAL_SETTINGS },
+    })
+    useDownloadSettingsStore.setState({
+      settings: { ...DEFAULT_DOWNLOAD_SETTINGS },
+    })
+    useTransferHistoryStore.setState({
+      records: [],
+      settings: { ...DEFAULT_TRANSFER_HISTORY_SETTINGS },
+      tombstones: [],
+      clearedAt: null,
+      processKeys: {},
+      persistenceEnabled: true,
+    })
+    useWorkspace.setState({ tabs: [], activeTabId: null })
+  })
+  invokeMock.mockReset()
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'local_check_writable_dir') return undefined
+    return undefined
+  })
+  listenMock.mockReset()
+  listenMock.mockImplementation((async () => () => {}) as never)
+  downloadDirMock.mockReset()
+  downloadDirMock.mockResolvedValue('C:\\Users\\me\\Downloads')
+  getVersionMock.mockReset()
+  getVersionMock.mockResolvedValue('0.1.0')
+})
+
+afterEach(() => {
+  cleanup()
+  window.localStorage.clear()
+  document.documentElement.removeAttribute('data-theme')
+})
+
+describe('默认渲染与分区范围', () => {
+  it('五个分区按固定顺序渲染', () => {
+    openDialog()
+    const content = within(dialog())
+    const headings = content
+      .getAllByRole('heading', { level: 3 })
+      .map((heading) => heading.textContent)
+    expect(headings).toEqual(['外观', '终端', '下载', '历史', '关于'])
+    expect(dialog().getAttribute('role')).toBe('dialog')
+    expect(dialog().getAttribute('aria-modal')).toBe('true')
+    expect(dialog().getAttribute('aria-labelledby')).toBeTruthy()
+  })
+
+  it('默认值：暗色主题、字号 13、光标闪烁开、历史 30 天 / 200 条', async () => {
+    openDialog()
+    const content = within(dialog())
+    expect(
+      (content.getByRole('radio', { name: '暗色' }) as HTMLInputElement).checked,
+    ).toBe(true)
+    expect(
+      (content.getByRole('radio', { name: '浅色' }) as HTMLInputElement).checked,
+    ).toBe(false)
+    expect(content.getByTestId('settings-font-value').textContent).toBe('13px')
+    expect(
+      (content.getByRole('radio', { name: '开' }) as HTMLInputElement).checked,
+    ).toBe(true)
+    expect(
+      (content.getByLabelText('保留天数') as HTMLInputElement).value,
+    ).toBe('30')
+    expect(
+      (content.getByLabelText('保留条数') as HTMLInputElement).value,
+    ).toBe('200')
+    expect(
+      content.getByTestId('settings-history-status').textContent,
+    ).toBe('当前：30 天 / 200 条')
+    await waitFor(() =>
+      expect(content.getByTestId('settings-version').textContent).toBe('0.1.0'),
+    )
+    expect(
+      content.getByText('TKtermial Source-Available License (Draft 0.1)'),
+    ).toBeTruthy()
+  })
+
+  it('不出现传输、同步、更新、语言、快捷键等未实现分区', () => {
+    openDialog()
+    const content = within(dialog())
+    for (const absent of [
+      '传输',
+      '同步',
+      '更新',
+      '语言',
+      '快捷键',
+      '并发',
+      '带宽',
+      'SHA256',
+    ]) {
+      expect(content.queryByText(absent)).toBeNull()
+    }
+  })
+
+  it('下载默认跟随系统目录并显示解析路径；空输入时保存与恢复默认禁用', async () => {
+    openDialog()
+    const download = section('download')
+    await waitFor(() =>
+      expect(
+        within(download).getByTestId('settings-download-status').textContent,
+      ).toBe('当前：系统下载目录（C:\\Users\\me\\Downloads）'),
+    )
+    expect(
+      (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+    expect(
+      (
+        within(download).getByRole('button', {
+          name: '恢复默认值',
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true)
+    expect(
+      (within(download).getByTestId(
+        'settings-download-input',
+      ) as HTMLInputElement).getAttribute('aria-invalid'),
+    ).toBeNull()
+    expect(useDownloadSettingsStore.getState().settings.downloadDir).toBeNull()
+    expect(window.localStorage.getItem('tk-download-settings')).toBeNull()
+  })
+
+  it('系统默认目录无法解析时状态行显示警告，不阻塞空输入', async () => {
+    downloadDirMock.mockResolvedValue('   ')
+    openDialog()
+    const download = section('download')
+    const status = within(download).getByTestId('settings-download-status')
+    await waitFor(() =>
+      expect(status.textContent).toBe('当前：系统下载目录（无法解析）'),
+    )
+    expect(status.classList.contains('settings-status-warn')).toBe(true)
+    expect(within(download).queryByRole('alert')).toBeNull()
+    expect(useDownloadSettingsStore.getState().settings.downloadDir).toBeNull()
+  })
+})
+
+describe('外观分区', () => {
+  it('点击浅色/暗色即时切换 data-theme 与持久化，焦点保留在选项上', () => {
+    openDialog()
+    const dark = screen.getByRole('radio', { name: '暗色' }) as HTMLInputElement
+    const light = screen.getByRole('radio', { name: '浅色' }) as HTMLInputElement
+
+    light.focus()
+    fireEvent.click(light)
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light')
+    expect(window.localStorage.getItem('tk-theme')).toBe('light')
+    expect(light.checked).toBe(true)
+    expect(document.activeElement).toBe(light)
+
+    dark.focus()
+    fireEvent.click(dark)
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
+    expect(window.localStorage.getItem('tk-theme')).toBe('dark')
+    expect(dark.checked).toBe(true)
+    expect(document.activeElement).toBe(dark)
+  })
+
+  it('方向键切换主题并移动焦点', () => {
+    openDialog()
+    const dark = screen.getByRole('radio', { name: '暗色' }) as HTMLInputElement
+    const light = screen.getByRole('radio', { name: '浅色' }) as HTMLInputElement
+    dark.focus()
+    fireEvent.keyDown(dark, { key: 'ArrowRight' })
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light')
+    expect(document.activeElement).toBe(light)
+    fireEvent.keyDown(light, { key: 'ArrowLeft' })
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
+    expect(document.activeElement).toBe(dark)
+  })
+})
+
+describe('终端分区', () => {
+  it('字号步进即时写入共享 store 并持久化', () => {
+    openDialog()
+    const plus = screen.getByRole('button', { name: '增大字号' })
+    fireEvent.click(plus)
+    expect(screen.getByTestId('settings-font-value').textContent).toBe('14px')
+    expect(useTerminalSettingsStore.getState().settings.fontSize).toBe(14)
+    expect(storedJson('tk-terminal-settings')).toEqual({
+      fontSize: 14,
+      cursorBlink: true,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '减小字号' }))
+    expect(screen.getByTestId('settings-font-value').textContent).toBe('13px')
+    expect(useTerminalSettingsStore.getState().settings.fontSize).toBe(13)
+  })
+
+  it('字号边界 12/18：aria-disabled 保留焦点且激活不改变值', () => {
+    act(() => {
+      useTerminalSettingsStore.setState({
+        settings: { fontSize: 12, cursorBlink: true },
+      })
+    })
+    openDialog()
+    const decrease = screen.getByRole('button', {
+      name: '减小字号',
+    }) as HTMLButtonElement
+    expect(decrease.getAttribute('aria-disabled')).toBe('true')
+    decrease.focus()
+    fireEvent.click(decrease)
+    expect(useTerminalSettingsStore.getState().settings.fontSize).toBe(12)
+    expect(document.activeElement).toBe(decrease)
+    expect(screen.getByTestId('settings-font-value').textContent).toBe('12px')
+
+    act(() => {
+      useTerminalSettingsStore.getState().setFontSize(18)
+    })
+    const increase = screen.getByRole('button', {
+      name: '增大字号',
+    }) as HTMLButtonElement
+    expect(increase.getAttribute('aria-disabled')).toBe('true')
+    increase.focus()
+    fireEvent.click(increase)
+    expect(useTerminalSettingsStore.getState().settings.fontSize).toBe(18)
+    expect(document.activeElement).toBe(increase)
+    expect(screen.getByTestId('settings-font-value').textContent).toBe('18px')
+  })
+
+  it('光标闪烁二选一即时写入 store 并持久化', () => {
+    openDialog()
+    const off = screen.getByRole('radio', { name: '关' }) as HTMLInputElement
+    fireEvent.click(off)
+    expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(false)
+    expect(storedJson('tk-terminal-settings')).toEqual({
+      fontSize: 13,
+      cursorBlink: false,
+    })
+    expect(off.checked).toBe(true)
+
+    fireEvent.click(screen.getByRole('radio', { name: '开' }))
+    expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(true)
+  })
+})
+
+describe('下载分区', () => {
+  it('相对路径前端拦截：不调用后端、错误提示、输入保留、焦点回输入', () => {
+    openDialog()
+    const download = section('download')
+    const input = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'relative/dir' } })
+    fireEvent.click(within(download).getByRole('button', { name: '保存' }))
+
+    expect(
+      invokeMock.mock.calls.filter(
+        ([command]) => command === 'local_check_writable_dir',
+      ),
+    ).toHaveLength(0)
+    const error = within(download).getByRole('alert')
+    expect(error.textContent).toBe(
+      '请输入绝对路径，例如 D:\\目录 或 \\\\服务器\\共享',
+    )
+    expect(input.value).toBe('relative/dir')
+    expect(input.getAttribute('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(input)
+    expect(useDownloadSettingsStore.getState().settings.downloadDir).toBeNull()
+  })
+
+  it('合法路径探测期间按钮校验中并忽略重复提交；成功后写入 store', async () => {
+    let resolveProbe: (() => void) | undefined
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveProbe = resolve
+        }),
+    )
+    openDialog()
+    const download = section('download')
+    const input = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    fireEvent.change(input, { target: { value: '  D:\\下载  ' } })
+    const save = within(download).getByRole('button', {
+      name: '保存',
+    }) as HTMLButtonElement
+    save.focus()
+    fireEvent.click(save)
+
+    expect(save.textContent).toBe('校验中…')
+    expect(save.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(save)
+    fireEvent.click(save)
+    expect(
+      invokeMock.mock.calls.filter(
+        ([command]) => command === 'local_check_writable_dir',
+      ),
+    ).toHaveLength(1)
+    expect(invokeMock).toHaveBeenCalledWith('local_check_writable_dir', {
+      path: 'D:\\下载',
+    })
+
+    await act(async () => {
+      resolveProbe?.()
+    })
+    await waitFor(() =>
+      expect(useDownloadSettingsStore.getState().settings.downloadDir).toBe(
+        'D:\\下载',
+      ),
+    )
+    expect(save.textContent).toBe('保存')
+    expect(input.value).toBe('D:\\下载')
+    expect(
+      within(download).getByTestId('settings-download-saved').textContent,
+    ).toBe('已保存')
+    expect(
+      within(download).getByTestId('settings-download-status').textContent,
+    ).toBe('当前：D:\\下载')
+    expect(storedJson('tk-download-settings')).toEqual({
+      downloadDir: 'D:\\下载',
+    })
+    expect(document.activeElement).toBe(input)
+
+    // 下一次修改清除“已保存”并回到“未保存”。
+    fireEvent.change(input, { target: { value: 'D:\\另一个' } })
+    expect(
+      within(download).getByTestId('settings-download-saved').textContent,
+    ).toBe('')
+    expect(download.querySelector('.settings-section-effect')?.textContent).toBe(
+      '未保存',
+    )
+  })
+
+  it.each([
+    ['invalid-path', '路径无效，请检查输入'],
+    ['not-found', '该目录不存在，请检查路径'],
+    ['not-directory', '该路径不是目录'],
+    ['not-writable', '该目录不可写，请选择其他目录'],
+    ['access-denied', '无法访问该目录，请检查权限或磁盘连接'],
+    ['timeout', '校验超时，请检查该目录所在磁盘或网络连接'],
+    ['probe-failed: sync failed', '目录校验失败，请重试'],
+  ])('后端错误 %s 映射文案且不写 store', async (code, message) => {
+    invokeMock.mockRejectedValue(code)
+    openDialog()
+    const download = section('download')
+    const input = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'D:\\下载' } })
+    fireEvent.click(within(download).getByRole('button', { name: '保存' }))
+
+    await waitFor(() =>
+      expect(within(download).getByRole('alert').textContent).toBe(message),
+    )
+    expect(useDownloadSettingsStore.getState().settings.downloadDir).toBeNull()
+    expect(window.localStorage.getItem('tk-download-settings')).toBeNull()
+    expect(input.value).toBe('D:\\下载')
+    expect(input.getAttribute('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(input)
+  })
+
+  it('恢复默认值只清空草稿与错误，不写 store', () => {
+    act(() => {
+      useDownloadSettingsStore.setState({
+        settings: { downloadDir: 'D:\\已保存' },
+      })
+    })
+    openDialog()
+    const download = section('download')
+    const input = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    expect(input.value).toBe('D:\\已保存')
+    fireEvent.change(input, { target: { value: 'relative\\draft' } })
+    fireEvent.click(within(download).getByRole('button', { name: '保存' }))
+    expect(within(download).getByRole('alert')).toBeTruthy()
+
+    fireEvent.click(
+      within(download).getByRole('button', { name: '恢复默认值' }),
+    )
+    expect(input.value).toBe('')
+    expect(within(download).queryByRole('alert')).toBeNull()
+    expect(useDownloadSettingsStore.getState().settings.downloadDir).toBe(
+      'D:\\已保存',
+    )
+    expect(
+      (
+        within(download).getByRole('button', {
+          name: '恢复默认值',
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true)
+    expect(
+      (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false)
+  })
+
+  it('清空输入保存回到系统默认，不把解析路径写入 store', async () => {
+    act(() => {
+      useDownloadSettingsStore.setState({
+        settings: { downloadDir: 'D:\\已保存' },
+      })
+    })
+    openDialog()
+    const download = section('download')
+    const input = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    fireEvent.change(input, { target: { value: '   ' } })
+    fireEvent.click(within(download).getByRole('button', { name: '保存' }))
+
+    expect(useDownloadSettingsStore.getState().settings.downloadDir).toBeNull()
+    expect(storedJson('tk-download-settings')).toEqual({ downloadDir: null })
+    await waitFor(() =>
+      expect(
+        within(download).getByTestId('settings-download-status').textContent,
+      ).toBe('当前：系统下载目录（C:\\Users\\me\\Downloads）'),
+    )
+  })
+
+  it('打开时已保存目录探测失败：状态行警告、输入保留、保存仍可用', async () => {
+    act(() => {
+      useDownloadSettingsStore.setState({
+        settings: { downloadDir: 'D:\\失效' },
+      })
+    })
+    invokeMock.mockRejectedValue('not-found')
+    openDialog()
+    const download = section('download')
+    const status = await waitFor(() => {
+      const element = within(download).getByTestId('settings-download-status')
+      expect(element.textContent).toBe(
+        '当前目录不可用：该目录不存在，请检查路径',
+      )
+      return element
+    })
+    expect(status.classList.contains('settings-status-warn')).toBe(true)
+    expect(
+      (
+        within(download).getByTestId(
+          'settings-download-input',
+        ) as HTMLInputElement
+      ).value,
+    ).toBe('D:\\失效')
+    expect(useDownloadSettingsStore.getState().settings.downloadDir).toBe(
+      'D:\\失效',
+    )
+    expect(
+      (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false)
+    expect(invokeMock).toHaveBeenCalledWith('local_check_writable_dir', {
+      path: 'D:\\失效',
+    })
+  })
+
+  it('未保存草稿时分区说明为未保存', () => {
+    openDialog()
+    const download = section('download')
+    fireEvent.change(
+      within(download).getByTestId('settings-download-input'),
+      { target: { value: 'D:\\草稿' } },
+    )
+    const effect = download.querySelector('.settings-section-effect')
+    expect(effect?.textContent).toBe('未保存')
+    expect(effect?.classList.contains('settings-effect-unsaved')).toBe(true)
+  })
+})
+
+describe('历史分区', () => {
+  it.each(['', '0', '3651', '1.5', '1e3'])(
+    '保留天数非法值 %s：报错、焦点回天数、store 不变',
+    (value) => {
+      openDialog()
+      const history = section('history')
+      const days = within(history).getByLabelText('保留天数') as HTMLInputElement
+      fireEvent.change(days, { target: { value } })
+      fireEvent.click(within(history).getByRole('button', { name: '保存' }))
+
+      expect(within(history).getByRole('alert').textContent).toBe(
+        '请输入 1–3650 之间的整数',
+      )
+      expect(days.getAttribute('aria-invalid')).toBe('true')
+      expect(document.activeElement).toBe(days)
+      expect(useTransferHistoryStore.getState().settings).toEqual({
+        retentionDays: 30,
+        retentionCount: 200,
+      })
+      expect(window.localStorage.getItem(TRANSFER_HISTORY_SETTINGS_KEY)).toBeNull()
+    },
+  )
+
+  it.each(['', '0', '5001', '1.5', '1e3'])(
+    '保留条数非法值 %s：报错、焦点回条数、store 不变',
+    (value) => {
+      openDialog()
+      const history = section('history')
+      const count = within(history).getByLabelText(
+        '保留条数',
+      ) as HTMLInputElement
+      fireEvent.change(count, { target: { value } })
+      fireEvent.click(within(history).getByRole('button', { name: '保存' }))
+
+      expect(within(history).getByRole('alert').textContent).toBe(
+        '请输入 1–5000 之间的整数',
+      )
+      expect(count.getAttribute('aria-invalid')).toBe('true')
+      expect(document.activeElement).toBe(count)
+      expect(useTransferHistoryStore.getState().settings).toEqual({
+        retentionDays: 30,
+        retentionCount: 200,
+      })
+    },
+  )
+
+  it('两字段可同时报错；先聚焦天数，再聚焦条数', () => {
+    openDialog()
+    const history = section('history')
+    const days = within(history).getByLabelText('保留天数') as HTMLInputElement
+    const count = within(history).getByLabelText('保留条数') as HTMLInputElement
+    fireEvent.change(days, { target: { value: '0' } })
+    fireEvent.change(count, { target: { value: '5001' } })
+    fireEvent.click(within(history).getByRole('button', { name: '保存' }))
+
+    const alerts = within(history).getAllByRole('alert')
+    expect(alerts.map((alert) => alert.textContent)).toEqual([
+      '请输入 1–3650 之间的整数',
+      '请输入 1–5000 之间的整数',
+    ])
+    expect(document.activeElement).toBe(days)
+
+    fireEvent.change(days, { target: { value: '10' } })
+    expect(within(history).getAllByRole('alert')).toHaveLength(1)
+    fireEvent.click(within(history).getByRole('button', { name: '保存' }))
+    expect(within(history).getAllByRole('alert')).toHaveLength(1)
+    expect(document.activeElement).toBe(count)
+    expect(useTransferHistoryStore.getState().settings.retentionDays).toBe(30)
+  })
+
+  it('合法保存写入共享 store、显示已保存并立即裁剪', () => {
+    const oldFinished = Date.now() - 40 * 86_400_000
+    const recentFinished = Date.now() - 86_400_000
+    act(() => {
+      useTransferHistoryStore.setState({
+        records: [
+          historyRecord({ historyKey: 'old', id: 1, finishedAt: oldFinished }),
+          historyRecord({ historyKey: 'recent', id: 2, finishedAt: recentFinished }),
+        ],
+      })
+    })
+    openDialog()
+    const history = section('history')
+    const days = within(history).getByLabelText('保留天数') as HTMLInputElement
+    const count = within(history).getByLabelText('保留条数') as HTMLInputElement
+    fireEvent.change(days, { target: { value: '10' } })
+    fireEvent.change(count, { target: { value: '50' } })
+    fireEvent.click(within(history).getByRole('button', { name: '保存' }))
+
+    expect(useTransferHistoryStore.getState().settings).toEqual({
+      retentionDays: 10,
+      retentionCount: 50,
+    })
+    expect(storedJson(TRANSFER_HISTORY_SETTINGS_KEY)).toEqual({
+      retentionDays: 10,
+      retentionCount: 50,
+    })
+    expect(
+      useTransferHistoryStore.getState().records.map((record) => record.historyKey),
+    ).toEqual(['recent'])
+    expect(
+      within(history).getByTestId('settings-history-status').textContent,
+    ).toBe('当前：10 天 / 50 条')
+    expect(
+      within(history).getByTestId('settings-history-saved').textContent,
+    ).toBe('已保存')
+    expect(within(history).queryByRole('alert')).toBeNull()
+
+    // 下一次修改清除“已保存”并回到“未保存”。
+    fireEvent.change(days, { target: { value: '11' } })
+    expect(
+      within(history).getByTestId('settings-history-saved').textContent,
+    ).toBe('')
+    expect(history.querySelector('.settings-section-effect')?.textContent).toBe(
+      '未保存',
+    )
+  })
+
+  it('恢复默认值只把草稿设为 30/200，不提交；当前值已默认时禁用', () => {
+    act(() => {
+      useTransferHistoryStore.setState({
+        settings: { retentionDays: 10, retentionCount: 50 },
+      })
+    })
+    openDialog()
+    const history = section('history')
+    const days = within(history).getByLabelText('保留天数') as HTMLInputElement
+    const count = within(history).getByLabelText('保留条数') as HTMLInputElement
+    const reset = within(history).getByRole('button', {
+      name: '恢复默认值',
+    }) as HTMLButtonElement
+    expect((days as HTMLInputElement).value).toBe('10')
+    expect((count as HTMLInputElement).value).toBe('50')
+    expect(reset.disabled).toBe(false)
+
+    fireEvent.click(reset)
+    expect(days.value).toBe('30')
+    expect(count.value).toBe('200')
+    expect(useTransferHistoryStore.getState().settings).toEqual({
+      retentionDays: 10,
+      retentionCount: 50,
+    })
+    expect(reset.disabled).toBe(true)
+    expect(
+      (within(history).getByRole('button', { name: '保存' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false)
+
+    fireEvent.change(days, { target: { value: '30' } })
+    expect(reset.disabled).toBe(true)
+  })
+
+  it('关闭再打开丢弃下载/历史草稿，显示已保存值', () => {
+    const { opener } = openDialog()
+    const downloadInput = screen.getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    const days = screen.getByLabelText('保留天数') as HTMLInputElement
+    fireEvent.change(downloadInput, { target: { value: 'D:\\草稿' } })
+    fireEvent.change(days, { target: { value: '99' } })
+    expect(downloadInput.value).toBe('D:\\草稿')
+    expect(days.value).toBe('99')
+
+    fireEvent.click(screen.getByTestId('settings-close'))
+    expect(screen.queryByTestId('settings-dialog')).toBeNull()
+    fireEvent.click(opener)
+
+    const reopenedDownload = screen.getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    const reopenedDays = screen.getByLabelText('保留天数') as HTMLInputElement
+    expect(reopenedDownload.value).toBe('')
+    expect(reopenedDays.value).toBe('30')
+  })
+
+  it('草稿与当前值不同时显示未保存', () => {
+    openDialog()
+    const history = section('history')
+    fireEvent.change(
+      within(history).getByLabelText('保留天数'),
+      { target: { value: '31' } },
+    )
+    const effect = history.querySelector('.settings-section-effect')
+    expect(effect?.textContent).toBe('未保存')
+    expect(effect?.classList.contains('settings-effect-unsaved')).toBe(true)
+  })
+})
+
+describe('焦点与关闭协议', () => {
+  it('初始焦点落关闭按钮', () => {
+    openDialog()
+    expect(document.activeElement).toBe(screen.getByTestId('settings-close'))
+  })
+
+  it('Tab/Shift+Tab 在面板内循环，焦点外逃被收回', () => {
+    openDialog()
+    const close = screen.getByTestId('settings-close')
+    const last = screen.getByLabelText('保留条数')
+
+    close.focus()
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(last)
+
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(close)
+
+    const outside = document.createElement('button')
+    outside.type = 'button'
+    outside.textContent = '面板外'
+    document.body.appendChild(outside)
+    outside.focus()
+    expect(document.activeElement).toBe(close)
+    outside.remove()
+  })
+
+  it('Esc 关闭并回入口；isComposing 时不关闭', () => {
+    const { opener, onClose } = openDialog()
+    fireEvent.keyDown(window, { key: 'Escape', isComposing: true })
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.getByTestId('settings-dialog')).toBeTruthy()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('settings-dialog')).toBeNull()
+    expect(document.activeElement).toBe(opener)
+  })
+
+  it('关闭按钮关闭并回入口', () => {
+    const { opener, onClose } = openDialog()
+    fireEvent.click(screen.getByTestId('settings-close'))
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('settings-dialog')).toBeNull()
+    expect(document.activeElement).toBe(opener)
+  })
+
+  it('背板 mousedown/mouseup 双确认后才关闭', () => {
+    const { opener, onClose } = openDialog()
+    const panel = dialog()
+    const backdrop = panel.parentElement as HTMLElement
+
+    fireEvent.mouseDown(panel)
+    fireEvent.mouseUp(backdrop)
+    expect(onClose).not.toHaveBeenCalled()
+
+    fireEvent.mouseDown(backdrop)
+    fireEvent.mouseUp(panel)
+    expect(onClose).not.toHaveBeenCalled()
+
+    fireEvent.mouseDown(backdrop)
+    fireEvent.mouseUp(backdrop)
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('settings-dialog')).toBeNull()
+    expect(document.activeElement).toBe(opener)
+  })
+
+  it('alertdialog 打开时让出焦点与 Esc', () => {
+    const { onClose } = openDialog()
+    const alert = document.createElement('div')
+    alert.setAttribute('role', 'alertdialog')
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.textContent = '确认'
+    alert.appendChild(button)
+    document.body.appendChild(alert)
+    button.focus()
+    expect(document.activeElement).toBe(button)
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.getByTestId('settings-dialog')).toBeTruthy()
+    alert.remove()
+  })
+
+  it('面板内 Enter/Ctrl 不冒泡到全局，Tab 保留', () => {
+    openDialog()
+    const panel = dialog()
+    const windowSpy = vi.fn()
+    window.addEventListener('keydown', windowSpy)
+    fireEvent.keyDown(panel, { key: 'Enter' })
+    fireEvent.keyDown(panel, { key: 't', ctrlKey: true })
+    expect(windowSpy).not.toHaveBeenCalled()
+    fireEvent.keyDown(panel, { key: 'Tab' })
+    expect(windowSpy).toHaveBeenCalledTimes(1)
+    window.removeEventListener('keydown', windowSpy)
+  })
+})
+
+describe('关于分区', () => {
+  it('版本读取失败显示未知', async () => {
+    getVersionMock.mockRejectedValue(new Error('app api unavailable'))
+    openDialog()
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-version').textContent).toBe('未知'),
+    )
+    expect(screen.getByTestId('settings-version').textContent).not.toBe('0.0.0')
+  })
+})
+
+describe('App 主窗设置入口', () => {
+  function installAppBackend(): void {
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'vault_status':
+          return { status: 'unlocked' }
+        case 'bookmarks_list':
+          return [{ ...bookmark('host-a', 'Web'), credential_id: 'cred-1' }]
+        case 'groups_list':
+          return []
+        case 'credentials_list':
+          return [{ id: 'cred-1', name: '主机凭证', kind: 'password' }]
+        case 'known_hosts_list':
+          return []
+        case 'shell_probe':
+          return 'pwsh'
+        case 'transfer_list':
+          return []
+        default:
+          return undefined
+      }
+    })
+  }
+
+  function bookmark(id: string, name: string): Bookmark {
+    return {
+      id,
+      name,
+      group_id: null,
+      host: '10.0.0.8',
+      port: 22,
+      username: 'root',
+      credential_id: null,
+      color: null,
+      favorite: false,
+      last_connected_at: null,
+    }
+  }
+
+  it('Settings 按钮非禁用，点击打开设置；关闭回入口', async () => {
+    installAppBackend()
+    render(<App />)
+
+    const entry = (await screen.findByRole('button', {
+      name: '设置',
+    })) as HTMLButtonElement
+    expect(entry.disabled).toBe(false)
+    expect(entry.getAttribute('aria-haspopup')).toBe('dialog')
+
+    entry.focus()
+    fireEvent.click(entry)
+    const settings = await screen.findByRole('dialog', { name: '设置' })
+    expect(within(settings).getByTestId('settings-font-value').textContent).toBe(
+      '13px',
+    )
+
+    fireEvent.click(within(settings).getByTestId('settings-close'))
+    expect(screen.queryByRole('dialog', { name: '设置' })).toBeNull()
+    expect(document.activeElement).toBe(entry)
+  })
+
+  it('设置打开期间 Ctrl+N/T/W/\\ 与 Enter 不生效', async () => {
+    installAppBackend()
+    render(<App />)
+
+    const entry = (await screen.findByRole('button', {
+      name: '设置',
+    })) as HTMLButtonElement
+    entry.focus()
+    fireEvent.click(entry)
+    await screen.findByRole('dialog', { name: '设置' })
+
+    fireEvent.keyDown(window, { key: 'n', ctrlKey: true })
+    expect(screen.queryByRole('form', { name: '新建主机' })).toBeNull()
+
+    fireEvent.keyDown(window, { key: 't', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toEqual([])
+
+    fireEvent.keyDown(window, { key: 'w', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toEqual([])
+
+    fireEvent.keyDown(window, { key: '\\', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toEqual([])
+
+    fireEvent.keyDown(window, { key: 'Enter' })
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'session_open'),
+    ).toHaveLength(0)
+  })
+})
+
+describe('CSS 规格', () => {
+  it('面板尺寸、标题行 56px、内容滚动与 44px 关闭按钮', () => {
+    const panel = cssRule('.overlay-panel.settings-dialog')
+    expect(panel).toContain('min(640px, calc(100vw - 48px))')
+    expect(panel).toContain('min(640px, calc(100vh - 96px))')
+    expect(panel).toContain('padding: 0')
+    expect(panel).toContain('overflow: hidden')
+
+    expect(cssRule('.settings-dialog-header')).toContain('height: 56px')
+    expect(cssRule('.settings-dialog-content')).toContain('overflow-y: auto')
+    expect(cssRule('.settings-dialog-close')).toContain('width: 44px')
+    expect(cssRule('.settings-dialog-close')).toContain('height: 44px')
+    expect(cssRule('.settings-dialog-close:focus')).toContain(
+      'outline: 1px solid var(--accent)',
+    )
+  })
+})

@@ -103,6 +103,7 @@ import { useTransferHistoryStore } from './features/sftp/transferHistory'
 import { clearPersistedPopoutViewContexts } from './features/sftp/sftpViewContext'
 import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
 import TransferOverview from './features/sftp/TransferOverview'
+import SettingsDialog from './features/settings/SettingsDialog'
 import { readPopoutBootstrap } from './features/sftp/popoutQuery'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
@@ -141,6 +142,7 @@ type Overlay =
   | { type: 'knownHosts' }
   | { type: 'newCredential' }
   | { type: 'editCredential'; credential: CredentialSummary }
+  | { type: 'settings' }
 
 /** 指纹详情目标（S5）：host:port + 完整指纹（会话当前值或已记录值）。 */
 interface FingerprintTarget {
@@ -1686,9 +1688,9 @@ function AppShell() {
         {/* 可拖拽填充区（空白处双击=最大化/还原，由 Tauri drag region 行为承载）。 */}
         <span className="titlebar-drag" data-tauri-drag-region />
         {/* 文件头右端图标按钮（polish #5，§3 降级规则）：凭证库=KeyRound、
-         * 主题=Sun/Moon 按当前主题、设置=Settings（M1 未开放，禁用态）。
-         * 44px 触控目标，aria-label + title 承载动作文案——"主题 · 浅"类
-         * 文字按钮废除。 */}
+         * 主题=Sun/Moon 按当前主题、设置=Settings（F5 Task 5-1b 启用，
+         * 应用内覆盖层，不新开原生窗口）。44px 触控目标，aria-label + title
+         * 承载动作文案——"主题 · 浅"类文字按钮废除。 */}
         <div className="header-actions">
           {/* 全局传输总览入口（F3 Task 2）：所有主机的活动/历史与逐项动作；
            * 仅主窗渲染（App 顶层 popout 路由不加载 AppShell）。 */}
@@ -1721,7 +1723,15 @@ function AppShell() {
           >
             {theme === 'dark' ? <Moon size={16} strokeWidth={1.5} /> : <Sun size={16} strokeWidth={1.5} />}
           </button>
-          <button type="button" className="icon-btn" aria-label={t('app.settings')} title={t('app.settings')} disabled>
+          <button
+            type="button"
+            className="icon-btn"
+            data-testid="settings-open"
+            aria-label={t('app.settings')}
+            title={t('app.settings')}
+            aria-haspopup="dialog"
+            onClick={() => setOverlay({ type: 'settings' })}
+          >
             <Settings size={16} strokeWidth={1.5} />
           </button>
           {/* 窗口控制组（Round 7 自定义标题栏）：最小化 / 最大化↔还原 / 关闭；
@@ -2141,6 +2151,13 @@ function AppShell() {
           onSave={(input) => saveCredential(input)}
           onCancel={() => setOverlay({ type: 'credentials' })}
         />
+      )}
+      {/* 应用内设置覆盖层（F5 Task 5-1b）：单列参数表；关闭即卸载并丢弃
+       * 草稿；打开期间 `overlay !== null` 守卫阻断全局快捷键。
+       * 渲染在指纹确认/确认对话框之前：alertdialog 覆盖其上并优先处理
+       * Esc 与焦点。 */}
+      {overlay?.type === 'settings' && (
+        <SettingsDialog open onClose={() => setOverlay(null)} />
       )}
       {/* 全局传输总览（F3 Task 2）：所有主机的活动/历史 + 逐项动作；
        * 打开时由 overview 队列挂载触发 reconcile；关闭不影响页签/传输。
