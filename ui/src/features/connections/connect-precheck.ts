@@ -3,6 +3,8 @@
 //! 结果三态（brief 契约 `assertConnectable`）：
 //! - 未配置（credential_id=null）→ `missingCredential`；
 //! - 悬空（credential_id 非空但凭证库不存在该 id）→ `danglingCredential`；
+//! - 跨主机 host-owned（凭证存在但归属其他书签）→ `danglingCredential`：
+//!   该秘密不属于本机，直连会越过“随主机管理”边界，必须回到编辑表单。
 //! - 有效引用 → `ok`。
 //!
 //! 纯函数（无 IPC）：调用方（App）据此弹 ConfirmDialog 并打开主机编辑表单，
@@ -23,7 +25,18 @@ export function assertConnectable(
   if (bookmark.credential_id === null) {
     return { ok: false, reason: 'missingCredential' }
   }
-  if (!credentials.some((credential) => credential.id === bookmark.credential_id)) {
+  const referenced = credentials.find(
+    (credential) => credential.id === bookmark.credential_id,
+  )
+  if (referenced === undefined) {
+    return { ok: false, reason: 'danglingCredential' }
+  }
+  // I3 最后防线之一：host-owned 只能由 owner 书签接通（同属悬空处理）。
+  if (
+    referenced.scope === 'host' &&
+    referenced.owner_bookmark_id != null &&
+    referenced.owner_bookmark_id !== bookmark.id
+  ) {
     return { ok: false, reason: 'danglingCredential' }
   }
   return { ok: true }

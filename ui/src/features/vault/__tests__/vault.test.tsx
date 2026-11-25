@@ -244,6 +244,24 @@ describe('assertConnectable 接通前预检', () => {
     })
   })
 
+  it('跨主机 host-owned → danglingCredential；owner 自身仍可接通', () => {
+    const credentials = [
+      sampleCredential({ id: 'c1' }),
+      sampleCredential({
+        id: 'owned',
+        scope: 'host',
+        owner_bookmark_id: 'b2',
+      }),
+    ]
+    expect(assertConnectable(bookmark({ credential_id: 'owned' }), credentials)).toEqual({
+      ok: false,
+      reason: 'danglingCredential',
+    })
+    expect(
+      assertConnectable(bookmark({ id: 'b2', credential_id: 'owned' }), credentials),
+    ).toEqual({ ok: true })
+  })
+
   it('后端会话错误识别：NoCredential/凭证不存在 → 对应预检原因；其他错误不误判', () => {
     expect(
       classifyCredentialFailure('bookmark 3f9d1c7e has no credential'),
@@ -307,6 +325,35 @@ describe('App 接通前预检（不创建页签）', () => {
     expect(screen.getByText('原凭证已删除，请重新配置')).toBeTruthy()
     expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(useWorkspace.getState().tabs).toHaveLength(0)
+  })
+
+  it('跨主机 host-owned：视为悬空，拦截直连并转入编辑表单', async () => {
+    const state: BackendState = {
+      bookmarks: [bookmark({ id: 'b1', name: 'web-01', credential_id: 'owned' })],
+      credentials: [
+        sampleCredential({
+          id: 'owned',
+          name: '他人的随主机凭证',
+          scope: 'host',
+          owner_bookmark_id: 'b2',
+        }),
+      ],
+    }
+    installBackend(state)
+    render(<App />)
+
+    const row = await screen.findByTestId('ledger-b1')
+    fireEvent.click(within(row).getByRole('button', { name: '连接' }))
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('引用的凭证已删除')
+    expect(useWorkspace.getState().tabs).toHaveLength(0)
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'session_open'),
+    ).toBe(false)
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '编辑主机' }))
+    expect(await screen.findByRole('form', { name: '编辑主机' })).toBeTruthy()
+    expect(screen.getByText('原凭证已删除，请重新配置')).toBeTruthy()
   })
 })
 

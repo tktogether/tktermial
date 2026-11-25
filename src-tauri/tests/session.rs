@@ -632,7 +632,71 @@ async fn attach_unknown_session_is_noop() {
 }
 
 // ---------------------------------------------------------------------------
-// ⑦ 本地会话关闭回收：ConPTY conhost 与 shell 孙进程不得遗留
+// ⑦ host-owned 所有权最后防线（I3）：跨 owner 引用在拨号前拒绝
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ssh_open_rejects_cross_owner_host_owned_credential_before_connecting() {
+    use tk_core::credentials::{Credential, CredentialKind};
+    use tk_core::model::Bookmark;
+    use tktermial_lib::session::HostKeyReporter;
+
+    let dir = test_dir("cross-owner");
+    let bookmarks = Arc::new(
+        BookmarkStore::load(&dir.join("bookmarks-cross.json")).expect("bookmark store"),
+    );
+    let credentials = Arc::new(
+        CredentialStore::create(&dir.join("vault-cross.json"), "t8-cross-owner")
+            .expect("credential store"),
+    );
+    let credential_id = uuid::Uuid::new_v4();
+    let owner = uuid::Uuid::new_v4();
+    let bookmark_id = uuid::Uuid::new_v4();
+    credentials
+        .add_host_owned(
+            Credential {
+                id: credential_id,
+                name: "owned-by-other".into(),
+                kind: CredentialKind::Password {
+                    secret: b"cross-owner-secret".to_vec().into(),
+                },
+            },
+            owner,
+        )
+        .expect("add host-owned");
+    bookmarks
+        .upsert(Bookmark {
+            id: bookmark_id,
+            name: "cross-owner-host".into(),
+            group_id: None,
+            host: "192.0.2.1".into(),
+            port: 22,
+            username: "root".into(),
+            credential_id: Some(credential_id),
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+            tunnels: Vec::new(),
+        })
+        .expect("upsert bookmark");
+
+    let service = SessionService::new(bookmarks, credentials, dir.join("known_hosts"));
+    // 提供 reporter 以满足非测试构建的交互门禁；所有权校验应先于任何
+    // 网络拨号/指纹确认发生（reporter 不会被调用）。
+    let reporter: HostKeyReporter = Arc::new(|_info| Box::pin(async { false }));
+    let err = service
+        .open_with(SessionKind::Ssh { bookmark_id }, None, Some(reporter))
+        .await
+        .expect_err("cross-owner host-owned credential must be rejected");
+    assert!(matches!(err, AppError::Store(_)), "got {err}");
+    let text = err.to_string();
+    assert!(text.contains("host-owned"), "rejection names the boundary: {text}");
+    assert!(text.contains(&owner.to_string()), "rejection names the owner: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// ⑧ 本地会话关闭回收：ConPTY conhost 与 shell 孙进程不得遗留
 //    （Windows conhost 孤儿空转 100% CPU 的回归测试）
 // ---------------------------------------------------------------------------
 

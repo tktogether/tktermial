@@ -6,10 +6,12 @@ import { useRef, type ReactNode } from 'react'
 
 export interface OverlayBackdropProps {
   onCancel: () => void
+  /** true 时忽略背板点击（整理/保存等不可中断操作期间；面板内控件自行禁用）。 */
+  locked?: boolean
   children: ReactNode
 }
 
-export default function OverlayBackdrop({ onCancel, children }: OverlayBackdropProps) {
+export default function OverlayBackdrop({ onCancel, locked = false, children }: OverlayBackdropProps) {
   // 按下时目标是否为背板本身（面板内部 mousedown 不记账）。
   const downOnBackdrop = useRef(false)
 
@@ -17,10 +19,10 @@ export default function OverlayBackdrop({ onCancel, children }: OverlayBackdropP
     <div
       className="overlay-backdrop"
       onMouseDown={(e) => {
-        downOnBackdrop.current = e.target === e.currentTarget
+        downOnBackdrop.current = !locked && e.target === e.currentTarget
       }}
       onMouseUp={(e) => {
-        if (downOnBackdrop.current && e.target === e.currentTarget) onCancel()
+        if (!locked && downOnBackdrop.current && e.target === e.currentTarget) onCancel()
       }}
     >
       {children}

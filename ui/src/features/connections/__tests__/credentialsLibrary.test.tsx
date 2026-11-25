@@ -87,8 +87,18 @@ type BackendState = {
     owner_bookmark_id?: string | null
   }[]
   upsertCalls: Bookmark[]
+  /** 直接删除新建凭证（回滚）调用记录与失败注入。 */
+  directDeleteCalls: string[]
   cleanupFail: boolean
   convertFailNames: Set<string>
+  /** bookmarks_upsert 失败注入（新建凭证回滚路径）。 */
+  upsertFail: boolean
+  /** credentials_delete 失败注入（新建凭证直接回滚失败）。 */
+  deleteCredentialFail: boolean
+  /** credentials_add owner 冲突注入（不写入凭证）。 */
+  ownerConflictFail: boolean
+  /** 整理请求挂起（验证忙碌期间背板不可关闭）。 */
+  convertDeferred?: Promise<void>
 }
 
 function seedState(): BackendState {
@@ -118,8 +128,12 @@ function seedState(): BackendState {
     deleteCalls: [],
     addCalls: [],
     upsertCalls: [],
+    directDeleteCalls: [],
     cleanupFail: false,
     convertFailNames: new Set<string>(),
+    upsertFail: false,
+    deleteCredentialFail: false,
+    ownerConflictFail: false,
   }
 }
 
@@ -149,6 +163,7 @@ function installBackend(): void {
       }
       case 'bookmarks_upsert': {
         const { bookmark: next } = args as { bookmark: Bookmark }
+        if (state.upsertFail) throw new Error('bookmarks write failed')
         state.upsertCalls.push(next)
         state.bookmarks = [
           ...state.bookmarks.filter((item) => item.id !== next.id),
@@ -163,6 +178,9 @@ function installBackend(): void {
             kind: unknown
             owner_bookmark_id?: string | null
           }
+        }
+        if (state.ownerConflictFail) {
+          throw new Error('host owner is already bound to another credential')
         }
         state.addCalls.push(credential)
         state.credentials.push({
@@ -187,12 +205,20 @@ function installBackend(): void {
         )
         return true
       }
+      case 'credentials_delete': {
+        const { id } = args as { id: string }
+        state.directDeleteCalls.push(id)
+        if (state.deleteCredentialFail) throw new Error('delete failed')
+        state.credentials = state.credentials.filter((credential) => credential.id !== id)
+        return undefined
+      }
       case 'credentials_convert_to_host': {
         const { id, ownerBookmarkId } = args as {
           id: string
           ownerBookmarkId: string
         }
         state.convertCalls.push({ id, ownerBookmarkId })
+        if (state.convertDeferred !== undefined) await state.convertDeferred
         if (state.convertFailNames.has(id)) throw new Error('convert failed')
         let converted: CredentialSummary | undefined
         state.credentials = state.credentials.map((credential) => {
@@ -395,10 +421,131 @@ describe('H2b 整理单主机凭证', () => {
     expect(screen.getByText('旧库凭证')).toBeTruthy()
     expect(screen.getByRole('button', { name: '整理单主机凭证（1）' })).toBeTruthy()
   })
+
+  it('整理进行中：点击背板不关闭凭证库（不可中断操作）', async () => {
+    let release!: () => void
+    state.convertDeferred = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    fireEvent.click(screen.getByRole('button', { name: '整理单主机凭证（1）' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '转为随主机保存（1）' }))
+    await waitFor(() => expect(state.convertCalls).toHaveLength(1))
+
+    const backdrop = document.querySelector('.overlay-backdrop') as HTMLElement
+    fireEvent.mouseDown(backdrop)
+    fireEvent.mouseUp(backdrop)
+    expect(screen.getByRole('heading', { name: '凭证库' })).toBeTruthy()
+
+    release()
+    expect(await screen.findByText('已转换 1 条为随主机保存')).toBeTruthy()
+  })
+
+  it('目标主机有孤儿 owned：转换前先清理，再成功转换', async () => {
+    state.credentials.push({
+      id: 'owned-b3',
+      name: '上次整理遗留',
+      kind: 'password',
+      scope: 'host',
+      owner_bookmark_id: 'b3',
+    })
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    fireEvent.click(screen.getByRole('button', { name: '整理单主机凭证（1）' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '转为随主机保存（1）' }))
+
+    await waitFor(() =>
+      expect(state.convertCalls).toEqual([
+        { id: 'shared-single', ownerBookmarkId: 'b3' },
+      ]),
+    )
+    expect(state.cleanupCalls).toEqual([{ bookmarkId: 'b3' }])
+    expect(state.credentials.some((credential) => credential.id === 'owned-b3')).toBe(false)
+    expect(await screen.findByText('已转换 1 条为随主机保存')).toBeTruthy()
+  })
+
+  it('目标主机已有仍被引用的 owned：跳过转换并给出中文原因', async () => {
+    state.credentials.push({
+      id: 'owned-b3',
+      name: '合法随主机凭证',
+      kind: 'password',
+      scope: 'host',
+      owner_bookmark_id: 'b3',
+    })
+    // 遗留跨主机引用（异常数据）：owned 仍被 b6 引用，不能当作孤儿清理。
+    state.bookmarks.push(bookmark('b6', '旁路主机', 'owned-b3'))
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    fireEvent.click(screen.getByRole('button', { name: '整理单主机凭证（1）' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '转为随主机保存（1）' }))
+
+    const notice = await screen.findByText(/跳过：.*该主机已有随主机凭证/)
+    expect(notice.textContent).toContain('单机口令')
+    expect(notice.textContent).not.toContain('host owner')
+    expect(state.convertCalls).toEqual([])
+    expect(state.cleanupCalls).toEqual([])
+    // 共享凭证保持原状，按钮仍可再次整理。
+    expect(screen.getByText('单机口令')).toBeTruthy()
+  })
+})
+
+describe('H2b 凭证库遗留随主机凭证清理入口', () => {
+  it('无书签引用的 host-owned 显示清理入口，清理后消失', async () => {
+    state.credentials.push({
+      id: 'owned-orphan',
+      name: '遗留秘密',
+      kind: 'password',
+      scope: 'host',
+      owner_bookmark_id: 'b5',
+    })
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    expect(screen.getByText('遗留随主机凭证')).toBeTruthy()
+    expect(screen.getByText('遗留秘密')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '清理遗留凭证' }))
+
+    await waitFor(() =>
+      expect(state.cleanupCalls).toEqual([{ bookmarkId: 'b5' }]),
+    )
+    await waitFor(() => expect(screen.queryByText('遗留秘密')).toBeNull())
+    expect(screen.queryByText('遗留随主机凭证')).toBeNull()
+  })
+
+  it('清理失败：凭证库内显示本地化错误，不静默丢失', async () => {
+    state.credentials.push({
+      id: 'owned-orphan',
+      name: '遗留秘密',
+      kind: 'password',
+      scope: 'host',
+      owner_bookmark_id: 'b5',
+    })
+    state.cleanupFail = true
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    fireEvent.click(screen.getByRole('button', { name: '清理遗留凭证' }))
+    expect(
+      await screen.findByText(/清理遗留随主机凭证「遗留秘密」失败：vault write failed/),
+    ).toBeTruthy()
+    expect(screen.getByText('遗留秘密')).toBeTruthy()
+  })
 })
 
 describe('H2b 保存后旧 host-owned 清理失败恢复', () => {
-  it('表单关闭后仍保留 App 级可重试错误条，重试成功清除', async () => {
+  it('phase=saved：主机已保存但旧凭证清理失败，自动关闭表单并只保留顶部重试条', async () => {
     state.cleanupFail = true
     render(<App />)
     const row = await screen.findByTestId('ledger-b4')
@@ -408,21 +555,13 @@ describe('H2b 保存后旧 host-owned 清理失败恢复', () => {
     fireEvent.click(within(form).getByRole('radio', { name: '选择已有凭证' }))
     fireEvent.click(within(form).getByRole('button', { name: '保存' }))
 
-    // 书签已改为共享绑定；清理失败同时显示在表单内与 App 错误条。
-    await waitFor(() =>
-      expect(
-        screen.getByText(/保存未完成：主机绑定已更新，但旧的本机凭证清理失败/),
-      ).toBeTruthy(),
-    )
-    expect(state.upsertCalls.at(-1)?.credential_id).toBe('shared-two')
-    expect(state.cleanupCalls).toEqual([{ bookmarkId: 'b4' }])
-
-    // 用户关闭表单：错误条仍在，提供重试入口（不把主机恢复为已存在）。
-    fireEvent.click(within(form).getByRole('button', { name: '取消' }))
-    await waitFor(() => expect(screen.queryByRole('form')).toBeNull())
+    // 书签已改为共享绑定；phase=saved 关闭表单，避免继续显示旧绑定。
     const alert = await screen.findByRole('alert')
     expect(alert.textContent).toContain('主机已保存，但旧的本机凭证清理失败')
     expect(alert.textContent).toContain('vault write failed')
+    await waitFor(() => expect(screen.queryByRole('form')).toBeNull())
+    expect(state.upsertCalls.at(-1)?.credential_id).toBe('shared-two')
+    expect(state.cleanupCalls).toEqual([{ bookmarkId: 'b4' }])
 
     state.cleanupFail = false
     fireEvent.click(within(alert).getByRole('button', { name: '重试清理' }))
@@ -434,6 +573,132 @@ describe('H2b 保存后旧 host-owned 清理失败恢复', () => {
     )
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
     expect(state.credentials.some((credential) => credential.id === 'owned-1')).toBe(false)
+  })
+
+  it('回滚直接删除失败但 owner 清理成功：上抛原始保存错误，不保留 App 错误条', async () => {
+    state.upsertFail = true
+    state.deleteCredentialFail = true
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    fireEvent.click(screen.getByRole('button', { name: '新建主机' }))
+
+    const form = await screen.findByRole('form', { name: '新建主机' })
+    fireEvent.change(within(form).getByLabelText('名称'), { target: { value: '清理成功主机' } })
+    fireEvent.change(within(form).getByLabelText('主机'), { target: { value: '10.0.0.32' } })
+    fireEvent.change(within(form).getByLabelText('用户名'), { target: { value: 'ops' } })
+    fireEvent.click(within(form).getByRole('radio', { name: '口令认证（随主机加密保存）' }))
+    fireEvent.change(within(form).getByLabelText('登录口令'), {
+      target: { value: 's3cret' },
+    })
+    fireEvent.click(within(form).getByRole('button', { name: '保存' }))
+
+    // 原始 upsert 错误可见；直接删除 + 二次 owner 清理后无遗留 owned。
+    expect(await screen.findByText('保存未完成：bookmarks write failed')).toBeTruthy()
+    expect(document.querySelector('.app-error-bar')).toBeNull()
+    expect(state.directDeleteCalls).toEqual(['owned-new'])
+    expect(state.cleanupCalls).toEqual([{ bookmarkId: expect.any(String) }])
+    expect(state.credentials.some((credential) => credential.id === 'owned-new')).toBe(false)
+  })
+
+  it('phase=rollback：保存失败且两次清理都失败，表单保持并显示准确文案；重试清理可恢复', async () => {
+    state.upsertFail = true
+    state.deleteCredentialFail = true
+    state.cleanupFail = true
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    fireEvent.click(screen.getByRole('button', { name: '新建主机' }))
+
+    const form = await screen.findByRole('form', { name: '新建主机' })
+    fireEvent.change(within(form).getByLabelText('名称'), { target: { value: '回滚主机' } })
+    fireEvent.change(within(form).getByLabelText('主机'), { target: { value: '10.0.0.30' } })
+    fireEvent.change(within(form).getByLabelText('用户名'), { target: { value: 'ops' } })
+    fireEvent.click(within(form).getByRole('radio', { name: '口令认证（随主机加密保存）' }))
+    fireEvent.change(within(form).getByLabelText('登录口令'), {
+      target: { value: 's3cret' },
+    })
+    fireEvent.click(within(form).getByRole('button', { name: '保存' }))
+
+    // 表单错误行：书签保存失败 + 新建凭证清理失败（不再出现“保留为未使用”）。
+    expect(
+      await screen.findByText(/保存未完成：主机保存失败，本次新建的随主机凭证也未能清理/),
+    ).toBeTruthy()
+    expect(screen.queryByText(/已保留为未使用/)).toBeNull()
+    // 表单保持打开；App 顶部同时给出 rollback 专用错误条。
+    expect(screen.getByRole('form')).toBeTruthy()
+    expect(screen.getByText(/主机保存失败，且本次新建的随主机凭证清理失败/)).toBeTruthy()
+    expect(state.directDeleteCalls).toEqual(['owned-new'])
+    expect(state.cleanupCalls).toEqual([{ bookmarkId: expect.any(String) }])
+
+    // 关闭表单后重试清理：owned 凭证被真正删除，错误条消失。
+    state.cleanupFail = false
+    fireEvent.click(within(form).getByRole('button', { name: '取消' }))
+    const alert = await screen.findByRole('alert')
+    fireEvent.click(within(alert).getByRole('button', { name: '重试清理' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(state.credentials.some((credential) => credential.id === 'owned-new')).toBe(false)
+  })
+
+  it('I2：本机遗留孤儿 owned 清理失败不继续保存；再次保存清理成功后正常新建', async () => {
+    state.credentials.push({
+      id: 'owned-b5',
+      name: '回滚遗留',
+      kind: 'password',
+      scope: 'host',
+      owner_bookmark_id: 'b5',
+    })
+    state.cleanupFail = true
+    render(<App />)
+    const row = await screen.findByTestId('ledger-b5')
+    fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
+
+    const form = await screen.findByRole('form', { name: '编辑主机' })
+    fireEvent.click(within(form).getByRole('radio', { name: '口令认证（随主机加密保存）' }))
+    fireEvent.change(within(form).getByLabelText('登录口令'), {
+      target: { value: 's3cret' },
+    })
+    fireEvent.click(within(form).getByRole('button', { name: '保存' }))
+
+    expect(
+      await screen.findByText(
+        /本机存在上次保存遗留的随主机凭证，清理失败：vault write failed/,
+      ),
+    ).toBeTruthy()
+    expect(state.addCalls).toHaveLength(0)
+    expect(state.cleanupCalls).toEqual([{ bookmarkId: 'b5' }])
+
+    // 恢复后再次保存：先清孤儿，再新建 owner=b5 的凭证并绑定。
+    state.cleanupFail = false
+    fireEvent.click(within(form).getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(screen.queryByRole('form')).toBeNull())
+    expect(state.cleanupCalls).toEqual([
+      { bookmarkId: 'b5' },
+      { bookmarkId: 'b5' },
+    ])
+    expect(state.addCalls).toHaveLength(1)
+    expect(state.addCalls[0]!.owner_bookmark_id).toBe('b5')
+    expect(state.credentials.some((credential) => credential.id === 'owned-b5')).toBe(false)
+  })
+
+  it('owner 冲突重试仍失败：表单显示本地化说明，不暴露后端英文', async () => {
+    state.ownerConflictFail = true
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    fireEvent.click(screen.getByRole('button', { name: '新建主机' }))
+
+    const form = await screen.findByRole('form', { name: '新建主机' })
+    fireEvent.change(within(form).getByLabelText('名称'), { target: { value: '冲突主机' } })
+    fireEvent.change(within(form).getByLabelText('主机'), { target: { value: '10.0.0.31' } })
+    fireEvent.change(within(form).getByLabelText('用户名'), { target: { value: 'ops' } })
+    fireEvent.click(within(form).getByRole('radio', { name: '口令认证（随主机加密保存）' }))
+    fireEvent.change(within(form).getByLabelText('登录口令'), {
+      target: { value: 's3cret' },
+    })
+    fireEvent.click(within(form).getByRole('button', { name: '保存' }))
+
+    const error = await screen.findByText(/本机的随主机凭证绑定仍被占用，无法新建/)
+    expect(error.textContent).not.toContain('host owner')
+    expect(state.addCalls).toHaveLength(0)
+    expect(state.cleanupCalls).toHaveLength(1)
   })
 })
 
@@ -481,5 +746,38 @@ describe('H2b 删除主机后清理 host-owned 凭证', () => {
     )
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
     expect(state.credentials.some((credential) => credential.id === 'owned-1')).toBe(false)
+  })
+
+  it('多台主机清理失败同时保留，不互相覆盖；逐条重试后分别清除', async () => {
+    state.bookmarks.push(bookmark('b7', '第二台主机', 'owned-2'))
+    state.credentials.push({
+      id: 'owned-2',
+      name: 'host-secret-2',
+      kind: 'password',
+      scope: 'host',
+      owner_bookmark_id: 'b7',
+    })
+    state.cleanupFail = true
+    render(<App />)
+    await screen.findByTestId('ledger-b4')
+    await deleteLedgerBookmark('b4')
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
+    await deleteLedgerBookmark('b7')
+    await waitFor(() => expect(state.cleanupCalls).toHaveLength(2))
+
+    const alerts = await screen.findAllByRole('alert')
+    expect(alerts).toHaveLength(2)
+    expect(alerts.map((item) => item.textContent).join('\n')).toContain('host-owned 主机')
+    expect(alerts.map((item) => item.textContent).join('\n')).toContain('第二台主机')
+
+    state.cleanupFail = false
+    fireEvent.click(within(alerts[0]!).getByRole('button', { name: '重试清理' }))
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(1))
+    const remaining = screen.getByRole('alert')
+    expect(remaining.textContent).toContain('第二台主机')
+    fireEvent.click(within(remaining).getByRole('button', { name: '重试清理' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(state.credentials.some((credential) => credential.id === 'owned-1')).toBe(false)
+    expect(state.credentials.some((credential) => credential.id === 'owned-2')).toBe(false)
   })
 })

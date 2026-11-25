@@ -721,6 +721,37 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
     // 失败后保存按钮恢复可用（允许修正后重试）。
     expect((screen.getByRole('button', { name: '保存' }) as HTMLButtonElement).disabled).toBe(false)
   })
+
+  it('编辑 host-owned 密钥：留空 PEM 仅改口令时禁用测试连接并提示（材料口径一致）', () => {
+    render(
+      <ConnectionForm
+        bookmark={HOST_BOOKMARK}
+        groups={GROUPS}
+        credentials={[
+          { ...HOST_CREDENTIALS[0]!, kind: 'key' as const, has_passphrase: true },
+        ]}
+        onSave={vi.fn()}
+        onCancel={() => {}}
+      />,
+    )
+    const testButton = screen.getByRole('button', { name: '测试连接' }) as HTMLButtonElement
+    // 留空 PEM 且不改口令：测试使用现有绑定，与保存材料一致。
+    expect(testButton.disabled).toBe(false)
+
+    fireEvent.change(screen.getByLabelText('密钥口令（可选）'), {
+      target: { value: 'new-pass' },
+    })
+    expect(
+      screen.getByText(
+        '当前材料将保留原私钥或仅修改口令，无法单独测试；请先保存，或清空新口令后使用现有绑定测试',
+      ),
+    ).toBeTruthy()
+    expect((screen.getByRole('button', { name: '测试连接' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
 })
 
 describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理/回滚）', () => {
@@ -768,7 +799,11 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
       upsertBookmark: vi.fn(async () => {}),
       deleteCredential: vi.fn(async () => {}),
       deleteOwnedCredentialForBookmark: vi.fn(async () => false),
-      rollbackKeptMessage: (name: string) => `凭证「${name}」已创建但未绑定，已保留为未使用`,
+      rollbackCleanupFailedMessage: (reason: string) =>
+        `主机保存失败，本次新建的随主机凭证也未能清理：${reason}`,
+      orphanCleanupFailedMessage: (reason: string) =>
+        `本机存在上次保存遗留的随主机凭证，清理失败：${reason}`,
+      ownerConflictMessage: () => '本机的随主机凭证绑定仍被占用，无法新建',
       cleanupFailedMessage: (reason: string) => `旧的本机凭证清理失败：${reason}`,
       ...overrides,
     }
@@ -1148,7 +1183,7 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
     expect(deps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
   })
 
-  it('回滚删除也失败：不得静默，错误标注凭证保留为「未使用」', async () => {
+  it('回滚直接删除失败：按 owner 二次清理成功后上抛原始 upsert 错误，无可重试条', async () => {
     const deps = baseDeps({
       addCredential: vi.fn(async () => 'new-cred'),
       upsertBookmark: vi.fn(async () => {
@@ -1157,9 +1192,136 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
       deleteCredential: vi.fn(async () => {
         throw new Error('delete failed')
       }),
-      rollbackKeptMessage: (name: string) => `凭证「${name}」已创建但未绑定，已保留为未使用`,
+      deleteOwnedCredentialForBookmark: vi.fn(async () => true),
     })
-    await expect(persistBookmark(NEW_INPUT, deps)).rejects.toThrow('已保留为未使用')
+    await expect(persistBookmark(NEW_INPUT, deps)).rejects.toThrow('bookmarks write failed')
+    expect(deps.deleteCredential).toHaveBeenCalledWith('new-cred')
+    expect(deps.deleteOwnedCredentialForBookmark).toHaveBeenCalledWith('b-new')
+  })
+
+  it('回滚两次清理都失败：抛 phase=rollback 的 OwnedCleanupError，文案含清理重试', async () => {
+    const deps = baseDeps({
+      addCredential: vi.fn(async () => 'new-cred'),
+      upsertBookmark: vi.fn(async () => {
+        throw new Error('bookmarks write failed')
+      }),
+      deleteCredential: vi.fn(async () => {
+        throw new Error('delete failed')
+      }),
+      deleteOwnedCredentialForBookmark: vi.fn(async () => {
+        throw new Error('vault write failed')
+      }),
+    })
+    const error = await persistBookmark(NEW_INPUT, deps).catch((err: unknown) => err)
+    expect(error).toBeInstanceOf(OwnedCleanupError)
+    const cleanup = error as OwnedCleanupError
+    expect(cleanup.phase).toBe('rollback')
+    expect(cleanup.bookmarkId).toBe('b-new')
+    expect(cleanup.message).toContain('新建的随主机凭证也未能清理')
+    expect(cleanup.message).toContain('delete failed')
+    expect(cleanup.message).toContain('vault write failed')
+    // 原始保存失败仍作为 cause，便于日志回溯。
+    expect((cleanup.cause as Error).message).toBe('bookmarks write failed')
+  })
+
+  it('新建 host-owned 前先清理本机孤儿 owned（无书签引用），再创建新凭证', async () => {
+    const deps = baseDeps({
+      credentials: [
+        {
+          id: 'orphan',
+          name: 'web-01',
+          kind: 'password',
+          scope: 'host',
+          owner_bookmark_id: 'b-new',
+        },
+      ],
+      deleteOwnedCredentialForBookmark: vi.fn(async () => true),
+    })
+    await persistBookmark(NEW_INPUT, deps)
+    expect(deps.deleteOwnedCredentialForBookmark).toHaveBeenCalledWith('b-new')
+    expect(deps.addCredential).toHaveBeenCalledTimes(1)
+    // 先清理后创建（避免 owner 冲突）。
+    expect(deps.deleteOwnedCredentialForBookmark.mock.invocationCallOrder[0]!).toBeLessThan(
+      deps.addCredential.mock.invocationCallOrder[0]!,
+    )
+  })
+
+  it('孤儿 owned 仍被书签引用：不清理，交由 owner 冲突路径安全拒绝', async () => {
+    const deps = baseDeps({
+      bookmarks: [HOST_BOOKMARK],
+      credentials: [HOST_SUMMARY],
+      deleteOwnedCredentialForBookmark: vi.fn(async () => false),
+    })
+    await persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'password', secret: 'new-secret' },
+        targetCredentialId: null,
+      },
+      deps,
+    )
+    expect(deps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
+    expect(deps.addCredential).toHaveBeenCalledWith(
+      expect.objectContaining({ owner_bookmark_id: 'b1' }),
+    )
+  })
+
+  it('保存前孤儿清理失败：不继续创建凭证，抛本地化可操作错误', async () => {
+    const deps = baseDeps({
+      credentials: [
+        {
+          id: 'orphan',
+          name: 'web-01',
+          kind: 'password',
+          scope: 'host',
+          owner_bookmark_id: 'b-new',
+        },
+      ],
+      deleteOwnedCredentialForBookmark: vi.fn(async () => {
+        throw new Error('vault write failed')
+      }),
+    })
+    await expect(persistBookmark(NEW_INPUT, deps)).rejects.toThrow(
+      '本机存在上次保存遗留的随主机凭证，清理失败：vault write failed',
+    )
+    expect(deps.addCredential).not.toHaveBeenCalled()
+  })
+
+  it('owner 冲突：清理孤儿后自动重试一次并成功', async () => {
+    const add = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error('host owner is already bound to another credential'))
+      .mockResolvedValueOnce('new-cred')
+    const deps = baseDeps({
+      addCredential: add,
+      deleteOwnedCredentialForBookmark: vi.fn(async () => true),
+    })
+    await persistBookmark(NEW_INPUT, deps)
+    expect(add).toHaveBeenCalledTimes(2)
+    expect(deps.deleteOwnedCredentialForBookmark).toHaveBeenCalledWith('b-new')
+    expect(deps.upsertBookmark).toHaveBeenCalledWith(
+      expect.objectContaining({ credential_id: 'new-cred' }),
+    )
+  })
+
+  it('owner 冲突重试仍失败：映射为本地化说明，不显示后端英文', async () => {
+    const deps = baseDeps({
+      addCredential: vi.fn(async () => {
+        throw new Error('host owner is already bound to another credential')
+      }),
+      deleteOwnedCredentialForBookmark: vi.fn(async () => false),
+    })
+    const error = await persistBookmark(NEW_INPUT, deps).catch((err: unknown) => err)
+    expect(error).toBeInstanceOf(Error)
+    const message = (error as Error).message
+    expect(message).toContain('本机的随主机凭证绑定仍被占用')
+    expect(message).not.toContain('host owner')
+    expect(deps.addCredential).toHaveBeenCalledTimes(2)
   })
 
   it('目标凭证名称取自库中既有名称，更新不改名', async () => {

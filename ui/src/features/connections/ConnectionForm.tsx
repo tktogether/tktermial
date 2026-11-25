@@ -250,8 +250,37 @@ export default function ConnectionForm({
     return { type: 'none' }
   }
 
+  /** 当前材料无法被“测试连接”如实代表时的说明（保存/测试必须同一口径）：
+   * - 新建但秘密未填（保存本身会被校验拦截）；
+   * - 编辑既有密钥、留空 PEM 却只改口令/清除口令——测试只能使用旧绑定材料，
+   *   不代表最终保存结果，禁用测试而不是给出误导性结论。 */
+  const testUnavailableNote = useMemo(() => {
+    if (authMode === 'password') {
+      return requiresNewSecret && secret.length === 0 ? t('form.testUnavailable') : null
+    }
+    if (authMode === 'key') {
+      if (pem.trim().length === 0) {
+        if (requiresNewPem) return t('form.testUnavailable')
+        if (targetIsBound && (passphrase.length > 0 || clearPassphrase)) {
+          return t('form.testUnavailable')
+        }
+      }
+    }
+    return null
+  }, [
+    authMode,
+    clearPassphrase,
+    passphrase,
+    pem,
+    requiresNewPem,
+    requiresNewSecret,
+    secret,
+    t,
+    targetIsBound,
+  ])
+
   const runConnectionTest = (): void => {
-    if (savingRef.current || testState.status === 'running') return
+    if (savingRef.current || testState.status === 'running' || testUnavailableNote !== null) return
     setTestState({ status: 'running' })
     // 探测态随本次请求固化（结果返回前切换认证方式不应改变结果语义）。
     const noAuth = authMode === 'none'
@@ -617,6 +646,10 @@ export default function ConnectionForm({
             </>
           )}
 
+          {testUnavailableNote !== null && (
+            <div className="form-note">{testUnavailableNote}</div>
+          )}
+
           {saveError !== null && (
             <div className="form-error" role="alert">
               {t('form.saveFailed', { reason: saveError })}
@@ -657,7 +690,10 @@ export default function ConnectionForm({
             <button
               type="button"
               className="btn test-spacer"
-              disabled={testState.status === 'running' || saving}
+              disabled={
+                testState.status === 'running' || saving || testUnavailableNote !== null
+              }
+              title={testUnavailableNote ?? undefined}
               onClick={runConnectionTest}
             >
               {testState.status === 'running' ? t('form.testing') : t('form.testConnection')}

@@ -491,6 +491,25 @@ pub struct SessionService {
     next_id: AtomicU64,
 }
 
+/// I3 最后防线：host-owned 凭证只允许其 owner 书签使用。
+///
+/// 前端预检会拦截跨主机 host-owned，但 IPC/旧数据/并发改绑仍可能让
+/// 非 owner 书签引用该凭证；取秘密前在此校验，避免把其他主机的秘密用于
+/// 本次认证。shared 凭证（无绑定）与 owner 自身不受影响。
+fn ensure_credential_owner(
+    credentials: &CredentialStore,
+    bookmark_id: Uuid,
+    credential_id: Uuid,
+) -> Result<(), AppError> {
+    match credentials.owner_of(credential_id) {
+        Some(owner) if owner != bookmark_id => Err(AppError::Store(format!(
+            "credential {credential_id} is host-owned by bookmark {owner}; \
+             bookmark {bookmark_id} cannot use it"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 impl SessionService {
     /// 构造服务：书签库、凭证库与 known_hosts 路径由调用方装配
     /// （应用侧为 AppState::init，测试侧为临时目录存储）。
@@ -847,6 +866,8 @@ impl SessionService {
             .find(|b| b.id == bookmark_id)
             .ok_or(AppError::BookmarkNotFound(bookmark_id))?;
         let credential_id = bookmark.credential_id.ok_or(AppError::NoCredential(bookmark_id))?;
+        // host-owned 所有权最后防线：跨 owner 引用在取秘密前拒绝（不得用秘密）。
+        ensure_credential_owner(&self.credentials, bookmark_id, credential_id)?;
         let kind = self
             .credentials
             .secret(credential_id)
@@ -1452,6 +1473,79 @@ mod connect_deadline_tests {
             })
             .await;
         assert!(result.is_ok(), "10s of active work is within the 30s budget");
+    }
+}
+
+// —— host-owned 所有权最后防线（I3） ——
+
+#[cfg(test)]
+mod credential_owner_tests {
+    use super::{AppError, Uuid, ensure_credential_owner};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tk_core::credentials::{Credential, CredentialKind, CredentialStore};
+
+    fn temp_vault(label: &str) -> (CredentialStore, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-owner-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = CredentialStore::create(&dir.join("vault.json"), "owner-test")
+            .expect("create vault");
+        (store, dir)
+    }
+
+    /// owner 自己可连接；其他书签被明确拒绝且错误文案点明 host-owned；
+    /// 共享凭证（无绑定）不受影响。
+    #[test]
+    fn cross_owner_host_owned_is_rejected_before_secret_use() {
+        let (store, dir) = temp_vault("cross");
+        let credential_id = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        store
+            .add_host_owned(
+                Credential {
+                    id: credential_id,
+                    name: "host-secret".into(),
+                    kind: CredentialKind::Password {
+                        secret: b"secret".to_vec().into(),
+                    },
+                },
+                owner,
+            )
+            .expect("add host-owned");
+
+        ensure_credential_owner(&store, owner, credential_id)
+            .expect("owner may use its own credential");
+
+        let err = ensure_credential_owner(&store, other, credential_id)
+            .expect_err("another bookmark must not use host-owned credential");
+        assert!(matches!(err, AppError::Store(_)), "got {err}");
+        let text = err.to_string();
+        assert!(text.contains("host-owned"), "rejection names the boundary: {text}");
+        assert!(text.contains(&owner.to_string()), "rejection names the owner: {text}");
+        assert!(text.contains(&other.to_string()), "rejection names the requester: {text}");
+
+        let shared_id = Uuid::new_v4();
+        store
+            .add(Credential {
+                id: shared_id,
+                name: "shared".into(),
+                kind: CredentialKind::Password {
+                    secret: b"shared-secret".to_vec().into(),
+                },
+            })
+            .expect("add shared");
+        ensure_credential_owner(&store, other, shared_id)
+            .expect("shared credentials stay usable by any bookmark");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

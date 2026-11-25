@@ -303,6 +303,18 @@ function AppShell() {
       ),
     [bookmarks, credentialUsage, sharedCredentials],
   )
+  // 遗留随主机凭证（崩溃/上次保存中断/主机已删除）：owner 有绑定，但已无
+  // 任何书签引用。凭证库显示清理入口（后端仍会拒绝清理仍被引用的条目）。
+  const orphanOwnedCredentials = useMemo(
+    () =>
+      credentials.filter(
+        (credential) =>
+          credential.scope === 'host' &&
+          credential.owner_bookmark_id != null &&
+          !bookmarks.some((bookmark) => bookmark.credential_id === credential.id),
+      ),
+    [bookmarks, credentials],
+  )
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
   // 全局传输总览（F3 Task 2）：主窗 header 入口；独立状态，关闭不影响
@@ -320,12 +332,24 @@ function AppShell() {
   // 凭证/书签数据刷新失败（R1 C4）：独立于删除状态显示，提供[重试刷新]，
   // 两阶段失败与刷新失败可同时可见。
   const [credentialRefreshError, setCredentialRefreshError] = useState<string | null>(null)
-  // H2b：删除主机后清理 host-owned 凭证失败（书签已删除，秘密仍在）；保留
-  // 可重试入口，不把主机恢复为已存在。
-  const [ownedCleanupError, setOwnedCleanupError] = useState<{
-    bookmarkId: string
-    message: string
-  } | null>(null)
+  // H2b：host-owned 清理失败（书签已保存/已删除，秘密仍在）。按 bookmarkId
+  // 累积而非单槽覆盖：多个主机的清理失败必须同时可见、各自可重试。
+  const [ownedCleanupErrors, setOwnedCleanupErrors] = useState<
+    { bookmarkId: string; message: string }[]
+  >([])
+  const upsertOwnedCleanupError = useCallback(
+    (notice: { bookmarkId: string; message: string }): void => {
+      setOwnedCleanupErrors((prev) => {
+        const index = prev.findIndex((item) => item.bookmarkId === notice.bookmarkId)
+        if (index === -1) return [...prev, notice]
+        return prev.map((item, i) => (i === index ? notice : item))
+      })
+    },
+    [],
+  )
+  const clearOwnedCleanupError = useCallback((bookmarkId: string): void => {
+    setOwnedCleanupErrors((prev) => prev.filter((item) => item.bookmarkId !== bookmarkId))
+  }, [])
   // H2b “整理单主机凭证”：待确认列表（批量或单条）、忙碌、部分失败汇总与成功提示。
   const [pendingConvert, setPendingConvert] = useState<CredentialSummary[] | null>(null)
   const [convertBusy, setConvertBusy] = useState(false)
@@ -1531,26 +1555,33 @@ function AppShell() {
           upsertBookmark,
           deleteCredential,
           deleteOwnedCredentialForBookmark,
-          rollbackKeptMessage: (credentialName) =>
-            t('form.rollbackKept', { name: credentialName }),
+          rollbackCleanupFailedMessage: (reason) =>
+            t('form.rollbackCleanupFailed', { reason }),
+          orphanCleanupFailedMessage: (reason) =>
+            t('form.orphanCleanupFailed', { reason }),
+          ownerConflictMessage: () => t('form.ownerConflict'),
           cleanupFailedMessage: (reason) => t('form.cleanupFailed', { reason }),
         })
       } catch (error) {
         // 失败可能发生在书签已写入之后（旧 owned 清理失败）：保留 App 级
         // 可重试入口并刷新快照，避免表单关闭后旧秘密失去恢复路径。
         if (error instanceof OwnedCleanupError) {
-          setOwnedCleanupError({
+          upsertOwnedCleanupError({
             bookmarkId: error.bookmarkId,
-            message: t('app.ownedCleanupPartialFailed', { reason: error.reason }),
+            message:
+              error.phase === 'rollback'
+                ? t('app.ownedCleanupRollbackFailed', { reason: error.reason })
+                : t('app.ownedCleanupPartialFailed', { reason: error.reason }),
           })
+          // phase=saved（主机已保存、旧秘密未清）：关闭表单，避免继续显示
+          // 旧绑定；phase=rollback（主机未保存）保持表单打开供修正重试。
+          if (error.phase === 'saved') setOverlay(null)
         }
         await refresh().catch(() => {})
         throw error
       }
       // 重试保存成功（含清理成功）：清除同一主机的旧清理错误条。
-      setOwnedCleanupError((prev) =>
-        prev !== null && prev.bookmarkId === input.id ? null : prev,
-      )
+      clearOwnedCleanupError(input.id)
       setOverlay(null)
       const fresh = await refresh()
       // I1：本次编辑的主机若正处于凭证类失败态且已恢复可接通，清除失败态
@@ -1564,7 +1595,7 @@ function AppShell() {
         )
       }
     },
-    [bookmarks, credentials, refresh, resumeFailedPaneAfterRepair, t],
+    [bookmarks, clearOwnedCleanupError, credentials, refresh, resumeFailedPaneAfterRepair, t, upsertOwnedCleanupError],
   )
 
   /** 新建/编辑分组（Round 4 分组编辑）：existing 提供时按同 id upsert 更新
@@ -1586,11 +1617,9 @@ function AppShell() {
       // 书签）。共享凭证不在此路径删除。
       try {
         await deleteOwnedCredentialForBookmark(bookmark.id)
-        setOwnedCleanupError((prev) =>
-          prev !== null && prev.bookmarkId === bookmark.id ? null : prev,
-        )
+        clearOwnedCleanupError(bookmark.id)
       } catch (error) {
-        setOwnedCleanupError({
+        upsertOwnedCleanupError({
           bookmarkId: bookmark.id,
           message: t('app.ownedCleanupFailed', {
             name: bookmark.name,
@@ -1600,25 +1629,26 @@ function AppShell() {
       }
       await refresh()
     },
-    [refresh, t],
+    [clearOwnedCleanupError, refresh, t, upsertOwnedCleanupError],
   )
 
   /** 重试清理已删除主机或已保存主机遗留的 host-owned 凭证（幂等）。 */
-  const retryOwnedCleanup = useCallback(async (): Promise<void> => {
-    const target = ownedCleanupError
-    if (target === null) return
-    try {
-      await deleteOwnedCredentialForBookmark(target.bookmarkId)
-      setOwnedCleanupError(null)
-      // 清理成功：刷新让旧的 host-owned summary 从数据层消失。
-      await refresh().catch(() => {})
-    } catch (error) {
-      setOwnedCleanupError({
-        ...target,
-        message: t('app.ownedCleanupRetryFailed', { reason: describeError(error) }),
-      })
-    }
-  }, [ownedCleanupError, refresh, t])
+  const retryOwnedCleanup = useCallback(
+    async (bookmarkId: string): Promise<void> => {
+      try {
+        await deleteOwnedCredentialForBookmark(bookmarkId)
+        clearOwnedCleanupError(bookmarkId)
+        // 清理成功：刷新让旧的 host-owned summary 从数据层消失。
+        await refresh().catch(() => {})
+      } catch (error) {
+        upsertOwnedCleanupError({
+          bookmarkId,
+          message: t('app.ownedCleanupRetryFailed', { reason: describeError(error) }),
+        })
+      }
+    },
+    [clearOwnedCleanupError, refresh, t, upsertOwnedCleanupError],
+  )
 
   const removeGroup = useCallback(
     async (group: Group): Promise<void> => {
@@ -1653,6 +1683,29 @@ function AppShell() {
     setConvertNotice(null)
     void reloadCredentialData()
   }, [reloadCredentialData])
+
+  /** 凭证库“遗留随主机凭证”清理入口（崩溃/中断遗留；后端仍会拒绝清理
+   * 仍被书签引用的条目）。成功或失败都刷新凭证库状态。 */
+  const cleanupOrphanOwned = useCallback(
+    async (credential: CredentialSummary): Promise<void> => {
+      const ownerId = credential.owner_bookmark_id
+      if (ownerId == null) return
+      setCredentialDeleteError(null)
+      try {
+        await deleteOwnedCredentialForBookmark(ownerId)
+        clearOwnedCleanupError(ownerId)
+        await reloadCredentialData()
+      } catch (error) {
+        setCredentialDeleteError(
+          t('credentials.orphanCleanupFailed', {
+            name: credential.name,
+            reason: describeError(error),
+          }),
+        )
+      }
+    },
+    [clearOwnedCleanupError, reloadCredentialData, t],
+  )
 
   /** 删除入口（R1 C1）：先重新读取最新书签计算引用数，再弹确认框；
    * 读取失败不弹框，改为显示刷新错误与重试入口。 */
@@ -1711,6 +1764,7 @@ function AppShell() {
       setConvertError(null)
       setConvertNotice(null)
       const failures: string[] = []
+      const skipped: string[] = []
       let converted = 0
       for (const credential of list) {
         const owner = bookmarks.find((bookmark) => bookmark.credential_id === credential.id)
@@ -1720,28 +1774,60 @@ function AppShell() {
           )
           continue
         }
+        // I2：该主机已有 host-owned 时——仍被书签引用（合法 owned）跳过并
+        // 汇总中文原因；不再被引用（孤儿）先清理再转换，避免 owner 冲突
+        // 以英文后端文案暴露。
+        const existingOwned = credentials.find(
+          (item) => item.scope === 'host' && item.owner_bookmark_id === owner.id,
+        )
+        if (existingOwned !== undefined) {
+          const stillReferenced = bookmarks.some(
+            (bookmark) => bookmark.credential_id === existingOwned.id,
+          )
+          if (stillReferenced) {
+            skipped.push(`${credential.name}：${t('credentials.convertAlreadyHostOwned')}`)
+            continue
+          }
+          try {
+            await deleteOwnedCredentialForBookmark(owner.id)
+          } catch (error) {
+            failures.push(
+              `${credential.name}：${t('credentials.convertOrphanCleanupFailed', {
+                reason: describeError(error),
+              })}`,
+            )
+            continue
+          }
+        }
         try {
           await convertCredentialToHost(credential.id, owner.id)
           converted += 1
         } catch (error) {
-          failures.push(`${credential.name}：${describeError(error)}`)
+          const text = describeError(error)
+          failures.push(
+            text.toLowerCase().includes('host owner')
+              ? `${credential.name}：${t('credentials.convertAlreadyHostOwned')}`
+              : `${credential.name}：${text}`,
+          )
         }
       }
       await reloadCredentialData()
       setConvertBusy(false)
+      const skippedText =
+        skipped.length > 0 ? t('credentials.convertSkipped', { items: skipped.join('；') }) : null
       if (failures.length > 0) {
-        setConvertError(
-          t('credentials.convertPartial', {
-            converted,
-            failed: failures.length,
-            items: failures.join('；'),
-          }),
-        )
+        const partial = t('credentials.convertPartial', {
+          converted,
+          failed: failures.length,
+          items: failures.join('；'),
+        })
+        setConvertError(skippedText === null ? partial : `${partial}；${skippedText}`)
       } else {
-        setConvertNotice(t('credentials.convertDone', { count: converted }))
+        const done = t('credentials.convertDone', { count: converted })
+        setConvertNotice(skippedText === null ? done : `${done}；${skippedText}`)
       }
     },
-    [bookmarks, reloadCredentialData, t],
+    [bookmarks, credentials, reloadCredentialData, t],
   )
 
   const saveCredential = useCallback(
@@ -1994,18 +2080,18 @@ function AppShell() {
         </>
         )}
         <section className="content-area">
-          {ownedCleanupError !== null && (
-            <div className="app-error-bar" role="alert">
-              <span>{ownedCleanupError.message}</span>
+          {ownedCleanupErrors.map((notice) => (
+            <div key={notice.bookmarkId} className="app-error-bar" role="alert">
+              <span>{notice.message}</span>
               <button
                 type="button"
                 className="row-btn app-error-retry"
-                onClick={() => void retryOwnedCleanup()}
+                onClick={() => void retryOwnedCleanup(notice.bookmarkId)}
               >
                 {t('app.ownedCleanupRetry')}
               </button>
             </div>
-          )}
+          ))}
           {tabs.length > 0 && (
             <TabBar
               tabs={tabs}
@@ -2109,7 +2195,7 @@ function AppShell() {
         />
       )}
       {overlay?.type === 'credentials' && (
-        <OverlayBackdrop onCancel={() => setOverlay(null)}>
+        <OverlayBackdrop onCancel={() => setOverlay(null)} locked={convertBusy}>
           <div className="overlay-panel" style={{ minWidth: 480 }}>
             <h2 className="overlay-title">{t('credentials.title')}</h2>
             {/* 删除失败恢复状态（S2）：清引用成功/删凭证失败 或 清引用失败。 */}
@@ -2197,6 +2283,36 @@ function AppShell() {
                 </div>
               ))}
             </div>
+            {/* 遗留随主机凭证入口（H2b 崩溃/中断恢复）：owner 有绑定但已无
+             * 任何书签引用；清理成功后从列表消失。 */}
+            {orphanOwnedCredentials.length > 0 && (
+              <div className="cred-list">
+                <span className="field-label">{t('credentials.orphanTitle')}</span>
+                <p className="form-note">{t('credentials.orphanNote')}</p>
+                {orphanOwnedCredentials.map((credential) => (
+                  <div key={credential.id} className="cred-row">
+                    <span>{credential.name}</span>
+                    <span className="cred-kind">
+                      {credential.kind === 'password'
+                        ? t('credentials.kindPassword')
+                        : t('credentials.kindKey')}
+                    </span>
+                    <span className="cred-usage">{t('credentials.orphanUsage')}</span>
+                    <span className="row-actions">
+                      <button
+                        type="button"
+                        className="row-btn"
+                        aria-label={t('credentials.orphanCleanup')}
+                        disabled={convertBusy}
+                        onClick={() => void cleanupOrphanOwned(credential)}
+                      >
+                        {t('credentials.orphanCleanup')}
+                      </button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="overlay-actions">
               <button
                 type="button"

@@ -1,9 +1,12 @@
 //! 书签保存编排（S1/H2）：加密凭证库为长期秘密唯一真相，书签只存 credential_id。
 //!
 //! - `auth=password/key` 且 `targetCredentialId` 为空：为当前主机创建 host-owned
-//!   凭证（owner_bookmark_id = 书签 id，名称自动取主机名，界面不要求输入），
-//!   成功后 upsert 书签；upsert 失败删除刚建凭证回滚（回滚失败保留并标注
-//!   “未使用”，不得静默）。
+//!   凭证（owner_bookmark_id = 书签 id，名称自动取主机名，界面不要求输入）。
+//!   创建前先清理本机遗留的孤儿 owned（owner=本机、无任何书签引用）；owner
+//!   冲突时清理孤儿后自动重试一次，仍失败映射为本地化可操作错误。
+//!   成功后 upsert 书签；upsert 失败删除刚建凭证回滚；直接删除失败再按
+//!   owner 幂等清理一次（二次清理成功即上抛原始保存错误，不留不可见 owned；
+//!   两次都失败抛 [`OwnedCleanupError`] phase=`rollback`，不得静默）。
 //! - `auth=password/key` 且带目标 id：走 `credentials_update`（留空秘密由表单
 //!   表达为空串/缺省，`kind` 缺省即保留原秘密）；不新增凭证。目标既可以是
 //!   本主机的 host-owned 凭证，也可以是用户显式确认后的共享凭证。
@@ -37,8 +40,12 @@ export interface BookmarkSaveDeps {
   deleteCredential: (id: string) => Promise<void>
   /** 清理某主机的 host-owned 凭证（无绑定返回 false，幂等）。 */
   deleteOwnedCredentialForBookmark: (bookmarkId: string) => Promise<boolean>
-  /** 回滚删除失败时的用户可见说明（保留凭证为未使用）。 */
-  rollbackKeptMessage: (credentialName: string) => string
+  /** 回滚二次清理失败（phase=rollback）的完整说明。 */
+  rollbackCleanupFailedMessage: (reason: string) => string
+  /** 保存前清理本机遗留 owned 失败的完整说明（可操作、不继续保存）。 */
+  orphanCleanupFailedMessage: (reason: string) => string
+  /** owner 冲突在清理重试后仍失败的本地化说明（不展示后端英文）。 */
+  ownerConflictMessage: () => string
   /** 书签已保存但旧 host-owned 清理失败时的可重试说明。 */
   cleanupFailedMessage: (reason: string) => string
 }
@@ -48,20 +55,57 @@ function describeError(error: unknown): string {
 }
 
 /**
- * 书签已保存、但旧 host-owned 凭证清理失败：携带 bookmarkId 供 App 在表单
- * 关闭后继续提供“重试清理”入口（错误条复用 ownedCleanupError）。
+ * 保存失败后的 host-owned 清理失败：按阶段区分用户可见后果。
+ *
+ * - `saved`：书签已保存，但旧的本机 owned 未清理（App 关闭表单，仅保留
+ *   顶部可重试错误条）；
+ * - `rollback`：书签保存失败，且本次新建的凭证直接删除与按 owner 清理都
+ *   失败（表单保持打开，错误行提示清理重试）。
  */
+export type OwnedCleanupPhase = 'saved' | 'rollback'
+
+/** 携带 bookmarkId，供 App 在表单关闭后继续提供“重试清理”入口。 */
 export class OwnedCleanupError extends Error {
   readonly bookmarkId: string
   /** 后端原始失败原因（用于本地化重试文案）。 */
   readonly reason: string
+  readonly phase: OwnedCleanupPhase
 
-  constructor(bookmarkId: string, reason: string, message: string, cause?: unknown) {
+  constructor(
+    bookmarkId: string,
+    reason: string,
+    phase: OwnedCleanupPhase,
+    message: string,
+    cause?: unknown,
+  ) {
     super(message, cause === undefined ? undefined : { cause })
     this.name = 'OwnedCleanupError'
     this.bookmarkId = bookmarkId
     this.reason = reason
+    this.phase = phase
   }
+}
+
+/** 后端 owner 冲突文案（`host owner is already bound...`）的本地识别。 */
+function isOwnerConflict(error: unknown): boolean {
+  const text = describeError(error).toLowerCase()
+  return text.includes('host owner') && text.includes('already bound')
+}
+
+/**
+ * 本机已被某条 host-owned 占用、但没有书签引用它的遗留凭证（崩溃/中断遗留）。
+ * 仍被任何书签引用的 owned 不是孤儿：后端会安全拒绝清理，不能当作可删目标。
+ */
+function orphanOwnedForBookmark(
+  input: BookmarkFormInput,
+  deps: BookmarkSaveDeps,
+): CredentialSummary | undefined {
+  return deps.credentials.find(
+    (credential) =>
+      credential.scope === 'host' &&
+      credential.owner_bookmark_id === input.id &&
+      !deps.bookmarks.some((bookmark) => bookmark.credential_id === credential.id),
+  )
 }
 
 /** host-owned 自动名称：主机名为空时退回地址（界面不展示、也不来自输入）。 */
@@ -135,7 +179,7 @@ export async function persistBookmark(
   const previous = deps.bookmarks.find((b) => b.id === input.id)
 
   let credentialId: string | null = null
-  let created: { id: string; name: string } | null = null
+  let created: { id: string } | null = null
 
   if (input.auth.type === 'existing') {
     credentialId = input.auth.credentialId
@@ -154,10 +198,41 @@ export async function persistBookmark(
         throw new Error('credential material is required')
       }
       const name = autoCredentialName(input)
-      // H2：新口令/密钥随主机保存——owner 即当前书签，秘密仍在加密凭证库。
-      const id = await deps.addCredential({ name, kind, owner_bookmark_id: input.id })
+      // I2：owner 唯一性——本机残留的孤儿 owned 先清理（仅当无任何书签引用）。
+      const orphan = orphanOwnedForBookmark(input, deps)
+      if (orphan !== undefined) {
+        try {
+          await deps.deleteOwnedCredentialForBookmark(input.id)
+        } catch (error) {
+          throw new Error(deps.orphanCleanupFailedMessage(describeError(error)), {
+            cause: error,
+          })
+        }
+      }
+      const create = (): Promise<string> =>
+        deps.addCredential({ name, kind, owner_bookmark_id: input.id })
+      let id: string
+      try {
+        id = await create()
+      } catch (error) {
+        if (!isOwnerConflict(error)) throw error
+        // owner 仍被占用（summary 未反映的崩溃遗留/并发写入）：安全清理一次
+        // 后重试一次；清理因仍有引用被拒时保持现状，只给本地化可操作说明。
+        try {
+          await deps.deleteOwnedCredentialForBookmark(input.id)
+        } catch (cleanupError) {
+          throw new Error(deps.orphanCleanupFailedMessage(describeError(cleanupError)), {
+            cause: error,
+          })
+        }
+        try {
+          id = await create()
+        } catch (retryError) {
+          throw new Error(deps.ownerConflictMessage(), { cause: retryError })
+        }
+      }
       credentialId = id
-      created = { id, name }
+      created = { id }
     }
   }
 
@@ -180,12 +255,21 @@ export async function persistBookmark(
       try {
         await deps.deleteCredential(created.id)
       } catch (rollbackError) {
-        // 回滚失败：凭证保留在库中（引用为 0 = 未使用），必须向用户说明。
-        throw new Error(
-          `${deps.rollbackKeptMessage(created.name)}（书签保存失败：${describeError(error)}；` +
-            `回滚失败：${describeError(rollbackError)}）`,
-          { cause: error },
-        )
+        // I1：直接删除失败不放弃——再按 owner 幂等清理一次（书签未引用新
+        // 凭证，后端可安全删除；仍被引用时也会安全拒绝）。
+        try {
+          await deps.deleteOwnedCredentialForBookmark(input.id)
+        } catch (cleanupError) {
+          const reason = `${describeError(rollbackError)}；${describeError(cleanupError)}`
+          throw new OwnedCleanupError(
+            input.id,
+            reason,
+            'rollback',
+            deps.rollbackCleanupFailedMessage(reason),
+            error,
+          )
+        }
+        // 二次清理成功（或确认无本机 owned）：回到原始保存失败，不留孤儿。
       }
     }
     throw error
@@ -213,6 +297,7 @@ export async function persistBookmark(
       throw new OwnedCleanupError(
         input.id,
         reason,
+        'saved',
         deps.cleanupFailedMessage(reason),
         error,
       )
