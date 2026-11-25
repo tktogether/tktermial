@@ -127,6 +127,9 @@ function errorText(error: unknown): string {
   return String(error)
 }
 
+/** 恢复默认值后的焦点目标（渲染提交后按按钮可用性决定实际元素）。 */
+type PendingFocusTarget = 'download-after-reset' | 'history-after-reset'
+
 function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation()
   const { theme, setTheme } = useTheme()
@@ -135,6 +138,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const panelRef = useRef<HTMLDivElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
   const aliveRef = useRef(true)
+  const pendingFocusRef = useRef<PendingFocusTarget | null>(null)
   const onCloseRef = useRef(onClose)
   useEffect(() => {
     onCloseRef.current = onClose
@@ -195,8 +199,8 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
       return
     }
     event.preventDefault()
-    const next =
-      event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? 'dark' : 'light'
+    // 两选项循环：任意方向键从当前项切到另一项并即时生效。
+    const next = theme === 'dark' ? 'light' : 'dark'
     setTheme(next)
     const target = next === 'dark' ? darkRadioRef : lightRadioRef
     target.current?.focus()
@@ -212,10 +216,31 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const fontLabelId = `${idSeed}-font-label`
   const blinkLabelId = `${idSeed}-blink-label`
   const blinkRadioName = `${idSeed}-blink`
+  const blinkOnRef = useRef<HTMLInputElement>(null)
+  const blinkOffRef = useRef<HTMLInputElement>(null)
   const decreaseDisabled =
     terminalSettings.fontSize <= TERMINAL_FONT_SIZE_MIN
   const increaseDisabled =
     terminalSettings.fontSize >= TERMINAL_FONT_SIZE_MAX
+
+  /** 光标闪烁二选一：任意方向键切到另一项，焦点随之移动。 */
+  const onBlinkKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ): void => {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'ArrowUp' &&
+      event.key !== 'ArrowDown'
+    ) {
+      return
+    }
+    event.preventDefault()
+    const next = !terminalSettings.cursorBlink
+    setCursorBlink(next)
+    const target = next ? blinkOnRef : blinkOffRef
+    target.current?.focus()
+  }
 
   // —— 下载 ——
 
@@ -233,7 +258,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const [downloadSaving, setDownloadSaving] = useState(false)
   const [downloadSaved, setDownloadSaved] = useState(false)
   const downloadInputRef = useRef<HTMLInputElement>(null)
+  const downloadSaveRef = useRef<HTMLButtonElement>(null)
   const downloadLabelId = `${idSeed}-download-label`
+  const downloadHintId = `${idSeed}-download-hint`
   const downloadInputId = `${idSeed}-download-input`
   const downloadErrorId = `${idSeed}-download-error`
 
@@ -288,11 +315,11 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const downloadSaveDisabled = !downloadDirty && savedProbeFailure === null
   const downloadResetDisabled = normalizedDraft === ''
 
-  const downloadEffect = downloadSaved
-    ? { text: t('settings.effectSaved'), className: 'settings-effect-saved' }
-    : downloadDirty
-      ? { text: t('settings.effectUnsaved'), className: 'settings-effect-unsaved' }
-      : { text: t('settings.effectAfterSave'), className: undefined }
+  // 分区说明只区分“未保存/保存后生效”；“已保存”只出现在动作行，
+  // 避免两处同时显示。
+  const downloadEffect = downloadDirty
+    ? { text: t('settings.effectUnsaved'), className: 'settings-effect-unsaved' }
+    : { text: t('settings.effectAfterSave'), className: undefined }
 
   let downloadStatus: ReactNode
   let downloadStatusWarn = false
@@ -351,6 +378,8 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     setDownloadError(null)
     setDownloadErrorDetail(null)
     setDownloadSaved(false)
+    // 草稿清空后提交完成再决定焦点：保存可用则保存，否则回输入。
+    pendingFocusRef.current = 'download-after-reset'
   }
 
   const showDownloadError = (message: string, detail: string | null): void => {
@@ -378,7 +407,14 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     }
     const platform = detectPathPlatform(navigator.userAgent)
     if (!isAbsoluteDirectoryPath(trimmed, platform)) {
-      showDownloadError(t('settings.downloadPathInvalid'), trimmed)
+      showDownloadError(
+        t(
+          platform === 'windows'
+            ? 'settings.downloadPathInvalidWindows'
+            : 'settings.downloadPathInvalidPosix',
+        ),
+        trimmed,
+      )
       return
     }
     setDownloadSaving(true)
@@ -387,21 +423,20 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     setDownloadSaved(false)
     void invoke('local_check_writable_dir', { path: trimmed }).then(
       () => {
-        if (!aliveRef.current || dirDraftRef.current.trim() !== trimmed) {
-          setDownloadSaving(false)
-          return
-        }
+        if (!aliveRef.current) return
+        setDownloadSaving(false)
+        if (dirDraftRef.current.trim() !== trimmed) return
         useDownloadSettingsStore.getState().setDownloadDir(trimmed)
         dirDraftRef.current = trimmed
         setDirDraft(trimmed)
-        setDownloadSaving(false)
         setDownloadSaved(true)
         setSavedProbeError(null)
         downloadInputRef.current?.focus()
       },
       (error: unknown) => {
+        if (!aliveRef.current) return
         setDownloadSaving(false)
-        if (!aliveRef.current || dirDraftRef.current.trim() !== trimmed) return
+        if (dirDraftRef.current.trim() !== trimmed) return
         const detail = errorText(error)
         showDownloadError(t(downloadProbeErrorKey(detail)), detail)
       },
@@ -431,8 +466,10 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const [historySaved, setHistorySaved] = useState(false)
   const daysInputRef = useRef<HTMLInputElement>(null)
   const countInputRef = useRef<HTMLInputElement>(null)
+  const historySaveRef = useRef<HTMLButtonElement>(null)
   const daysInputId = `${idSeed}-history-days`
   const countInputId = `${idSeed}-history-count`
+  const historyHintId = `${idSeed}-history-hint`
   const daysErrorId = `${idSeed}-history-days-error`
   const countErrorId = `${idSeed}-history-count-error`
 
@@ -445,11 +482,10 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     countDraft.trim() ===
       String(DEFAULT_TRANSFER_HISTORY_SETTINGS.retentionCount)
 
-  const historyEffect = historySaved
-    ? { text: t('settings.effectSaved'), className: 'settings-effect-saved' }
-    : historyDirty
-      ? { text: t('settings.effectUnsaved'), className: 'settings-effect-unsaved' }
-      : { text: t('settings.effectAfterSave'), className: undefined }
+  // 分区说明只区分“未保存/保存后生效”；“已保存”只出现在动作行。
+  const historyEffect = historyDirty
+    ? { text: t('settings.effectUnsaved'), className: 'settings-effect-unsaved' }
+    : { text: t('settings.effectAfterSave'), className: undefined }
 
   const submitHistory = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
@@ -476,6 +512,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
       setHistorySaved(false)
       return
     }
+    // 先把焦点移出保存按钮，再更新 store（按钮随即变为禁用），
+    // 不把焦点留给 body/关闭按钮。
+    daysInputRef.current?.focus()
     useTransferHistoryStore.getState().setSettings({
       retentionDays: days,
       retentionCount: count,
@@ -508,7 +547,35 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     setCountDraft(String(DEFAULT_TRANSFER_HISTORY_SETTINGS.retentionCount))
     setHistoryErrors({})
     setHistorySaved(false)
+    // 提交后保存可用则聚焦保存，否则回保留天数输入。
+    pendingFocusRef.current = 'history-after-reset'
   }
+
+  // 恢复默认值后的焦点（渲染提交后执行）：保存按钮可用时优先，否则回
+  // 对应输入；避免聚焦到已禁用按钮导致焦点落到 body。
+  useEffect(() => {
+    const target = pendingFocusRef.current
+    if (target === null) return
+    pendingFocusRef.current = null
+    const focusIfUsable = (button: HTMLButtonElement | null): boolean => {
+      if (
+        button === null ||
+        button.disabled ||
+        button.getAttribute('aria-disabled') === 'true'
+      ) {
+        return false
+      }
+      button.focus()
+      return true
+    }
+    if (target === 'download-after-reset') {
+      if (!focusIfUsable(downloadSaveRef.current)) {
+        downloadInputRef.current?.focus()
+      }
+    } else if (!focusIfUsable(historySaveRef.current)) {
+      daysInputRef.current?.focus()
+    }
+  })
 
   // —— 关于 ——
 
@@ -703,11 +770,13 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                 role="radiogroup"
                 aria-labelledby={blinkLabelId}
                 className="settings-choice-group settings-blink-group"
+                onKeyDown={onBlinkKeyDown}
               >
                 <label
                   className={`settings-choice${terminalSettings.cursorBlink ? ' selected' : ''}`}
                 >
                   <input
+                    ref={blinkOnRef}
                     type="radio"
                     name={blinkRadioName}
                     value="on"
@@ -722,6 +791,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   className={`settings-choice${terminalSettings.cursorBlink ? '' : ' selected'}`}
                 >
                   <input
+                    ref={blinkOffRef}
                     type="radio"
                     name={blinkRadioName}
                     value="off"
@@ -757,7 +827,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   >
                     {t('settings.downloadDir')}
                   </label>
-                  <p className="settings-description">
+                  <p className="settings-description" id={downloadHintId}>
                     {t('settings.downloadDirHint')}
                   </p>
                 </div>
@@ -770,7 +840,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   placeholder={t('settings.downloadPlaceholder')}
                   aria-invalid={downloadError !== null ? true : undefined}
                   aria-describedby={
-                    downloadError !== null ? downloadErrorId : undefined
+                    downloadError !== null
+                      ? `${downloadHintId} ${downloadErrorId}`
+                      : downloadHintId
                   }
                   onChange={(event) => handleDirChange(event.target.value)}
                   data-testid="settings-download-input"
@@ -796,6 +868,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   {downloadSaved ? t('settings.saved') : ''}
                 </span>
                 <button
+                  ref={downloadSaveRef}
                   type="submit"
                   className="btn btn-primary settings-action-primary"
                   data-testid="settings-download-save"
@@ -842,7 +915,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   <span className="settings-label">
                     {t('settings.historyRetention')}
                   </span>
-                  <p className="settings-description">
+                  <p className="settings-description" id={historyHintId}>
                     {t('settings.historyRetentionHint')}
                   </p>
                 </div>
@@ -867,8 +940,8 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                         }
                         aria-describedby={
                           historyErrors.days === undefined
-                            ? undefined
-                            : daysErrorId
+                            ? historyHintId
+                            : `${historyHintId} ${daysErrorId}`
                         }
                         onChange={(event) =>
                           handleDaysChange(event.target.value)
@@ -909,8 +982,8 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                         }
                         aria-describedby={
                           historyErrors.count === undefined
-                            ? undefined
-                            : countErrorId
+                            ? historyHintId
+                            : `${historyHintId} ${countErrorId}`
                         }
                         onChange={(event) =>
                           handleCountChange(event.target.value)
@@ -942,6 +1015,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   {historySaved ? t('settings.saved') : ''}
                 </span>
                 <button
+                  ref={historySaveRef}
                   type="submit"
                   className="btn btn-primary settings-action-primary"
                   data-testid="settings-history-save"

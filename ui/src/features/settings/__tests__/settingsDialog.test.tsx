@@ -272,6 +272,43 @@ describe('默认渲染与分区范围', () => {
     ).toBeTruthy()
   })
 
+  it('内容区为可聚焦 region；关于字段与生效说明完整', async () => {
+    openDialog()
+    const content = screen.getByTestId('settings-content')
+    expect(content.getAttribute('role')).toBe('region')
+    expect(content.getAttribute('aria-label')).toBe('设置内容')
+    expect(content.tabIndex).toBe(0)
+
+    const about = section('about')
+    expect(within(about).getByText('TKTERMINAL')).toBeTruthy()
+    expect(
+      within(about).getByText(
+        '源码可见、可审计；使用、复制与分发范围以仓库 LICENSE 为准；按现状提供，不附带担保。',
+      ),
+    ).toBeTruthy()
+    await waitFor(() =>
+      expect(within(about).getByTestId('settings-version').textContent).toBe(
+        '0.1.0',
+      ),
+    )
+    expect(
+      section('appearance').querySelector('.settings-section-effect')
+        ?.textContent,
+    ).toBe('即时生效')
+    expect(
+      section('terminal').querySelector('.settings-section-effect')?.textContent,
+    ).toBe('即时生效')
+    expect(
+      section('download').querySelector('.settings-section-effect')?.textContent,
+    ).toBe('保存后生效')
+    expect(
+      section('history').querySelector('.settings-section-effect')?.textContent,
+    ).toBe('保存后生效')
+    expect(
+      section('about').querySelector('.settings-section-effect')?.textContent,
+    ).toBe('只读')
+  })
+
   it('不出现传输、同步、更新、语言、快捷键等未实现分区', () => {
     openDialog()
     const content = within(dialog())
@@ -313,6 +350,15 @@ describe('默认渲染与分区范围', () => {
         'settings-download-input',
       ) as HTMLInputElement).getAttribute('aria-invalid'),
     ).toBeNull()
+    const downloadInput = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    const downloadHint = within(download).getByText(
+      '留空使用系统下载目录；填写时必须为存在且可写的绝对路径。保存只影响之后的下载任务。',
+    )
+    expect(downloadInput.getAttribute('aria-describedby')).toBe(
+      downloadHint.id,
+    )
     expect(useDownloadSettingsStore.getState().settings.downloadDir).toBeNull()
     expect(window.localStorage.getItem('tk-download-settings')).toBeNull()
   })
@@ -352,15 +398,21 @@ describe('外观分区', () => {
     expect(document.activeElement).toBe(dark)
   })
 
-  it('方向键切换主题并移动焦点', () => {
+  it('任意方向键在两主题选项间循环切换并移动焦点', () => {
     openDialog()
     const dark = screen.getByRole('radio', { name: '暗色' }) as HTMLInputElement
     const light = screen.getByRole('radio', { name: '浅色' }) as HTMLInputElement
     dark.focus()
-    fireEvent.keyDown(dark, { key: 'ArrowRight' })
+    fireEvent.keyDown(dark, { key: 'ArrowLeft' })
     expect(document.documentElement.getAttribute('data-theme')).toBe('light')
     expect(document.activeElement).toBe(light)
-    fireEvent.keyDown(light, { key: 'ArrowLeft' })
+    fireEvent.keyDown(light, { key: 'ArrowRight' })
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
+    expect(document.activeElement).toBe(dark)
+    fireEvent.keyDown(dark, { key: 'ArrowDown' })
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light')
+    expect(document.activeElement).toBe(light)
+    fireEvent.keyDown(light, { key: 'ArrowUp' })
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
     expect(document.activeElement).toBe(dark)
   })
@@ -428,6 +480,21 @@ describe('终端分区', () => {
     fireEvent.click(screen.getByRole('radio', { name: '开' }))
     expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(true)
   })
+
+  it('光标闪烁方向键在两选项间循环并保留焦点', () => {
+    openDialog()
+    const on = screen.getByRole('radio', { name: '开' }) as HTMLInputElement
+    const off = screen.getByRole('radio', { name: '关' }) as HTMLInputElement
+    on.focus()
+    fireEvent.keyDown(on, { key: 'ArrowLeft' })
+    expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(false)
+    expect(off.checked).toBe(true)
+    expect(document.activeElement).toBe(off)
+    fireEvent.keyDown(off, { key: 'ArrowRight' })
+    expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(true)
+    expect(on.checked).toBe(true)
+    expect(document.activeElement).toBe(on)
+  })
 })
 
 describe('下载分区', () => {
@@ -453,6 +520,23 @@ describe('下载分区', () => {
     expect(input.getAttribute('aria-invalid')).toBe('true')
     expect(document.activeElement).toBe(input)
     expect(useDownloadSettingsStore.getState().settings.downloadDir).toBeNull()
+  })
+
+  it('POSIX 用户代理使用 POSIX 绝对路径示例文案', () => {
+    Object.defineProperty(window.navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36',
+    })
+    openDialog()
+    const download = section('download')
+    const input = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'relative/dir' } })
+    fireEvent.click(within(download).getByRole('button', { name: '保存' }))
+    expect(within(download).getByRole('alert').textContent).toBe(
+      '请输入绝对路径，例如 /home/user/下载',
+    )
   })
 
   it('合法路径探测期间按钮校验中并忽略重复提交；成功后写入 store', async () => {
@@ -501,6 +585,10 @@ describe('下载分区', () => {
     expect(
       within(download).getByTestId('settings-download-saved').textContent,
     ).toBe('已保存')
+    // M8：分区说明不同时显示“已保存”，只保留动作行状态。
+    expect(download.querySelector('.settings-section-effect')?.textContent).toBe(
+      '保存后生效',
+    )
     expect(
       within(download).getByTestId('settings-download-status').textContent,
     ).toBe('当前：D:\\下载')
@@ -578,10 +666,30 @@ describe('下载分区', () => {
         }) as HTMLButtonElement
       ).disabled,
     ).toBe(true)
+    const save = within(download).getByRole('button', {
+      name: '保存',
+    }) as HTMLButtonElement
+    expect(save.disabled).toBe(false)
+    // I1：保存可用时焦点落保存按钮（不落 body/关闭按钮）。
+    expect(document.activeElement).toBe(save)
+  })
+
+  it('恢复默认值后保存不可用时焦点回下载输入', () => {
+    openDialog()
+    const download = section('download')
+    const input = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'D:\\草稿' } })
+    fireEvent.click(
+      within(download).getByRole('button', { name: '恢复默认值' }),
+    )
+    expect(input.value).toBe('')
     expect(
       (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
         .disabled,
-    ).toBe(false)
+    ).toBe(true)
+    expect(document.activeElement).toBe(input)
   })
 
   it('清空输入保存回到系统默认，不把解析路径写入 store', async () => {
@@ -641,6 +749,73 @@ describe('下载分区', () => {
     expect(invokeMock).toHaveBeenCalledWith('local_check_writable_dir', {
       path: 'D:\\失效',
     })
+  })
+
+  it('探测期间修改输入：晚到结果被丢弃，不写 store', async () => {
+    let resolveProbe: (() => void) | undefined
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveProbe = resolve
+        }),
+    )
+    openDialog()
+    const download = section('download')
+    const input = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'D:\\甲' } })
+    const save = within(download).getByRole('button', {
+      name: '保存',
+    }) as HTMLButtonElement
+    fireEvent.click(save)
+    expect(save.textContent).toBe('校验中…')
+    fireEvent.change(input, { target: { value: 'D:\\乙' } })
+
+    await act(async () => {
+      resolveProbe?.()
+    })
+    expect(useDownloadSettingsStore.getState().settings.downloadDir).toBeNull()
+    expect(save.textContent).toBe('保存')
+    expect(
+      within(download).getByTestId('settings-download-saved').textContent,
+    ).toBe('')
+  })
+
+  it('探测期间关闭设置：晚到结果不写 store', async () => {
+    let resolveProbe: (() => void) | undefined
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveProbe = resolve
+        }),
+    )
+    openDialog()
+    const download = section('download')
+    const input = within(download).getByTestId(
+      'settings-download-input',
+    ) as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'D:\\甲' } })
+    fireEvent.click(within(download).getByRole('button', { name: '保存' }))
+    fireEvent.click(screen.getByTestId('settings-close'))
+    expect(screen.queryByTestId('settings-dialog')).toBeNull()
+
+    await act(async () => {
+      resolveProbe?.()
+    })
+    expect(useDownloadSettingsStore.getState().settings.downloadDir).toBeNull()
+  })
+
+  it('表单 Enter 在输入法组合期间阻止默认提交，组合结束后不阻止', () => {
+    openDialog()
+    const input = screen.getByTestId('settings-download-input')
+    const composing = fireEvent.keyDown(input, {
+      key: 'Enter',
+      isComposing: true,
+    })
+    expect(composing).toBe(false)
+    const plain = fireEvent.keyDown(input, { key: 'Enter' })
+    expect(plain).toBe(true)
   })
 
   it('未保存草稿时分区说明为未保存', () => {
@@ -741,6 +916,8 @@ describe('历史分区', () => {
     const history = section('history')
     const days = within(history).getByLabelText('保留天数') as HTMLInputElement
     const count = within(history).getByLabelText('保留条数') as HTMLInputElement
+    const hint = within(history).getByText('按天数和条数同时裁剪；保存后立即生效。')
+    expect(days.getAttribute('aria-describedby')).toBe(hint.id)
     fireEvent.change(days, { target: { value: '10' } })
     fireEvent.change(count, { target: { value: '50' } })
     fireEvent.click(within(history).getByRole('button', { name: '保存' }))
@@ -762,6 +939,12 @@ describe('历史分区', () => {
     expect(
       within(history).getByTestId('settings-history-saved').textContent,
     ).toBe('已保存')
+    // I1：保存按钮随 store 更新变为禁用，焦点已在保留天数输入上。
+    expect(document.activeElement).toBe(days)
+    // M8：分区说明不同时显示“已保存”。
+    expect(history.querySelector('.settings-section-effect')?.textContent).toBe(
+      '保存后生效',
+    )
     expect(within(history).queryByRole('alert')).toBeNull()
 
     // 下一次修改清除“已保存”并回到“未保存”。
@@ -799,13 +982,31 @@ describe('历史分区', () => {
       retentionCount: 50,
     })
     expect(reset.disabled).toBe(true)
-    expect(
-      (within(history).getByRole('button', { name: '保存' }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(false)
+    const save = within(history).getByRole('button', {
+      name: '保存',
+    }) as HTMLButtonElement
+    expect(save.disabled).toBe(false)
+    // I1：保存可用时焦点落保存按钮。
+    expect(document.activeElement).toBe(save)
 
     fireEvent.change(days, { target: { value: '30' } })
     expect(reset.disabled).toBe(true)
+  })
+
+  it('恢复默认值后保存不可用时焦点回保留天数输入', () => {
+    openDialog()
+    const history = section('history')
+    const days = within(history).getByLabelText('保留天数') as HTMLInputElement
+    fireEvent.change(days, { target: { value: '99' } })
+    fireEvent.click(
+      within(history).getByRole('button', { name: '恢复默认值' }),
+    )
+    expect(days.value).toBe('30')
+    expect(
+      (within(history).getByRole('button', { name: '保存' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+    expect(document.activeElement).toBe(days)
   })
 
   it('关闭再打开丢弃下载/历史草稿，显示已保存值', () => {
@@ -911,8 +1112,12 @@ describe('焦点与关闭协议', () => {
     expect(document.activeElement).toBe(opener)
   })
 
-  it('alertdialog 打开时让出焦点与 Esc', () => {
+  it('alertdialog 打开时让出焦点与 Esc，移除后焦点回到设置页', async () => {
     const { onClose } = openDialog()
+    const days = screen.getByLabelText('保留天数') as HTMLInputElement
+    days.focus()
+    expect(document.activeElement).toBe(days)
+
     const alert = document.createElement('div')
     alert.setAttribute('role', 'alertdialog')
     const button = document.createElement('button')
@@ -926,7 +1131,10 @@ describe('焦点与关闭协议', () => {
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(onClose).not.toHaveBeenCalled()
     expect(screen.getByTestId('settings-dialog')).toBeTruthy()
+
+    // I2：alertdialog 移除后立即回焦到设置页最后焦点元素，无需按 Tab。
     alert.remove()
+    await waitFor(() => expect(document.activeElement).toBe(days))
   })
 
   it('面板内 Enter/Ctrl 不冒泡到全局，Tab 保留', () => {
@@ -1060,5 +1268,34 @@ describe('CSS 规格', () => {
     expect(cssRule('.settings-dialog-close:focus')).toContain(
       'outline: 1px solid var(--accent)',
     )
+  })
+
+  it('滚动边距、可见悬停档、44px 命中区与主次按钮聚焦描边', () => {
+    expect(cssRule('.settings-dialog-content')).toContain(
+      'scroll-padding-block: 12px',
+    )
+    expect(cssRule('.settings-choice:hover')).toContain('var(--panel)')
+    expect(cssRule('.settings-stepper-btn:hover')).toContain('var(--panel)')
+    expect(cssRule('.settings-choice.selected:hover')).toContain('var(--sel)')
+
+    const choiceGroup = cssRule('.settings-choice-group')
+    expect(choiceGroup).toContain('border: 0')
+    expect(choiceGroup).toContain('height: 44px')
+    expect(choiceGroup).toContain('outline: 1px solid var(--line)')
+    expect(choiceGroup).toContain('outline-offset: -1px')
+    expect(cssRule('.settings-choice')).toContain('height: 100%')
+    const stepper = cssRule('.settings-stepper')
+    expect(stepper).toContain('border: 0')
+    expect(stepper).toContain('height: 44px')
+    expect(stepper).toContain('outline: 1px solid var(--line)')
+    expect(stepper).toContain('outline-offset: -1px')
+    expect(cssRule('.settings-stepper-btn')).toContain('height: 100%')
+
+    expect(
+      cssRule('.settings-dialog .settings-action-primary:focus-visible'),
+    ).toContain('outline-offset: 2px')
+    expect(
+      cssRule('.settings-dialog .settings-action-secondary:focus-visible'),
+    ).toContain('outline-offset: 2px')
   })
 })

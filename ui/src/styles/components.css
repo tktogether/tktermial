@@ -2570,6 +2570,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scroll-padding-block: 12px;
   padding: 20px 24px 24px;
 }
 .settings-dialog-content:focus-visible {
@@ -2597,7 +2598,6 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--dim-strong);
 }
 .settings-section-effect.settings-effect-unsaved { color: var(--warn); }
-.settings-section-effect.settings-effect-saved { color: var(--green-text); }
 
 .settings-row {
   display: grid;
@@ -2626,12 +2626,16 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--dim-strong);
 }
 
-/* 二选一选项（主题 / 光标闪烁）：外框 1px，44px 高，选中 --sel + 2px 下缘。 */
+/* 二选一选项（主题 / 光标闪烁）：视觉 1px 外框用内描边，内部 label
+ * 实际高度 44px（不被边框吃掉命中区）；描边盖在选项底色之上。选中
+ * --sel + 2px 下缘。 */
 .settings-choice-group {
   display: inline-flex;
   height: 44px;
   box-sizing: border-box;
-  border: 1px solid var(--line);
+  border: 0;
+  outline: 1px solid var(--line);
+  outline-offset: -1px;
 }
 .settings-theme-group { width: 220px; }
 .settings-blink-group { width: 160px; }
@@ -2649,12 +2653,23 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   cursor: pointer;
 }
 .settings-choice + .settings-choice { border-left: 1px solid var(--line); }
-.settings-choice:hover { background: var(--hover-step); }
+.settings-choice:hover { background: var(--panel); }
 .settings-choice:active { background: var(--active-step); }
 .settings-choice.selected {
   background: var(--sel);
-  box-shadow: inset 0 -2px 0 var(--accent);
 }
+/* 选中下缘 2px accent：距底 1px，让 1px 外框线保持独立可见。 */
+.settings-choice.selected::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 1px;
+  height: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.settings-choice.selected:hover { background: var(--sel); }
 .settings-choice:has(.settings-radio-input:focus-visible) {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
@@ -2681,13 +2696,16 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-choice-swatch-dark { background: #161C19; }
 .settings-choice-swatch-light { background: #F2F4F1; }
 
-/* 字号步进器：44px 按钮 + 72px 取值格，1px 分隔。 */
+/* 字号步进器：44px 按钮 + 72px 取值格，1px 分隔；外框用内描边，
+ * 按钮实际高度 44px。 */
 .settings-stepper {
   display: inline-flex;
   align-items: center;
   height: 44px;
   box-sizing: border-box;
-  border: 1px solid var(--line);
+  border: 0;
+  outline: 1px solid var(--line);
+  outline-offset: -1px;
 }
 .settings-stepper-btn {
   width: 44px;
@@ -2701,7 +2719,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--text);
   cursor: pointer;
 }
-.settings-stepper-btn:hover { background: var(--hover-step); }
+.settings-stepper-btn:hover { background: var(--panel); }
 .settings-stepper-btn:active { background: var(--active-step); }
 .settings-stepper-btn:focus-visible {
   outline: 1px solid var(--accent);
@@ -2760,6 +2778,11 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-action-primary { min-width: 88px; height: 44px; }
 .settings-action-secondary { min-width: 120px; height: 44px; }
+/* 主/次按钮聚焦描边落在面板底上（offset 2px，避免 accent 压在 accent 面）。 */
+.settings-dialog .settings-action-primary:focus-visible,
+.settings-dialog .settings-action-secondary:focus-visible {
+  outline-offset: 2px;
+}
 .settings-action-status {
   min-width: 44px;
   min-height: 18px;

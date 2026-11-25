@@ -5,6 +5,8 @@
 //! - 初始焦点落 `initialFocusRef`（缺省为面板内第一个可聚焦控件）；
 //! - Tab/Shift+Tab 在面板内首尾循环；焦点落到面板外或 body 时收回；
 //! - `role="alertdialog"`（指纹/确认/冲突）打开时让出焦点与 Tab，不抢回；
+//!   记录设置页内最后一个焦点元素，alertdialog 移除后立即还给该元素
+//!   （不可用时回初始焦点/关闭按钮），不依赖下一次 Tab；
 //! - 关闭（卸载）时把焦点归还入口；入口已不在文档时不把焦点留在 body。
 //!
 //! 可聚焦查询排除禁用控件、`tabindex="-1"` 控件与 roving tabindex 的非当前
@@ -54,12 +56,44 @@ export function useModalFocusTrap({
     const hasAlertDialog = (): boolean =>
       document.querySelector('[role="alertdialog"]') !== null
 
+    // alertdialog 关闭后的回焦目标：设置页内最后一个实际获得焦点的元素。
+    let lastFocused: HTMLElement | null = null
+    let alertDialogSeen = hasAlertDialog()
+    const isUsableInsidePanel = (
+      element: HTMLElement | null,
+    ): element is HTMLElement => {
+      const panel = panelRef.current
+      return (
+        element !== null &&
+        element.isConnected &&
+        panel !== null &&
+        panel.contains(element) &&
+        !element.hasAttribute('disabled') &&
+        element.tabIndex >= 0
+      )
+    }
+    const restoreAfterAlertDialog = (): void => {
+      const panel = panelRef.current
+      if (panel === null) return
+      const target = isUsableInsidePanel(lastFocused)
+        ? lastFocused
+        : (initialFocusRef?.current ?? focusableElements()[0] ?? panel)
+      target?.focus()
+    }
+
     const onFocusIn = (event: FocusEvent): void => {
       if (!active) return
       // alertdialog（指纹/确认/冲突）拥有焦点时不得抢回设置页。
-      if (hasAlertDialog()) return
+      if (hasAlertDialog()) {
+        alertDialogSeen = true
+        return
+      }
       const panel = panelRef.current
       const target = event.target
+      if (panel !== null && target instanceof HTMLElement && panel.contains(target)) {
+        lastFocused = target
+        return
+      }
       if (panel !== null && target instanceof Node && !panel.contains(target)) {
         focusFirst()
       }
@@ -102,11 +136,29 @@ export function useModalFocusTrap({
     document.addEventListener('focusout', onFocusOut)
     // capture：焦点在面板外（body）时也先于默认 Tab 顺序处理。
     window.addEventListener('keydown', onKeyDown, true)
+    // alertdialog 移除后立即回焦（微任务级），不需要用户再按 Tab。
+    const alertObserver = new MutationObserver(() => {
+      if (!active) return
+      if (hasAlertDialog()) {
+        alertDialogSeen = true
+        return
+      }
+      if (!alertDialogSeen) return
+      alertDialogSeen = false
+      restoreAfterAlertDialog()
+    })
+    alertObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['role'],
+    })
     // 已有 alertdialog（如异步指纹提示先到）时不得抢其初始焦点。
     if (!hasAlertDialog()) focusFirst()
 
     return () => {
       active = false
+      alertObserver.disconnect()
       document.removeEventListener('focusin', onFocusIn)
       document.removeEventListener('focusout', onFocusOut)
       window.removeEventListener('keydown', onKeyDown, true)
