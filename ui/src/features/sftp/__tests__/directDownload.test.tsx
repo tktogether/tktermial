@@ -288,7 +288,7 @@ describe('单栏浏览态行内下载入口', () => {
 
     const row = await screen.findByTestId('remote-entry-a.txt')
     fireEvent.contextMenu(row, { clientX: 20, clientY: 20 })
-    const item = screen.getByRole('button', { name: '下载' }) as HTMLButtonElement
+    const item = screen.getByRole('menuitem', { name: '下载' }) as HTMLButtonElement
     expect(item.disabled).toBe(false)
     // 原生按钮：键盘可聚焦（Enter/Space 由浏览器触发 click）。
     item.focus()
@@ -397,16 +397,14 @@ describe('单栏直接下载禁用态', () => {
     expect(reason?.textContent).toBe(UNAVAILABLE)
 
     fireEvent.contextMenu(row, { clientX: 20, clientY: 20 })
-    const item = screen.getByRole('button', { name: '下载' }) as HTMLButtonElement
+    const item = screen.getByRole('menuitem', { name: '下载' }) as HTMLButtonElement
     expect(item.disabled).toBe(true)
     expect(item.title).toBe(UNAVAILABLE)
     expect(item.getAttribute('aria-describedby')).toBe(describedBy)
 
     // 关闭菜单后双击：不发起任务。
     fireEvent.click(document.body)
-    await waitFor(() =>
-      expect(screen.queryByRole('button', { name: '下载' })).toBeNull(),
-    )
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
     fireEvent.doubleClick(row)
     expect(enqueueMock).not.toHaveBeenCalled()
   })
@@ -461,7 +459,7 @@ describe('双栏不新增直接下载入口', () => {
     expect(screen.queryByRole('button', { name: '下载' })).toBeNull()
     // 既有右键项保留，证明菜单已打开。
     expect(
-      screen.getByRole('button', { name: '在资源管理器中显示' }),
+      screen.getByRole('menuitem', { name: '在资源管理器中显示' }),
     ).toBeTruthy()
     fireEvent.click(document.body)
 
@@ -518,16 +516,146 @@ describe('RemoteOnlyPane 与窄栏样式', () => {
     expect(remoteSelectedPaths()).toEqual([])
   })
 
-  it('窄栏动作增多不水平溢出：动作区绝对定位，窄容器不预留 110px', () => {
+  it('常显下载入口：浏览态不在 hover-only 动作区，键盘可达且可读禁因', async () => {
+    remoteListMock.mockResolvedValue([remoteFile('a.txt')])
+    renderDirect()
+
+    const row = await screen.findByTestId('remote-entry-a.txt')
+    const button = within(row).getByRole('button', {
+      name: '下载 a.txt',
+    }) as HTMLButtonElement
+    // 常显入口是行的直接子元素，不属于 .row-actions（后者 hover/focus 才显示）。
+    expect(button.closest('.row-actions')).toBeNull()
+    expect(button.parentElement).toBe(row)
+    // 无 hover 前提的键盘路径：Tab 进入行 → Tab 到常显按钮。
+    const list = screen.getByTestId('remote-list')
+    expect(list.tabIndex).toBe(0)
+    expect(row.tabIndex).toBe(0)
+    row.focus()
+    expect(document.activeElement).toBe(row)
+    button.focus()
+    expect(document.activeElement).toBe(button)
+    expect(button.getAttribute('aria-label')).toBe('下载 a.txt')
+  })
+
+  it('行键盘入口：Enter 文件直接下载 / 目录导航；Shift+F10 与 ContextMenu 打开行菜单并从焦点行回焦', async () => {
+    remoteListMock.mockImplementation(async (_sessionId, path) =>
+      path === '/' ? [remoteFile('a.txt'), remoteDir('sub')] : [],
+    )
+    renderDirect()
+
+    const fileRow = await screen.findByTestId('remote-entry-a.txt')
+    // 真实焦点路径：焦点落在行上再按键（不手动打开菜单）。
+    fileRow.focus()
+    expect(document.activeElement).toBe(fileRow)
+    fireEvent.keyDown(fileRow, { key: 'Enter' })
+    await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(1))
+    expect(enqueueMock.mock.calls[0]?.[0]).toMatchObject({
+      direction: 'download',
+      local_path: `${HOME}/a.txt`,
+      remote_path: '/a.txt',
+    })
+    await screen.findByTestId('remote-batch-notice')
+
+    // Shift+F10：行菜单打开、首项聚焦；Esc 关闭并回焦来源行。
+    const fileRow2 = screen.getByTestId('remote-entry-a.txt')
+    fileRow2.focus()
+    fireEvent.keyDown(fileRow2, { key: 'F10', shiftKey: true })
+    const menu = screen.getByRole('menu', { name: '文件操作' })
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '下载',
+      '在资源管理器中显示',
+      '权限',
+      '重命名',
+      '删除',
+    ])
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '下载' }))
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(fileRow2)
+
+    // ContextMenu 键：同一行菜单；目录行 Enter 仍导航。
+    fileRow2.focus()
+    fireEvent.keyDown(fileRow2, { key: 'ContextMenu' })
+    expect(screen.getByRole('menu', { name: '文件操作' })).toBeTruthy()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+
+    const dirRow = screen.getByTestId('remote-entry-sub')
+    dirRow.focus()
+    fireEvent.keyDown(dirRow, { key: 'Enter' })
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('remote-browser').getAttribute('data-path'),
+      ).toBe('/sub'),
+    )
+  })
+
+  it('列表空白区可聚焦：Shift+F10/ContextMenu 打开空白菜单，Esc 回焦列表', async () => {
+    remoteListMock.mockResolvedValue([remoteFile('a.txt')])
+    renderDirect()
+
+    await screen.findByTestId('remote-entry-a.txt')
+    const list = screen.getByTestId('remote-list')
+    list.focus()
+    fireEvent.keyDown(list, { key: 'F10', shiftKey: true })
+    const menu = screen.getByRole('menu', { name: '目录操作' })
+    expect(within(menu).getByRole('menuitem', { name: '新建目录' })).toBeTruthy()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(document.activeElement).toBe(list)
+
+    list.focus()
+    fireEvent.keyDown(list, { key: 'ContextMenu' })
+    expect(screen.getByRole('menu', { name: '目录操作' })).toBeTruthy()
+  })
+
+  it('菜单滚动关闭：列表滚动（捕获）与窗口 resize 均关闭，卸载后监听清理', async () => {
+    remoteListMock.mockResolvedValue([remoteFile('a.txt')])
+    const view = renderDirect()
+    await screen.findByTestId('remote-entry-a.txt')
+
+    const row = screen.getByTestId('remote-entry-a.txt')
+    fireEvent.contextMenu(row)
+    expect(screen.getByRole('menu')).toBeTruthy()
+    fireEvent.scroll(screen.getByTestId('remote-list'))
+    expect(screen.queryByRole('menu')).toBeNull()
+
+    // 卸载后滚动不再触发已卸载菜单的关闭回调（监听已清理）。
+    fireEvent.contextMenu(row)
+    expect(screen.getByRole('menu')).toBeTruthy()
+    view.unmount()
+    expect(() => fireEvent.scroll(document)).not.toThrow()
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('窄栏常显下载列：280/300px 使用独立 24px 列，动作区让位不溢出', () => {
     const styles = css()
+    // 动作区仍绝对定位（不参与行网格）。
     expect(styles).toMatch(
       /\.sftp-row-actions\s*\{[^}]*position:\s*absolute/,
     )
+    // 单栏直接下载：行网格追加常显下载列，动作区右移让位。
     expect(styles).toMatch(
-      /\.remote-browser\.direct-download \.sftp-row:hover \.sftp-name,[\s\S]*?padding-right:\s*110px/,
+      /\.remote-browser\.direct-download \.sftp-row\s*\{[^}]*grid-template-columns:\s*16px minmax\(0,\s*1fr\) 64px auto 24px/,
+    )
+    expect(styles).toMatch(
+      /\.remote-browser\.direct-download \.sftp-row-actions\s*\{\s*right:\s*32px/,
+    )
+    expect(styles).toMatch(
+      /\.remote-browser\.direct-download \.sftp-row:hover \.sftp-name,[\s\S]*?padding-right:\s*112px/,
+    )
+    // 窄栏（≤300px）：下载按钮保留列，选择模式同样四列；名称不预留 padding。
+    expect(styles).toMatch(
+      /@container\s+file-pane\s*\(max-width:\s*300px\)\s*\{[\s\S]*?\.remote-only-pane \.remote-browser\.direct-download \.sftp-row\s*\{[^}]*grid-template-columns:\s*16px minmax\(0,\s*1fr\) 24px/,
+    )
+    expect(styles).toMatch(
+      /\.remote-only-pane \.remote-browser\.direct-download \.sftp-row\.selecting\s*\{[^}]*grid-template-columns:\s*16px 16px minmax\(0,\s*1fr\) 24px/,
     )
     expect(styles).toMatch(
       /@container\s+file-pane\s*\(max-width:\s*300px\)\s*\{[\s\S]*?\.remote-only-pane \.remote-browser\.direct-download \.sftp-row:hover \.sftp-name[\s\S]*?padding-right:\s*0/,
+    )
+    // 常显下载按钮自身固定 24px，不撑破窄栏。
+    expect(styles).toMatch(
+      /\.sftp-download-entry\s*\{[^}]*width:\s*24px[^}]*height:\s*24px/,
     )
   })
 })

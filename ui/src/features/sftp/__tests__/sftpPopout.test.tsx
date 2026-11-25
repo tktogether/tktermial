@@ -280,7 +280,7 @@ describe('SftpPopout：标题栏与共享内容', () => {
     await screen.findByTestId('remote-entry-a.txt')
 
     fireEvent.contextMenu(screen.getByTestId('remote-entry-a.txt'))
-    fireEvent.click(screen.getByRole('button', { name: '在资源管理器中显示' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '在资源管理器中显示' }))
 
     const notice = await screen.findByTestId('remote-reveal-notice')
     expect(notice.textContent).toContain('弹出窗口不支持定位本地副本，请在主窗口操作')

@@ -17,6 +17,11 @@
 //! 右键菜单（H1）：行菜单（连接/编辑/收藏切换/删除）与空白菜单（新建主机/
 //! 新建分组/显示全部主机）统一走共享 ContextMenu；行内"更多"复用同一实现。
 //! 菜单只挂表格滚动区，筛选输入框保留原生编辑菜单。
+//!
+//! 键盘入口（R4）：行 Shift+F10 / ContextMenu 键打开该行菜单（锚点=行矩形），
+//! 空白滚动区可聚焦并以快捷键打开空白菜单；既有 ArrowUp/Down/Enter 与全局
+//! Enter 阻断保持不变。"更多"按钮的 pointerdown+click 序列由 ContextMenu 的
+//! 触发元素排除保证最终关闭（不再 pointerdown 关闭后 click 重开）。
 
 import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -88,7 +93,9 @@ export default function LedgerTable(props: LedgerTableProps) {
   // `.ledger-more` 类与再次点击关闭）。
   const [menu, setMenu] = useState<LedgerMenu | null>(null)
   const menuReturnRef = useRef<HTMLElement | null>(null)
-  const scrollRef = useRef<HTMLDivElement>(null)
+  // "更多"触发按钮：其 pointerdown/click 序列交给 toggleMoreMenu 处理，
+  // ContextMenu 不把同一按钮当成外部点击（I2）。
+  const moreTriggerRef = useRef<HTMLButtonElement | null>(null)
   // 地址复制态（Round 5）：1.5s 后回落。
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const copiedTimerRef = useRef<number | null>(null)
@@ -162,6 +169,18 @@ export default function LedgerTable(props: LedgerTableProps) {
   ]
 
   /** 打开行菜单（右键行/更多按钮共用）；来源元素记录用于关闭回焦。 */
+  const openRowMenuAt = (
+    bookmark: Bookmark,
+    trigger: HTMLElement,
+    x: number,
+    y: number,
+    fromMore: boolean,
+  ): void => {
+    menuReturnRef.current = trigger
+    trigger.focus({ preventScroll: true })
+    setMenu({ kind: 'row', id: bookmark.id, x, y, fromMore })
+  }
+
   const openRowMenu = (
     bookmark: Bookmark,
     e: React.MouseEvent<HTMLElement>,
@@ -169,34 +188,44 @@ export default function LedgerTable(props: LedgerTableProps) {
   ): void => {
     e.preventDefault()
     e.stopPropagation()
-    const trigger = e.currentTarget
-    menuReturnRef.current = trigger
-    trigger.focus({ preventScroll: true })
-    setMenu({ kind: 'row', id: bookmark.id, x: e.clientX, y: e.clientY, fromMore })
+    openRowMenuAt(bookmark, e.currentTarget, e.clientX, e.clientY, fromMore)
   }
 
-  /** "更多"按钮：同钮再次点击关闭，其余情况切到该行菜单。 */
+  /** "更多"按钮：同钮再次点击关闭，其余情况切到该行菜单。pointerdown 与
+   * click 都由 ContextMenu 的触发元素排除跳过，最终以本函数为准（I2）。 */
   const toggleMoreMenu = (
     bookmark: Bookmark,
     e: React.MouseEvent<HTMLButtonElement>,
   ): void => {
+    e.preventDefault()
+    e.stopPropagation()
     if (menu?.kind === 'row' && menu.id === bookmark.id && menu.fromMore) {
-      e.preventDefault()
-      e.stopPropagation()
+      moreTriggerRef.current = null
       setMenu(null)
+      e.currentTarget.focus({ preventScroll: true })
       return
     }
-    openRowMenu(bookmark, e, true)
+    moreTriggerRef.current = e.currentTarget
+    openRowMenuAt(bookmark, e.currentTarget, e.clientX, e.clientY, true)
   }
 
   /** 台账空白菜单（H1）：锚点与关闭回焦均为表格滚动区。 */
+  const openBlankMenuAt = (trigger: HTMLElement, x: number, y: number): void => {
+    menuReturnRef.current = trigger
+    trigger.focus({ preventScroll: true })
+    setMenu({ kind: 'blank', x, y })
+  }
+
   const openBlankMenu = (e: React.MouseEvent<HTMLDivElement>): void => {
     e.preventDefault()
     e.stopPropagation()
-    const trigger = e.currentTarget
-    menuReturnRef.current = trigger
-    trigger.focus({ preventScroll: true })
-    setMenu({ kind: 'blank', x: e.clientX, y: e.clientY })
+    openBlankMenuAt(e.currentTarget, e.clientX, e.clientY)
+  }
+
+  /** 键盘菜单锚点：行/滚动区矩形左上 + 8px。 */
+  const keyboardAnchor = (element: HTMLElement): { x: number; y: number } => {
+    const rect = element.getBoundingClientRect()
+    return { x: rect.left + 8, y: rect.top + Math.min(rect.height, 36) }
   }
 
   const menuBookmark =
@@ -215,6 +244,13 @@ export default function LedgerTable(props: LedgerTableProps) {
       : menu?.kind === 'blank'
         ? t('ledger.menuBlank')
         : undefined
+
+  /** roving tabindex：选中行；无选中（或选中行被过滤掉）时首行可 Tab，
+   * 保证表格始终有一个键盘入口。 */
+  const rovingRowId =
+    selectedId !== null && rows.some((bookmark) => bookmark.id === selectedId)
+      ? selectedId
+      : (rows[0]?.id ?? null)
 
   /** 筛选结果内移动选中行（§7.1）：↑/↓ 相对当前选中行步进（无选中则
    * 分别取末行/首行，到边停住）；选中即上抛 onSelect（图签填充）。
@@ -238,6 +274,17 @@ export default function LedgerTable(props: LedgerTableProps) {
   }
 
   const onRowKeyDown = (e: React.KeyboardEvent, bookmark: Bookmark): void => {
+    // 菜单键只在行本身聚焦时接管（行内按钮/输入保留原生语义）。
+    if (
+      e.target === e.currentTarget &&
+      (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))
+    ) {
+      e.preventDefault()
+      e.stopPropagation()
+      const anchor = keyboardAnchor(e.currentTarget as HTMLElement)
+      openRowMenuAt(bookmark, e.currentTarget as HTMLElement, anchor.x, anchor.y, false)
+      return
+    }
     if (e.key === 'ArrowDown') {
       e.preventDefault()
       moveSelection(1, true)
@@ -250,6 +297,25 @@ export default function LedgerTable(props: LedgerTableProps) {
       // 行内接通与图签动作双触发一次按键开两会话。
       e.stopPropagation()
       props.onConnect(bookmark)
+    }
+  }
+
+  /** 空白滚动区按键：焦点在容器本身时 Shift+F10/ContextMenu 打开空白菜单，
+   * ArrowDown 进入首行（行内 Arrow 仍按既有逻辑移动选中）。 */
+  const onScrollAreaKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (e.target !== e.currentTarget) return
+    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+      e.preventDefault()
+      e.stopPropagation()
+      const anchor = keyboardAnchor(e.currentTarget)
+      openBlankMenuAt(e.currentTarget, anchor.x, anchor.y)
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      const first = rows[0]
+      if (first !== undefined) {
+        props.onSelect(first)
+        rowRefs.current.get(first.id)?.focus()
+      }
     }
   }
 
@@ -299,11 +365,12 @@ export default function LedgerTable(props: LedgerTableProps) {
         ) : null}
       </div>
       <div
-        ref={scrollRef}
         className="ledger-scroll"
-        // 空白右键菜单只挂表格滚动区：筛选输入框保留原生编辑菜单。
-        tabIndex={-1}
+        // 空白区是明确的 Tab 停靠：Shift+F10/ContextMenu 打开空白菜单；
+        // 同时是空白右键菜单落点与关闭回焦目标。
+        tabIndex={0}
         onContextMenu={openBlankMenu}
+        onKeyDown={onScrollAreaKeyDown}
       >
         {rows.length === 0 ? (
           <div className="ledger-empty">
@@ -346,7 +413,7 @@ export default function LedgerTable(props: LedgerTableProps) {
                     }}
                     className={rowClass === '' ? undefined : rowClass}
                     data-testid={`ledger-${b.id}`}
-                    tabIndex={selectedId === b.id ? 0 : -1}
+                    tabIndex={b.id === rovingRowId ? 0 : -1}
                     onClick={() => props.onSelect(b)}
                     // 双击直接连接（Round 9）：与行内"连接"按钮/图签"接通"
                     // 同一连接流（App connectBookmark 含代际守卫）。
@@ -476,6 +543,10 @@ export default function LedgerTable(props: LedgerTableProps) {
         entries={menuEntries}
         onClose={() => setMenu(null)}
         returnFocusRef={menuReturnRef}
+        // "更多"入口：同一按钮的 pointerdown/click 不触发外部关闭（I2）。
+        ignorePointerDownRef={
+          menu?.kind === 'row' && menu.fromMore ? moreTriggerRef : undefined
+        }
         label={menuLabel}
         className={menu?.kind === 'row' && menu.fromMore ? 'ledger-more' : undefined}
         testId={menu?.kind === 'blank' ? 'ledger-blank-menu' : 'ledger-row-menu'}

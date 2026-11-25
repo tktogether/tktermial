@@ -47,11 +47,13 @@
 //!   展开，深度/节点超限兜底）；“删除选中”仅文件，应用内 ConfirmDialog
 //!   （数量 + 路径）后逐项 remote_remove(isDir=false)，部分失败保留失败项
 //!   选中并刷新列表。选择按 contextKey 隔离，路径变化由 store 清空本侧选择。
-//! - 直接下载入口（F5 Task 5b R1）：单栏浏览态（`directDownloadEnabled`）
-//!   每个文件/目录行提供行内“下载”、右键“下载”与文件行双击下载；与批量
-//!   下载共用 `runDownloadEntries` 主体（收集/递归/冲突/提示），单条使用
-//!   onConflict 且不读写选择集、不切换选择模式；下载目录未就绪或批量
-//!   进行中时入口禁用并说明原因；双栏保持默认 false，不新增入口。
+//! - 直接下载入口（F5 Task 5b R1 / H1 R4）：单栏浏览态（`directDownloadEnabled`）
+//!   每个文件/目录行常显一个行内“下载”按钮（不依赖悬停），另有右键“下载”与
+//!   文件行双击下载；与批量下载共用 `runDownloadEntries` 主体（收集/递归/冲突/
+//!   提示），单条使用 onConflict 且不读写选择集、不切换选择模式；下载目录未
+//!   就绪或批量进行中时入口禁用并说明原因；双栏保持默认 false，不新增入口。
+//!   行可聚焦（roving）：Enter 目录=导航/文件=直接下载，Shift+F10/ContextMenu
+//!   打开行菜单；列表空白区可聚焦并以快捷键打开空白菜单（M2 共享 ContextMenu）。
 //! - 名称过滤与隐藏开关（F5 Task 1）：工具栏下方独立一行，按 contextKey
 //!   保存 remoteNameFilter/remoteShowHidden（popout 持久化）。过滤为大小写
 //!   不敏感子串、不 trim 输入、空串显示全部，在排序前应用（排序只作用于
@@ -107,6 +109,7 @@ import {
   X,
 } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
+import ContextMenu, { type ContextMenuEntry } from '../../components/ContextMenu'
 import TextPromptDialog from '../../components/TextPromptDialog'
 import DeleteReconcileDialog, {
   type DeleteReconcileState,
@@ -234,23 +237,12 @@ interface BatchDeleteFailure {
   error: string
 }
 
-/** 右键菜单条目。 */
-interface CtxEntry {
-  label: string
-  danger?: boolean
-  /** 禁用原因（title）与禁用态；动作入口不可用时仍展示原因。 */
-  disabled?: boolean
-  title?: string
-  /** 禁用原因的 visually-hidden 文本 id（aria-describedby；title 仅补充）。 */
-  descriptionId?: string
-  action: () => void
-}
-
-/** 打开的右键菜单：屏幕坐标 + 条目。 */
+/** 打开的右键菜单：屏幕坐标 + 可访问名称 + 共享 ContextMenu 条目快照。 */
 interface CtxMenu {
   x: number
   y: number
-  entries: CtxEntry[]
+  label: string
+  entries: ContextMenuEntry[]
 }
 
 /** 输入对话框上下文（新建目录/跳转路径无条目；重命名携带目标行）。 */
@@ -358,7 +350,14 @@ function RemoteBrowserView({
   const treePanelId = useId()
   const [pendingDelete, setPendingDelete] = useState<RemoteEntry | null>(null)
   const [pendingRename, setPendingRename] = useState<PendingRename | null>(null)
+  // 行/空白右键菜单（M2：迁移到共享 ContextMenu；关闭回焦来源行/列表）。
   const [menu, setMenu] = useState<CtxMenu | null>(null)
+  const menuReturnRef = useRef<HTMLElement | null>(null)
+  // roving 焦点行（I3c）：默认首行可 Tab；焦点进入行后随焦点移动。
+  const [focusIndex, setFocusIndex] = useState(0)
+  // 行元素引用（roving 焦点/虚拟窗口外聚焦）与待聚焦路径。
+  const rowRefs = useRef(new Map<string, HTMLDivElement>())
+  const pendingFocusPathRef = useRef<string | null>(null)
   // 权限修改（F5 Task 4）：目标行 + 进行态/服务器错误。失败保留对话框。
   const [permissionTarget, setPermissionTarget] = useState<RemoteEntry | null>(
     null,
@@ -557,22 +556,18 @@ function RemoteBrowserView({
     scrollToVirtual(target)
   }, [loading, error, entries.length, scrollToVirtual])
 
-  // 右键菜单打开期间：点击任意处 / Esc / 窗口尺寸变化关闭（同 BookmarkTree）。
-  useEffect(() => {
-    if (menu === null) return
-    const close = (): void => setMenu(null)
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') close()
-    }
-    window.addEventListener('click', close)
-    window.addEventListener('resize', close)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('click', close)
-      window.removeEventListener('resize', close)
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [menu])
+  // roving 焦点跨虚拟窗口：目标行被渲染后聚焦（scrollToVirtual 已先滚入窗口）。
+  useLayoutEffect(() => {
+    const targetPath = pendingFocusPathRef.current
+    if (targetPath === null) return
+    const element = rowRefs.current.get(targetPath)
+    if (element === undefined) return
+    pendingFocusPathRef.current = null
+    element.focus({ preventScroll: true })
+  }, [virtualRange.start, virtualRange.end])
+
+  // 右键菜单关闭/焦点/方向键/滚动关闭由共享 ContextMenu 承载（M2）：
+  // 不再维护自绘菜单的 window 监听。
 
   const segments = remotePathSegments(path)
   const atRoot = path === '/'
@@ -1906,58 +1901,153 @@ function RemoteBrowserView({
     )
   }
 
-  /** 行右键菜单：下载（仅单栏）/在资源管理器中显示/权限/重命名/删除。 */
-  const rowMenu = (entry: RemoteEntry, event: MouseEvent, index: number): void => {
-    event.preventDefault()
-    event.stopPropagation()
+  /** 行菜单条目：下载（仅单栏）/在资源管理器中显示/权限/重命名/删除。
+   * 禁用原因同时以 aria-describedby 关联（title 仅补充提示）。 */
+  const rowMenuEntries = (entry: RemoteEntry, index: number): ContextMenuEntry[] => {
     const isLink = entry.is_symlink === true
     const downloadReason = entryDownloadDisabledReason(entry)
-    // 禁用原因同时以 aria-describedby 关联（title 仅补充提示）。
     const downloadReasonId =
       downloadReason === undefined
         ? undefined
         : `${downloadReasonIdPrefix}-${index}`
-    // 菜单宽约 160px；单栏多一项“下载”，高度估算随后调整，靠右靠下时夹到窗口内。
-    const menuHeight = directDownloadEnabled ? 200 : 160
+    return [
+      ...(directDownloadEnabled
+        ? [
+            {
+              label: t('sftp.download'),
+              disabled: downloadReason !== undefined,
+              title: downloadReason,
+              descriptionId: downloadReasonId,
+              action: () => startDirectDownload(entry),
+            },
+          ]
+        : []),
+      {
+        label: t('sftp.revealInExplorer'),
+        action: () => revealRemoteEntry(entry),
+      },
+      {
+        label: t('sftp.permissions'),
+        disabled: isLink,
+        title: isLink ? t('sftp.permissionSymlinkUnsupported') : undefined,
+        action: () => openPermission(entry),
+      },
+      { label: t('sftp.rename'), action: () => openRename(entry) },
+      { label: t('sftp.delete'), danger: true, action: () => requestDelete(entry) },
+    ]
+  }
+
+  /** 打开行菜单：记录/聚焦来源（关闭回焦），锚点交给共享 ContextMenu 翻转。 */
+  const openRowMenuAt = (
+    entry: RemoteEntry,
+    trigger: HTMLElement,
+    x: number,
+    y: number,
+    index: number,
+  ): void => {
+    menuReturnRef.current = trigger
+    trigger.focus({ preventScroll: true })
     setMenu({
-      x: Math.min(event.clientX, Math.max(0, window.innerWidth - 160)),
-      y: Math.min(event.clientY, Math.max(0, window.innerHeight - menuHeight)),
-      entries: [
-        ...(directDownloadEnabled
-          ? [
-              {
-                label: t('sftp.download'),
-                disabled: downloadReason !== undefined,
-                title: downloadReason,
-                descriptionId: downloadReasonId,
-                action: () => startDirectDownload(entry),
-              },
-            ]
-          : []),
-        {
-          label: t('sftp.revealInExplorer'),
-          action: () => revealRemoteEntry(entry),
-        },
-        {
-          label: t('sftp.permissions'),
-          disabled: isLink,
-          title: isLink ? t('sftp.permissionSymlinkUnsupported') : undefined,
-          action: () => openPermission(entry),
-        },
-        { label: t('sftp.rename'), action: () => openRename(entry) },
-        { label: t('sftp.delete'), danger: true, action: () => requestDelete(entry) },
-      ],
+      x,
+      y,
+      label: t('sftp.menuRow'),
+      entries: rowMenuEntries(entry, index),
     })
   }
 
-  /** 列表空白区右键：新建目录（在当前路径）。 */
-  const blankMenu = (event: MouseEvent): void => {
+  /** 行右键（鼠标）：坐标取指针位置。 */
+  const rowMenu = (entry: RemoteEntry, event: MouseEvent<HTMLDivElement>, index: number): void => {
     event.preventDefault()
+    event.stopPropagation()
+    openRowMenuAt(entry, event.currentTarget, event.clientX, event.clientY, index)
+  }
+
+  /** 列表空白菜单（鼠标/键盘共用）：新建目录（在当前路径）。 */
+  const openBlankMenuAt = (trigger: HTMLElement, x: number, y: number): void => {
+    menuReturnRef.current = trigger
+    trigger.focus({ preventScroll: true })
     setMenu({
-      x: Math.min(event.clientX, Math.max(0, window.innerWidth - 160)),
-      y: Math.min(event.clientY, Math.max(0, window.innerHeight - 72)),
+      x,
+      y,
+      label: t('sftp.menuBlank'),
       entries: [{ label: t('sftp.newFolder'), action: openMkdir }],
     })
+  }
+
+  const blankMenu = (event: MouseEvent<HTMLDivElement>): void => {
+    event.preventDefault()
+    openBlankMenuAt(event.currentTarget, event.clientX, event.clientY)
+  }
+
+  /** 键盘菜单锚点：行/列表矩形左上 + 8px。 */
+  const keyboardAnchor = (element: HTMLElement): { x: number; y: number } => {
+    const rect = element.getBoundingClientRect()
+    return { x: rect.left + 8, y: rect.top + Math.min(rect.height, SFTP_ROW_HEIGHT) }
+  }
+
+  /** roving 行焦点：已渲染即聚焦；窗口外先滚到目标附近，渲染后由 layout
+   * effect 聚焦（虚拟列表只渲染窗口 + overscan）。 */
+  const focusRowAtIndex = (index: number): void => {
+    if (sortedEntries.length === 0) return
+    const target = Math.max(0, Math.min(sortedEntries.length - 1, index))
+    setFocusIndex(target)
+    const entry = sortedEntries[target]
+    const element = rowRefs.current.get(entry.path)
+    if (element !== undefined) {
+      element.focus({ preventScroll: true })
+      return
+    }
+    pendingFocusPathRef.current = entry.path
+    scrollToVirtual(Math.max(0, (target - 3) * SFTP_ROW_HEIGHT))
+  }
+
+  /** 行键盘入口（I3c）：Enter 目录=导航 / 文件=直接下载（受现有禁用原因
+   * 约束）；Shift+F10 / ContextMenu 打开行菜单；ArrowUp/Down 移动 roving
+   * 焦点。仅行本身聚焦时接管（行内按钮/复选框保留原生语义）。 */
+  const onRowKeyDown = (
+    entry: RemoteEntry,
+    index: number,
+    event: React.KeyboardEvent<HTMLDivElement>,
+  ): void => {
+    if (event.target !== event.currentTarget) return
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      event.stopPropagation()
+      if (entry.is_dir) {
+        navigate(entry.path)
+        return
+      }
+      // 选择模式中 Enter 不下载（与双击语义一致，避免与勾选冲突）。
+      if (directDownloadEnabled && !selecting) startDirectDownload(entry)
+      return
+    }
+    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+      event.preventDefault()
+      event.stopPropagation()
+      const anchor = keyboardAnchor(event.currentTarget)
+      openRowMenuAt(entry, event.currentTarget, anchor.x, anchor.y, index)
+      return
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      event.stopPropagation()
+      focusRowAtIndex(index + (event.key === 'ArrowDown' ? 1 : -1))
+    }
+  }
+
+  /** 列表容器按键：空白区 Shift+F10/ContextMenu 打开空白菜单；ArrowDown
+   * 进入首行（行内按键由行自身处理）。 */
+  const onListKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (event.target !== event.currentTarget) return
+    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+      event.preventDefault()
+      event.stopPropagation()
+      const anchor = keyboardAnchor(event.currentTarget)
+      openBlankMenuAt(event.currentTarget, anchor.x, anchor.y)
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      focusRowAtIndex(0)
+    }
   }
 
   /** 文件行双击直接下载（仅单栏浏览态；不劫持复选框/动作按钮）。 */
@@ -1984,6 +2074,9 @@ function RemoteBrowserView({
       downloadReason === undefined
         ? undefined
         : `${downloadReasonIdPrefix}-${index}`
+    // roving：仅一个行是 Tab 停靠（默认首行；焦点行变化后跟随）。
+    const activeFocusIndex =
+      sortedEntries.length === 0 ? -1 : Math.min(focusIndex, sortedEntries.length - 1)
     // 远端链接一律不跟随：后端 lstat 已把链接目录置 is_dir=false，因此
     // 统一使用“链接”徽标/提示（不存在“链接目录”分支）。
     const linkHint = t('sftp.symlinkHint', { name: entry.name })
@@ -2003,6 +2096,10 @@ function RemoteBrowserView({
     return (
       <div
         key={entry.path}
+        ref={(element) => {
+          if (element === null) rowRefs.current.delete(entry.path)
+          else rowRefs.current.set(entry.path, element)
+        }}
         className={`sftp-row${isDir ? ' dir' : ''}${selecting ? ' selecting' : ''}${
           selected ? ' selected' : ''
         }`}
@@ -2018,6 +2115,11 @@ function RemoteBrowserView({
         data-uid={entry.uid === undefined ? undefined : String(entry.uid)}
         data-gid={entry.gid === undefined ? undefined : String(entry.gid)}
         data-selected={selected ? '1' : '0'}
+        // roving tabindex（I3c）：行可聚焦；Shift+F10/ContextMenu 开行菜单，
+        // Enter 目录导航/文件直接下载。
+        tabIndex={index === activeFocusIndex ? 0 : -1}
+        onFocus={() => setFocusIndex(index)}
+        onKeyDown={(event) => onRowKeyDown(entry, index, event)}
         // 目录行不可拖拽（目录传输经选择后批量执行）；title 提示原因。
         title={
           isLink
@@ -2096,31 +2198,31 @@ function RemoteBrowserView({
         </span>
         <span className="sftp-size">{isDir ? t('sftp.noSize') : formatBytes(entry.size)}</span>
         <span className="sftp-mtime">{formatRemoteMtime(entry.mtime)}</span>
+        {/* 直接下载入口（I3c）：浏览态常显的行内第五列，不依赖悬停；
+         * 动作区（权限/重命名/删除）在右侧预留该列，不遮挡名称。 */}
+        {directDownloadEnabled && (
+          <button
+            type="button"
+            className="row-btn sftp-download-entry"
+            data-testid={`remote-download-${entry.name}`}
+            aria-label={t('sftp.downloadEntry', { name: entry.name })}
+            aria-describedby={downloadReasonId}
+            title={downloadReason ?? t('sftp.downloadEntry', { name: entry.name })}
+            disabled={downloadReason !== undefined}
+            onClick={(e) => {
+              e.stopPropagation()
+              startDirectDownload(entry)
+            }}
+          >
+            <Download size={14} strokeWidth={1.5} />
+          </button>
+        )}
+        {downloadReasonId !== undefined && (
+          <span id={downloadReasonId} className="visually-hidden">
+            {downloadReason}
+          </span>
+        )}
         <span className="row-actions sftp-row-actions" onClick={(e) => e.stopPropagation()}>
-          {directDownloadEnabled && (
-            <button
-              type="button"
-              className="row-btn"
-              aria-label={t('sftp.downloadEntry', { name: entry.name })}
-              aria-describedby={downloadReasonId}
-              title={
-                downloadReason ??
-                t('sftp.downloadEntry', { name: entry.name })
-              }
-              disabled={downloadReason !== undefined}
-              onClick={(e) => {
-                e.stopPropagation()
-                startDirectDownload(entry)
-              }}
-            >
-              <Download size={14} strokeWidth={1.5} />
-            </button>
-          )}
-          {downloadReasonId !== undefined && (
-            <span id={downloadReasonId} className="visually-hidden">
-              {downloadReason}
-            </span>
-          )}
           <button
             type="button"
             className="row-btn"
@@ -2582,8 +2684,12 @@ function RemoteBrowserView({
           className="sftp-list"
           data-testid="remote-list"
           ref={virtualListRef}
+          // 空白区是明确的 Tab 停靠：Shift+F10/ContextMenu 打开空白菜单，
+          // ArrowDown 进入首行；同时是空白右键菜单落点与关闭回焦目标。
+          tabIndex={0}
           onScroll={handleVirtualScroll}
           onContextMenu={blankMenu}
+          onKeyDown={onListKeyDown}
         >
           <div
             className="sftp-list-window"
@@ -2706,31 +2812,19 @@ function RemoteBrowserView({
         onClose={closeDeleteReconcile}
       />
 
-      {menu !== null && (
-        <div
-          className="ctx-menu"
-          style={{ left: menu.x, top: menu.y }}
-          onClick={(event) => event.stopPropagation()}
-          onContextMenu={(event) => event.preventDefault()}
-        >
-          {menu.entries.map((entry) => (
-            <button
-              key={entry.label}
-              type="button"
-              className={`ctx-item${entry.danger ? ' danger' : ''}`}
-              disabled={entry.disabled}
-              title={entry.title}
-              aria-describedby={entry.descriptionId}
-              onClick={() => {
-                setMenu(null)
-                entry.action()
-              }}
-            >
-              {entry.label}
-            </button>
-          ))}
-        </div>
-      )}
+      {/* 行/空白右键菜单（M2）：共享 ContextMenu（方向键/Esc/外部点击/
+       * 滚动关闭、关闭回焦、窗沿翻转）；条目禁用原因经 aria-describedby
+       * 关联 visually-hidden 文本。 */}
+      <ContextMenu
+        open={menu !== null}
+        x={menu?.x ?? 0}
+        y={menu?.y ?? 0}
+        label={menu?.label}
+        entries={menu?.entries ?? []}
+        onClose={() => setMenu(null)}
+        returnFocusRef={menuReturnRef}
+        testId="sftp-context-menu"
+      />
     </div>
   )
 }

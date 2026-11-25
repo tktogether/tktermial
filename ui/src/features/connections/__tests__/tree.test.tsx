@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useState } from 'react'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import BookmarkTree from '../BookmarkTree'
 import { reparentChildrenOnDelete, type Bookmark, type Group } from '../store'
 import { groupFilterForBookmark } from '../workspace-prefs'
@@ -783,5 +783,217 @@ describe('H1：主机行单击激活直接父分组', () => {
     expect(onConnectBookmark).toHaveBeenCalledTimes(1)
     expect(onConnectBookmark.mock.calls[0][0].id).toBe('b2')
     expect(screen.getByTestId('group-g2').querySelector('.tree-row')!.className).toContain('context')
+  })
+})
+
+describe('H1 R4：底部新建归属与键盘入口', () => {
+  it('底部新建主机/新建分组使用真实上下文分组；收藏/未分组哨兵与失效分组回落 null', () => {
+    const onNewBookmark = vi.fn()
+    const onNewGroup = vi.fn()
+    renderTree({ contextGroupId: 'g1', onNewBookmark, onNewGroup })
+    fireEvent.click(screen.getByTestId('tree-new-bookmark'))
+    expect(onNewBookmark).toHaveBeenLastCalledWith('g1')
+    fireEvent.click(screen.getByTestId('tree-new-group'))
+    expect(onNewGroup).toHaveBeenLastCalledWith('g1')
+
+    cleanup()
+    renderTree({ contextGroupId: '__ungrouped__', onNewBookmark, onNewGroup })
+    fireEvent.click(screen.getByTestId('tree-new-bookmark'))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+    fireEvent.click(screen.getByTestId('tree-new-group'))
+    expect(onNewGroup).toHaveBeenLastCalledWith(null)
+
+    cleanup()
+    renderTree({ contextGroupId: '__favorites__', onNewBookmark, onNewGroup })
+    fireEvent.click(screen.getByTestId('tree-new-bookmark'))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+    fireEvent.click(screen.getByTestId('tree-new-group'))
+    expect(onNewGroup).toHaveBeenLastCalledWith(null)
+
+    // 已删除分组（存档 id 不在 groups）同样回落 null。
+    cleanup()
+    renderTree({ contextGroupId: 'g-deleted', onNewBookmark, onNewGroup })
+    fireEvent.click(screen.getByTestId('tree-new-bookmark'))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+    fireEvent.click(screen.getByTestId('tree-new-group'))
+    expect(onNewGroup).toHaveBeenLastCalledWith(null)
+  })
+
+  it('roving Tab 停靠：默认「全部」行可 Tab，焦点行接管；空白滚动区可聚焦', () => {
+    renderTree()
+    expect(screen.getByTestId('tree-root').tabIndex).toBe(0)
+    expect(screen.getByTestId('tree-all').tabIndex).toBe(0)
+    expect(screen.getByTestId('tree-favorites').tabIndex).toBe(-1)
+    expect(screen.getByTestId('bookmark-b1').tabIndex).toBe(-1)
+    expect(screen.getByTestId('group-g1').querySelector(':scope > .tree-row')!.getAttribute('tabindex')).toBe('-1')
+
+    const hostRow = screen.getByTestId('bookmark-b1')
+    act(() => hostRow.focus())
+    expect(document.activeElement).toBe(hostRow)
+    expect(hostRow.tabIndex).toBe(0)
+    expect(screen.getByTestId('tree-all').tabIndex).toBe(-1)
+
+    // ArrowDown 在可见行间移动 roving 焦点（宿主行 → 下一行）。
+    const rows = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-tree-row]'),
+    )
+    const index = rows.indexOf(hostRow)
+    fireEvent.keyDown(hostRow, { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(rows[index + 1])
+    expect(rows[index + 1].tabIndex).toBe(0)
+  })
+
+  it('主机行 Enter/Space = 单击选中；分组行 = 过滤 toggle；均阻断全局 Enter', () => {
+    const onSelectBookmark = vi.fn()
+    const onGroupActivate = vi.fn()
+    const onUngroupedActivate = vi.fn()
+    renderTree({ onSelectBookmark, onGroupActivate, onUngroupedActivate })
+
+    const hostRow = screen.getByTestId('bookmark-b2')
+    act(() => hostRow.focus())
+    fireEvent.keyDown(hostRow, { key: 'Enter' })
+    expect(onSelectBookmark).toHaveBeenCalledTimes(1)
+    expect(onSelectBookmark.mock.calls[0][0].id).toBe('b2')
+    fireEvent.keyDown(hostRow, { key: ' ' })
+    expect(onSelectBookmark).toHaveBeenCalledTimes(2)
+
+    const groupRow = screen
+      .getByTestId('group-g1')
+      .querySelector(':scope > .tree-row') as HTMLElement
+    act(() => groupRow.focus())
+    fireEvent.keyDown(groupRow, { key: 'Enter' })
+    expect(onGroupActivate).toHaveBeenCalledTimes(1)
+    expect(onGroupActivate.mock.calls[0][0].id).toBe('g1')
+    fireEvent.keyDown(groupRow, { key: ' ' })
+    expect(onGroupActivate).toHaveBeenCalledTimes(2)
+
+    // 未分组虚拟分组：Enter/Space 走现有过滤 toggle。
+    const ungroupedRow = screen
+      .getByTestId('tree-ungrouped')
+      .querySelector(':scope > .tree-row') as HTMLElement
+    act(() => ungroupedRow.focus())
+    fireEvent.keyDown(ungroupedRow, { key: 'Enter' })
+    expect(onUngroupedActivate).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(ungroupedRow, { key: ' ' })
+    expect(onUngroupedActivate).toHaveBeenCalledTimes(2)
+  })
+
+  it('主机/分组行 Shift+F10 与 ContextMenu 打开行菜单（锚点行矩形），Esc 回焦来源行', () => {
+    renderTree()
+    const hostRow = screen.getByTestId('bookmark-b2')
+    act(() => hostRow.focus())
+    fireEvent.keyDown(hostRow, { key: 'F10', shiftKey: true })
+    const hostMenu = screen.getByRole('menu', { name: '主机操作' })
+    expect(within(hostMenu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '连接',
+      '编辑',
+      '取消收藏',
+      '删除',
+    ])
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(document.activeElement).toBe(hostRow)
+
+    fireEvent.keyDown(hostRow, { key: 'ContextMenu' })
+    expect(screen.getByRole('menu', { name: '主机操作' })).toBeTruthy()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+
+    const groupRow = screen
+      .getByTestId('group-g1')
+      .querySelector(':scope > .tree-row') as HTMLElement
+    act(() => groupRow.focus())
+    fireEvent.keyDown(groupRow, { key: 'F10', shiftKey: true })
+    expect(screen.getByRole('menu', { name: '分组操作' })).toBeTruthy()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(document.activeElement).toBe(groupRow)
+  })
+
+  it('空白滚动区 Shift+F10/ContextMenu 打开空白菜单，Esc 回焦容器', () => {
+    const onNewBookmark = vi.fn()
+    renderTree({ contextGroupId: 'g1', onNewBookmark })
+    const root = screen.getByTestId('tree-root')
+    act(() => root.focus())
+    fireEvent.keyDown(root, { key: 'F10', shiftKey: true })
+    const menu = screen.getByRole('menu', { name: '目录操作' })
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '新建主机',
+      '新建分组',
+      '显示全部主机',
+    ])
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Enter' })
+    expect(onNewBookmark).toHaveBeenCalledWith('g1')
+    expect(document.activeElement).toBe(root)
+
+    fireEvent.keyDown(root, { key: 'ContextMenu' })
+    expect(screen.getByRole('menu', { name: '目录操作' })).toBeTruthy()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(document.activeElement).toBe(root)
+  })
+})
+
+describe('H1 R4：虚拟行右键/键盘菜单（复审 M3 死区）', () => {
+  it('全部/收藏/未分组行右键打开与空白同源菜单，归属固定 null（不沿用当前真实分组）', () => {
+    const onNewBookmark = vi.fn()
+    const onNewGroup = vi.fn()
+    const onAllActivate = vi.fn()
+    // 当前过滤为真实分组 g1，但虚拟节点不是真实分组：归属仍为 null。
+    renderTree({ contextGroupId: 'g1', onNewBookmark, onNewGroup, onAllActivate })
+
+    const ungroupedRow = (): HTMLElement =>
+      screen.getByTestId('tree-ungrouped').querySelector(':scope > .tree-row') as HTMLElement
+    const virtualRows = [
+      screen.getByTestId('tree-all'),
+      screen.getByTestId('tree-favorites'),
+      ungroupedRow(),
+    ]
+    for (const row of virtualRows) {
+      fireEvent.contextMenu(row)
+      const menu = screen.getByRole('menu', { name: '目录操作' })
+      expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+        '新建主机',
+        '新建分组',
+        '显示全部主机',
+      ])
+      // 首项聚焦（共享 ContextMenu 语义）；Esc 回焦来源行。
+      expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '新建主机' }))
+      fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(document.activeElement).toBe(row)
+    }
+
+    fireEvent.contextMenu(screen.getByTestId('tree-favorites'))
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '新建主机' }))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+
+    fireEvent.contextMenu(screen.getByTestId('tree-favorites'))
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '新建分组' }))
+    expect(onNewGroup).toHaveBeenLastCalledWith(null)
+
+    fireEvent.contextMenu(ungroupedRow())
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '显示全部主机' }))
+    expect(onAllActivate).toHaveBeenCalledTimes(1)
+  })
+
+  it('虚拟行 Shift+F10/ContextMenu 键同样打开菜单（真实焦点路径，归属 null）', () => {
+    const onNewBookmark = vi.fn()
+    renderTree({ contextGroupId: 'g1', onNewBookmark })
+    const allRow = screen.getByTestId('tree-all')
+    expect(allRow.tabIndex).toBe(0)
+    act(() => allRow.focus())
+    fireEvent.keyDown(allRow, { key: 'F10', shiftKey: true })
+    const menu = screen.getByRole('menu', { name: '目录操作' })
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '新建主机' }))
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Enter' })
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+    expect(document.activeElement).toBe(allRow)
+
+    // 未分组行：ContextMenu 键等价。
+    const ungroupedRow = screen
+      .getByTestId('tree-ungrouped')
+      .querySelector(':scope > .tree-row') as HTMLElement
+    act(() => ungroupedRow.focus())
+    fireEvent.keyDown(ungroupedRow, { key: 'ContextMenu' })
+    expect(screen.getByRole('menu', { name: '目录操作' })).toBeTruthy()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(document.activeElement).toBe(ungroupedRow)
   })
 })

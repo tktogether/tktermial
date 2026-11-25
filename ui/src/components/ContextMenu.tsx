@@ -5,8 +5,12 @@
 //! - `role="menu"` / `role="menuitem"`；打开聚焦首个可用项（禁用项跳过）；
 //! - ArrowUp/Down 循环、Home/End 首末、Enter/Space 执行、Esc 关闭、Tab 关闭
 //!   （不拦截默认 Tab，关闭后由来源元素继续原生焦点顺序）；
-//! - 点击外部（捕获阶段 pointerdown/click）/窗口 resize / 其他区域
-//!   contextmenu 关闭（外部 stopPropagation 不影响）；菜单内部点击不关闭；
+//! - 点击外部（捕获阶段 pointerdown/click）/窗口 resize / 任意滚动 /
+//!   其他区域 contextmenu 关闭（外部 stopPropagation 不影响）；菜单内部
+//!   点击不关闭；
+//! - 可选 `ignorePointerDownRef`：指定触发元素（及其后代）上的
+//!   pointerdown/click 视为“由调用方自行处理”（如台账“更多”按钮的再次
+//!   点击关闭），不触发外部关闭；其他外部按钮仍照常关闭；
 //! - 近右/下窗沿向左/上翻转，并夹紧在视口内（4px 边距）；
 //! - Esc/Tab/执行条目后焦点归还来源（`returnFocusRef`）；外部点击不抢焦点。
 //!
@@ -29,6 +33,8 @@ export interface ContextMenuEntry {
   danger?: boolean
   disabled?: boolean
   title?: string
+  /** 禁用原因等补充说明的 visually-hidden 文本 id（aria-describedby）。 */
+  descriptionId?: string
 }
 
 export interface ContextMenuProps {
@@ -40,6 +46,9 @@ export interface ContextMenuProps {
   onClose: () => void
   /** 关闭后回焦来源（行/按钮/滚动容器）。 */
   returnFocusRef?: RefObject<HTMLElement | null>
+  /** 触发元素：其（含后代）pointerdown/click 不触发外部关闭，由调用方
+   * 自行处理开关（避免“pointerdown 关闭后 click 又重开”）。 */
+  ignorePointerDownRef?: RefObject<HTMLElement | null>
   /** 可访问名称（role=menu 的 aria-label）。 */
   label?: string
   /** 附加类名（如台账 more-menu 的既有 `.ledger-more`）。 */
@@ -60,6 +69,7 @@ export default function ContextMenu({
   entries,
   onClose,
   returnFocusRef,
+  ignorePointerDownRef,
   label,
   className,
   testId = 'context-menu',
@@ -103,29 +113,44 @@ export default function ContextMenu({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, x, y])
 
-  // 外部点击/指针按下/右键/窗口尺寸变化关闭；点击菜单内部不关闭（菜单根
-  // stopPropagation）。监听固定在 window 捕获阶段：外部目标在冒泡阶段
-  // stopPropagation（行/按钮的既有阻断）时，外部点击仍能关闭菜单。
+  // 外部点击/指针按下/右键/滚动/窗口尺寸变化关闭；点击菜单内部不关闭
+  // （菜单根 stopPropagation）。监听固定在 window 捕获阶段：外部目标在冒泡
+  // 阶段 stopPropagation（行/按钮的既有阻断）时，外部点击仍能关闭菜单。
+  // 触发元素（ignorePointerDownRef）上的 pointerdown/click 交给调用方
+  // 处理开关，不做外部关闭。
   useEffect(() => {
     if (!open) return
     const isInside = (target: EventTarget | null): boolean =>
       menuRef.current !== null && target instanceof Node && menuRef.current.contains(target)
+    const isTrigger = (target: EventTarget | null): boolean => {
+      const trigger = ignorePointerDownRef?.current
+      return (
+        trigger !== null &&
+        trigger !== undefined &&
+        target instanceof Node &&
+        trigger.contains(target)
+      )
+    }
     const closeIfOutside = (event: Event): void => {
-      if (isInside(event.target)) return
+      if (isInside(event.target) || isTrigger(event.target)) return
       onClose()
     }
+    const onScroll = (): void => onClose()
     const onResize = (): void => onClose()
     window.addEventListener('pointerdown', closeIfOutside, true)
     window.addEventListener('click', closeIfOutside, true)
     window.addEventListener('contextmenu', closeIfOutside, true)
+    // 滚动关闭覆盖树/台账/文件列表：任何滚动容器（捕获）滚动即关闭。
+    window.addEventListener('scroll', onScroll, true)
     window.addEventListener('resize', onResize)
     return () => {
       window.removeEventListener('pointerdown', closeIfOutside, true)
       window.removeEventListener('click', closeIfOutside, true)
       window.removeEventListener('contextmenu', closeIfOutside, true)
+      window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', onResize)
     }
-  }, [open, onClose])
+  }, [open, onClose, ignorePointerDownRef])
 
   /** 可用项索引（Arrow/Home/End 的移动域）。 */
   const enabledIndexes = (): number[] =>
@@ -234,6 +259,7 @@ export default function ContextMenu({
           role="menuitem"
           className={`ctx-item${entry.danger === true ? ' danger' : ''}`}
           title={entry.title}
+          aria-describedby={entry.descriptionId}
           disabled={entry.disabled === true}
           onClick={() => activate(entry)}
         >

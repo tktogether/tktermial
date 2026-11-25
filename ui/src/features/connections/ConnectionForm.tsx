@@ -124,11 +124,18 @@ export default function ConnectionForm({
 
   // 打开表单时生成一次新书签 id；提交路径不再生成（防重复提交产生两本书签）。
   const [bookmarkId] = useState(() => bookmark?.id ?? crypto.randomUUID())
+  // 新建时的初始分组只接受真实存在的分组 id：目录/台账可能把虚拟过滤
+  // 哨兵（__ungrouped__/__favorites__）或已删除分组传给表单，直接上行会
+  // 让后端 UUID 反序列化失败；非法值回落未分组（null），表单内可重选。
+  const safeInitialGroupId =
+    initialGroupId !== null && groups.some((group) => group.id === initialGroupId)
+      ? initialGroupId
+      : null
   const [name, setName] = useState(bookmark?.name ?? '')
   const [host, setHost] = useState(bookmark?.host ?? '')
   const [port, setPort] = useState(String(bookmark?.port ?? 22))
   const [username, setUsername] = useState(bookmark?.username ?? '')
-  const [groupId, setGroupId] = useState(bookmark?.group_id ?? initialGroupId ?? '')
+  const [groupId, setGroupId] = useState(bookmark?.group_id ?? safeInitialGroupId ?? '')
 
   const boundCredential = useMemo(() => {
     const found = credentials.find((c) => c.id === bookmark?.credential_id) ?? null

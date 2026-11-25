@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { downloadDir, homeDir } from '@tauri-apps/api/path'
 import RemoteBrowser from '../RemoteBrowser'
+import RemoteOnlyPane from '../RemoteOnlyPane'
 import { useTransferStore } from '../transferStore'
 import { useSftpViewContextStore } from '../sftpViewContext'
 import { useDownloadSettingsStore } from '../../settings/downloadSettings'
@@ -238,5 +239,40 @@ describe('单栏直接下载冲突闭环', () => {
     expect(
       invokeMock.mock.calls.filter(([command]) => command === 'local_create_dir'),
     ).toEqual([['local_create_dir', { path: `${HOME}/docs` }]])
+  })
+})
+describe('RemoteOnlyPane 冲突透传', () => {
+  it('单栏下载冲突经 RemoteOnlyPane 注入的 onConflict 上抛并重入队', async () => {
+    addResponses = [[{ conflict: true, rename_candidate: RENAME_CANDIDATE }], [{ id: 11 }]]
+    const onConflict = vi.fn<ConflictHandler>(
+      async () => 'overwrite' as ConflictStrategy,
+    )
+    render(
+      <RemoteOnlyPane
+        contextKey="single-conflict"
+        hostId="bm-1"
+        sessionId={SESSION_ID}
+        onConflict={onConflict}
+      />,
+    )
+
+    const row = await screen.findByTestId('remote-entry-a.txt')
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('remote-browser').getAttribute('data-peer-path'),
+      ).toBe(`${HOME}/Downloads`),
+    )
+    fireEvent.click(within(row).getByRole('button', { name: '下载 a.txt' }))
+
+    await waitFor(() => expect(onConflict).toHaveBeenCalledTimes(1))
+    expect(onConflict.mock.calls[0]?.[0]).toEqual({
+      session_id: SESSION_ID,
+      direction: 'download',
+      local_path: `${HOME}/Downloads/a.txt`,
+      remote_path: '/a.txt',
+    } satisfies TransferJob)
+    expect(onConflict.mock.calls[0]?.[1]).toBe(RENAME_CANDIDATE)
+    await waitFor(() => expect(addCalls()).toHaveLength(2))
+    expect(addCalls()[1]?.jobs[0]).toMatchObject({ conflict: 'overwrite' })
   })
 })

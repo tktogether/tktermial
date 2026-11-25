@@ -102,10 +102,12 @@ describe('LedgerTable 台账', () => {
     const onConnect = vi.fn()
     render(<Harness onConnect={onConnect} />)
 
-    // 未选中：无行可获得 Tab 焦点（roving 全 -1）。
-    for (const row of document.querySelectorAll('.ledger-table tbody tr')) {
-      expect((row as HTMLElement).tabIndex).toBe(-1)
-    }
+    // 未选中：首行是单一 roving Tab 停靠（R4：表格始终有键盘入口），其余 -1。
+    const allRows = Array.from(
+      document.querySelectorAll<HTMLElement>('.ledger-table tbody tr'),
+    )
+    expect(allRows[0].tabIndex).toBe(0)
+    for (const row of allRows.slice(1)) expect(row.tabIndex).toBe(-1)
 
     // ↓↓ 选中第二行后：选中行 tabIndex=0，可 Tab 进入；行内 Enter 接通。
     const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除')
@@ -465,5 +467,88 @@ describe('H1：台账右键菜单（行/空白）', () => {
     const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除')
     fireEvent.contextMenu(input)
     expect(screen.queryByRole('menu')).toBeNull()
+  })
+})
+
+describe('H1 R4：键盘入口与“更多”触发元素', () => {
+  it('“更多”按钮真实序列（pointerdown → click）：同一按钮再次点击最终关闭', () => {
+    render(<Harness onConnect={vi.fn()} />)
+    const row = screen.getByTestId('ledger-b1')
+    const more = within(row).getByRole('button', { name: '更多操作' }) as HTMLButtonElement
+
+    // 第一次：pointerdown + click 打开（菜单关闭时无外部监听）。
+    fireEvent.pointerDown(more)
+    fireEvent.click(more)
+    expect(screen.getByRole('menu', { name: '主机操作' })).toBeTruthy()
+    expect(document.querySelector('.ledger-more')).toBeTruthy()
+
+    // 第二次：pointerdown 不再被 ContextMenu 当成外部点击关闭，click 由
+    // toggleMoreMenu 关闭——不会出现“关闭后又重开”。
+    fireEvent.pointerDown(more)
+    fireEvent.click(more)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.querySelector('.ledger-more')).toBeNull()
+    expect(document.activeElement).toBe(more)
+  })
+
+  it('其他外部 stopPropagation 按钮仍关闭菜单（window 捕获）且动作照常执行', () => {
+    const onConnect = vi.fn()
+    render(<Harness onConnect={onConnect} />)
+    const row = screen.getByTestId('ledger-b1')
+    fireEvent.click(within(row).getByRole('button', { name: '更多操作' }))
+    expect(screen.getByRole('menu', { name: '主机操作' })).toBeTruthy()
+
+    const connect = within(row).getByRole('button', { name: '连接' })
+    fireEvent.pointerDown(connect)
+    fireEvent.click(connect)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(onConnect).toHaveBeenCalledTimes(1)
+  })
+
+  it('已聚焦行 Shift+F10 / ContextMenu 打开行菜单，Esc 回焦行；空白区可聚焦并开空白菜单', () => {
+    render(<Harness onConnect={vi.fn()} onNewBookmark={vi.fn()} />)
+    const row = screen.getByTestId('ledger-b2')
+    expect(row.tabIndex).toBe(-1)
+    // 首行是 Tab 停靠；ArrowDown 把选中与焦点移到第二行（既有行为）。
+    const first = screen.getByTestId('ledger-b1')
+    expect(first.tabIndex).toBe(0)
+    first.focus()
+    // 无选中时首次 ArrowDown 选中首行；再次 ArrowDown 才到第二行。
+    fireEvent.keyDown(first, { key: 'ArrowDown' })
+    fireEvent.keyDown(first, { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(row)
+    expect(row.tabIndex).toBe(0)
+
+    // 真实焦点路径：行自身聚焦 + Shift+F10。
+    fireEvent.keyDown(row, { key: 'F10', shiftKey: true })
+    const menu = screen.getByRole('menu', { name: '主机操作' })
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '连接',
+      '编辑',
+      '收藏',
+      '删除',
+    ])
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '连接' }))
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(document.activeElement).toBe(row)
+
+    // ContextMenu 键等价。
+    fireEvent.keyDown(row, { key: 'ContextMenu' })
+    expect(screen.getByRole('menu', { name: '主机操作' })).toBeTruthy()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+
+    // 空白滚动区：明确 Tab 停靠 + 快捷键开空白菜单，关闭回焦容器。
+    const scroll = document.querySelector('.ledger-scroll') as HTMLElement
+    expect(scroll.tabIndex).toBe(0)
+    scroll.focus()
+    fireEvent.keyDown(scroll, { key: 'F10', shiftKey: true })
+    expect(screen.getByRole('menu', { name: '主机列表操作' })).toBeTruthy()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(scroll)
+
+    scroll.focus()
+    fireEvent.keyDown(scroll, { key: 'ContextMenu' })
+    expect(screen.getByRole('menu', { name: '主机列表操作' })).toBeTruthy()
   })
 })

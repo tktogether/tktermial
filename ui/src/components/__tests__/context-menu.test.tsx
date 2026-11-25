@@ -47,9 +47,33 @@ function Host(props: {
   )
 }
 
-function entriesOf(labels: Array<string | { label: string; disabled?: boolean; danger?: boolean; title?: string }>, action = vi.fn()): ContextMenuEntry[] {
+function entriesOf(labels: Array<string | { label: string; disabled?: boolean; danger?: boolean; title?: string; descriptionId?: string }>, action = vi.fn()): ContextMenuEntry[] {
   return labels.map((item) =>
     typeof item === 'string' ? { label: item, action } : { ...item, action },
+  )
+}
+
+/** 触发元素排除宿主：pointerdown/click 落在开关按钮时不外部关闭，由宿主
+ * 自己的 click 处理器切换开关（模拟台账“更多”按钮）。 */
+function TriggerHost() {
+  const [open, setOpen] = useState(true)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  return (
+    <div>
+      <button ref={triggerRef} type="button" onClick={() => setOpen((value) => !value)}>
+        开关
+      </button>
+      <ContextMenu
+        open={open}
+        x={40}
+        y={40}
+        entries={entriesOf(['甲'])}
+        onClose={() => setOpen(false)}
+        returnFocusRef={triggerRef}
+        ignorePointerDownRef={triggerRef}
+        label="开关菜单"
+      />
+    </div>
   )
 }
 
@@ -196,5 +220,58 @@ describe('ContextMenu 共享右键菜单', () => {
     expect(document.activeElement).toBe(menu)
     fireEvent.keyDown(menu, { key: 'ArrowDown' })
     expect(document.activeElement).toBe(menu)
+  })
+
+  it('ignorePointerDownRef：触发元素 pointerdown 不关闭；click 由宿主切换并最终关闭', () => {
+    render(<TriggerHost />)
+    const trigger = screen.getByRole('button', { name: '开关' })
+    expect(screen.getByRole('menu', { name: '开关菜单' })).toBeTruthy()
+
+    // 真实序列：pointerdown 不被当成外部点击（否则 click 后又重开）。
+    fireEvent.pointerDown(trigger)
+    expect(screen.getByRole('menu', { name: '开关菜单' })).toBeTruthy()
+    fireEvent.click(trigger)
+    expect(screen.queryByRole('menu')).toBeNull()
+
+    // 再次点击（菜单关闭态）→ 宿主正常打开。
+    fireEvent.click(trigger)
+    expect(screen.getByRole('menu', { name: '开关菜单' })).toBeTruthy()
+  })
+
+  it('菜单打开期间滚动（捕获）关闭；卸载时清理 scroll 监听', () => {
+    const addSpy = vi.spyOn(window, 'addEventListener')
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    const view = render(<Host entries={entriesOf(['甲'])} />)
+    expect(screen.getByRole('menu')).toBeTruthy()
+
+    // 内部/外部容器滚动都会冒泡到 window 捕获监听。
+    fireEvent.scroll(document.body)
+    expect(screen.queryByRole('menu')).toBeNull()
+
+    // 重新打开：验证捕获注册（scroll, capture=true）。
+    fireEvent.click(screen.getByRole('button', { name: '来源' }))
+    expect(screen.getByRole('menu')).toBeTruthy()
+    const scrollAdd = addSpy.mock.calls.find(
+      ([type, , options]) => type === 'scroll' && options === true,
+    )
+    expect(scrollAdd).toBeTruthy()
+
+    view.unmount()
+    const scrollRemove = removeSpy.mock.calls.find(
+      ([type, , options]) => type === 'scroll' && options === true,
+    )
+    expect(scrollRemove).toBeTruthy()
+  })
+
+  it('条目 descriptionId 写入 aria-describedby（禁用原因可读）', () => {
+    render(
+      <Host
+        entries={entriesOf([
+          { label: '下载', disabled: true, title: '目录不可用', descriptionId: 'reason-1' },
+        ])}
+      />,
+    )
+    const item = within(screen.getByRole('menu')).getByRole('menuitem', { name: '下载' })
+    expect(item.getAttribute('aria-describedby')).toBe('reason-1')
   })
 })

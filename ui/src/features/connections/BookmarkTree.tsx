@@ -19,9 +19,19 @@
 //! accent 竖条（--row-indent）。删除经 ConfirmDialog 确认，数据操作归上层（App）。
 //! 分组折叠由 App 持久化（tk-workspace-state）。
 //!
-//! 右键菜单（H1）：目录空白 / 主机行 / 分组行统一走共享 ContextMenu（键盘、
-//! 外部点击、窗沿翻转、关闭回焦）；主机行菜单 = 连接/编辑/收藏切换/删除，
-//! 空白菜单 = 新建主机/新建分组/显示全部主机（归属按当前真实分组预置）。
+//! 右键菜单（H1）：目录空白 / 主机行 / 分组行 / 虚拟节点（全部/收藏/未分组）
+//! 统一走共享 ContextMenu（键盘、外部点击、窗沿翻转、关闭回焦）；主机行菜单 =
+//! 连接/编辑/收藏切换/删除，空白菜单 = 新建主机/新建分组/显示全部主机（归属按
+//! 当前真实分组预置）。虚拟节点与目录空白同源，但归属固定 null（不是真实分组）。
+//!
+//! 键盘入口（R4）：树容器为单一 Tab 停靠，行采用 roving tabindex（默认「全部」
+//! 行 0，焦点在行内时 ArrowUp/Down 在可见行间移动）；主机行 Enter/Space =
+//! 单击（选中并切直接父组），分组行 Enter/Space = 过滤 toggle；行内
+//! Shift+F10 / ContextMenu 键按行类型打开同一菜单（锚点=行矩形），虚拟节点
+//! 打开与目录空白同源菜单，空白滚动区同样可聚焦并以快捷键打开空白菜单；
+//! 菜单关闭回焦来源行/容器。
+//! 底部“新建主机/新建分组”与空白菜单同源（realContextGroupId），不泄漏
+//! 收藏/未分组哨兵。
 
 import { useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -111,6 +121,8 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   const [menu, setMenu] = useState<CtxMenu | null>(null)
   // 菜单关闭后的回焦来源（行/滚动容器；ContextMenu 读取，不参与渲染）。
   const menuReturnRef = useRef<HTMLElement | null>(null)
+  // roving tabindex：null = 默认「全部」行可 Tab；焦点进入某行后该行接管。
+  const [rovingRow, setRovingRow] = useState<string | null>(null)
   const [pending, setPending] = useState<PendingConfirm | null>(null)
 
   /** 当前过滤对应的真实分组 id：收藏/未分组哨兵、空过滤与已删除分组均回落
@@ -171,56 +183,164 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
     setMenu({ x, y, label, entries })
   }
 
+  /** 键盘/鼠标共用的行菜单锚点：行矩形左上 + 8px，近下窗沿由菜单自身翻转。 */
+  const rectAnchor = (element: HTMLElement): { x: number; y: number } => {
+    const rect = element.getBoundingClientRect()
+    return { x: rect.left + 8, y: rect.bottom }
+  }
+
+  const groupMenuEntries = (group: Group): ContextMenuEntry[] => [
+    { label: t('tree.ctxNewBookmark'), action: () => props.onNewBookmark(group.id) },
+    { label: t('tree.ctxNewGroup'), action: () => props.onNewGroup(group.id) },
+    { label: t('tree.ctxEditGroup'), action: () => props.onEditGroup(group) },
+    {
+      label: t('tree.ctxDeleteGroup'),
+      danger: true,
+      action: () => confirmDeleteGroup(group),
+    },
+  ]
+
+  /** 主机行菜单（H1）：连接/编辑/收藏切换/删除；收藏回调缺失时置灰。 */
+  const bookmarkMenuEntries = (bookmark: Bookmark): ContextMenuEntry[] => [
+    { label: t('tree.ctxConnect'), action: () => props.onConnectBookmark(bookmark) },
+    { label: t('tree.ctxEdit'), action: () => props.onEditBookmark(bookmark) },
+    {
+      label: bookmark.favorite ? t('tree.ctxUnfavorite') : t('tree.ctxFavorite'),
+      action: () => props.onToggleFavorite?.(bookmark),
+      disabled: props.onToggleFavorite === undefined,
+    },
+    {
+      label: t('tree.ctxDelete'),
+      danger: true,
+      action: () => confirmDeleteBookmark(bookmark),
+    },
+  ]
+
+  /** 空白/虚拟行菜单条目（同源）：归属分组由调用方给出；虚拟节点与未分组
+   * 行不是真实分组，传 null，保证“新建主机/新建分组”不落到任何分组。 */
+  const treeBlankMenuEntries = (groupId: string | null): ContextMenuEntry[] => [
+    {
+      label: t('tree.ctxNewBookmark'),
+      action: () => props.onNewBookmark(groupId),
+    },
+    {
+      label: t('tree.ctxNewGroup'),
+      action: () => props.onNewGroup(groupId),
+    },
+    { label: t('tree.ctxShowAll'), action: () => props.onAllActivate() },
+  ]
+
+  /** 空白菜单条目（H1）：新建主机/新建分组按当前真实分组预置归属。 */
+  const blankMenuEntries = (): ContextMenuEntry[] =>
+    treeBlankMenuEntries(realContextGroupId)
+
   const groupMenu = (group: Group, e: React.MouseEvent<HTMLElement>): void => {
     e.preventDefault()
     e.stopPropagation()
-    openMenu(e.currentTarget, e.clientX, e.clientY, t('tree.menuGroup'), [
-      { label: t('tree.ctxNewBookmark'), action: () => props.onNewBookmark(group.id) },
-      { label: t('tree.ctxNewGroup'), action: () => props.onNewGroup(group.id) },
-      { label: t('tree.ctxEditGroup'), action: () => props.onEditGroup(group) },
-      {
-        label: t('tree.ctxDeleteGroup'),
-        danger: true,
-        action: () => confirmDeleteGroup(group),
-      },
-    ])
+    openMenu(e.currentTarget, e.clientX, e.clientY, t('tree.menuGroup'), groupMenuEntries(group))
   }
 
-  /** 主机行菜单（H1）：连接/编辑/收藏切换/删除；收藏回调缺失时置灰。 */
   const bookmarkMenu = (bookmark: Bookmark, e: React.MouseEvent<HTMLElement>): void => {
     e.preventDefault()
     e.stopPropagation()
-    openMenu(e.currentTarget, e.clientX, e.clientY, t('tree.menuHost'), [
-      { label: t('tree.ctxConnect'), action: () => props.onConnectBookmark(bookmark) },
-      { label: t('tree.ctxEdit'), action: () => props.onEditBookmark(bookmark) },
-      {
-        label: bookmark.favorite ? t('tree.ctxUnfavorite') : t('tree.ctxFavorite'),
-        action: () => props.onToggleFavorite?.(bookmark),
-        disabled: props.onToggleFavorite === undefined,
-      },
-      {
-        label: t('tree.ctxDelete'),
-        danger: true,
-        action: () => confirmDeleteBookmark(bookmark),
-      },
-    ])
+    openMenu(
+      e.currentTarget,
+      e.clientX,
+      e.clientY,
+      t('tree.menuHost'),
+      bookmarkMenuEntries(bookmark),
+    )
   }
 
   /** 目录空白菜单（H1）：新建主机/新建分组按当前真实分组预置归属。 */
+  const openBlankMenu = (trigger: HTMLElement, x: number, y: number): void => {
+    openMenu(trigger, x, y, t('tree.menuBlank'), blankMenuEntries())
+  }
+
   const blankMenu = (e: React.MouseEvent<HTMLDivElement>): void => {
     e.preventDefault()
     e.stopPropagation()
-    openMenu(e.currentTarget, e.clientX, e.clientY, t('tree.menuBlank'), [
-      {
-        label: t('tree.ctxNewBookmark'),
-        action: () => props.onNewBookmark(realContextGroupId),
-      },
-      {
-        label: t('tree.ctxNewGroup'),
-        action: () => props.onNewGroup(realContextGroupId),
-      },
-      { label: t('tree.ctxShowAll'), action: () => props.onAllActivate() },
-    ])
+    openBlankMenu(e.currentTarget, e.clientX, e.clientY)
+  }
+
+  /** 虚拟行（全部/收藏/未分组）菜单：与目录空白同源，但归属固定 null
+   * （虚拟节点不是真实分组；修复复审 M3 的右键/键盘死区）。 */
+  const openVirtualMenu = (trigger: HTMLElement, x: number, y: number): void => {
+    openMenu(trigger, x, y, t('tree.menuBlank'), treeBlankMenuEntries(null))
+  }
+
+  /** 行 roving 停靠：默认仅「全部」行 Tab 可达；焦点行记录后随焦点移动。 */
+  const rowTabIndex = (key: string): number => {
+    if (rovingRow === null) return key === 'virtual:tree-all' ? 0 : -1
+    return rovingRow === key ? 0 : -1
+  }
+
+  /** 行键盘入口：Enter/Space 执行主操作；Shift+F10 / ContextMenu 打开行菜单。
+   * 仅在事件源为行本身时处理（行内按钮/输入保留原生激活）。 */
+  const onRowKeyDown = (
+    e: React.KeyboardEvent<HTMLElement>,
+    primary: () => void,
+    menu?: (trigger: HTMLElement, x: number, y: number) => void,
+  ): void => {
+    if (e.target !== e.currentTarget) return
+    if (e.key === 'Enter' || e.key === ' ') {
+      // 阻断全局 Enter（图签动作位）与 Space 原生滚动；单次执行行主操作。
+      e.preventDefault()
+      e.stopPropagation()
+      primary()
+      return
+    }
+    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+      e.preventDefault()
+      e.stopPropagation()
+      if (menu !== undefined) {
+        const anchor = rectAnchor(e.currentTarget)
+        menu(e.currentTarget, anchor.x, anchor.y)
+      }
+    }
+  }
+
+  /** 树容器按键：空白区快捷键开空白菜单；行间 ArrowUp/Down 移动 roving 焦点。 */
+  const onTreeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
+    const container = e.currentTarget
+    const targetRow =
+      e.target instanceof Element ? e.target.closest<HTMLElement>('[data-tree-row]') : null
+    if (targetRow === null || !container.contains(targetRow)) {
+      if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+        e.preventDefault()
+        e.stopPropagation()
+        const anchor = rectAnchor(container)
+        openBlankMenu(container, anchor.x, anchor.y)
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        const first = container.querySelector<HTMLElement>('[data-tree-row]')
+        if (first !== null) {
+          first.focus()
+          setRovingRow(first.dataset.treeRow ?? null)
+        }
+      }
+      return
+    }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+    e.preventDefault()
+    e.stopPropagation()
+    const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-tree-row]'))
+    if (rows.length === 0) return
+    const index = rows.indexOf(targetRow)
+    const delta = e.key === 'ArrowDown' ? 1 : -1
+    const next = Math.min(rows.length - 1, Math.max(0, index + delta))
+    const nextRow = rows[next]
+    nextRow.focus()
+    setRovingRow(nextRow.dataset.treeRow ?? null)
+  }
+
+  /** 焦点进入行时更新 roving 停靠（点击 tabIndex=-1 行也会聚焦）。 */
+  const onTreeFocus = (e: React.FocusEvent<HTMLDivElement>): void => {
+    const row =
+      e.target instanceof Element ? e.target.closest<HTMLElement>('[data-tree-row]') : null
+    if (row !== null && e.currentTarget.contains(row)) {
+      setRovingRow(row.dataset.treeRow ?? null)
+    }
   }
 
   /** 主机叶子（Round 5 方案 A，纯名称）：编号 + Server 图标 + 名称（ellipsis，
@@ -240,17 +360,27 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
       <div
         key={bookmark.id}
         data-testid={`bookmark-${bookmark.id}`}
+        data-tree-row={`bookmark:${bookmark.id}`}
         className={`tree-row tree-bookmark${selectedId === bookmark.id ? ' selected' : ''}`}
         style={{
           paddingLeft: ROW_BASE_PADDING + depth * INDENT_STEP,
           // 选中竖条定位到层级缩进起点左侧（components.css .tree-row.selected::before）。
           '--row-indent': `${ROW_BASE_PADDING + depth * INDENT_STEP}px`,
         } as CSSProperties}
-        // tabIndex=-1：可被右键菜单关闭后回焦，不增加 Tab 停靠点。
-        tabIndex={-1}
+        // roving tabindex（R4）：默认非 Tab 停靠，焦点进入后接管；可被菜单
+        // 关闭回焦。Enter/Space = 单击选中，Shift+F10 = 行菜单。
+        tabIndex={rowTabIndex(`bookmark:${bookmark.id}`)}
         onClick={() => props.onSelectBookmark(bookmark)}
         onDoubleClick={() => props.onConnectBookmark(bookmark)}
         onContextMenu={(e) => bookmarkMenu(bookmark, e)}
+        onKeyDown={(e) =>
+          onRowKeyDown(
+            e,
+            () => props.onSelectBookmark(bookmark),
+            (trigger, x, y) =>
+              openMenu(trigger, x, y, t('tree.menuHost'), bookmarkMenuEntries(bookmark)),
+          )
+        }
       >
         <Server size={14} strokeWidth={1.5} aria-hidden="true" className="tree-icon" />
         <span className="tree-name" title={`${bookmark.name} · ${bookmark.host}:${bookmark.port}`}>
@@ -293,13 +423,22 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
     return (
       <div key={group.id} data-testid={`group-${group.id}`} className="tree-branch tree-group">
         <div
+          data-tree-row={`group:${group.id}`}
           className={`tree-row${contextGroupId === group.id ? ' context' : ''}`}
           style={{ paddingLeft: ROW_BASE_PADDING + depth * INDENT_STEP }}
           title={group.name}
-          tabIndex={-1}
+          tabIndex={rowTabIndex(`group:${group.id}`)}
           // 点击分组 = 上下文/过滤 toggle（App 侧：同组再点解除过滤）。
           onClick={() => props.onGroupActivate(group)}
           onContextMenu={(e) => groupMenu(group, e)}
+          onKeyDown={(e) =>
+            onRowKeyDown(
+              e,
+              () => props.onGroupActivate(group),
+              (trigger, x, y) =>
+                openMenu(trigger, x, y, t('tree.menuGroup'), groupMenuEntries(group)),
+            )
+          }
         >
           <button
             type="button"
@@ -373,7 +512,8 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
 
   /** 「未分组」虚拟分组（Round 5 裁定：顶层不散落主机行）：group_id=null 的
    * 主机归入本组渲染（depth 1 缩进/辅助线/折叠同分组）；计数徽章、点击=
-   * ungrouped 过滤 toggle、选中态同分组行；虚拟组本身不可删除/编辑/新建。 */
+   * ungrouped 过滤 toggle、选中态同分组行；虚拟组本身不可删除/编辑（右键与
+   * 键盘菜单同目录空白，归属固定 null）。 */
   const renderUngrouped = (): React.ReactNode => {
     const ungrouped = bookmarksOf(null)
     if (ungrouped.length === 0) return null
@@ -382,13 +522,23 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
     return (
       <div data-testid="tree-ungrouped" className="tree-branch tree-group">
         <div
+          data-tree-row="ungrouped"
           className={`tree-row${contextGroupId === UNGROUPED_FILTER_ID ? ' context' : ''}`}
           title={t('tree.ungrouped')}
+          tabIndex={rowTabIndex('ungrouped')}
           onClick={() => props.onUngroupedActivate()}
+          onKeyDown={(e) =>
+            onRowKeyDown(
+              e,
+              () => props.onUngroupedActivate(),
+              (trigger, x, y) => openVirtualMenu(trigger, x, y),
+            )
+          }
           onContextMenu={(e) => {
-            // 虚拟分组无应用内菜单；阻断冒泡避免命中目录空白菜单。
+            // 虚拟分组与目录空白同源菜单（归属 null）；阻断冒泡避免空白菜单二次打开。
             e.preventDefault()
             e.stopPropagation()
+            openVirtualMenu(e.currentTarget, e.clientX, e.clientY)
           }}
         >
           <button
@@ -419,7 +569,8 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   }
 
   /** 置顶虚拟节点（Round 5）：全部 / 收藏——样式同分组行（.context 选中态），
-   * 计数徽章同语法，点击上抛 App toggle（无折叠/无右键/无行内动作）。 */
+   * 计数徽章同语法，点击上抛 App toggle（无折叠/无行内动作；右键与键盘菜单
+   * 同目录空白，归属固定 null）。 */
   const renderVirtual = (props_: {
     testid: string
     icon: React.ReactNode
@@ -431,13 +582,23 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   }): React.ReactNode => (
     <div
       data-testid={props_.testid}
+      data-tree-row={`virtual:${props_.testid}`}
       className={`tree-row tree-virtual${props_.active ? ' context' : ''}`}
       title={props_.label}
+      tabIndex={rowTabIndex(`virtual:${props_.testid}`)}
       onClick={props_.onActivate}
+      onKeyDown={(e) =>
+        onRowKeyDown(
+          e,
+          props_.onActivate,
+          (trigger, x, y) => openVirtualMenu(trigger, x, y),
+        )
+      }
       onContextMenu={(e) => {
-        // 置顶虚拟节点（全部/收藏）无应用内菜单；阻断冒泡到目录空白。
+        // 置顶虚拟节点（全部/收藏）与目录空白同源菜单（归属 null）。
         e.preventDefault()
         e.stopPropagation()
+        openVirtualMenu(e.currentTarget, e.clientX, e.clientY)
       }}
     >
       <span
@@ -457,9 +618,12 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
       <div
         className="tree-scroll"
         data-testid="tree-root"
-        // 空白右键菜单的落点与关闭回焦目标；不增加 Tab 停靠点。
-        tabIndex={-1}
+        // 空白区是明确的 Tab 停靠（R4）：Shift+F10/ContextMenu 打开空白菜单，
+        // ArrowDown 进入首行；同时是空白右键菜单落点与关闭回焦目标。
+        tabIndex={0}
         onContextMenu={blankMenu}
+        onFocus={onTreeFocus}
+        onKeyDown={onTreeKeyDown}
       >
         {renderVirtual({
           testid: 'tree-all',
@@ -526,13 +690,23 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         </div>
       </div>
       <div className="tree-footer">
-        {/* 新建主机默认归入上下文分组：点过某分组行后该组即归属上下文；
-         * 无上下文时归未分组（表单内可改）。 */}
-        <button type="button" className="btn" onClick={() => props.onNewBookmark(contextGroupId)}>
+        {/* 新建主机/新建分组默认归入上下文真实分组：收藏/未分组哨兵、已删除
+         * 分组与无过滤均回落未分组（与空白菜单同源，不把哨兵传给表单）。 */}
+        <button
+          type="button"
+          className="btn"
+          data-testid="tree-new-bookmark"
+          onClick={() => props.onNewBookmark(realContextGroupId)}
+        >
           <Plus size={14} strokeWidth={1.5} />
           {t('tree.newBookmark')}
         </button>
-        <button type="button" className="btn" onClick={() => props.onNewGroup(null)}>
+        <button
+          type="button"
+          className="btn"
+          data-testid="tree-new-group"
+          onClick={() => props.onNewGroup(realContextGroupId)}
+        >
           <Plus size={14} strokeWidth={1.5} />
           {t('tree.newGroup')}
         </button>

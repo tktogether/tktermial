@@ -1464,3 +1464,62 @@ describe('credentials_update IPC 参数映射', () => {
     })
   })
 })
+
+describe('H1 R4：initialGroupId 白名单校验', () => {
+  it('哨兵/失效分组回落未分组（groupId=null）；真实分组保留', async () => {
+    const onSave = vi.fn()
+    const view = render(
+      <ConnectionForm
+        bookmark={null}
+        groups={GROUPS}
+        credentials={[]}
+        initialGroupId="__ungrouped__"
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+    const select = screen.getByLabelText('归属分组') as HTMLSelectElement
+    expect(select.value).toBe('')
+
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'web-01' } })
+    fireEvent.change(screen.getByLabelText('主机'), { target: { value: '10.0.0.8' } })
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'ops' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    expect(onSave.mock.calls[0][0].groupId).toBeNull()
+
+    view.unmount()
+    onSave.mockReset()
+    render(
+      <ConnectionForm
+        bookmark={null}
+        groups={GROUPS}
+        credentials={[]}
+        initialGroupId="g2"
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+    expect((screen.getByLabelText('归属分组') as HTMLSelectElement).value).toBe('g2')
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'web-02' } })
+    fireEvent.change(screen.getByLabelText('主机'), { target: { value: '10.0.0.9' } })
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'ops' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    expect(onSave.mock.calls[0][0].groupId).toBe('g2')
+  })
+
+  it('已删除分组 id（不在 groups）同样回落 null，不把未知 UUID 上行', () => {
+    render(
+      <ConnectionForm
+        bookmark={null}
+        groups={GROUPS}
+        credentials={[]}
+        initialGroupId="9a7b6c5d-0000-4000-8000-000000000000"
+        onSave={vi.fn()}
+        onCancel={() => {}}
+      />,
+    )
+    expect((screen.getByLabelText('归属分组') as HTMLSelectElement).value).toBe('')
+  })
+})

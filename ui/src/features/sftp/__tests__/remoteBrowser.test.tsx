@@ -1210,3 +1210,46 @@ describe('远端目录树（F4 Task 3：懒加载、导航与键盘）', () => {
     expect(styles).toMatch(/\.sftp-tree-node\[aria-selected="true"\][^{]*\{[^}]*var\(--sel\)/)
   })
 })
+
+describe('H1 R4：菜单关闭（M2）与键盘入口', () => {
+  it('菜单打开时点击行内 stopPropagation 按钮：捕获监听关闭菜单且按钮动作执行', async () => {
+    listMock.mockResolvedValue([fileEntry('a.txt', 10)])
+    renderBrowser()
+    await screen.findByTestId('remote-entry-a.txt')
+
+    fireEvent.contextMenu(rowOf('a.txt'))
+    expect(document.querySelector('.ctx-menu')).toBeTruthy()
+    // 行内动作按钮的 click 会 stopPropagation；共享 ContextMenu 在 window
+    // 捕获阶段关闭，不受影响。
+    const rename = within(rowOf('a.txt')).getByRole('button', { name: '重命名' })
+    fireEvent.pointerDown(rename)
+    fireEvent.click(rename)
+    expect(document.querySelector('.ctx-menu')).toBeNull()
+    expect(screen.getByRole('dialog')).toBeTruthy()
+  })
+
+  it('外部按钮关闭后菜单焦点不残留；行菜单首项聚焦、Esc 回焦行（真实焦点路径）', async () => {
+    listMock.mockResolvedValue([fileEntry('a.txt', 10)])
+    renderBrowser()
+    await screen.findByTestId('remote-entry-a.txt')
+    const row = rowOf('a.txt')
+
+    // 行可聚焦（roving：首行 Tab 停靠），Shift+F10 打开行菜单。
+    expect(row.tabIndex).toBe(0)
+    row.focus()
+    fireEvent.keyDown(row, { key: 'F10', shiftKey: true })
+    const menu = screen.getByRole('menu', { name: '文件操作' })
+    expect(document.activeElement).toBe(
+      within(menu).getByRole('menuitem', { name: '在资源管理器中显示' }),
+    )
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(document.activeElement).toBe(row)
+
+    // 外部普通按钮（无 stopPropagation）同样关闭。
+    fireEvent.contextMenu(row)
+    expect(screen.getByRole('menu')).toBeTruthy()
+    fireEvent.pointerDown(screen.getByRole('button', { name: '刷新' }))
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+})

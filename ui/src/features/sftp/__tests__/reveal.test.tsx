@@ -185,7 +185,7 @@ describe('远端条目 reveal（需先有本地副本）', () => {
   async function clickRemoteReveal(name: string): Promise<void> {
     fireEvent.contextMenu(screen.getByTestId(`remote-entry-${name}`))
     fireEvent.click(
-      screen.getByRole('button', { name: '在资源管理器中显示' }),
+      screen.getByRole('menuitem', { name: '在资源管理器中显示' }),
     )
   }
 

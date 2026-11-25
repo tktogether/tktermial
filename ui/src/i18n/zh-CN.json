@@ -631,6 +631,8 @@
     "systemDropFailed": "系统拖入处理失败，请重试",
     "revealLocalMissing": "文件不存在或已被移动",
     "revealPopoutDisabled": "弹出窗口不支持定位本地副本，请在主窗口操作",
+    "menuRow": "文件操作",
+    "menuBlank": "目录操作",
     "specialDragUnsupported": "特殊文件或链接不支持拖拽，请使用批量上传/下载",
     "skippedSpecialCount": "跳过特殊文件 {{count}}"
   },
