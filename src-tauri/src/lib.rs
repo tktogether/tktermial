@@ -115,6 +115,8 @@ pub fn run() {
       store_commands::credentials_update,
       store_commands::credentials_delete,
       store_commands::credentials_delete_with_cleanup,
+      store_commands::credentials_convert_to_host,
+      store_commands::credentials_delete_owned_for_bookmark,
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

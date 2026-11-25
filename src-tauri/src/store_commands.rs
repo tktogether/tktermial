@@ -18,11 +18,14 @@ use crate::commands::{AppState, CredentialDeleteResult, CredentialSummary, store
 use crate::session::AppError;
 
 /// 凭证新增载荷：秘密仅本次保存上行（Password secret / Key pem + 可选
-/// passphrase），经加密库落盘，读取侧永不回传。
+/// passphrase），经加密库落盘，读取侧永不回传。`owner_bookmark_id` 有值时
+/// 创建 host-owned 凭证并绑定该主机（H2；秘密仍只存在于加密凭证库）。
 #[derive(serde::Deserialize)]
 pub struct CredentialInput {
     pub name: String,
     pub kind: CredentialInputKind,
+    #[serde(default)]
+    pub owner_bookmark_id: Option<uuid::Uuid>,
 }
 
 /// 与 core `CredentialKind` 对应的上行形态（外部标签序列化，与 SessionKind
@@ -99,16 +102,20 @@ pub fn credentials_list(state: State<'_, AppState>) -> Result<Vec<CredentialSumm
 }
 
 /// 追加凭证（后端生成 id 并返回）；秘密一次性写入加密库并原子落盘。
+/// 带 `owner_bookmark_id` 时创建 host-owned 凭证并绑定该主机。
 #[tauri::command]
 pub fn credentials_add(
     credential: CredentialInput,
     state: State<'_, AppState>,
 ) -> Result<uuid::Uuid, AppError> {
-    state.vault_add(Credential {
-        id: uuid::Uuid::nil(),
-        name: credential.name,
-        kind: into_core_kind(credential.kind),
-    })
+    state.vault_add(
+        Credential {
+            id: uuid::Uuid::nil(),
+            name: credential.name,
+            kind: into_core_kind(credential.kind),
+        },
+        credential.owner_bookmark_id,
+    )
 }
 
 /// 更新凭证（名称/材料）；`kind` 缺省 = 保留原秘密，
@@ -139,10 +146,33 @@ pub fn credentials_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<
 
 /// 删除凭证并解除其全部书签引用（S2）：先清引用后删凭证；两步失败以
 /// `status` 明确返回（`removed` / `cleared_bookmarks` 为两阶段结果）。
+/// host-owned 凭证拒绝（改由主机删除路径调用
+/// [`credentials_delete_owned_for_bookmark`] 清理）。
 #[tauri::command]
 pub fn credentials_delete_with_cleanup(
     id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<CredentialDeleteResult, AppError> {
     state.vault_delete_with_cleanup(id)
+}
+
+/// 把仅被单台主机引用的共享凭证转为 host-owned（H2）：只加绑定，不复制
+/// 秘密、不改 credential_id；返回更新后的 summary。
+#[tauri::command]
+pub fn credentials_convert_to_host(
+    id: uuid::Uuid,
+    owner_bookmark_id: uuid::Uuid,
+    state: State<'_, AppState>,
+) -> Result<CredentialSummary, AppError> {
+    state.vault_convert_to_host(id, owner_bookmark_id)
+}
+
+/// 删除某主机的 host-owned 凭证（H2b 删除主机后调用）：凭证、绑定一并删除
+/// 并落盘；无绑定返回 false，失败可重试。
+#[tauri::command]
+pub fn credentials_delete_owned_for_bookmark(
+    bookmark_id: uuid::Uuid,
+    state: State<'_, AppState>,
+) -> Result<bool, AppError> {
+    state.vault_delete_owned_for_bookmark(bookmark_id)
 }

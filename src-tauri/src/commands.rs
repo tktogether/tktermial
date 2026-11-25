@@ -393,15 +393,26 @@ impl AppState {
         Ok(())
     }
 
-    /// 追加凭证并落盘；返回新 id。落盘失败时回滚内存（store + 索引）。
-    pub fn vault_add(&self, mut credential: Credential) -> Result<uuid::Uuid, AppError> {
+    /// 追加凭证并落盘；返回新 id。`owner` 为 None 时创建共享凭证，
+    /// Some(bookmark_id) 时创建 host-owned 凭证并绑定该主机。落盘失败时回滚
+    /// 内存（store + 索引 + 绑定）。
+    pub fn vault_add(
+        &self,
+        mut credential: Credential,
+        owner: Option<uuid::Uuid>,
+    ) -> Result<uuid::Uuid, AppError> {
         let mut slot = self.vault.lock().expect("vault slot poisoned");
         let VaultSlot::Unlocked { store, index } = &mut *slot else {
             return Err(vault_locked_error());
         };
         credential.id = uuid::Uuid::new_v4();
         let id = credential.id;
-        store.add(credential.clone()).map_err(cred_error)?;
+        match owner {
+            Some(owner) => store
+                .add_host_owned(credential.clone(), owner)
+                .map_err(cred_error)?,
+            None => store.add(credential.clone()).map_err(cred_error)?,
+        };
         index.push(credential);
         if let Err(e) = store.save() {
             index.retain(|c| c.id != id);
@@ -517,13 +528,21 @@ impl AppState {
             .expect("credential gate poisoned");
         if let Some(credential_id) = bookmark.credential_id {
             let slot = self.vault.lock().expect("vault slot poisoned");
-            let VaultSlot::Unlocked { index, .. } = &*slot else {
+            let VaultSlot::Unlocked { store, index } = &*slot else {
                 return Err(vault_locked_error());
             };
             if !index.iter().any(|c| c.id == credential_id) {
                 return Err(AppError::Store(format!(
                     "credential not found: {credential_id}"
                 )));
+            }
+            // H2：host-owned 凭证只允许其 owner 主机引用（禁止复制到其他主机）。
+            if let Some(owner) = store.owner_of(credential_id) {
+                if owner != bookmark.id {
+                    return Err(AppError::Store(format!(
+                        "credential {credential_id} is host-owned by another bookmark"
+                    )));
+                }
             }
         }
         self.bookmarks.upsert(bookmark).map_err(store_error)
@@ -574,6 +593,13 @@ impl AppState {
         let VaultSlot::Unlocked { store, index } = &mut *slot else {
             return Err(vault_locked_error());
         };
+        // H2：host-owned 凭证随主机管理，用户管理面不提供独立删除
+        //（否则会留下仍引用该凭证的主机）；由主机删除路径统一清理。
+        if store.is_host_owned(id) {
+            return Err(AppError::Store(format!(
+                "credential {id} is host-owned; delete its host to remove it"
+            )));
+        }
         let cleared_bookmarks = match self.bookmarks.clear_credential(id) {
             Ok(cleared) => cleared,
             Err(e) => {
@@ -618,26 +644,123 @@ impl AppState {
     }
 
     /// 凭证列表（summary 形态，**不含任何秘密字段**——秘密永不回传前端）。
+    /// H2：每条按 store 的 host_bindings 标注 scope 与 owner；旧库无绑定时
+    /// 全部为 shared。
     pub fn vault_list(&self) -> Result<Vec<CredentialSummary>, AppError> {
         let slot = self.vault.lock().expect("vault slot poisoned");
-        let VaultSlot::Unlocked { index, .. } = &*slot else {
+        let VaultSlot::Unlocked { store, index } = &*slot else {
             return Err(vault_locked_error());
         };
+        let bindings = store.bindings_snapshot();
         Ok(index
             .iter()
-            .map(|c| CredentialSummary {
-                id: c.id,
-                name: c.name.clone(),
-                kind: match c.kind {
-                    CredentialKind::Password { .. } => "password",
-                    CredentialKind::Key { .. } => "key",
-                },
-                has_passphrase: match &c.kind {
-                    CredentialKind::Password { .. } => None,
-                    CredentialKind::Key { passphrase, .. } => Some(passphrase.is_some()),
-                },
-            })
+            .map(|c| summary_of(c, bindings.get(&c.id).copied()))
             .collect())
+    }
+
+    /// 把既有共享凭证转为 host-owned（H2）：bookmark 必须存在且引用该凭证、
+    /// 该凭证仅此一台引用、凭证尚未 host-owned。只加绑定（不复制秘密、不改
+    /// credential_id），保存失败时移除刚写入的绑定（磁盘仍是 shared）。
+    pub fn vault_convert_to_host(
+        &self,
+        id: uuid::Uuid,
+        owner_bookmark_id: uuid::Uuid,
+    ) -> Result<CredentialSummary, AppError> {
+        // 与书签写入/凭证删除共享生命周期域锁：转换期间不允许并发改写引用。
+        let _gate = self
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
+        let slot = self.vault.lock().expect("vault slot poisoned");
+        let VaultSlot::Unlocked { store, index } = &*slot else {
+            return Err(vault_locked_error());
+        };
+        let credential = index
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+            .ok_or_else(|| AppError::Store(format!("credential {id} not found")))?;
+        if store.is_host_owned(id) {
+            return Err(AppError::Store(format!(
+                "credential {id} is already host-owned"
+            )));
+        }
+        let bookmarks = self.bookmarks.list();
+        let owner_bookmark = bookmarks
+            .iter()
+            .find(|b| b.id == owner_bookmark_id)
+            .ok_or_else(|| AppError::Store(format!("bookmark {owner_bookmark_id} not found")))?;
+        if owner_bookmark.credential_id != Some(id) {
+            return Err(AppError::Store(format!(
+                "credential {id} is not bound to bookmark {owner_bookmark_id}"
+            )));
+        }
+        let reference_count = bookmarks
+            .iter()
+            .filter(|b| b.credential_id == Some(id))
+            .count();
+        if reference_count != 1 {
+            return Err(AppError::Store(format!(
+                "credential {id} is referenced by {reference_count} bookmark(s); \
+                 host-owned conversion requires exactly 1"
+            )));
+        }
+        store
+            .convert_to_host(id, owner_bookmark_id)
+            .map_err(cred_error)?;
+        if let Err(e) = store.save() {
+            // 回滚：内存绑定撤销，保持“磁盘 shared / 内存 shared”一致。
+            store.unbind(id);
+            return Err(cred_error(e));
+        }
+        Ok(summary_of(&credential, Some(owner_bookmark_id)))
+    }
+
+    /// 删除某主机的 host-owned 凭证（H2b 删除主机后调用）：按 owner 绑定找到
+    /// 凭证，删除凭证 + 索引项 + 绑定并落盘。无绑定返回 false。若该主机仍存在
+    /// 且引用此凭证则拒绝（避免留下悬空引用，先删主机再清理凭证）。保存失败
+    /// 时恢复凭证与绑定，调用方可重试。
+    pub fn vault_delete_owned_for_bookmark(
+        &self,
+        bookmark_id: uuid::Uuid,
+    ) -> Result<bool, AppError> {
+        let _gate = self
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        let VaultSlot::Unlocked { store, index } = &mut *slot else {
+            return Err(vault_locked_error());
+        };
+        let Some(id) = store.credential_for_owner(bookmark_id) else {
+            return Ok(false);
+        };
+        if self
+            .bookmarks
+            .list()
+            .iter()
+            .any(|b| b.id == bookmark_id && b.credential_id == Some(id))
+        {
+            return Err(AppError::Store(
+                "host-owned credential is still referenced by its host; delete the host first"
+                    .into(),
+            ));
+        }
+        let removed_index = index
+            .iter()
+            .position(|c| c.id == id)
+            .map(|i| index.remove(i));
+        store.delete(id).map_err(cred_error)?;
+        if let Err(e) = store.save() {
+            if let Some(credential) = removed_index {
+                // 先恢复凭证再恢复绑定（bind_owner 要求凭证存在）。
+                let _ = store.add(credential.clone());
+                index.push(credential);
+                let _ = store.bind_owner(id, bookmark_id);
+            }
+            return Err(cred_error(e));
+        }
+        Ok(true)
     }
 
     /// known_hosts 存取器（与会话层共用同一路径与进程内串行化锁）。
@@ -673,6 +796,29 @@ pub struct CredentialSummary {
     pub kind: &'static str,
     /// 密钥凭证是否带口令（计算字段，不落盘）；口令凭证为 None。
     pub has_passphrase: Option<bool>,
+    /// H2 归属："shared" | "host"。host-owned 凭证随主机管理，
+    /// 不出现在凭证库用户管理面（H2b 过滤）。
+    pub scope: &'static str,
+    /// host-owned 时为 owner 主机 id；shared 为 None。
+    pub owner_bookmark_id: Option<uuid::Uuid>,
+}
+
+/// 凭证 → summary（`owner` 来自 store 的 host_bindings；不含秘密）。
+fn summary_of(credential: &Credential, owner: Option<uuid::Uuid>) -> CredentialSummary {
+    CredentialSummary {
+        id: credential.id,
+        name: credential.name.clone(),
+        kind: match credential.kind {
+            CredentialKind::Password { .. } => "password",
+            CredentialKind::Key { .. } => "key",
+        },
+        has_passphrase: match &credential.kind {
+            CredentialKind::Password { .. } => None,
+            CredentialKind::Key { passphrase, .. } => Some(passphrase.is_some()),
+        },
+        scope: if owner.is_some() { "host" } else { "shared" },
+        owner_bookmark_id: owner,
+    }
 }
 
 /// 凭证库状态查询结果。
@@ -3843,7 +3989,7 @@ mod unlock_tests {
         {
             let state = AppState::init(&dir).expect("init");
             state.vault_create(MASTER).expect("create vault");
-            state.vault_add(sample()).expect("add credential");
+            state.vault_add(sample(), None).expect("add credential");
             // drop 释放 Unlocked 槽位 → 重建后为 Locked（走 unlock 路径）。
         }
         let state = AppState::init(&dir).expect("reinit");
@@ -3970,7 +4116,7 @@ mod unlock_tests {
                     pem: zeroize::Zeroizing::new(b"PEM".to_vec()),
                     passphrase: Some(zeroize::Zeroizing::new(b"pass".to_vec())),
                 },
-            })
+            }, None)
             .expect("add key credential");
 
         let list = state.vault_list().expect("list");
@@ -4000,7 +4146,7 @@ mod unlock_tests {
         let dir = temp_dir("vault-delete-write-fail");
         let state = AppState::init(&dir).expect("init");
         state.vault_create(MASTER).expect("create vault");
-        let id = state.vault_add(sample()).expect("add credential");
+        let id = state.vault_add(sample(), None).expect("add credential");
         let vault_path = dir.join("vault.json");
         std::fs::remove_file(&vault_path).expect("remove vault file");
         std::fs::create_dir(&vault_path).expect("block vault path with directory");
@@ -4080,7 +4226,7 @@ mod unlock_tests {
         let dir = temp_dir("vault-cleanup-order");
         let state = AppState::init(&dir).expect("init");
         state.vault_create(MASTER).expect("create vault");
-        let target = state.vault_add(sample()).expect("add target");
+        let target = state.vault_add(sample(), None).expect("add target");
         let other = state
             .vault_add(Credential {
                 id: uuid::Uuid::new_v4(),
@@ -4088,7 +4234,7 @@ mod unlock_tests {
                 kind: CredentialKind::Password {
                     secret: zeroize::Zeroizing::new(b"other".to_vec()),
                 },
-            })
+            }, None)
             .expect("add other");
         let b1 = bookmark_with(Some(target), "web-01");
         let b2 = bookmark_with(Some(target), "web-02");
@@ -4151,7 +4297,7 @@ mod unlock_tests {
         let dir = temp_dir("vault-cleanup-delete-fail");
         let state = AppState::init(&dir).expect("init");
         state.vault_create(MASTER).expect("create vault");
-        let target = state.vault_add(sample()).expect("add target");
+        let target = state.vault_add(sample(), None).expect("add target");
         let b1 = bookmark_with(Some(target), "web-01");
         let b2 = bookmark_with(Some(target), "web-02");
         for b in [&b1, &b2] {
@@ -4204,7 +4350,7 @@ mod unlock_tests {
         let dir = temp_dir("vault-cleanup-clear-fail");
         let state = AppState::init(&dir).expect("init");
         state.vault_create(MASTER).expect("create vault");
-        let target = state.vault_add(sample()).expect("add target");
+        let target = state.vault_add(sample(), None).expect("add target");
         let b1 = bookmark_with(Some(target), "web-01");
         let b2 = bookmark_with(Some(target), "web-02");
         for b in [&b1, &b2] {
@@ -4254,7 +4400,7 @@ mod unlock_tests {
         let dir = temp_dir("vault-cleanup-concurrent");
         let state = Arc::new(AppState::init(&dir).expect("init"));
         state.vault_create(MASTER).expect("create vault");
-        let target = state.vault_add(sample()).expect("add target");
+        let target = state.vault_add(sample(), None).expect("add target");
         let b1 = bookmark_with(Some(target), "web-01");
         let b2 = bookmark_with(Some(target), "web-02");
         state.bookmarks.upsert(b1).expect("upsert b1");
@@ -4302,7 +4448,7 @@ mod unlock_tests {
         let dir = temp_dir("upsert-credential-validate");
         let state = AppState::init(&dir).expect("init");
         state.vault_create(MASTER).expect("create vault");
-        let target = state.vault_add(sample()).expect("add credential");
+        let target = state.vault_add(sample(), None).expect("add credential");
 
         let valid = bookmark_with(Some(target), "web-01");
         state
@@ -4350,7 +4496,7 @@ mod unlock_tests {
         let dir = temp_dir("upsert-gate-block");
         let state = Arc::new(AppState::init(&dir).expect("init"));
         state.vault_create(MASTER).expect("create vault");
-        let target = state.vault_add(sample()).expect("add credential");
+        let target = state.vault_add(sample(), None).expect("add credential");
 
         let gate = state
             .credential_reference_gate
@@ -4391,7 +4537,7 @@ mod unlock_tests {
         let dir = temp_dir("upsert-cleanup-race");
         let state = Arc::new(AppState::init(&dir).expect("init"));
         state.vault_create(MASTER).expect("create vault");
-        let target = state.vault_add(sample()).expect("add credential");
+        let target = state.vault_add(sample(), None).expect("add credential");
         let bookmark = bookmark_with(Some(target), "web-01");
         state
             .upsert_bookmark_validated(bookmark.clone())
@@ -4444,7 +4590,7 @@ mod unlock_tests {
         let dir = temp_dir("plain-delete-ref-guard");
         let state = AppState::init(&dir).expect("init");
         state.vault_create(MASTER).expect("create vault");
-        let target = state.vault_add(sample()).expect("add credential");
+        let target = state.vault_add(sample(), None).expect("add credential");
         state
             .upsert_bookmark_validated(bookmark_with(Some(target), "web-01"))
             .expect("bind bookmark");
@@ -4509,7 +4655,7 @@ mod unlock_tests {
         let dir = temp_dir("bookmark-write-fail");
         let state = AppState::init(&dir).expect("init");
         state.vault_create(MASTER).expect("create vault");
-        let credential_id = state.vault_add(sample()).expect("add credential");
+        let credential_id = state.vault_add(sample(), None).expect("add credential");
         let bookmark = tk_core::model::Bookmark {
             id: uuid::Uuid::new_v4(),
             name: String::from("dev-server"),
@@ -4552,6 +4698,420 @@ mod unlock_tests {
         };
         state.bookmarks.upsert(recovered).expect("retry bookmark write");
         assert_eq!(state.bookmarks.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— H2：host-owned secret（summary scope/owner、转换、主机删除清理） ——
+
+    /// 夹具：创建一台主机书签与绑定它的 host-owned 凭证，返回 (bookmark_id,
+    /// credential_id)。书签先落地、再建凭证、再回写引用，模拟 H2b 新建流程。
+    fn host_fixture(state: &AppState, name: &str) -> (uuid::Uuid, uuid::Uuid) {
+        let bookmark = bookmark_with(None, name);
+        state.bookmarks.upsert(bookmark.clone()).expect("seed host bookmark");
+        let credential = state
+            .vault_add(sample(), Some(bookmark.id))
+            .expect("add host-owned credential");
+        let linked = tk_core::model::Bookmark {
+            credential_id: Some(credential),
+            ..bookmark.clone()
+        };
+        state
+            .upsert_bookmark_validated(linked)
+            .expect("link host-owned credential");
+        (bookmark.id, credential)
+    }
+
+    /// 旧库（无 host_bindings 字段）解锁后 summary 全部为 shared；新库
+    /// host-owned 条目带 scope=host 与 owner。秘密不进入 summary。
+    #[test]
+    fn vault_summary_reports_scope_and_owner() {
+        let dir = temp_dir("vault-summary-scope");
+        // 旧文档：只有 credentials 字段（无 host_bindings）。
+        let legacy_id = uuid::Uuid::new_v4();
+        let legacy = serde_json::json!({
+            "credentials": [{
+                "id": legacy_id,
+                "name": "legacy-shared",
+                "kind": { "Password": { "secret": [108, 101, 103, 97, 99, 121] } }
+            }]
+        });
+        let plaintext = serde_json::to_vec(&legacy).expect("serialize legacy doc");
+        let encryptor =
+            age::Encryptor::with_user_passphrase(SecretString::from(MASTER.to_owned()));
+        let mut out = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut out).expect("wrap output");
+        std::io::Write::write_all(&mut writer, &plaintext).expect("write plaintext");
+        writer.finish().expect("finish encrypt");
+        std::fs::write(dir.join("vault.json"), &out).expect("write legacy vault");
+
+        let state = AppState::init(&dir).expect("init");
+        state.vault_unlock(MASTER).expect("unlock legacy vault");
+        let list = state.vault_list().expect("list legacy");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].scope, "shared", "旧库默认共享");
+        assert_eq!(list[0].owner_bookmark_id, None);
+
+        let shared = state.vault_add(sample(), None).expect("add shared");
+        let owner = uuid::Uuid::new_v4();
+        let owned = state
+            .vault_add(sample(), Some(owner))
+            .expect("add host-owned");
+        let list = state.vault_list().expect("list mixed");
+        let shared_summary = list.iter().find(|c| c.id == shared).expect("shared present");
+        assert_eq!(shared_summary.scope, "shared");
+        assert_eq!(shared_summary.owner_bookmark_id, None);
+        let owned_summary = list.iter().find(|c| c.id == owned).expect("owned present");
+        assert_eq!(owned_summary.scope, "host");
+        assert_eq!(owned_summary.owner_bookmark_id, Some(owner));
+
+        let json = serde_json::to_string(&list).expect("serialize summaries");
+        assert!(
+            !json.contains("S3cret!"),
+            "summary must not carry secret bytes"
+        );
+
+        drop(state);
+        let reopened = AppState::init(&dir).expect("reinit");
+        reopened.vault_unlock(MASTER).expect("unlock");
+        let list = reopened.vault_list().expect("list after reload");
+        assert_eq!(
+            list.iter().find(|c| c.id == owned).expect("owned persisted").scope,
+            "host"
+        );
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == owned)
+                .expect("owned persisted")
+                .owner_bookmark_id,
+            Some(owner)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// host-owned 凭证只能被 owner 主机引用；同一 owner 不能被第二条凭证占用。
+    #[test]
+    fn host_owned_upsert_requires_matching_owner() {
+        let dir = temp_dir("host-owned-upsert");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (owner_id, credential_id) = host_fixture(&state, "owned-host");
+
+        // 复制到另一台主机：拒绝（防止 host-owned 秘密被多主机共享）。
+        let copy = bookmark_with(Some(credential_id), "copy-host");
+        let err = state
+            .upsert_bookmark_validated(copy)
+            .expect_err("other host must not reference host-owned credential");
+        assert!(
+            err.to_string().contains("host-owned by another bookmark"),
+            "got {err}"
+        );
+
+        // 编辑 owner 自身仍允许。
+        let owner_bookmark = state
+            .bookmarks
+            .list()
+            .into_iter()
+            .find(|b| b.id == owner_id)
+            .expect("owner bookmark");
+        state
+            .upsert_bookmark_validated(owner_bookmark)
+            .expect("owner edit allowed");
+
+        // 同一 owner 不能再绑定第二条凭证。
+        let err = state
+            .vault_add(sample(), Some(owner_id))
+            .expect_err("duplicate owner must be rejected");
+        assert!(err.to_string().contains("host owner"), "got {err}");
+        assert_eq!(state.vault_list().expect("list").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// convert：多引用/不属于该主机/未知 bookmark/未知凭证均拒绝；仅剩单台
+    /// 引用时成功，只加绑定不改 credential_id，落盘后重开仍为 host。
+    #[test]
+    fn convert_to_host_validates_and_returns_summary() {
+        let dir = temp_dir("convert-host");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let credential = state.vault_add(sample(), None).expect("add shared");
+        let b1 = bookmark_with(Some(credential), "web-01");
+        let b2 = bookmark_with(Some(credential), "web-02");
+        state.bookmarks.upsert(b1.clone()).expect("b1");
+        state.bookmarks.upsert(b2.clone()).expect("b2");
+
+        let err = state
+            .vault_convert_to_host(credential, b1.id)
+            .expect_err("multi-reference credential must be rejected");
+        assert!(err.to_string().contains("referenced by 2"), "got {err}");
+
+        let bystander = bookmark_with(None, "bystander");
+        state.bookmarks.upsert(bystander.clone()).expect("bystander");
+        let err = state
+            .vault_convert_to_host(credential, bystander.id)
+            .expect_err("non-referencing bookmark must be rejected");
+        assert!(err.to_string().contains("not bound to bookmark"), "got {err}");
+
+        let err = state
+            .vault_convert_to_host(credential, uuid::Uuid::new_v4())
+            .expect_err("unknown bookmark must be rejected");
+        assert!(
+            err.to_string().contains("bookmark") && err.to_string().contains("not found"),
+            "got {err}"
+        );
+
+        let err = state
+            .vault_convert_to_host(uuid::Uuid::new_v4(), b1.id)
+            .expect_err("unknown credential must be rejected");
+        assert!(
+            err.to_string().contains("credential") && err.to_string().contains("not found"),
+            "got {err}"
+        );
+
+        state.bookmarks.delete(b2.id).expect("remove second reference");
+        let summary = state
+            .vault_convert_to_host(credential, b1.id)
+            .expect("single-reference convert succeeds");
+        assert_eq!(summary.id, credential);
+        assert_eq!(summary.scope, "host");
+        assert_eq!(summary.owner_bookmark_id, Some(b1.id));
+        assert_eq!(
+            state.vault_list().expect("list").len(),
+            1,
+            "convert must not copy the credential"
+        );
+        assert_eq!(
+            state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == b1.id)
+                .expect("b1 present")
+                .credential_id,
+            Some(credential),
+            "credential_id unchanged by convert"
+        );
+
+        let err = state
+            .vault_convert_to_host(credential, b1.id)
+            .expect_err("already host-owned must be rejected");
+        assert!(err.to_string().contains("already host-owned"), "got {err}");
+
+        drop(state);
+        let reopened = AppState::init(&dir).expect("reinit");
+        reopened.vault_unlock(MASTER).expect("unlock");
+        let list = reopened.vault_list().expect("list after reload");
+        let converted = list.iter().find(|c| c.id == credential).expect("persisted");
+        assert_eq!(converted.scope, "host");
+        assert_eq!(converted.owner_bookmark_id, Some(b1.id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// convert 落盘失败：绑定回滚为 shared，移除阻塞后重试成功。
+    #[test]
+    fn convert_save_failure_rolls_back_binding() {
+        let dir = temp_dir("convert-save-fail");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let credential = state.vault_add(sample(), None).expect("add shared");
+        let bookmark = bookmark_with(Some(credential), "web-01");
+        state.bookmarks.upsert(bookmark.clone()).expect("upsert");
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault file");
+        std::fs::create_dir(&vault_path).expect("block vault path with directory");
+
+        let err = state
+            .vault_convert_to_host(credential, bookmark.id)
+            .expect_err("vault save must fail");
+        assert!(err.to_string().contains("io error"), "got {err}");
+        let list = state.vault_list().expect("list");
+        let summary = &list[0];
+        assert_eq!(summary.scope, "shared", "binding rolled back on save failure");
+        assert_eq!(summary.owner_bookmark_id, None);
+
+        std::fs::remove_dir(&vault_path).expect("remove blocking directory");
+        state
+            .vault_convert_to_host(credential, bookmark.id)
+            .expect("retry succeeds");
+        assert_eq!(state.vault_list().expect("list")[0].scope, "host");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// host-owned 新增落盘失败：凭证与绑定一并回滚，同一 owner 可再次绑定。
+    #[test]
+    fn host_owned_add_save_failure_rolls_back_credential_and_binding() {
+        let dir = temp_dir("host-add-save-fail");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let owner = uuid::Uuid::new_v4();
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault file");
+        std::fs::create_dir(&vault_path).expect("block vault path with directory");
+
+        let err = state
+            .vault_add(sample(), Some(owner))
+            .expect_err("vault save must fail");
+        assert!(err.to_string().contains("io error"), "got {err}");
+        assert!(state.vault_list().expect("list").is_empty(), "index rolled back");
+
+        std::fs::remove_dir(&vault_path).expect("remove blocking directory");
+        let id = state
+            .vault_add(sample(), Some(owner))
+            .expect("same owner is free after rollback");
+        let list = state.vault_list().expect("list after retry");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        assert_eq!(list[0].scope, "host");
+        assert_eq!(list[0].owner_bookmark_id, Some(owner));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 删除主机后清理 owned 凭证：主机仍引用时拒绝；删除主机后凭证+绑定
+    /// 一并删除并落盘，重复调用为 false。
+    #[test]
+    fn delete_owned_for_bookmark_removes_secret_and_binding() {
+        let dir = temp_dir("delete-owned-host");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (owner_id, credential_id) = host_fixture(&state, "owned-host");
+
+        let err = state
+            .vault_delete_owned_for_bookmark(owner_id)
+            .expect_err("host must be deleted before its credential");
+        assert!(err.to_string().contains("still referenced"), "got {err}");
+        assert_eq!(state.vault_list().expect("list").len(), 1);
+
+        state.bookmarks.delete(owner_id).expect("delete host");
+        assert!(
+            state
+                .vault_delete_owned_for_bookmark(owner_id)
+                .expect("cleanup owned credential"),
+            "owned credential removed"
+        );
+        assert!(state.vault_list().expect("list").is_empty());
+        assert!(
+            !state
+                .vault_delete_owned_for_bookmark(owner_id)
+                .expect("repeat cleanup is a no-op"),
+            "no binding left"
+        );
+        assert!(
+            !state
+                .vault_delete_owned_for_bookmark(uuid::Uuid::new_v4())
+                .expect("unknown host is a no-op"),
+            "unknown host has no owned credential"
+        );
+
+        drop(state);
+        let reopened = AppState::init(&dir).expect("reinit");
+        reopened.vault_unlock(MASTER).expect("unlock");
+        assert!(
+            !reopened
+                .vault_list()
+                .expect("list after reload")
+                .iter()
+                .any(|c| c.id == credential_id),
+            "owned credential removal persisted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 删除 owned 凭证落盘失败：凭证与绑定恢复（status 与 summary 可重试），
+    /// 移除阻塞后重试成功。
+    #[test]
+    fn delete_owned_save_failure_restores_credential_and_binding() {
+        let dir = temp_dir("delete-owned-save-fail");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (owner_id, credential_id) = host_fixture(&state, "owned-host");
+        state.bookmarks.delete(owner_id).expect("delete host");
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault file");
+        std::fs::create_dir(&vault_path).expect("block vault path with directory");
+
+        let err = state
+            .vault_delete_owned_for_bookmark(owner_id)
+            .expect_err("vault save must fail");
+        assert!(err.to_string().contains("io error"), "got {err}");
+        let list = state.vault_list().expect("list after failed delete");
+        assert_eq!(list.len(), 1, "credential restored");
+        assert_eq!(list[0].id, credential_id);
+        assert_eq!(list[0].scope, "host", "binding restored");
+        assert_eq!(list[0].owner_bookmark_id, Some(owner_id));
+
+        std::fs::remove_dir(&vault_path).expect("remove blocking directory");
+        assert!(
+            state
+                .vault_delete_owned_for_bookmark(owner_id)
+                .expect("retry succeeds"),
+            "retry removes owned credential"
+        );
+        assert!(state.vault_list().expect("list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// host-owned 拒绝用户管理面的删除（cleanup）；共享凭证删除语义回归不变。
+    #[test]
+    fn cleanup_rejects_host_owned_and_keeps_shared_semantics() {
+        let dir = temp_dir("cleanup-scope-guard");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (owner_id, credential_id) = host_fixture(&state, "owned-host");
+
+        let err = state
+            .vault_delete_with_cleanup(credential_id)
+            .expect_err("host-owned cleanup must be rejected");
+        assert!(err.to_string().contains("host-owned"), "got {err}");
+        assert_eq!(
+            state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == owner_id)
+                .expect("owner bookmark present")
+                .credential_id,
+            Some(credential_id),
+            "rejected cleanup must not clear references"
+        );
+        assert_eq!(state.vault_list().expect("list").len(), 1);
+
+        // 共享凭证：cleanup 仍先解引用后删除。
+        let shared = state.vault_add(sample(), None).expect("add shared");
+        let shared_host = bookmark_with(Some(shared), "shared-host");
+        state.bookmarks.upsert(shared_host).expect("upsert shared host");
+        let result = state
+            .vault_delete_with_cleanup(shared)
+            .expect("shared cleanup succeeds");
+        assert_eq!(result.status, CredentialDeleteStatus::Deleted);
+        assert!(result.removed);
+        assert_eq!(result.cleared_bookmarks, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 凭证相关错误与 summary 均不泄露秘密材料。
+    #[test]
+    fn host_credential_errors_never_leak_secret() {
+        let dir = temp_dir("host-error-no-secret");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let credential = state.vault_add(sample(), None).expect("add shared");
+        let b1 = bookmark_with(Some(credential), "web-01");
+        let b2 = bookmark_with(Some(credential), "web-02");
+        state.bookmarks.upsert(b1.clone()).expect("b1");
+        state.bookmarks.upsert(b2.clone()).expect("b2");
+
+        let err = state
+            .vault_convert_to_host(credential, b1.id)
+            .expect_err("multi-reference rejected");
+        assert!(
+            !err.to_string().contains("S3cret!"),
+            "error must not leak secret: {err}"
+        );
+        let json = serde_json::to_string(&state.vault_list().expect("list")).expect("serialize");
+        assert!(!json.contains("S3cret!"), "summary must not leak secret");
+        assert!(
+            !json.contains("secret"),
+            "summary schema has no secret field"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

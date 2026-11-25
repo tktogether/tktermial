@@ -1,6 +1,7 @@
 //! credentials 集成测试：roundtrip、错误口令、落盘无明文秘密、截断文件报 Corrupt。
 
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -553,4 +554,226 @@ fn update_unknown_id_is_an_error() {
     assert_eq!(name_of(&store, id), "dev-server");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+// —— H2：host-owned secret（credential_id → owner_bookmark_id 绑定） ——
+
+/// 旧库兼容：没有 `host_bindings` 字段的旧文档读取后绑定为空（全部 shared），
+/// 秘密保留，保存后升级为新文档格式且不影响后续读取。
+#[test]
+fn legacy_doc_without_host_bindings_defaults_to_shared() {
+    let dir = temp_dir("legacy-no-bindings");
+    let path = dir.join("vault.age");
+    let id = Uuid::new_v4();
+    let legacy = serde_json::json!({
+        "credentials": [{
+            "id": id,
+            "name": "legacy-shared",
+            "kind": { "Password": { "secret": [108, 101, 103, 97, 99, 121] } }
+        }]
+    });
+    let plaintext = serde_json::to_vec(&legacy).expect("serialize legacy doc");
+    let encryptor =
+        age::Encryptor::with_user_passphrase(age::secrecy::SecretString::from(MASTER.to_owned()));
+    let mut ciphertext = Vec::new();
+    let mut writer = encryptor.wrap_output(&mut ciphertext).expect("wrap legacy output");
+    writer.write_all(&plaintext).expect("write legacy plaintext");
+    writer.finish().expect("finish legacy encryption");
+    fs::write(&path, &ciphertext).expect("write legacy vault");
+
+    let store = CredentialStore::open(&path, MASTER).expect("open legacy vault");
+    assert!(store.bindings_snapshot().is_empty(), "旧库缺字段默认空");
+    assert!(!store.is_host_owned(id));
+    assert_eq!(store.owner_of(id), None);
+    assert_eq!(store.credential_for_owner(Uuid::new_v4()), None);
+    assert!(store.all().iter().any(|c| c.id == id), "旧凭证保留");
+
+    // 旧库可直接保存（写入空 host_bindings），重开后秘密不丢。
+    store.save().expect("save upgraded doc");
+    let reopened = CredentialStore::open(&path, MASTER).expect("reopen upgraded vault");
+    assert!(reopened.bindings_snapshot().is_empty());
+    assert!(matches!(
+        reopened.secret(id).expect("legacy secret survives"),
+        CredentialKind::Password { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// add_host_owned：绑定随 save/open 往返；owner 唯一；同一凭证不得再绑定
+/// 第二个 owner；被拒绝的添加不留下凭证或绑定。
+#[test]
+fn host_owned_binding_roundtrip_and_owner_uniqueness() {
+    let dir = temp_dir("host-owned-roundtrip");
+    let path = dir.join("vault.age");
+    let owner = Uuid::new_v4();
+    let other_owner = Uuid::new_v4();
+    let owned = sample_password(Uuid::new_v4());
+    let owned_id = owned.id;
+
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    store
+        .add_host_owned(owned, owner)
+        .expect("add host-owned credential");
+    assert!(store.is_host_owned(owned_id));
+    assert_eq!(store.owner_of(owned_id), Some(owner));
+    assert_eq!(store.credential_for_owner(owner), Some(owned_id));
+    assert_eq!(store.bindings_snapshot().len(), 1);
+
+    let second = sample_password(Uuid::new_v4());
+    let second_id = second.id;
+    let err = store
+        .add_host_owned(second, owner)
+        .expect_err("duplicate owner must be rejected");
+    assert!(
+        err.to_string().contains("host owner"),
+        "duplicate owner error must explain binding conflict, got {err}"
+    );
+    assert_eq!(store.owner_of(second_id), None, "rejected add leaves no binding");
+    assert!(
+        !store.all().iter().any(|c| c.id == second_id),
+        "rejected add leaves no credential"
+    );
+
+    let err = store
+        .bind_owner(owned_id, other_owner)
+        .expect_err("host-owned credential cannot be rebound to another owner");
+    assert!(
+        err.to_string().contains("already host-owned"),
+        "rebind error must explain host ownership, got {err}"
+    );
+    assert_eq!(store.owner_of(owned_id), Some(owner), "original binding kept");
+
+    store.save().expect("save vault");
+    let reopened = CredentialStore::open(&path, MASTER).expect("reopen vault");
+    assert_eq!(
+        reopened.owner_of(owned_id),
+        Some(owner),
+        "host binding persists across save/open"
+    );
+    assert_eq!(reopened.bindings_snapshot().len(), 1);
+    assert_eq!(reopened.credential_for_owner(owner), Some(owned_id));
+    assert!(matches!(
+        reopened.secret(owned_id).expect("owned secret readable"),
+        CredentialKind::Password { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// convert_to_host：只加绑定、不复制秘密、不改 id；未知 id 报 not found；
+/// 已绑定其他 owner 拒绝；owner 被占用拒绝；绑定落盘后可重开读取。
+#[test]
+fn convert_to_host_binds_existing_credential_without_copying_secret() {
+    let dir = temp_dir("convert-to-host");
+    let path = dir.join("vault.age");
+    let owner = Uuid::new_v4();
+    let shared = sample_password(Uuid::new_v4());
+    let shared_id = shared.id;
+
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    store.add(shared).expect("add shared credential");
+    assert_eq!(store.owner_of(shared_id), None);
+
+    store
+        .convert_to_host(shared_id, owner)
+        .expect("convert shared credential");
+    assert!(store.is_host_owned(shared_id));
+    assert_eq!(store.owner_of(shared_id), Some(owner));
+    assert_eq!(store.all().len(), 1, "convert must not copy the credential");
+    assert!(matches!(
+        store.secret(shared_id).expect("secret kept"),
+        CredentialKind::Password { .. }
+    ));
+    // 同一 owner 重复转换幂等。
+    store
+        .convert_to_host(shared_id, owner)
+        .expect("same-owner convert is idempotent");
+
+    let err = store
+        .convert_to_host(shared_id, Uuid::new_v4())
+        .expect_err("host-owned credential cannot move to another owner");
+    assert!(
+        err.to_string().contains("already host-owned"),
+        "got {err}"
+    );
+
+    let unknown = Uuid::new_v4();
+    let err = store
+        .convert_to_host(unknown, Uuid::new_v4())
+        .expect_err("unknown credential must be rejected");
+    assert!(err.to_string().contains("not found"), "got {err}");
+
+    let other = sample_password(Uuid::new_v4());
+    let other_id = other.id;
+    store.add(other).expect("add second shared credential");
+    let err = store
+        .convert_to_host(other_id, owner)
+        .expect_err("owner already bound must be rejected");
+    assert!(err.to_string().contains("host owner"), "got {err}");
+    assert_eq!(store.owner_of(other_id), None, "failed convert leaves no binding");
+
+    store.save().expect("save converted vault");
+    let reopened = CredentialStore::open(&path, MASTER).expect("reopen vault");
+    assert_eq!(reopened.owner_of(shared_id), Some(owner));
+    assert_eq!(reopened.credential_for_owner(owner), Some(shared_id));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// bind_owner / unbind 仅作用于内存（调用方负责 save/回滚）；delete 同时
+/// 移除凭证与绑定；bind_owner 对未知凭证报错。
+#[test]
+fn bind_unbind_and_delete_keep_binding_consistent() {
+    let dir = temp_dir("bind-unbind-delete");
+    let path = dir.join("vault.age");
+    let owner = Uuid::new_v4();
+    let credential = sample_password(Uuid::new_v4());
+    let id = credential.id;
+
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    store.add(credential).expect("add shared");
+
+    store.bind_owner(id, owner).expect("bind shared credential");
+    assert_eq!(store.owner_of(id), Some(owner));
+    assert_eq!(store.unbind(id), Some(owner), "unbind returns previous owner");
+    assert_eq!(store.unbind(id), None, "second unbind is a no-op");
+    assert!(!store.is_host_owned(id));
+
+    let err = store
+        .bind_owner(Uuid::new_v4(), owner)
+        .expect_err("unknown credential cannot be bound");
+    assert!(err.to_string().contains("not found"), "got {err}");
+
+    store.bind_owner(id, owner).expect("rebind before delete");
+    assert!(store.delete(id).expect("delete owned credential"));
+    assert_eq!(store.owner_of(id), None, "delete removes binding");
+    assert_eq!(store.credential_for_owner(owner), None);
+    assert!(store.bindings_snapshot().is_empty());
+    assert!(store.all().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 秘密永不进入 Debug 输出（凭证/认证材料均只呈现占位）。
+#[test]
+fn debug_output_never_contains_secret_bytes() {
+    let password = sample_password(Uuid::new_v4());
+    let rendered = format!("{password:?}");
+    assert!(
+        !rendered.contains("S3cret-P@ssw0rd-#5!"),
+        "Debug must redact password secret, got {rendered}"
+    );
+    assert!(rendered.contains("<redacted>"));
+
+    let key = sample_key(Uuid::new_v4());
+    let rendered = format!("{key:?}");
+    assert!(
+        !rendered.contains("BEGIN OPENSSH PRIVATE KEY"),
+        "Debug must redact key pem, got {rendered}"
+    );
+    assert!(
+        !rendered.contains("key-passphrase-42"),
+        "Debug must redact key passphrase, got {rendered}"
+    );
 }

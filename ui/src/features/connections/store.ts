@@ -40,6 +40,11 @@ export interface CredentialSummary {
   kind: 'password' | 'key'
   /** 密钥凭证是否带口令（计算字段，不落盘）；口令凭证为空。 */
   has_passphrase?: boolean | null
+  /** 归属（H2）：共享凭证 / 随主机保存（host-owned，秘密仍在加密凭证库）。
+   * 旧后端/旧夹具缺省时按 shared 处理。 */
+  scope?: 'shared' | 'host'
+  /** host-owned 时为 owner 主机 id；shared 为空。 */
+  owner_bookmark_id?: string | null
 }
 
 /** 新建凭证载荷：秘密仅本次保存上行，后端写入加密库。 */
@@ -50,6 +55,8 @@ export type CredentialInputKind =
 export interface CredentialInput {
   name: string
   kind: CredentialInputKind
+  /** 有值时创建 host-owned 凭证并绑定该主机（H2；秘密不进入书签）。 */
+  owner_bookmark_id?: string | null
 }
 
 /** 更新凭证载荷：`kind` 缺省保留原秘密，`clearKeyPassphrase` 清除密钥口令。 */
@@ -162,6 +169,30 @@ export async function deleteCredentialWithCleanup(
   id: string,
 ): Promise<CredentialDeleteResult> {
   return invoke<CredentialDeleteResult>('credentials_delete_with_cleanup', { id })
+}
+
+/**
+ * 把仅被单台主机引用的共享凭证转为 host-owned（H2）：只加绑定，不复制
+ * 秘密、不改主机 credential_id；返回更新后的 summary。
+ */
+export async function convertCredentialToHost(
+  id: string,
+  ownerBookmarkId: string,
+): Promise<CredentialSummary> {
+  return invoke<CredentialSummary>('credentials_convert_to_host', {
+    id,
+    ownerBookmarkId,
+  })
+}
+
+/**
+ * 删除某主机的 host-owned 凭证（H2b 删除主机后调用）：凭证与绑定一并删除；
+ * 无绑定返回 false。主机仍存在并引用该凭证时后端拒绝，须先删除主机。
+ */
+export async function deleteOwnedCredentialForBookmark(
+  bookmarkId: string,
+): Promise<boolean> {
+  return invoke<boolean>('credentials_delete_owned_for_bookmark', { bookmarkId })
 }
 
 // —— 分组删除的再挂接（评审修复 #1） ——

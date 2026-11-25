@@ -15,7 +15,13 @@
 //!   空白 PEM 表示保留原私钥，`passphrase=None` 表示保留原密钥口令；
 //!   `clear_key_passphrase` 优先于新口令并将密钥口令置空；跨类型切换必须携带
 //!   非空新秘密（空材料返回 `InvalidInput`，内存集合不变）。
+//! - 归属语义（H2 host-owned secret）：`host_bindings` 记录
+//!   credential_id → owner_bookmark_id；有绑定即 host-owned（随主机管理，
+//!   凭证明文仍只在本库加密保存，不进入书签）。同一 owner 至多绑定一条凭证；
+//!   旧库缺该字段默认空（全部 shared），不自动迁移。绑定属于凭证库文档，
+//!   `save` 与凭证集合一并原子落盘。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -98,6 +104,30 @@ fn pem_is_blank(pem: &[u8]) -> bool {
     pem.iter().all(u8::is_ascii_whitespace)
 }
 
+/// 凭证 id 不存在（`ErrorKind::NotFound`，与既有 `secret`/`update` 一致）。
+fn credential_not_found(id: uuid::Uuid) -> CredError {
+    CredError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("credential not found: {id}"),
+    ))
+}
+
+/// owner 已被其他凭证占用（host-owned 唯一性）。
+fn host_owner_taken() -> CredError {
+    CredError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "host owner is already bound to another credential",
+    ))
+}
+
+/// 凭证已是 host-owned（不允许再绑定其他主机）。
+fn credential_already_host_owned(id: uuid::Uuid) -> CredError {
+    CredError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("credential {id} is already host-owned"),
+    ))
+}
+
 /// age 解密错误 → 凭证库错误。
 fn map_decrypt_error(e: age::DecryptError) -> CredError {
     match e {
@@ -151,6 +181,10 @@ mod serde_zeroing_bytes_option {
 struct VaultDoc {
     #[serde(default)]
     credentials: Vec<Credential>,
+    /// host-owned 绑定：credential_id → owner_bookmark_id。旧库无此字段时
+    /// 默认空（全部凭证按 shared 处理），读取即可兼容、无需重写。
+    #[serde(default)]
+    host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
 }
 
 /// 进程内自增序号，保证同一次调用使用独占的临时文件名。
@@ -184,6 +218,9 @@ pub struct CredentialStore {
     master: SecretString,
     /// 凭证集合；`&self` 方法经 `Mutex` 获得内部可变性，Tauri 命令层可跨线程共享。
     vault: Mutex<Vec<Credential>>,
+    /// host-owned 绑定（credential_id → owner_bookmark_id）。锁序固定为
+    /// `vault` → `host_bindings`：需要两把锁的方法一律先取 `vault`。
+    host_bindings: Mutex<HashMap<uuid::Uuid, uuid::Uuid>>,
 }
 
 impl CredentialStore {
@@ -199,6 +236,7 @@ impl CredentialStore {
             path: path.to_path_buf(),
             master: SecretString::from(master.to_owned()),
             vault: Mutex::new(Vec::new()),
+            host_bindings: Mutex::new(HashMap::new()),
         };
         store.save()?;
         Ok(store)
@@ -212,19 +250,140 @@ impl CredentialStore {
             &ciphertext,
         )
         .map_err(map_decrypt_error)?);
-        let doc: VaultDoc = serde_json::from_slice(&plaintext)?;
+        let VaultDoc {
+            credentials,
+            host_bindings,
+        } = serde_json::from_slice(&plaintext)?;
         Ok(Self {
             path: path.to_path_buf(),
             master: SecretString::from(master.to_owned()),
-            vault: Mutex::new(doc.credentials),
+            vault: Mutex::new(credentials),
+            host_bindings: Mutex::new(host_bindings),
         })
     }
 
-    /// 追加凭证，返回其 id。
+    /// 追加共享凭证，返回其 id。
     pub fn add(&self, c: Credential) -> Result<uuid::Uuid, CredError> {
         let id = c.id;
         self.vault.lock().expect("credential vault poisoned").push(c);
         Ok(id)
+    }
+
+    /// 追加 host-owned 凭证并绑定 owner，返回其 id。
+    ///
+    /// owner 已被其他凭证占用时拒绝且不改变集合；同一凭证 id 已有绑定时
+    /// 拒绝（宿主凭证在创建时即为新 id）。与 `add` 一致，不自动落盘。
+    pub fn add_host_owned(
+        &self,
+        c: Credential,
+        owner: uuid::Uuid,
+    ) -> Result<uuid::Uuid, CredError> {
+        let id = c.id;
+        let mut vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        if bindings.contains_key(&id) {
+            return Err(credential_already_host_owned(id));
+        }
+        if bindings.values().any(|bound| *bound == owner) {
+            return Err(host_owner_taken());
+        }
+        bindings.insert(id, owner);
+        vault.push(c);
+        Ok(id)
+    }
+
+    /// 凭证的 owner 主机（host-owned）；shared/未知 id 返回 None。
+    pub fn owner_of(&self, id: uuid::Uuid) -> Option<uuid::Uuid> {
+        self.host_bindings
+            .lock()
+            .expect("credential host bindings poisoned")
+            .get(&id)
+            .copied()
+    }
+
+    /// 凭证是否 host-owned。
+    pub fn is_host_owned(&self, id: uuid::Uuid) -> bool {
+        self.owner_of(id).is_some()
+    }
+
+    /// owner 主机对应的凭证 id（同一 owner 至多一条）。
+    pub fn credential_for_owner(&self, owner: uuid::Uuid) -> Option<uuid::Uuid> {
+        self.host_bindings
+            .lock()
+            .expect("credential host bindings poisoned")
+            .iter()
+            .find(|(_, bound)| **bound == owner)
+            .map(|(id, _)| *id)
+    }
+
+    /// 全部绑定的快照（命令层生成 summary 用；不含秘密）。
+    pub fn bindings_snapshot(&self) -> HashMap<uuid::Uuid, uuid::Uuid> {
+        self.host_bindings
+            .lock()
+            .expect("credential host bindings poisoned")
+            .clone()
+    }
+
+    /// 把既有共享凭证转为 host-owned：只加绑定，不复制秘密、不改 id。
+    ///
+    /// - 凭证不存在 → NotFound；
+    /// - 已绑定同一 owner → 幂等成功；
+    /// - 已绑定其他 owner → 拒绝；
+    /// - owner 已被其他凭证占用 → 拒绝。
+    pub fn convert_to_host(&self, id: uuid::Uuid, owner: uuid::Uuid) -> Result<(), CredError> {
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        if !vault.iter().any(|c| c.id == id) {
+            return Err(credential_not_found(id));
+        }
+        match bindings.get(&id) {
+            Some(existing) if *existing == owner => return Ok(()),
+            Some(_) => return Err(credential_already_host_owned(id)),
+            None => {}
+        }
+        if bindings.values().any(|bound| *bound == owner) {
+            return Err(host_owner_taken());
+        }
+        bindings.insert(id, owner);
+        Ok(())
+    }
+
+    /// 直接写入绑定（命令层保存失败后的回滚入口）；不自动落盘。
+    ///
+    /// 凭证必须存在；owner 不得被其他凭证占用；凭证已有其他 owner 时拒绝。
+    pub fn bind_owner(&self, id: uuid::Uuid, owner: uuid::Uuid) -> Result<(), CredError> {
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        if !vault.iter().any(|c| c.id == id) {
+            return Err(credential_not_found(id));
+        }
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        match bindings.get(&id) {
+            Some(existing) if *existing == owner => return Ok(()),
+            Some(_) => return Err(credential_already_host_owned(id)),
+            None => {}
+        }
+        if bindings.values().any(|bound| *bound == owner) {
+            return Err(host_owner_taken());
+        }
+        bindings.insert(id, owner);
+        Ok(())
+    }
+
+    /// 移除绑定（命令层回滚入口）；返回原 owner。不自动落盘。
+    pub fn unbind(&self, id: uuid::Uuid) -> Option<uuid::Uuid> {
+        self.host_bindings
+            .lock()
+            .expect("credential host bindings poisoned")
+            .remove(&id)
     }
 
     /// 按 id 取回认证材料（含秘密）的克隆；id 不存在时返回 `CredError::Io`（NotFound）。
@@ -245,12 +404,17 @@ impl CredentialStore {
         self.vault.lock().expect("credential vault poisoned").clone()
     }
 
-    /// 按 id 删除凭证；id 不存在时为无操作（与 store 层语义一致）。
-    /// 返回是否实际删除了一条凭证（S2：删除结果需区分“已删除”与“本就不存在”）。
+    /// 按 id 删除凭证并移除其 host-owned 绑定；id 不存在时为无操作
+    /// （与 store 层语义一致）。返回是否实际删除了一条凭证
+    /// （S2：删除结果需区分“已删除”与“本就不存在”）。
     pub fn delete(&self, id: uuid::Uuid) -> Result<bool, CredError> {
         let mut vault = self.vault.lock().expect("credential vault poisoned");
         let removed = vault.iter().any(|c| c.id == id);
         vault.retain(|c| c.id != id);
+        self.host_bindings
+            .lock()
+            .expect("credential host bindings poisoned")
+            .remove(&id);
         Ok(removed)
     }
 
@@ -330,13 +494,22 @@ impl CredentialStore {
         Ok(())
     }
 
-    /// 把当前凭证集合整体 JSON 序列化 → age 口令加密 → 原子落盘。
+    /// 把当前凭证集合与 host-owned 绑定整体 JSON 序列化 → age 口令加密 →
+    /// 原子落盘（两者在同一文档内，不会出现“凭证已写、绑定未写”的裂缝）。
     pub fn save(&self) -> Result<(), CredError> {
-        let vault = self.vault.lock().expect("credential vault poisoned");
-        let doc = VaultDoc {
-            credentials: vault.clone(),
+        let (credentials, host_bindings) = {
+            // 锁序固定：vault → host_bindings。
+            let vault = self.vault.lock().expect("credential vault poisoned");
+            let bindings = self
+                .host_bindings
+                .lock()
+                .expect("credential host bindings poisoned");
+            (vault.clone(), bindings.clone())
         };
-        drop(vault);
+        let doc = VaultDoc {
+            credentials,
+            host_bindings,
+        };
         // JSON 明文缓冲丢弃时清零；密文无需清零。
         let json = Zeroizing::new(serde_json::to_vec(&doc)?);
         drop(doc);
