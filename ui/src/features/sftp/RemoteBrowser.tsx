@@ -60,6 +60,15 @@
 //!   `ResizeObserver` 跟踪，不可用（jsdom/未测量）固定回退 50 行。排序/
 //!   过滤/选择/全选/批量/右键菜单/拖拽仍基于完整 `sortedEntries`，渲染
 //!   切片只影响 DOM；目录切换回到顶部，刷新/重挂载保留滚动位置。
+//! - 权限/属主与链接（F5 Task 4）：行内展示 `rwxr-xr-x` 权限串（八进制与
+//!   `uid:gid` 在 title/权限对话框，只展示不提供 chown）；权限对话框接受
+//!   八进制或 9 位权限串，非法值客户端拒绝、服务器失败保留对话框；链接
+//!   条目不提供权限修改（不跟随链接）。目录树与批量下载按 `is_symlink`
+//!   跳过链接，不展开/不递归。
+//! - 删除对账（F5 Task 4）：目录递归删除失败后刷新当前/父目录，重新列出
+//!   目标剩余项并保留错误摘要，提供重试/关闭；重试前重新确认目标仍是目录
+//!   （非链接），目标消失/类型变化/读取失败均明确说明，不把部分删除显示
+//!   为成功。
 
 import {
   useCallback,
@@ -83,6 +92,7 @@ import {
   FolderPlus,
   FolderSearch,
   FolderTree,
+  KeyRound,
   Pencil,
   RotateCw,
   Search,
@@ -91,6 +101,11 @@ import {
 } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import TextPromptDialog from '../../components/TextPromptDialog'
+import DeleteReconcileDialog, {
+  type DeleteReconcileState,
+} from './DeleteReconcileDialog'
+import RemotePermissionDialog from './RemotePermissionDialog'
+import { formatModeOctal, formatModeString, formatOwner } from './permissions'
 import SortControls from './SortControls'
 import PartCleanupDialog from './PartCleanupDialog'
 import RemoteDirectoryTree from './RemoteDirectoryTree'
@@ -128,6 +143,7 @@ import {
   revealFailureKey,
 } from './systemDrag'
 import {
+  chmodRemote,
   createBatchConflictHandler,
   createLocalDirectory,
   enqueueTransferWithConflict,
@@ -198,6 +214,9 @@ interface BatchDeleteFailure {
 interface CtxEntry {
   label: string
   danger?: boolean
+  /** 禁用原因（title）与禁用态；动作入口不可用时仍展示原因。 */
+  disabled?: boolean
+  title?: string
   action: () => void
 }
 
@@ -222,6 +241,9 @@ interface PendingRename {
 
 /** 列表错误分类：权限拒绝 / SFTP 不可用 / 其他（决定错误文案，避免只有重试）。 */
 type LoadFailureKind = 'permission' | 'unavailable' | 'generic'
+
+/** 删除对账时单次展示的剩余项上限（超出以计数提示，避免对话框卡顿）。 */
+const DELETE_RECONCILE_LIST_LIMIT = 200
 
 /** 跳转路径归一化：去掉重复/末尾 `/`，保留绝对路径语义。 */
 function normalizeRemotePath(value: string): string {
@@ -308,6 +330,17 @@ function RemoteBrowserView({
   const [pendingDelete, setPendingDelete] = useState<RemoteEntry | null>(null)
   const [pendingRename, setPendingRename] = useState<PendingRename | null>(null)
   const [menu, setMenu] = useState<CtxMenu | null>(null)
+  // 权限修改（F5 Task 4）：目标行 + 进行态/服务器错误。失败保留对话框。
+  const [permissionTarget, setPermissionTarget] = useState<RemoteEntry | null>(
+    null,
+  )
+  const [permissionBusy, setPermissionBusy] = useState(false)
+  const [permissionError, setPermissionError] = useState<string | null>(null)
+  // 递归删除失败对账（F5 Task 4）：保留错误与剩余项；重试/关闭由对话框驱动。
+  const [deleteReconcile, setDeleteReconcile] =
+    useState<DeleteReconcileState | null>(null)
+  // 对账/重试代次：关闭对话框或发起新一轮后，晚到的读取结果不得回写。
+  const deleteReconcileSeqRef = useRef(0)
   // 清理对话框：打开时快照当前目录与传输保护路径，关闭后清空。
   const [cleanup, setCleanup] = useState<{
     dir: string
@@ -977,6 +1010,46 @@ function RemoteBrowserView({
     setPrompt({ kind: 'rename', entry })
   }
 
+  /** 打开权限对话框：链接条目拒绝（不跟随链接修改目标权限）。 */
+  const openPermission = (entry: RemoteEntry): void => {
+    setMenu(null)
+    setActionError(null)
+    if (entry.is_symlink === true) {
+      setActionError(t('sftp.permissionSymlinkUnsupported'))
+      return
+    }
+    setPermissionError(null)
+    setPermissionBusy(false)
+    setPermissionTarget(entry)
+  }
+
+  /** 提交权限修改：成功关闭并刷新；失败保留对话框与原始错误。 */
+  const submitPermission = (mode: number): void => {
+    const target = permissionTarget
+    if (target === null || permissionBusy) return
+    setPermissionBusy(true)
+    setPermissionError(null)
+    void chmodRemote(sessionId, target.path, mode).then(
+      () => {
+        setPermissionBusy(false)
+        setPermissionTarget(null)
+        setBatchNotice({
+          kind: 'success',
+          message: t('sftp.permissionSaved', {
+            path: target.path,
+            mode: formatModeString(mode) ?? '',
+            octal: formatModeOctal(mode) ?? '',
+          }),
+        })
+        reload()
+      },
+      (reason: unknown) => {
+        setPermissionBusy(false)
+        setPermissionError(errorText(reason))
+      },
+    )
+  }
+
   const requestDelete = (entry: RemoteEntry): void => {
     setMenu(null)
     setActionError(null)
@@ -1038,7 +1111,10 @@ function RemoteBrowserView({
   }
 
   /** 删除确认：目录先重新读取父目录复核顶层条目类型，防止 symlink 替换后
-   * 递归删除越界；类型不一致即拒绝并提示（文件删除无递归风险，直接执行）。 */
+   * 递归删除越界；类型不一致即拒绝并提示（文件删除无递归风险，直接执行）。
+   *
+   * 目录递归删除失败时不显示“删除成功”：转入对账对话框（刷新当前目录、
+   * 重新列出目标父目录与目标剩余项，提供重试/关闭）。 */
   const confirmDelete = (): void => {
     const target = pendingDelete
     setPendingDelete(null)
@@ -1056,13 +1132,205 @@ function RemoteBrowserView({
         const current = Array.isArray(list)
           ? list.find((entry) => entry.path === target.path)
           : undefined
-        if (current === undefined || !current.is_dir) {
+        if (current === undefined || !current.is_dir || current.is_symlink === true) {
           setActionError(t('sftp.deleteTypeChanged', { path: target.path }))
           return
         }
-        void removeRemote(sessionId, current.path, true).then(reload, fail)
+        void removeRemote(sessionId, current.path, true).then(reload, (reason: unknown) => {
+          // 递归删除可能已删除部分内容：刷新并列出剩余项，不谎报成功。
+          reconcileDelete(current.path, errorText(reason))
+        })
       })
       .catch(fail)
+  }
+
+  /**
+   * 读取删除目标的对账信息：目标父目录中的当前条目 + （仍为目录时）目标
+   * 直接子项。任何读取失败都记入 listingError，不当作“已无剩余项”。
+   */
+  const inspectDeleteTarget = async (
+    targetPath: string,
+  ): Promise<{
+    targetExists: boolean | null
+    retryable: boolean
+    remaining: string[]
+    truncated: boolean
+    listingError: string | null
+  }> => {
+    let parentEntries: RemoteEntry[]
+    try {
+      const response = await listRemoteDirectory(
+        sessionId,
+        parentRemotePath(targetPath),
+      )
+      if (!Array.isArray(response)) {
+        return {
+          targetExists: null,
+          retryable: false,
+          remaining: [],
+          truncated: false,
+          listingError: t('sftp.invalidResponse'),
+        }
+      }
+      parentEntries = response
+    } catch (reason) {
+      return {
+        targetExists: null,
+        retryable: false,
+        remaining: [],
+        truncated: false,
+        listingError: errorText(reason),
+      }
+    }
+    const current = parentEntries.find((entry) => entry.path === targetPath)
+    if (current === undefined) {
+      return {
+        targetExists: false,
+        retryable: false,
+        remaining: [],
+        truncated: false,
+        listingError: null,
+      }
+    }
+    // 只有仍是目录且不是链接才允许递归重试（不跟随链接）。
+    const retryable = current.is_dir && current.is_symlink !== true
+    if (!retryable) {
+      return {
+        targetExists: true,
+        retryable: false,
+        remaining: [],
+        truncated: false,
+        listingError: null,
+      }
+    }
+    try {
+      const children = await listRemoteDirectory(sessionId, targetPath)
+      if (!Array.isArray(children)) {
+        return {
+          targetExists: true,
+          retryable: true,
+          remaining: [],
+          truncated: false,
+          listingError: t('sftp.invalidResponse'),
+        }
+      }
+      return {
+        targetExists: true,
+        retryable: true,
+        remaining: children
+          .slice(0, DELETE_RECONCILE_LIST_LIMIT)
+          .map((entry) => entry.path),
+        truncated: children.length > DELETE_RECONCILE_LIST_LIMIT,
+        listingError: null,
+      }
+    } catch (reason) {
+      return {
+        targetExists: true,
+        retryable: true,
+        remaining: [],
+        truncated: false,
+        listingError: errorText(reason),
+      }
+    }
+  }
+
+  /** 删除失败对账入口：先刷新当前列表，再核对目标剩余项。 */
+  const reconcileDelete = (targetPath: string, error: string): void => {
+    const seq = deleteReconcileSeqRef.current + 1
+    deleteReconcileSeqRef.current = seq
+    setDeleteReconcile({
+      path: targetPath,
+      error,
+      phase: 'reconciling',
+      targetExists: null,
+      retryable: false,
+      remaining: [],
+      truncated: false,
+      listingError: null,
+    })
+    // 刷新当前/父目录（删除目标来自当前目录；父目录列表由 inspect 复核）。
+    reload()
+    void inspectDeleteTarget(targetPath).then((result) => {
+      if (deleteReconcileSeqRef.current !== seq) return
+      setDeleteReconcile((current) =>
+        current === null || current.path !== targetPath
+          ? current
+          : { ...current, phase: 'ready', ...result },
+      )
+    })
+  }
+
+  /** 重试删除：重新确认目标仍是目录（非链接）再递归删除，失败继续对账。 */
+  const retryDelete = (): void => {
+    const current = deleteReconcile
+    if (current === null || current.phase !== 'ready') return
+    const seq = deleteReconcileSeqRef.current + 1
+    deleteReconcileSeqRef.current = seq
+    setDeleteReconcile({ ...current, phase: 'retrying' })
+    void inspectDeleteTarget(current.path).then((inspection) => {
+      if (deleteReconcileSeqRef.current !== seq) return
+      if (inspection.listingError !== null) {
+        setDeleteReconcile((state) =>
+          state === null || state.path !== current.path
+            ? state
+            : {
+                ...state,
+                phase: 'ready',
+                listingError: inspection.listingError,
+                targetExists: inspection.targetExists,
+                retryable: false,
+              },
+        )
+        return
+      }
+      if (inspection.targetExists === false) {
+        // 目标已不存在：不得声称本次重试成功删除，只说明目标已不在。
+        setDeleteReconcile(null)
+        setBatchNotice({
+          kind: 'success',
+          message: t('sftp.deleteTargetAbsent'),
+        })
+        reload()
+        return
+      }
+      if (!inspection.retryable) {
+        setDeleteReconcile((state) =>
+          state === null || state.path !== current.path
+            ? state
+            : {
+                ...state,
+                phase: 'ready',
+                targetExists: true,
+                retryable: false,
+                remaining: [],
+                truncated: false,
+              },
+        )
+        return
+      }
+      void removeRemote(sessionId, current.path, true).then(
+        () => {
+          if (deleteReconcileSeqRef.current !== seq) return
+          setDeleteReconcile(null)
+          setBatchNotice({
+            kind: 'success',
+            message: t('sftp.deleteRetrySucceeded', { path: current.path }),
+          })
+          reload()
+        },
+        (reason: unknown) => {
+          if (deleteReconcileSeqRef.current !== seq) return
+          reconcileDelete(current.path, errorText(reason))
+        },
+      )
+    })
+  }
+
+  /** 关闭对账对话框：作废晚到的核对结果并刷新当前目录。 */
+  const closeDeleteReconcile = (): void => {
+    deleteReconcileSeqRef.current += 1
+    setDeleteReconcile(null)
+    reload()
   }
 
   // —— 远端侧 drop 目标（本地 → 远端 = Upload，Pointer Events）——
@@ -1486,18 +1754,25 @@ function RemoteBrowserView({
     )
   }
 
-  /** 行右键菜单：重命名/删除（动作入口与悬停图标一致）。 */
+  /** 行右键菜单：权限/重命名/删除/在资源管理器中显示（动作入口一致）。 */
   const rowMenu = (entry: RemoteEntry, event: MouseEvent): void => {
     event.preventDefault()
     event.stopPropagation()
-    // 菜单宽约 160px、高约 120px：窄栏/靠右靠下时夹到窗口内，避免溢出。
+    const isLink = entry.is_symlink === true
+    // 菜单宽约 160px、高约 160px（四项）：窄栏/靠右靠下时夹到窗口内。
     setMenu({
       x: Math.min(event.clientX, Math.max(0, window.innerWidth - 160)),
-      y: Math.min(event.clientY, Math.max(0, window.innerHeight - 120)),
+      y: Math.min(event.clientY, Math.max(0, window.innerHeight - 160)),
       entries: [
         {
           label: t('sftp.revealInExplorer'),
           action: () => revealRemoteEntry(entry),
+        },
+        {
+          label: t('sftp.permissions'),
+          disabled: isLink,
+          title: isLink ? t('sftp.permissionSymlinkUnsupported') : undefined,
+          action: () => openPermission(entry),
         },
         { label: t('sftp.rename'), action: () => openRename(entry) },
         { label: t('sftp.delete'), danger: true, action: () => requestDelete(entry) },
@@ -1523,6 +1798,19 @@ function RemoteBrowserView({
       isDir ? 'sftp.symlinkDirHint' : 'sftp.symlinkHint',
       { name: entry.name },
     )
+    // 权限/属主只展示：模式串 + 八进制 + uid:gid 集中在权限徽标 title，
+    // 权限对话框展示完整信息；链接条目不提供权限修改（不跟随链接）。
+    const modeText = formatModeString(entry.mode)
+    const octalText = formatModeOctal(entry.mode)
+    const ownerText = formatOwner(entry.uid, entry.gid)
+    const permissionHint =
+      modeText === null
+        ? null
+        : t('sftp.permissionHint', {
+            mode: modeText,
+            octal: octalText ?? '',
+            owner: ownerText ?? t('sftp.permissionOwnerUnknown'),
+          })
     return (
       <div
         key={entry.path}
@@ -1536,6 +1824,10 @@ function RemoteBrowserView({
         data-path={entry.path}
         data-index={index}
         data-is-dir={isDir ? '1' : '0'}
+        data-is-symlink={isLink ? '1' : '0'}
+        data-mode={entry.mode === undefined ? undefined : String(entry.mode)}
+        data-uid={entry.uid === undefined ? undefined : String(entry.uid)}
+        data-gid={entry.gid === undefined ? undefined : String(entry.gid)}
         data-selected={selected ? '1' : '0'}
         // 目录行不可拖拽（目录传输经选择后批量执行）；title 提示原因。
         title={
@@ -1590,20 +1882,44 @@ function RemoteBrowserView({
           className={`sftp-name${isLink ? ' linked' : ''}`}
           title={isLink ? linkHint : entry.name}
         >
-          {isLink ? (
-            <>
-              <span className="sftp-name-text">{entry.name}</span>
-              <span className="sftp-link-badge" title={linkHint}>
-                {t(isDir ? 'sftp.symlinkDirBadge' : 'sftp.symlinkBadge')}
-              </span>
-            </>
-          ) : (
-            entry.name
+          <span className="sftp-name-text">{entry.name}</span>
+          {isLink && (
+            <span className="sftp-link-badge" title={linkHint}>
+              {t(isDir ? 'sftp.symlinkDirBadge' : 'sftp.symlinkBadge')}
+            </span>
+          )}
+          {modeText !== null && (
+            <span
+              className="sftp-perms"
+              data-testid={`remote-mode-${entry.name}`}
+              data-mode={entry.mode}
+              title={permissionHint ?? undefined}
+              aria-label={permissionHint ?? undefined}
+            >
+              {modeText}
+            </span>
           )}
         </span>
         <span className="sftp-size">{isDir ? t('sftp.noSize') : formatBytes(entry.size)}</span>
         <span className="sftp-mtime">{formatRemoteMtime(entry.mtime)}</span>
         <span className="row-actions sftp-row-actions" onClick={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className="row-btn"
+            aria-label={t('sftp.permissions')}
+            title={
+              isLink
+                ? t('sftp.permissionSymlinkUnsupported')
+                : t('sftp.permissions')
+            }
+            disabled={isLink}
+            onClick={(e) => {
+              e.stopPropagation()
+              openPermission(entry)
+            }}
+          >
+            <KeyRound size={14} strokeWidth={1.5} />
+          </button>
           <button
             type="button"
             className="row-btn"
@@ -2153,6 +2469,25 @@ function RemoteBrowserView({
         />
       )}
 
+      <RemotePermissionDialog
+        open={permissionTarget !== null}
+        entry={permissionTarget}
+        busy={permissionBusy}
+        error={permissionError}
+        onSave={submitPermission}
+        onCancel={() => {
+          if (permissionBusy) return
+          setPermissionTarget(null)
+          setPermissionError(null)
+        }}
+      />
+
+      <DeleteReconcileDialog
+        state={deleteReconcile}
+        onRetry={retryDelete}
+        onClose={closeDeleteReconcile}
+      />
+
       {menu !== null && (
         <div
           className="ctx-menu"
@@ -2165,6 +2500,8 @@ function RemoteBrowserView({
               key={entry.label}
               type="button"
               className={`ctx-item${entry.danger ? ' danger' : ''}`}
+              disabled={entry.disabled}
+              title={entry.title}
               onClick={() => {
                 setMenu(null)
                 entry.action()

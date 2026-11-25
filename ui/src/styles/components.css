@@ -2020,6 +2020,36 @@ tr:hover .host-cell .copy-btn,
   color: var(--dim-strong);
   font: 10px/1.4 var(--font-ui);
 }
+/* 远端权限（F5 Task 4）：行内只展示 rwx 串，八进制/属主在 title 与权限
+ * 对话框中展示；窄栏由名称格省略号与 hover 隐藏兜底，不撑破 280px 行。 */
+.sftp-perms {
+  flex-shrink: 0;
+  margin-left: 6px;
+  padding: 0 3px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  color: var(--dim);
+  font: 10px/1.4 var(--font-mono);
+  vertical-align: 1px;
+}
+/* 本地只读徽标（F5 Task 4）：可点击取消只读；无只读属性时不渲染。 */
+.sftp-readonly-badge {
+  flex-shrink: 0;
+  margin-left: 6px;
+  padding: 0 4px;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  color: var(--dim-strong);
+  font: 10px/1.4 var(--font-ui);
+  cursor: pointer;
+}
+.sftp-readonly-badge:hover { color: var(--text); border-color: var(--dim-strong); }
+.sftp-readonly-badge:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+.sftp-readonly-badge:disabled { cursor: default; opacity: 0.6; }
 .sftp-size { text-align: right; font: 12px/1.4 var(--font-mono); color: var(--dim); }
 .sftp-mtime {
   white-space: nowrap;
@@ -2042,8 +2072,10 @@ tr:hover .host-cell .copy-btn,
 .sftp-row:focus-within .sftp-row-actions { display: inline-flex; }
 .sftp-row:hover .sftp-size,
 .sftp-row:hover .sftp-mtime,
+.sftp-row:hover .sftp-perms,
 .sftp-row:focus-within .sftp-size,
-.sftp-row:focus-within .sftp-mtime { visibility: hidden; }
+.sftp-row:focus-within .sftp-mtime,
+.sftp-row:focus-within .sftp-perms { visibility: hidden; }
 
 /* loading 骨架：与行同网格的占位块；不参与鼠标/读屏。 */
 .sftp-loading { flex: 1; min-height: 0; overflow: hidden; }
@@ -2133,6 +2165,80 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
  * 输入框占满整行，聚焦 accent 描边由 .input:focus 承载。 */
 .prompt-dialog { min-width: 360px; max-width: 440px; }
 .prompt-dialog .input { width: 100%; box-sizing: border-box; }
+
+/* 远端权限对话框（F5 Task 4）：当前权限/属主只读展示 + 八进制/权限串输入。
+ * 模式串与属主用等宽字体，路径可换行；窄窗口按视口收缩，不横向溢出。 */
+.permission-dialog { min-width: 360px; max-width: 480px; }
+.permission-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+.permission-meta-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+}
+.permission-meta-row dt { font: 12px var(--font-note); color: var(--dim-strong); }
+.permission-meta-row dd { margin: 0; min-width: 0; font: 12px/1.5 var(--font-ui); color: var(--text); }
+.permission-path {
+  font-family: var(--font-mono);
+  word-break: break-all;
+  user-select: text;
+}
+.permission-mode {
+  font-family: var(--font-mono);
+  letter-spacing: 0.4px;
+}
+.permission-octal {
+  margin-left: 10px;
+  font-family: var(--font-mono);
+  color: var(--dim-strong);
+}
+.permission-owner { font-family: var(--font-mono); }
+.field-hint { font: 11px/1.5 var(--font-note); color: var(--dim-strong); margin: 0; }
+.permission-dialog .input { width: 100%; box-sizing: border-box; }
+
+/* 删除失败对账对话框（F5 Task 4）：错误摘要 + 剩余项列表（独立滚动）。
+ * 剩余项按完整路径逐行展示，长路径换行；列表高度有上限，窄窗口按视口收缩。 */
+.delete-reconcile-dialog { min-width: 400px; max-width: 560px; }
+.delete-reconcile-remaining { display: flex; flex-direction: column; gap: 6px; }
+.delete-reconcile-subtitle {
+  margin: 0;
+  font: 12px/1.4 var(--font-note);
+  color: var(--dim-strong);
+}
+.delete-reconcile-list {
+  max-height: 160px;
+  overflow: auto;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--bg);
+  list-style: none;
+}
+.delete-reconcile-item {
+  font: 12px/1.6 var(--font-mono);
+  color: var(--text);
+  word-break: break-all;
+  user-select: text;
+}
+.delete-reconcile-status {
+  margin: 0;
+  font: 12px/1.6 var(--font-note);
+  color: var(--dim-strong);
+}
+@media (max-width: 520px) {
+  .permission-dialog,
+  .delete-reconcile-dialog {
+    min-width: 0;
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+  }
+}
 
 .session-placeholder {
   flex: 1;

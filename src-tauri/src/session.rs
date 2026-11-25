@@ -602,6 +602,18 @@ impl SessionService {
             .map_err(|e| AppError::Ssh(e.to_string()))
     }
 
+    /// 修改远端路径权限（F5 Task 4）。
+    ///
+    /// 只提交 POSIX 权限位 `0..=0o7777`；越界值由 core 在请求前拒绝（命令层
+    /// 不重复放宽）。不实现 chown/chgrp，错误原样映射为 [`AppError::Ssh`]，
+    /// 不静默成功；会话不存在/非 SSH 会话同样返回错误。
+    pub async fn chmod(&self, id: SessionId, path: &str, mode: u32) -> Result<(), AppError> {
+        let sftp = self.sftp(id).await?;
+        sftp.chmod(path, mode)
+            .await
+            .map_err(|e| AppError::Ssh(e.to_string()))
+    }
+
     /// 放行会话的输出闸门：attach 前产生的输出事件按序冲刷给已注册的
     /// 监听方，此后实时转发。会话不存在时为无操作（幂等）。
     pub fn attach(&self, id: SessionId) {

@@ -40,6 +40,12 @@ pub struct LocalEntryDto {
     /// 本 DTO 只用于 IPC 输出；前端 `LocalEntry.is_hidden` 为可选字段，
     /// 缺失时按非隐藏/点文件兜底，以兼容旧后端载荷与测试夹具。
     pub is_hidden: bool,
+    /// 是否只读（F5 Task 4）：Windows 为 `FILE_ATTRIBUTE_READONLY`；
+    /// 非 Windows 为底层 `Permissions::readonly()`（无写位）。
+    ///
+    /// 只读属性切换仅 Windows 支持（命令 `local_set_readonly`）；
+    /// 非 Windows 的切换明确报错，不实现 ACL/chown。
+    pub is_readonly: bool,
 }
 
 /// 本地根（F5 Task 0）：Windows 盘符或 POSIX 文件系统根。
@@ -155,6 +161,7 @@ struct EntryAttributes {
     mtime_secs: Option<u64>,
     is_symlink: bool,
     is_hidden: bool,
+    is_readonly: bool,
 }
 
 /// 链接元数据 → 展示属性：链接类条目优先读取目标元数据（保持既有目录
@@ -163,6 +170,9 @@ struct EntryAttributes {
 fn attributes_from_metadata(path: &Path, link_metadata: std::fs::Metadata) -> EntryAttributes {
     let is_symlink = is_link_like(&link_metadata);
     let is_hidden = has_hidden_attribute(&link_metadata);
+    // F5 Task 4：只读属性取自链接自身（不跟随目标）；Windows 为 readonly
+    // 文件属性，Unix 为无写位。
+    let is_readonly = link_metadata.permissions().readonly();
     let metadata = if is_symlink {
         std::fs::metadata(path).unwrap_or(link_metadata)
     } else {
@@ -175,6 +185,7 @@ fn attributes_from_metadata(path: &Path, link_metadata: std::fs::Metadata) -> En
         mtime_secs: modified_secs(&metadata),
         is_symlink,
         is_hidden,
+        is_readonly,
     }
 }
 
@@ -223,6 +234,8 @@ where
                                 is_symlink: file_type.is_symlink() || is_dir,
                                 // 属性不可读：隐藏标记缺失，名称规则仍生效。
                                 is_hidden: false,
+                                // 属性不可读：只读标记缺失，按可写展示。
+                                is_readonly: false,
                             }
                         }
                         Err(type_error) => {
@@ -237,6 +250,7 @@ where
                                 mtime_secs: None,
                                 is_symlink: true,
                                 is_hidden: false,
+                                is_readonly: false,
                             }
                         }
                     }
@@ -290,6 +304,7 @@ pub fn list_dir(path: impl AsRef<Path>) -> std::io::Result<Vec<LocalEntryDto>> {
             mtime_secs: attributes.mtime_secs,
             is_symlink: attributes.is_symlink,
             is_hidden,
+            is_readonly: attributes.is_readonly,
         });
     }
     entries.sort_by(|a, b| {
@@ -362,6 +377,52 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// 切换本地条目只读属性（F5 Task 4）。
+///
+/// - Windows：读取条目自身属性（`symlink_metadata`）后设置或清除
+///   `FILE_ATTRIBUTE_READONLY`（`Permissions::set_readonly` + `set_permissions`）；
+/// - 非 Windows：明确返回 `Unsupported`（只读属性切换不在支持范围），
+///   不静默成功，也不修改 Unix 权限位；
+/// - 链接类条目（符号链接/junction/reparse point）一律拒绝（不跟随目标，
+///   避免把只读属性写到链接目标）；
+/// - 空路径 `InvalidInput`；不存在/无权限原样上抛。
+///
+/// 已是目标状态时幂等成功；不实现 ACL/chown。
+pub fn set_readonly(path: impl AsRef<Path>, readonly: bool) -> std::io::Result<()> {
+    let path = path.as_ref();
+    if path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is empty",
+        ));
+    }
+    // 不跟随链接：属性写入目标必须是条目自身。
+    let metadata = std::fs::symlink_metadata(path)?;
+    if is_link_like(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to change the read-only attribute of a symbolic link, junction or reparse point",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() == readonly {
+            return Ok(());
+        }
+        permissions.set_readonly(readonly);
+        std::fs::set_permissions(path, permissions)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, metadata, readonly);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "read-only attribute toggling is only supported on Windows",
+        ))
+    }
 }
 
 /// 系统拖入的本地条目（F5 Task 3）：只描述落下的真实路径，不跟随链接。
@@ -659,11 +720,13 @@ mod tests {
             mtime_secs: Some(1_700_000_000),
             is_symlink: false,
             is_hidden: false,
+            is_readonly: false,
         };
         let value = serde_json::to_value(dto).expect("serialize dto");
         assert_eq!(value["mtime_secs"], 1_700_000_000_u64);
         assert_eq!(value["is_symlink"], false);
         assert_eq!(value["is_file"], true);
+        assert_eq!(value["is_readonly"], false);
     }
 
     // —— F5 Task 1：隐藏标记（点文件 / Windows 属性） ——
@@ -772,9 +835,116 @@ mod tests {
             mtime_secs: None,
             is_symlink: false,
             is_hidden: true,
+            is_readonly: false,
         };
         let value = serde_json::to_value(dto).expect("serialize dto");
         assert_eq!(value["is_hidden"], true);
+    }
+
+    // —— F5 Task 4：本地只读属性（展示 + Windows 切换） ——
+
+    /// 列表透传只读标记：只读文件 true，普通文件 false；还原后可再次切换。
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)] // 仅用于 Windows 清理临时只读文件
+    fn list_dir_reports_readonly_attribute() {
+        let dir = temp_dir("readonly-list");
+        let readonly = dir.join("readonly.txt");
+        let writable = dir.join("writable.txt");
+        std::fs::write(&readonly, b"x").expect("write readonly file");
+        std::fs::write(&writable, b"x").expect("write writable file");
+        let mut permissions = std::fs::metadata(&readonly)
+            .expect("readonly metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&readonly, permissions).expect("mark readonly");
+
+        let entries = list_dir(&dir).expect("list dir");
+        let readonly_entry = entries
+            .iter()
+            .find(|entry| entry.name == "readonly.txt")
+            .expect("readonly entry present");
+        assert!(readonly_entry.is_readonly, "read-only entry flagged");
+        let writable_entry = entries
+            .iter()
+            .find(|entry| entry.name == "writable.txt")
+            .expect("writable entry present");
+        assert!(!writable_entry.is_readonly, "writable entry not flagged");
+
+        // Windows 上删除只读文件前需清除属性（Unix 需要父目录写权限）。
+        let mut permissions = std::fs::metadata(&readonly)
+            .expect("readonly metadata")
+            .permissions();
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(&readonly, permissions);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_readonly_rejects_empty_missing_and_links() {
+        let error = set_readonly("", true).expect_err("empty path rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let dir = temp_dir("readonly-missing");
+        let missing = dir.join("missing.txt");
+        let error = set_readonly(&missing, true).expect_err("missing path rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        // 链接类条目不跟随：属性写入必须落在条目自身。
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"x").expect("write target");
+        let link = dir.join("link.txt");
+        if try_symlink(&target, &link, false) {
+            let error = set_readonly(&link, true).expect_err("link rejected");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "error must state the link rejection: {error}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_readonly_toggles_windows_attribute_and_is_idempotent() {
+        let dir = temp_dir("readonly-toggle");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("write file");
+
+        set_readonly(&file, true).expect("set read-only");
+        assert!(
+            std::fs::metadata(&file)
+                .expect("metadata")
+                .permissions()
+                .readonly(),
+            "read-only attribute set"
+        );
+        // 幂等：已是只读再次设置成功。
+        set_readonly(&file, true).expect("read-only is idempotent");
+
+        set_readonly(&file, false).expect("clear read-only");
+        assert!(
+            !std::fs::metadata(&file)
+                .expect("metadata")
+                .permissions()
+                .readonly(),
+            "read-only attribute cleared"
+        );
+        set_readonly(&file, false).expect("writable is idempotent");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn set_readonly_is_unsupported_on_non_windows() {
+        let dir = temp_dir("readonly-unsupported");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        let error = set_readonly(&file, true).expect_err("non-windows rejects");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

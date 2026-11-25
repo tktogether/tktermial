@@ -83,8 +83,15 @@ export interface RemoteEntry {
   size: number
   /** 修改时间（Unix 秒）；服务器未提供时缺省。 */
   mtime?: number
-  /** 链接类标记（符号链接/junction；当前后端不返回；递归逻辑防御性识别）。 */
+  /** POSIX 权限位（含类型位，如 0o100644）；服务器未提供时缺省。
+   * 只用于展示与权限对话框初始值，chmod 只提交 0..=0o7777。 */
+  mode?: number
+  /** 是否为符号链接（不跟随目标）；旧载荷/测试夹具可缺省，视为非链接。 */
   is_symlink?: boolean
+  /** 属主用户 id；服务器未提供时缺省（只展示，不提供 chown）。 */
+  uid?: number
+  /** 属主组 id；服务器未提供时缺省（只展示，不提供 chgrp）。 */
+  gid?: number
 }
 
 /** 本地目录条目（`local_list_dir` 行）。 */
@@ -104,6 +111,9 @@ export interface LocalEntry {
   /** 是否隐藏条目（F5 Task 1）：名称以 `.` 开头，或 Windows 上带
    * HIDDEN/SYSTEM 属性。旧载荷/测试夹具可缺省，前端按点文件兜底。 */
   is_hidden?: boolean
+  /** 是否只读（F5 Task 4）：Windows 为只读文件属性；非 Windows 为无写位。
+   * 旧载荷/测试夹具可缺省，视为可写。 */
+  is_readonly?: boolean
 }
 
 /** 本地根（`local_list_roots` 行）：Windows 盘符或 POSIX `/`。 */
@@ -359,6 +369,23 @@ export async function removeRemote(
   await invoke('remote_remove', { sessionId, remotePath, isDir })
 }
 
+/**
+ * 修改远端权限位（F5 Task 4）：只接受 0..=0o7777（含 setuid/setgid/
+ * sticky）。客户端先拒绝越界值，后端 core 再次校验；不提供 chown。
+ */
+export async function chmodRemote(
+  sessionId: number,
+  remotePath: string,
+  mode: number,
+): Promise<void> {
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
+    throw new Error(
+      `invalid permission mode: ${String(mode)} (allowed 0..=0o7777)`,
+    )
+  }
+  await invoke('remote_chmod', { sessionId, remotePath, mode })
+}
+
 /** 列出本地目录（不存在/不可读以错误返回，不当作空目录）。 */
 export async function listLocalDirectory(path: string): Promise<LocalEntry[]> {
   return invoke<LocalEntry[]>('local_list_dir', { path })
@@ -377,6 +404,19 @@ export async function listLocalRoots(): Promise<LocalRoot[]> {
 /** 创建本地目录（递归创建父目录；已存在视为成功）。 */
 export async function createLocalDirectory(path: string): Promise<void> {
   await invoke('local_create_dir', { path })
+}
+
+/**
+ * 切换本地条目只读属性（F5 Task 4）。
+ *
+ * Windows 设置/清除只读文件属性；非 Windows 由后端明确返回不支持错误。
+ * 链接类条目由后端拒绝（不跟随目标）。失败时调用方必须恢复原状态并提示。
+ */
+export async function setLocalReadonly(
+  path: string,
+  readonly: boolean,
+): Promise<void> {
+  await invoke('local_set_readonly', { path, readonly })
 }
 
 /**

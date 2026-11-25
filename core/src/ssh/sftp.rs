@@ -12,7 +12,10 @@
 //! - [`SftpSession::list_dir`] / [`SftpSession::mkdir`] /
 //!   [`SftpSession::rename`] / [`SftpSession::remove_dir_recursive`] /
 //!   [`SftpSession::stat`]：远端目录浏览与管理（列表按目录优先、名称
-//!   大小写不敏感升序稳定排序；stat 对不存在的路径返回 `None`）；
+//!   大小写不敏感升序稳定排序；stat 对不存在的路径返回 `None`）；条目携带
+//!   POSIX 权限位、属主 id 与链接类型（链接不跟随）；
+//! - [`SftpSession::chmod`]：仅权限位（0..=0o7777）的 `SETSTAT`，不写
+//!   size/mtime/uid/gid，越界值在请求前拒绝；
 //! - 错误统一归入 [`SshError`]：远端 `NoSuchFile` / `PermissionDenied` 映射为
 //!   [`SshError::Io`]（保留 `NotFound` / `PermissionDenied` 错误类别，调用方可
 //!   区分），其余远端状态与传输/协议异常归入 [`SshError::Connect`]；
@@ -26,8 +29,9 @@ use std::io::{ErrorKind, SeekFrom};
 use std::path::Path;
 use std::pin::Pin;
 
+use russh_sftp::client::fs::Metadata as SftpMetadata;
 use russh_sftp::client::{Config as SftpConfig, SftpSession as RusshSftpSession};
-use russh_sftp::protocol::{OpenFlags, Status, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, Status, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -207,11 +211,48 @@ pub struct RemoteEntry {
     /// 条目完整远端路径（POSIX `/` 分隔，与 `read_dir` 入参拼接）。
     pub path: String,
     /// 是否为目录。
+    ///
+    /// 符号链接按其自身类型判定（不跟随）：链接目录 `is_dir=false`、
+    /// `is_symlink=true`，避免目录树/递归传输穿透链接。
     pub is_dir: bool,
     /// 文件大小（字节）；服务器未提供时为 0。
     pub size: u64,
     /// 修改时间（自 Unix 纪元起的秒数）；服务器未提供时为 `None`。
     pub mtime: Option<u64>,
+    /// POSIX 权限位（含文件类型位，如 `0o100644`）；服务器未提供时为 `None`。
+    ///
+    /// 只用于展示与权限修改前的初始值；不做本地解释，`chmod` 只提交
+    /// 0..=0o7777 的权限位。
+    pub mode: Option<u32>,
+    /// 是否为符号链接（按服务器返回的链接类型判定，不跟随到目标）。
+    pub is_symlink: bool,
+    /// 属主用户 id；服务器未提供时为 `None`（只展示，不提供 chown）。
+    pub uid: Option<u32>,
+    /// 属主组 id；服务器未提供时为 `None`（只展示，不提供 chgrp）。
+    pub gid: Option<u32>,
+}
+
+/// SFTP 元数据 → 列表/stat 条目（`mode`/`is_symlink`/`uid`/`gid` 映射集中在此）。
+///
+/// `is_dir` 与 `is_symlink` 都按服务器返回的类型位判定：链接条目不跟随，
+/// 因此链接目录既不是 `is_dir`（不进入目录树/递归）又会带 `is_symlink`
+/// 标记（前端展示链接徽标并跳过）。
+fn remote_entry_from_attributes(
+    name: String,
+    path: String,
+    attributes: &FileAttributes,
+) -> RemoteEntry {
+    RemoteEntry {
+        name,
+        path,
+        is_dir: attributes.is_dir(),
+        size: attributes.size.unwrap_or(0),
+        mtime: attributes.mtime.map(u64::from),
+        mode: attributes.permissions,
+        is_symlink: attributes.file_type().is_symlink(),
+        uid: attributes.uid,
+        gid: attributes.gid,
+    }
 }
 
 /// 一条就绪的 SFTP 会话。
@@ -384,17 +425,18 @@ impl SftpSession {
     ///
     /// 返回的条目已按契约排序：目录优先，其后按名称大小写不敏感字典序
     /// 升序（稳定）。`.` / `..` 由协议层过滤，不进入结果。
+    ///
+    /// 条目属性来自 `read_dir` 返回的链接自身元数据（不跟随符号链接）：
+    /// 链接目录按 `is_symlink=true` / `is_dir=false` 返回，目录树与递归
+    /// 传输据此跳过链接。
     pub async fn list_dir(&self, path: &str) -> Result<Vec<RemoteEntry>, SshError> {
         let mut entries = Vec::new();
         for entry in self.inner.read_dir(path).await? {
-            let metadata = entry.metadata();
-            entries.push(RemoteEntry {
-                name: entry.file_name(),
-                path: entry.path(),
-                is_dir: metadata.is_dir(),
-                size: metadata.size.unwrap_or(0),
-                mtime: metadata.mtime.map(u64::from),
-            });
+            entries.push(remote_entry_from_attributes(
+                entry.file_name(),
+                entry.path(),
+                &entry.metadata(),
+            ));
         }
         sort_entries(&mut entries);
         Ok(entries)
@@ -426,13 +468,24 @@ impl SftpSession {
     /// 递归删除远端目录及其全部内容。
     ///
     /// 先深度遍历删除文件，再自底向上删除目录；符号链接按文件删除
-    /// （删除链接本身，不跟随到链接目标）。
+    /// （删除链接本身，不跟随到链接目标）。根路径自身为符号链接时拒绝
+    /// （链接目录的递归删除会穿透到链接目标，必须由调用方显式选择目标）。
     pub async fn remove_dir_recursive(&self, path: &str) -> Result<(), SshError> {
+        // 根自身类型复核：不跟随链接（read_dir 在部分服务器上会穿透链接）。
+        let root = self.inner.symlink_metadata(path).await?;
+        if root.file_type().is_symlink() {
+            return Err(SshError::Io(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("refusing to remove symbolic link recursively: {path}"),
+            )));
+        }
         let mut pending = vec![path.to_owned()];
         let mut dirs_to_remove = Vec::new();
         while let Some(dir) = pending.pop() {
             for entry in self.inner.read_dir(&dir).await? {
-                if entry.metadata().is_dir() {
+                let metadata = entry.metadata();
+                // 链接类条目一律按文件删除：不得把链接目录压入待遍历列表。
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
                     pending.push(entry.path());
                 } else {
                     self.inner.remove_file(entry.path()).await?;
@@ -448,15 +501,16 @@ impl SftpSession {
     }
 
     /// 查询远端路径元数据；路径不存在时返回 `None`，其余错误照常返回。
+    ///
+    /// 使用 `lstat` 语义（不跟随符号链接）：链接按链接自身类型返回，
+    /// 与 [`SftpSession::list_dir`] 的 `is_symlink` 一致。
     pub async fn stat(&self, path: &str) -> Result<Option<RemoteEntry>, SshError> {
-        match self.inner.metadata(path).await {
-            Ok(metadata) => Ok(Some(RemoteEntry {
-                name: entry_name(path),
-                path: path.to_owned(),
-                is_dir: metadata.is_dir(),
-                size: metadata.size.unwrap_or(0),
-                mtime: metadata.mtime.map(u64::from),
-            })),
+        match self.inner.symlink_metadata(path).await {
+            Ok(metadata) => Ok(Some(remote_entry_from_attributes(
+                entry_name(path),
+                path.to_owned(),
+                &metadata,
+            ))),
             // 仅“不存在”归一为 None；权限拒绝等仍按既有错误分类上抛。
             Err(russh_sftp::client::error::Error::Status(status))
                 if status.status_code == StatusCode::NoSuchFile =>
@@ -465,6 +519,16 @@ impl SftpSession {
             }
             Err(other) => Err(other.into()),
         }
+    }
+
+    /// 修改远端路径权限（POSIX 权限位）。
+    ///
+    /// 仅提交 `0..=0o7777`（含 setuid/setgid/sticky）的权限位；越界值在
+    /// 发起任何请求前以 `Io(InvalidInput)` 拒绝，不静默截断。`SETSTAT`
+    /// 只携带 `permissions`，不写 size/mtime/uid/gid，避免清空其它属性。
+    /// 服务器拒绝（EPERM 等）原样映射为错误，不静默成功。
+    pub async fn chmod(&self, path: &str, mode: u32) -> Result<(), SshError> {
+        chmod_with(self, path, mode).await
     }
 
     /// 删除远端文件。
@@ -480,6 +544,71 @@ impl SftpSession {
         self.inner.close().await?;
         Ok(())
     }
+}
+
+/// 权限位上限（含 setuid/setgid/sticky 位）。
+const MAX_PERMISSION_MODE: u32 = 0o7777;
+
+/// `SETSTAT` 属性：只携带 `permissions`，其余字段保持 `None`。
+///
+/// 序列化时 russh-sftp 只声明已设置字段的标志位，因此不会写入
+/// size/mtime/uid/gid，避免把远端文件大小截断或清空时间戳。
+fn permission_attributes(mode: u32) -> SftpMetadata {
+    FileAttributes {
+        permissions: Some(mode),
+        ..FileAttributes::default()
+    }
+}
+
+/// 校验 chmod 权限位：只允许 0..=0o7777；越界拒绝（不静默截断）。
+fn validate_permission_mode(mode: u32) -> Result<(), SshError> {
+    if mode > MAX_PERMISSION_MODE {
+        return Err(SshError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "invalid permission mode 0o{mode:o}: only permission bits \
+                 0..=0o{MAX_PERMISSION_MODE:o} are accepted"
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// 注入式权限修改（生产实现为 [`SftpSession`]，单元测试注入假远端）。
+type PermissionOpFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+trait PermissionOps {
+    /// 以只含 permissions 的属性写入远端路径（服务器拒绝原样上抛）。
+    fn set_permissions<'a>(
+        &'a self,
+        path: &'a str,
+        mode: u32,
+    ) -> PermissionOpFuture<'a, Result<(), SshError>>;
+}
+
+impl PermissionOps for SftpSession {
+    fn set_permissions<'a>(
+        &'a self,
+        path: &'a str,
+        mode: u32,
+    ) -> PermissionOpFuture<'a, Result<(), SshError>> {
+        Box::pin(async move {
+            self.inner
+                .set_metadata(path, permission_attributes(mode))
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+/// 校验后执行 chmod（非法值不发起任何请求）。
+async fn chmod_with<O: PermissionOps + ?Sized>(
+    ops: &O,
+    path: &str,
+    mode: u32,
+) -> Result<(), SshError> {
+    validate_permission_mode(mode)?;
+    ops.set_permissions(path, mode).await
 }
 
 /// 注入式重命名操作（生产实现为 [`SftpSession`]，单元测试注入假远端）。
@@ -741,15 +870,22 @@ async fn rename_overwrite_with_token<O: RenameOps + ?Sized>(
 mod tests {
     use super::RemoteEntry;
     use super::SshError;
+    use super::chmod_with;
     use super::entry_name;
+    use super::permission_attributes;
+    use super::remote_entry_from_attributes;
     use super::remote_path;
     use super::rename_overwrite_with;
     use super::rename_overwrite_with_token;
     use super::sort_entries;
     use super::validate_offset_within_source;
     use super::validate_part_length;
+    use super::validate_permission_mode;
+    use super::PermissionOpFuture;
+    use super::PermissionOps;
     use super::RenameOpFuture;
     use super::RenameOps;
+    use russh_sftp::protocol::{FileAttributes, FileMode};
     use std::collections::HashMap;
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
@@ -763,6 +899,10 @@ mod tests {
             is_dir,
             size: 0,
             mtime: None,
+            mode: None,
+            is_symlink: false,
+            uid: None,
+            gid: None,
         }
     }
 
@@ -848,6 +988,216 @@ mod tests {
         assert_eq!(entry_name("/home/user/"), "user");
         assert_eq!(entry_name("/"), "/");
         assert_eq!(entry_name("file.txt"), "file.txt");
+    }
+
+    // —— F5 Task 4：权限 / 属主 / symlink 映射与 chmod ——
+
+    /// 类型位在 mode 中保留（含 `0o100000`），同时映射权限位与属主。
+    #[test]
+    fn remote_entry_maps_mode_owner_and_file_type() {
+        let attributes = FileAttributes {
+            size: Some(12),
+            mtime: Some(1_700_000_000),
+            permissions: Some(0o100644),
+            uid: Some(1000),
+            gid: Some(100),
+            ..FileAttributes::default()
+        };
+        let entry = remote_entry_from_attributes(
+            String::from("a.txt"),
+            String::from("/a.txt"),
+            &attributes,
+        );
+        assert_eq!(entry.mode, Some(0o100644), "mode keeps type bits");
+        assert_eq!(entry.uid, Some(1000));
+        assert_eq!(entry.gid, Some(100));
+        assert!(!entry.is_symlink);
+        assert!(!entry.is_dir);
+        assert_eq!(entry.size, 12);
+        assert_eq!(entry.mtime, Some(1_700_000_000));
+    }
+
+    /// 链接类型位的条目标记 is_symlink 且不是目录（不跟随链接目标）。
+    #[test]
+    fn remote_entry_marks_symlink_without_following() {
+        let attributes = FileAttributes {
+            permissions: Some(FileMode::LNK.bits() | 0o777),
+            ..FileAttributes::default()
+        };
+        let entry = remote_entry_from_attributes(
+            String::from("link"),
+            String::from("/link"),
+            &attributes,
+        );
+        assert!(entry.is_symlink, "symlink type bit is mapped");
+        assert!(!entry.is_dir, "symlink directory is not browsable");
+    }
+
+    /// 目录类型位的条目是目录且不是链接（目录树/递归正常进入）。
+    #[test]
+    fn remote_entry_marks_directory() {
+        let attributes = FileAttributes {
+            permissions: Some(FileMode::DIR.bits() | 0o755),
+            ..FileAttributes::default()
+        };
+        let entry = remote_entry_from_attributes(
+            String::from("docs"),
+            String::from("/docs"),
+            &attributes,
+        );
+        assert!(entry.is_dir);
+        assert!(!entry.is_symlink);
+        assert_eq!(entry.mode, Some(0o40755));
+    }
+
+    /// 旧服务器/夹具未提供属性：mode/uid/gid 为 None，链接标记 false。
+    #[test]
+    fn remote_entry_tolerates_missing_attributes() {
+        let entry = remote_entry_from_attributes(
+            String::from("x"),
+            String::from("/x"),
+            &FileAttributes::default(),
+        );
+        assert_eq!(entry.mode, None);
+        assert_eq!(entry.uid, None);
+        assert_eq!(entry.gid, None);
+        assert!(!entry.is_symlink);
+        assert!(!entry.is_dir);
+        assert_eq!(entry.size, 0);
+        assert_eq!(entry.mtime, None);
+    }
+
+    /// chmod 边界：0 与 0o7777 合法；更大值在发起请求前拒绝。
+    #[test]
+    fn permission_mode_accepts_zero_through_07777() {
+        for mode in [0u32, 0o600, 0o644, 0o755, 0o4755, 0o2775, 0o1777, 0o7777] {
+            assert!(
+                validate_permission_mode(mode).is_ok(),
+                "mode 0o{mode:o} must be accepted"
+            );
+        }
+        for mode in [0o10000u32, 0o100000, u32::MAX] {
+            let error = validate_permission_mode(mode)
+                .expect_err("mode above permission bits must be rejected");
+            match error {
+                SshError::Io(io) => {
+                    assert_eq!(io.kind(), ErrorKind::InvalidInput);
+                    assert!(
+                        io.to_string().contains("permission bits"),
+                        "error must state the accepted range: {io}"
+                    );
+                }
+                other => panic!("invalid mode must yield Io(InvalidInput), got {other:?}"),
+            }
+        }
+    }
+
+    /// SETSTAT 只带 permissions：size/mtime/uid/gid 全为 None（不清空远端属性）。
+    #[test]
+    fn permission_attributes_carry_only_permissions() {
+        let attributes = permission_attributes(0o640);
+        assert_eq!(attributes.permissions, Some(0o640));
+        assert!(attributes.size.is_none(), "size must not be cleared");
+        assert!(attributes.mtime.is_none(), "mtime must not be cleared");
+        assert!(attributes.atime.is_none(), "atime must not be cleared");
+        assert!(attributes.uid.is_none(), "uid must not be changed");
+        assert!(attributes.gid.is_none(), "gid must not be changed");
+        assert!(attributes.user.is_none());
+        assert!(attributes.group.is_none());
+    }
+
+    #[derive(Default)]
+    struct FakePermissionState {
+        calls: Vec<(String, u32)>,
+        fail_permission_denied: bool,
+    }
+
+    /// 假远端：记录 set_permissions 调用，可注入服务器拒绝。
+    #[derive(Default)]
+    struct FakePermissionRemote(Mutex<FakePermissionState>);
+
+    impl FakePermissionRemote {
+        fn failing() -> Self {
+            Self(Mutex::new(FakePermissionState {
+                fail_permission_denied: true,
+                ..FakePermissionState::default()
+            }))
+        }
+
+        fn calls(&self) -> Vec<(String, u32)> {
+            self.0.lock().expect("fake state poisoned").calls.clone()
+        }
+    }
+
+    impl PermissionOps for FakePermissionRemote {
+        fn set_permissions<'a>(
+            &'a self,
+            path: &'a str,
+            mode: u32,
+        ) -> PermissionOpFuture<'a, Result<(), SshError>> {
+            let path = path.to_owned();
+            Box::pin(async move {
+                let mut state = self.0.lock().expect("fake state poisoned");
+                state.calls.push((path, mode));
+                if state.fail_permission_denied {
+                    return Err(SshError::Io(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "server rejected chmod",
+                    )));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// 非法 mode 不产生任何远端请求（拒绝而非静默截断）。
+    #[tokio::test]
+    async fn chmod_rejects_invalid_mode_before_server_call() {
+        let fake = FakePermissionRemote::default();
+        let error = chmod_with(&fake, "/a.txt", 0o10000)
+            .await
+            .expect_err("invalid mode must not reach the server");
+        match error {
+            SshError::Io(io) => assert_eq!(io.kind(), ErrorKind::InvalidInput),
+            other => panic!("invalid mode must yield Io(InvalidInput), got {other:?}"),
+        }
+        assert!(fake.calls().is_empty(), "no server call for invalid mode");
+    }
+
+    /// 合法 mode 原样转发（含 0 与 special bits）。
+    #[tokio::test]
+    async fn chmod_forwards_path_and_mode() {
+        let fake = FakePermissionRemote::default();
+        chmod_with(&fake, "/a.txt", 0)
+            .await
+            .expect("mode 0 is valid");
+        chmod_with(&fake, "/dir", 0o7777)
+            .await
+            .expect("mode 0o7777 is valid");
+        assert_eq!(
+            fake.calls(),
+            vec![
+                (String::from("/a.txt"), 0),
+                (String::from("/dir"), 0o7777)
+            ]
+        );
+    }
+
+    /// 服务器拒绝原样上抛（PermissionDenied），不静默成功。
+    #[tokio::test]
+    async fn chmod_propagates_server_rejection() {
+        let fake = FakePermissionRemote::failing();
+        let error = chmod_with(&fake, "/a.txt", 0o755)
+            .await
+            .expect_err("server rejection must be propagated");
+        match error {
+            SshError::Io(io) => {
+                assert_eq!(io.kind(), ErrorKind::PermissionDenied);
+                assert!(io.to_string().contains("server rejected chmod"));
+            }
+            other => panic!("server rejection must yield Io(PermissionDenied), got {other:?}"),
+        }
+        assert_eq!(fake.calls(), vec![(String::from("/a.txt"), 0o755)]);
     }
 
     /// 续传偏移边界：0 与文件尾（= 源大小）合法。

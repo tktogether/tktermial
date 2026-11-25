@@ -80,6 +80,8 @@ pub fn run() {
       commands::remote_mkdir,
       commands::remote_rename,
       commands::remote_remove,
+      // 远端权限位（F5 Task 4：仅 chmod，不含 chown/chgrp）
+      commands::remote_chmod,
       commands::local_list_dir,
       // 本地根/盘符枚举（F5 Task 0：盘符切换与“此电脑”入口）
       commands::local_list_roots,
@@ -88,6 +90,8 @@ pub fn run() {
       commands::local_reveal_path,
       // 本地目录创建（F4 Task 2：递归下载建目录）
       commands::local_create_dir,
+      // 本地只读属性切换（F5 Task 4：Windows 文件属性；链接拒绝）
+      commands::local_set_readonly,
       // 临时文件（.part）扫描与受保护删除（F2b Task 1）
       commands::local_scan_parts,
       commands::local_delete_parts,

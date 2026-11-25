@@ -9,6 +9,7 @@ import {
   cancelTransfer,
   createBatchConflictHandler,
   createLocalDirectory,
+  chmodRemote,
   doneEventName,
   enqueueTransferWithConflict,
   listLocalDirectory,
@@ -24,6 +25,7 @@ import {
   renameRemote,
   resumeTransfer,
   retryTransfer,
+  setLocalReadonly,
   watchTransfer,
   type ConflictHandler,
 } from '../transferApi'
@@ -311,6 +313,48 @@ describe('远端管理命令（Task 7 薄封装）', () => {
       sessionId: 3,
       remotePath: '/home/user/docs',
       isDir: true,
+    })
+  })
+
+  it('chmodRemote 提交 remote_chmod（camelCase）并拒绝越界权限', async () => {
+    await chmodRemote(3, '/home/user/a.txt', 0o755)
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'remote_chmod', {
+      sessionId: 3,
+      remotePath: '/home/user/a.txt',
+      mode: 0o755,
+    })
+    await chmodRemote(3, '/home/user/a.txt', 0)
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'remote_chmod', {
+      sessionId: 3,
+      remotePath: '/home/user/a.txt',
+      mode: 0,
+    })
+    await chmodRemote(3, '/home/user/a.txt', 0o7777)
+    expect(invokeMock).toHaveBeenNthCalledWith(3, 'remote_chmod', {
+      sessionId: 3,
+      remotePath: '/home/user/a.txt',
+      mode: 0o7777,
+    })
+
+    // 越界/非整数在客户端拒绝，不发起 IPC（后端 core 仍会二次校验）。
+    for (const mode of [-1, 0o10000, 1.5, Number.NaN]) {
+      await expect(chmodRemote(3, '/a', mode)).rejects.toThrow(
+        'invalid permission mode',
+      )
+    }
+    expect(invokeMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('setLocalReadonly 提交 local_set_readonly（path + readonly）', async () => {
+    await setLocalReadonly('C:\\tmp\\a.txt', true)
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'local_set_readonly', {
+      path: 'C:\\tmp\\a.txt',
+      readonly: true,
+    })
+    await setLocalReadonly('C:\\tmp\\a.txt', false)
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'local_set_readonly', {
+      path: 'C:\\tmp\\a.txt',
+      readonly: false,
     })
   })
 })

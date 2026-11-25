@@ -54,6 +54,10 @@
 //!   过滤/选择/全选/批量/拖拽仍基于完整 `sortedEntries`，渲染切片只影响
 //!   DOM；目录切换回到顶部，刷新/重挂载保留滚动位置。已知限制：行内复选
 //!   框随行滚出窗口时会被卸载（无 roving tabindex），选择集不受影响。
+//! - 只读属性（F5 Task 4）：行内只读徽标（可点击取消）+ 右键菜单切换；
+//!   切换为乐观更新，失败恢复原状态并显示原因；链接条目不提供（不跟随
+//!   目标）。只读属性来自后端 `is_readonly`（Windows 文件属性），非
+//!   Windows 的切换由后端明确报错，不实现 ACL/chown。
 
 import {
   useCallback,
@@ -121,6 +125,7 @@ import {
   mkdirRemote,
   remotePathExists,
   revealLocalPath,
+  setLocalReadonly,
   type ConflictHandler,
   type LocalEntry,
   type LocalRoot,
@@ -391,6 +396,10 @@ function LocalBrowserView({
   // 右键菜单与“在资源管理器中显示”失败提示（F5 Task 3）。
   const [menu, setMenu] = useState<{ x: number; y: number; entry: LocalEntry } | null>(null)
   const [revealNotice, setRevealNotice] = useState<DropNotice | null>(null)
+  // 只读属性（F5 Task 4）：进行中的路径与失败提示。切换为乐观更新，
+  // 失败时恢复原状态并显示后端原因（非 Windows 明确不支持）。
+  const [readonlyBusy, setReadonlyBusy] = useState<string | null>(null)
+  const [readonlyError, setReadonlyError] = useState<string | null>(null)
   const [sort, setSort] = useState<SortState>(initialView.localSort)
   // 名称过滤与隐藏开关（F5 Task 1）：按 contextKey 恢复/写回，默认显示
   // 隐藏文件以保持既有可见性。
@@ -1085,6 +1094,7 @@ function LocalBrowserView({
     }
     setRootsOpen(false)
     setDropNotice(null)
+    setReadonlyError(null)
     setCleanupNotice(null)
     setBatchNotice(null)
     setEntries([])
@@ -1379,16 +1389,49 @@ function LocalBrowserView({
     )
   }
 
-  /** 右键菜单：文件/目录均提供“在资源管理器中显示”（.part 禁用）。 */
+  /** 右键菜单：文件/目录均提供“在资源管理器中显示”（.part 禁用）与只读切换。 */
   const rowMenu = (entry: LocalEntry, event: ReactMouseEvent): void => {
     event.preventDefault()
     event.stopPropagation()
-    // 菜单宽约 160px、高约 80px：窄栏/靠右靠下时夹到窗口内，避免溢出。
+    // 菜单宽约 160px、高约 120px（两项）：窄栏/靠右靠下时夹到窗口内。
     setMenu({
       x: Math.min(event.clientX, Math.max(0, window.innerWidth - 160)),
-      y: Math.min(event.clientY, Math.max(0, window.innerHeight - 96)),
+      y: Math.min(event.clientY, Math.max(0, window.innerHeight - 120)),
       entry,
     })
+  }
+
+  /**
+   * 切换本地只读属性（F5 Task 4）：先乐观更新行状态，命令失败恢复原值并
+   * 显示原因；链接类条目不提供（后端拒绝，不跟随目标）。
+   */
+  const toggleReadonly = (entry: LocalEntry): void => {
+    if (readonlyBusy !== null || entry.is_symlink === true) return
+    const next = entry.is_readonly !== true
+    const previous = entry.is_readonly === true
+    setReadonlyError(null)
+    setReadonlyBusy(entry.path)
+    setEntries((current) =>
+      current.map((candidate) =>
+        candidate.path === entry.path
+          ? { ...candidate, is_readonly: next }
+          : candidate,
+      ),
+    )
+    void setLocalReadonly(entry.path, next).then(
+      () => setReadonlyBusy(null),
+      (reason: unknown) => {
+        setEntries((current) =>
+          current.map((candidate) =>
+            candidate.path === entry.path
+              ? { ...candidate, is_readonly: previous }
+              : candidate,
+          ),
+        )
+        setReadonlyBusy(null)
+        setReadonlyError(errorText(reason))
+      },
+    )
   }
 
   /** 在资源管理器中显示：后端校验存在性/平台；.part 与受保护临时文件拒绝。 */
@@ -1418,6 +1461,10 @@ function LocalBrowserView({
   const renderRow = (entry: LocalEntry, index: number): ReactNode => {
     const isDir = entry.is_dir
     const isLink = entry.is_symlink === true
+    const isReadonly = entry.is_readonly === true
+    const readonlyHint = t(
+      isReadonly ? 'sftp.readonlyClearHint' : 'sftp.readonlySetHint',
+    )
     const selected = selectedSet.has(entry.path)
     const linkHint = t(
       isDir ? 'sftp.symlinkDirHint' : 'sftp.symlinkHint',
@@ -1437,6 +1484,7 @@ function LocalBrowserView({
         data-index={index}
         data-is-dir={isDir ? '1' : '0'}
         data-is-symlink={entry.is_symlink === true ? '1' : '0'}
+        data-readonly={isReadonly ? '1' : '0'}
         data-selected={selected ? '1' : '0'}
         // 内部拖拽源（Pointer Events）：文件行可拖到远端；目录行越过阈值
         // 提示不支持并取消。交互控件（复选框等）上的按下由 pointerDrag 忽略。
@@ -1480,15 +1528,27 @@ function LocalBrowserView({
           className={`sftp-name${isLink ? ' linked' : ''}`}
           title={isLink ? linkHint : entry.name}
         >
-          {isLink ? (
-            <>
-              <span className="sftp-name-text">{entry.name}</span>
-              <span className="sftp-link-badge" title={linkHint}>
-                {t(isDir ? 'sftp.symlinkDirBadge' : 'sftp.symlinkBadge')}
-              </span>
-            </>
-          ) : (
-            entry.name
+          <span className="sftp-name-text">{entry.name}</span>
+          {isLink && (
+            <span className="sftp-link-badge" title={linkHint}>
+              {t(isDir ? 'sftp.symlinkDirBadge' : 'sftp.symlinkBadge')}
+            </span>
+          )}
+          {isReadonly && (
+            <button
+              type="button"
+              className="sftp-readonly-badge"
+              data-testid={`local-readonly-badge-${entry.name}`}
+              aria-label={readonlyHint}
+              title={readonlyHint}
+              disabled={readonlyBusy !== null || isLink}
+              onClick={(event) => {
+                event.stopPropagation()
+                toggleReadonly(entry)
+              }}
+            >
+              {t('sftp.readonlyBadge')}
+            </button>
           )}
         </span>
         <span className="sftp-size">{isDir ? t('sftp.noSize') : formatBytes(entry.size)}</span>
@@ -2073,6 +2133,16 @@ function LocalBrowserView({
         </div>
       )}
 
+      {readonlyError !== null && (
+        <div
+          className="sftp-action-error"
+          data-testid="local-readonly-error"
+          title={readonlyError}
+        >
+          {t('sftp.readonlyFailed', { reason: readonlyError })}
+        </div>
+      )}
+
       {menu !== null && (
         <div
           className="ctx-menu"
@@ -2097,6 +2167,28 @@ function LocalBrowserView({
             }}
           >
             {t('sftp.revealInExplorer')}
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            data-testid="local-readonly-item"
+            disabled={menu.entry.is_symlink === true || readonlyBusy !== null}
+            title={
+              menu.entry.is_symlink === true
+                ? t('sftp.readonlySymlinkUnsupported')
+                : menu.entry.is_readonly === true
+                  ? t('sftp.readonlyClearHint')
+                  : t('sftp.readonlySetHint')
+            }
+            onClick={() => {
+              const entry = menu.entry
+              setMenu(null)
+              toggleReadonly(entry)
+            }}
+          >
+            {menu.entry.is_readonly === true
+              ? t('sftp.readonlyClear')
+              : t('sftp.readonlySet')}
           </button>
         </div>
       )}

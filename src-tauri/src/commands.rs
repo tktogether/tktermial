@@ -1265,6 +1265,18 @@ pub struct RemoteEntryDto {
     /// 修改时间（自 Unix 纪元起的秒数）；服务器未提供时缺省。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtime: Option<u64>,
+    /// POSIX 权限位（含类型位，如 `0o100644`）；服务器未提供时缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// 是否为符号链接（不跟随到链接目标）。
+    #[serde(default)]
+    pub is_symlink: bool,
+    /// 属主用户 id；服务器未提供时缺省（只展示，不提供 chown）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// 属主组 id；服务器未提供时缺省（只展示，不提供 chgrp）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
 }
 
 impl From<RemoteEntry> for RemoteEntryDto {
@@ -1275,6 +1287,10 @@ impl From<RemoteEntry> for RemoteEntryDto {
             is_dir: entry.is_dir,
             size: entry.size,
             mtime: entry.mtime,
+            mode: entry.mode,
+            is_symlink: entry.is_symlink,
+            uid: entry.uid,
+            gid: entry.gid,
         }
     }
 }
@@ -2171,6 +2187,23 @@ pub async fn remote_remove(
     .map_err(|e| AppError::Ssh(e.to_string()))
 }
 
+/// 修改远端路径权限位（F5 Task 4）。
+///
+/// 只接受 POSIX 权限位 0..=0o7777（含 setuid/setgid/sticky）；越界值由
+/// core 在发起请求前拒绝，不静默截断。`SETSTAT` 只写 permissions，不改
+/// size/mtime/uid/gid。服务器拒绝（如非属主）原样返回错误；UI 必须在
+/// 权限对话框内展示失败并保留对话框。不实现 chown/chgrp。
+#[tauri::command]
+pub async fn remote_chmod(
+    session_id: u64,
+    remote_path: String,
+    mode: u32,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let service = state.service().ok_or_else(vault_locked_error)?;
+    service.chmod(session_id, &remote_path, mode).await
+}
+
 /// 本地目录读取 IPC 超时（F5 Task 0 R3；F5 Task 2 沿用）。
 ///
 /// 离线 UNC 的目录枚举可能阻塞到系统网络超时（实机约 10–12s）；在
@@ -2264,6 +2297,22 @@ pub async fn local_create_dir(path: String) -> Result<(), AppError> {
     let label = path.clone();
     run_blocking_local(&label, move || {
         crate::local_fs::create_dir_all(&path).map_err(AppError::Io)
+    })
+    .await
+}
+
+/// 切换本地文件/目录的只读属性（F5 Task 4）。
+///
+/// Windows 使用 `std::fs::set_permissions` 的 readonly 位（文件属性）；非
+/// Windows 明确返回 `Unsupported`（只读属性切换不在支持范围），不静默成功。
+/// 链接类条目（符号链接/junction/reparse point）拒绝修改（不跟随目标）。
+/// 异步 + 阻塞线程池：慢盘/离线 UNC 不占用命令线程；副作用操作不设短超时，
+/// 失败原样映射为 `AppError::Io`，前端恢复原状态并提示。
+#[tauri::command]
+pub async fn local_set_readonly(path: String, readonly: bool) -> Result<(), AppError> {
+    let label = path.clone();
+    run_blocking_local(&label, move || {
+        crate::local_fs::set_readonly(&path, readonly).map_err(AppError::Io)
     })
     .await
 }
@@ -4472,6 +4521,49 @@ mod part_cleanup_tests {
         assert_eq!(remote_join("/srv/up/", "a.1.part"), "/srv/up/a.1.part");
     }
 
+    /// F5 Task 4：权限/属主/链接字段透传到 IPC DTO；旧服务器缺省字段保持缺省。
+    #[test]
+    fn remote_entry_dto_passes_permission_fields() {
+        let dto = RemoteEntryDto::from(RemoteEntry {
+            name: String::from("a.txt"),
+            path: String::from("/srv/a.txt"),
+            is_dir: false,
+            size: 12,
+            mtime: Some(1_700_000_000),
+            mode: Some(0o100644),
+            is_symlink: false,
+            uid: Some(1000),
+            gid: Some(100),
+        });
+        assert_eq!(dto.mode, Some(0o100644));
+        assert!(!dto.is_symlink);
+        assert_eq!(dto.uid, Some(1000));
+        assert_eq!(dto.gid, Some(100));
+
+        let value = serde_json::to_value(&dto).expect("serialize dto");
+        assert_eq!(value["mode"], 0o100644);
+        assert_eq!(value["is_symlink"], false);
+        assert_eq!(value["uid"], 1000);
+        assert_eq!(value["gid"], 100);
+
+        let legacy = RemoteEntryDto::from(RemoteEntry {
+            name: String::from("link"),
+            path: String::from("/srv/link"),
+            is_dir: false,
+            size: 0,
+            mtime: None,
+            mode: None,
+            is_symlink: true,
+            uid: None,
+            gid: None,
+        });
+        let value = serde_json::to_value(&legacy).expect("serialize legacy dto");
+        assert!(value.get("mode").is_none(), "missing mode omitted");
+        assert!(value.get("uid").is_none(), "missing uid omitted");
+        assert!(value.get("gid").is_none(), "missing gid omitted");
+        assert_eq!(value["is_symlink"], true);
+    }
+
     fn remote_entry(dir: &str, name: &str, is_dir: bool, size: u64) -> RemoteEntry {
         RemoteEntry {
             name: String::from(name),
@@ -4479,6 +4571,10 @@ mod part_cleanup_tests {
             is_dir,
             size,
             mtime: None,
+            mode: None,
+            is_symlink: false,
+            uid: None,
+            gid: None,
         }
     }
 
@@ -4852,6 +4948,7 @@ mod local_list_dir_async_tests {
                 mtime_secs: None,
                 is_symlink: false,
                 is_hidden: false,
+                is_readonly: false,
             }])
         })
         .await
