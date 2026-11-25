@@ -2020,14 +2020,8 @@ tr:hover .host-cell .copy-btn,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 链接类条目（符号链接/Windows junction）：名称内联可见标识；名称仍可
- * 省略号截断，标识固定可见，title 说明不参与递归传输。 */
-.sftp-name.linked { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.sftp-name.linked .sftp-name-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+/* 链接类条目的内联标识使用 .sftp-link-badge；名称省略由基础 .sftp-name-text
+ * 承担（R2 M1：删除与基础规则重复的 .linked flex/省略号覆盖）。 */
 .sftp-link-badge {
   flex-shrink: 0;
   padding: 0 4px;
@@ -2040,7 +2034,6 @@ tr:hover .host-cell .copy-btn,
  * 对话框中展示；窄栏由名称格省略号与 hover 隐藏兜底，不撑破 280px 行。 */
 .sftp-perms {
   flex-shrink: 0;
-  margin-left: 6px;
   padding: 0 3px;
   border: 1px solid var(--line);
   border-radius: 2px;
@@ -2051,7 +2044,6 @@ tr:hover .host-cell .copy-btn,
 /* 本地只读徽标（F5 Task 4）：可点击取消只读；无只读属性时不渲染。 */
 .sftp-readonly-badge {
   flex-shrink: 0;
-  margin-left: 6px;
   padding: 0 4px;
   background: transparent;
   border: 1px solid var(--line);

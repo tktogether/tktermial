@@ -7,19 +7,23 @@
 //! 2) term.onResize 第二道守卫：1×1 / 19×24 / 80×4 不发 session_resize，
 //!    80×24 只发一次；
 //! 3) 绑定后 window resize 触发 debounce，立即卸载后定时器必须被清掉
-//!    （fitController.dispose 接线）。
+//!    （fitController.dispose 接线）；
+//! 4) ResizeObserver 路径：debounce 到期后的 fit 仍走控制器守卫；
+//! 5) repaint 恢复路径（rAF 同步桩）：fitNow 守卫同样生效。
 //! 另覆盖 M5：首帧 fit 未改变 xterm 尺寸（不触发 onResize）时，绑定确认后
 //! 仍补发一次初始 session_resize，保证首个 PTY 与 xterm 列行一致。
 //!
-//! 桩行为对齐真实 xterm：FitAddon.fit() 用当前 proposeDimensions 结果调用
-//! Terminal 记录的 onResize（等价 term.resize）；尺寸相同时不触发（真实
-//! FitAddon 在 rows/cols 未变时提前返回）。
+//! 桩行为对齐真实 xterm：FitAddon.fit() 用当前 proposeDimensions 结果同步
+//! 更新 Terminal 实例的 cols/rows 并调用其记录的 onResize（等价
+//! term.resize）；尺寸相同时不触发（真实 FitAddon 在 rows/cols 未变时提前
+//! 返回）。
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import TerminalView from '../TerminalView'
+import { repaintAfterRestore } from '../../../platform/terminalRestore'
 import '../../../i18n'
 
 // 桩共享状态经 vi.hoisted 提供，供 hoisted 的 vi.mock 工厂安全引用。
@@ -28,9 +32,11 @@ const harness = vi.hoisted(() => ({
   proposed: { cols: 1, rows: 1 } as { cols: number; rows: number } | undefined,
   /** FitAddon.fit 实际执行次数（守卫断言）。 */
   fit: vi.fn(),
-  /** Terminal 当前列/行（resize 时更新；M5 初始尺寸用例读取）。 */
+  /** Terminal 初始列/行（构造时写入实例；M5 初始尺寸用例读取）。 */
   cols: 80,
   rows: 24,
+  /** 当前 Terminal 实例引用（FitAddon.fit 同步更新实例 cols/rows）。 */
+  terminal: null as { cols: number; rows: number } | null,
   /** Terminal.onResize 登记的回调（手动触发守卫用例）。 */
   onResize: null as ((size: { cols: number; rows: number }) => void) | null,
   /** ResizeObserver 桩登记的观察回调。 */
@@ -50,11 +56,12 @@ vi.mock('@xterm/addon-fit', () => ({
     fit = (): void => {
       harness.fit()
       const proposed = harness.proposed
-      if (proposed === undefined) return
+      const terminal = harness.terminal
+      if (proposed === undefined || terminal === null) return
       // 真实 FitAddon：rows/cols 未变化时提前返回，不 resize、不触发 onResize。
-      if (proposed.cols === harness.cols && proposed.rows === harness.rows) return
-      harness.cols = proposed.cols
-      harness.rows = proposed.rows
+      if (proposed.cols === terminal.cols && proposed.rows === terminal.rows) return
+      terminal.cols = proposed.cols
+      terminal.rows = proposed.rows
       harness.onResize?.({ cols: proposed.cols, rows: proposed.rows })
     }
     dispose = vi.fn()
@@ -66,6 +73,10 @@ vi.mock('@xterm/xterm', () => ({
     cols = harness.cols
     rows = harness.rows
     options: Record<string, unknown> = {}
+    constructor() {
+      // FitAddon 桩通过 harness.terminal 同步更新实例尺寸（保真 term.resize）。
+      harness.terminal = this
+    }
     loadAddon = vi.fn()
     open = vi.fn()
     write = vi.fn()
@@ -94,6 +105,13 @@ function fireOnResize(cols: number, rows: number): void {
   const handler = harness.onResize
   if (handler === null) throw new Error('Terminal.onResize 尚未登记')
   handler({ cols, rows })
+}
+
+/** 触发当前挂载登记的全部 ResizeObserver 回调（act 内调用）。 */
+function triggerResizeObservers(): void {
+  for (const callback of harness.observerCallbacks) {
+    callback([], {} as ResizeObserver)
+  }
 }
 
 /** session_resize 调用（按 id/cols/rows 断言，不混入 attach 等其他命令）。 */
@@ -166,6 +184,7 @@ beforeEach(() => {
   harness.fit.mockClear()
   harness.cols = 80
   harness.rows = 24
+  harness.terminal = null
   harness.onResize = null
   harness.observerCallbacks.length = 0
   harness.hostWidth = 640
@@ -235,6 +254,66 @@ describe('I1 卸载清理：debounce 定时器不得在 dispose 后触发 fit', 
   })
 })
 
+describe('I1 ResizeObserver 路径：debounce 后的 fit 仍走控制器守卫', () => {
+  it('退化 propose 触发 RO → 不 fit/不 resize；恢复合法后只 fit 一次并发送预期尺寸', async () => {
+    harness.proposed = { cols: 80, rows: 24 }
+    harness.cols = 80
+    harness.rows = 24
+    await renderAttached()
+    expect(harness.fit).toHaveBeenCalledTimes(1)
+    harness.fit.mockClear()
+    invokeMock.mockClear()
+
+    // 退化尺寸：RO → schedule → 80ms 后 fitNow 必须拒绝。
+    harness.proposed = { cols: 1, rows: 1 }
+    act(() => {
+      triggerResizeObservers()
+    })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(harness.fit).not.toHaveBeenCalled()
+    expect(resizeCalls()).toHaveLength(0)
+
+    // 恢复合法尺寸：RO 再次触发，debounce 只 fit 一次，并发送新尺寸。
+    harness.proposed = { cols: 100, rows: 30 }
+    act(() => {
+      triggerResizeObservers()
+    })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(harness.fit).toHaveBeenCalledTimes(1)
+    expect(resizeCalls()).toEqual([['session_resize', { id: 7, cols: 100, rows: 30 }]])
+  })
+})
+
+describe('I1 repaint 恢复路径：fitNow 守卫', () => {
+  it('rAF 同步执行；退化 propose 不 fit/不 resize，合法 propose fit 一次', async () => {
+    harness.proposed = { cols: 80, rows: 24 }
+    harness.cols = 80
+    harness.rows = 24
+    await renderAttached()
+    harness.fit.mockClear()
+    invokeMock.mockClear()
+
+    const originalRaf = globalThis.requestAnimationFrame
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      callback(0)
+      return 0
+    })
+    try {
+      harness.proposed = { cols: 1, rows: 1 }
+      repaintAfterRestore()
+      expect(harness.fit).not.toHaveBeenCalled()
+      expect(resizeCalls()).toHaveLength(0)
+
+      harness.proposed = { cols: 100, rows: 30 }
+      repaintAfterRestore()
+      expect(harness.fit).toHaveBeenCalledTimes(1)
+      expect(resizeCalls()).toEqual([['session_resize', { id: 7, cols: 100, rows: 30 }]])
+    } finally {
+      vi.stubGlobal('requestAnimationFrame', originalRaf)
+    }
+  })
+})
+
 describe('M5 初始 PTY 尺寸', () => {
   it('fit 未改变尺寸（无 onResize）→ 绑定后补发一次当前 80×24', async () => {
     harness.proposed = { cols: 80, rows: 24 }
@@ -254,6 +333,19 @@ describe('M5 初始 PTY 尺寸', () => {
     await renderAttached()
 
     expect(harness.fit).toHaveBeenCalledTimes(1)
+    expect(resizeCalls()).toEqual([['session_resize', { id: 7, cols: 100, rows: 30 }]])
+  })
+
+  it('当前 xterm 100×30、proposed 100×30（fit no-op）→ 补发恰好一次 100×30', async () => {
+    harness.proposed = { cols: 100, rows: 30 }
+    harness.cols = 100
+    harness.rows = 30
+    await renderAttached()
+
+    // fit 未改变尺寸：Terminal 实例仍为 100×30，补发必须取实例当前值。
+    expect(harness.fit).toHaveBeenCalledTimes(1)
+    expect(harness.terminal?.cols).toBe(100)
+    expect(harness.terminal?.rows).toBe(30)
     expect(resizeCalls()).toEqual([['session_resize', { id: 7, cols: 100, rows: 30 }]])
   })
 })
