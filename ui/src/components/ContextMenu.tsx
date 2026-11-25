@@ -5,7 +5,8 @@
 //! - `role="menu"` / `role="menuitem"`；打开聚焦首个可用项（禁用项跳过）；
 //! - ArrowUp/Down 循环、Home/End 首末、Enter/Space 执行、Esc 关闭、Tab 关闭
 //!   （不拦截默认 Tab，关闭后由来源元素继续原生焦点顺序）；
-//! - 点击外部（click）/窗口 resize / 其他区域 contextmenu 关闭；
+//! - 点击外部（捕获阶段 pointerdown/click）/窗口 resize / 其他区域
+//!   contextmenu 关闭（外部 stopPropagation 不影响）；菜单内部点击不关闭；
 //! - 近右/下窗沿向左/上翻转，并夹紧在视口内（4px 边距）；
 //! - Esc/Tab/执行条目后焦点归还来源（`returnFocusRef`）；外部点击不抢焦点。
 //!
@@ -102,26 +103,26 @@ export default function ContextMenu({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, x, y])
 
-  // 外部点击/右键/窗口尺寸变化关闭；点击菜单内部不关闭（菜单根 stopPropagation）。
+  // 外部点击/指针按下/右键/窗口尺寸变化关闭；点击菜单内部不关闭（菜单根
+  // stopPropagation）。监听固定在 window 捕获阶段：外部目标在冒泡阶段
+  // stopPropagation（行/按钮的既有阻断）时，外部点击仍能关闭菜单。
   useEffect(() => {
     if (!open) return
     const isInside = (target: EventTarget | null): boolean =>
       menuRef.current !== null && target instanceof Node && menuRef.current.contains(target)
-    const onOutsideClick = (event: MouseEvent): void => {
-      if (isInside(event.target)) return
-      onClose()
-    }
-    const onOutsideContextMenu = (event: MouseEvent): void => {
+    const closeIfOutside = (event: Event): void => {
       if (isInside(event.target)) return
       onClose()
     }
     const onResize = (): void => onClose()
-    window.addEventListener('click', onOutsideClick)
-    window.addEventListener('contextmenu', onOutsideContextMenu)
+    window.addEventListener('pointerdown', closeIfOutside, true)
+    window.addEventListener('click', closeIfOutside, true)
+    window.addEventListener('contextmenu', closeIfOutside, true)
     window.addEventListener('resize', onResize)
     return () => {
-      window.removeEventListener('click', onOutsideClick)
-      window.removeEventListener('contextmenu', onOutsideContextMenu)
+      window.removeEventListener('pointerdown', closeIfOutside, true)
+      window.removeEventListener('click', closeIfOutside, true)
+      window.removeEventListener('contextmenu', closeIfOutside, true)
       window.removeEventListener('resize', onResize)
     }
   }, [open, onClose])

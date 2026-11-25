@@ -799,6 +799,9 @@ describe('带宽限制', () => {
     expect(status.parentElement).toBe(button.parentElement)
     expect(status.nextElementSibling).toBe(button)
     expect(button.parentElement?.lastElementChild).toBe(button)
+    // 布局保障：状态文字 margin-right:auto 吸收剩余空间，按钮被推到行右缘
+    // （只断言 DOM 顺序无法检出右缘对齐；删除该声明本用例应失败）。
+    expect(cssRule('.settings-action-status')).toContain('margin-right: auto')
   })
 
   it('非法输入不发 invoke、不写 store、行内 role=alert 报错', () => {

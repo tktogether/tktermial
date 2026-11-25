@@ -1,5 +1,6 @@
 //! 共享右键菜单测试（H1）：role 语义、首项聚焦、方向键/Home/End/Enter/Space、
-//! Esc/Tab/外部点击关闭与关闭回焦、禁用项跳过、近右/下窗沿翻转。
+//! Esc/Tab/外部点击关闭与关闭回焦、禁用项跳过、近右/下窗沿翻转；
+//! 外部目标 stopPropagation 时仍关闭（window 捕获 pointerdown/click）。
 
 import { useRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -11,8 +12,10 @@ function Host(props: {
   x?: number
   y?: number
   label?: string
+  /** 外部阻断按钮动作（stopPropagation 模拟目录行/台账行的既有冒泡阻断）。 */
+  onExternal?: () => void
 }) {
-  const { entries, x = 40, y = 40, label = '测试菜单' } = props
+  const { entries, x = 40, y = 40, label = '测试菜单', onExternal } = props
   const [open, setOpen] = useState(true)
   const triggerRef = useRef<HTMLButtonElement>(null)
   return (
@@ -21,6 +24,16 @@ function Host(props: {
         来源
       </button>
       <button type="button">其他</button>
+      <button
+        type="button"
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation()
+          onExternal?.()
+        }}
+      >
+        阻断外部
+      </button>
       <ContextMenu
         open={open}
         x={x}
@@ -139,6 +152,31 @@ describe('ContextMenu 共享右键菜单', () => {
     act(() => {
       window.dispatchEvent(new Event('resize'))
     })
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('外部按钮 stopPropagation 仍关闭菜单（window 捕获），按钮动作照常执行', () => {
+    const onExternal = vi.fn()
+    render(<Host entries={entriesOf(['甲'])} onExternal={onExternal} />)
+    expect(screen.getByRole('menu')).toBeTruthy()
+
+    const external = screen.getByRole('button', { name: '阻断外部' })
+    // 真实点击序列：pointerdown 先到 window 捕获监听；按钮 onClick 阻断冒泡。
+    fireEvent.pointerDown(external)
+    fireEvent.click(external)
+    expect(onExternal).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('菜单内 pointerdown/click 不误关：动作恰一次并正常关闭', () => {
+    const action = vi.fn()
+    render(<Host entries={entriesOf(['执行'], action)} />)
+    const item = within(screen.getByRole('menu')).getByRole('menuitem', { name: '执行' })
+
+    fireEvent.pointerDown(item)
+    expect(screen.getByRole('menu')).toBeTruthy()
+    fireEvent.click(item)
+    expect(action).toHaveBeenCalledTimes(1)
     expect(screen.queryByRole('menu')).toBeNull()
   })
 

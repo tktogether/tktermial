@@ -241,6 +241,8 @@ interface CtxEntry {
   /** 禁用原因（title）与禁用态；动作入口不可用时仍展示原因。 */
   disabled?: boolean
   title?: string
+  /** 禁用原因的 visually-hidden 文本 id（aria-describedby；title 仅补充）。 */
+  descriptionId?: string
   action: () => void
 }
 
@@ -420,6 +422,8 @@ function RemoteBrowserView({
     pathRef.current = path
   }, [path])
   const batchHintId = useId()
+  /** 行内直接下载禁用原因（visually-hidden）的 id 前缀：行按钮与右键项共用。 */
+  const downloadReasonIdPrefix = useId()
 
   /** 重新拉取当前路径（动作成功后 / error 重试 / 工具栏刷新）：回到 loading
    * 态；不重置动作错误条（显式刷新用于动作结果不确定后的对账）。 */
@@ -1903,11 +1907,16 @@ function RemoteBrowserView({
   }
 
   /** 行右键菜单：下载（仅单栏）/在资源管理器中显示/权限/重命名/删除。 */
-  const rowMenu = (entry: RemoteEntry, event: MouseEvent): void => {
+  const rowMenu = (entry: RemoteEntry, event: MouseEvent, index: number): void => {
     event.preventDefault()
     event.stopPropagation()
     const isLink = entry.is_symlink === true
     const downloadReason = entryDownloadDisabledReason(entry)
+    // 禁用原因同时以 aria-describedby 关联（title 仅补充提示）。
+    const downloadReasonId =
+      downloadReason === undefined
+        ? undefined
+        : `${downloadReasonIdPrefix}-${index}`
     // 菜单宽约 160px；单栏多一项“下载”，高度估算随后调整，靠右靠下时夹到窗口内。
     const menuHeight = directDownloadEnabled ? 200 : 160
     setMenu({
@@ -1920,6 +1929,7 @@ function RemoteBrowserView({
                 label: t('sftp.download'),
                 disabled: downloadReason !== undefined,
                 title: downloadReason,
+                descriptionId: downloadReasonId,
                 action: () => startDirectDownload(entry),
               },
             ]
@@ -1969,6 +1979,11 @@ function RemoteBrowserView({
     const isDir = entry.is_dir
     const isLink = entry.is_symlink === true
     const selected = selectedSet.has(entry.path)
+    const downloadReason = entryDownloadDisabledReason(entry)
+    const downloadReasonId =
+      downloadReason === undefined
+        ? undefined
+        : `${downloadReasonIdPrefix}-${index}`
     // 远端链接一律不跟随：后端 lstat 已把链接目录置 is_dir=false，因此
     // 统一使用“链接”徽标/提示（不存在“链接目录”分支）。
     const linkHint = t('sftp.symlinkHint', { name: entry.name })
@@ -2033,7 +2048,7 @@ function RemoteBrowserView({
             ? (event) => handleRowDoubleClick(entry, event)
             : undefined
         }
-        onContextMenu={(event) => rowMenu(entry, event)}
+        onContextMenu={(event) => rowMenu(entry, event, index)}
       >
         {selecting && (
           <span className="sftp-row-check">
@@ -2087,11 +2102,12 @@ function RemoteBrowserView({
               type="button"
               className="row-btn"
               aria-label={t('sftp.downloadEntry', { name: entry.name })}
+              aria-describedby={downloadReasonId}
               title={
-                entryDownloadDisabledReason(entry) ??
+                downloadReason ??
                 t('sftp.downloadEntry', { name: entry.name })
               }
-              disabled={entryDownloadDisabledReason(entry) !== undefined}
+              disabled={downloadReason !== undefined}
               onClick={(e) => {
                 e.stopPropagation()
                 startDirectDownload(entry)
@@ -2099,6 +2115,11 @@ function RemoteBrowserView({
             >
               <Download size={14} strokeWidth={1.5} />
             </button>
+          )}
+          {downloadReasonId !== undefined && (
+            <span id={downloadReasonId} className="visually-hidden">
+              {downloadReason}
+            </span>
           )}
           <button
             type="button"
@@ -2699,6 +2720,7 @@ function RemoteBrowserView({
               className={`ctx-item${entry.danger ? ' danger' : ''}`}
               disabled={entry.disabled}
               title={entry.title}
+              aria-describedby={entry.descriptionId}
               onClick={() => {
                 setMenu(null)
                 entry.action()

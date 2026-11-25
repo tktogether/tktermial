@@ -111,7 +111,6 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   const [menu, setMenu] = useState<CtxMenu | null>(null)
   // 菜单关闭后的回焦来源（行/滚动容器；ContextMenu 读取，不参与渲染）。
   const menuReturnRef = useRef<HTMLElement | null>(null)
-  const treeScrollRef = useRef<HTMLDivElement>(null)
   const [pending, setPending] = useState<PendingConfirm | null>(null)
 
   /** 当前过滤对应的真实分组 id：收藏/未分组哨兵、空过滤与已删除分组均回落
@@ -456,7 +455,6 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
     <aside className="tree-panel" style={{ width: props.width }}>
       <div className="tree-title">{t('tree.title')}</div>
       <div
-        ref={treeScrollRef}
         className="tree-scroll"
         data-testid="tree-root"
         // 空白右键菜单的落点与关闭回焦目标；不增加 Tab 停靠点。

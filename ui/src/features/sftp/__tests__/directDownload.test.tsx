@@ -333,6 +333,24 @@ describe('单栏浏览态行内下载入口', () => {
     expect(enqueueMock).toHaveBeenCalledTimes(1)
   })
 
+  it('双击权限/删除动作按钮与复选框不产生下载任务', async () => {
+    remoteListMock.mockResolvedValue([remoteFile('a.txt')])
+    renderDirect()
+
+    const row = await screen.findByTestId('remote-entry-a.txt')
+    fireEvent.doubleClick(within(row).getByRole('button', { name: '权限' }))
+    fireEvent.doubleClick(within(row).getByRole('button', { name: '删除' }))
+    expect(enqueueMock).not.toHaveBeenCalled()
+
+    // 复选框（选择模式内）双击同样不得触发行双击下载。
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
+    const checkbox = within(row).getByRole('checkbox', {
+      name: '选择文件 a.txt',
+    })
+    fireEvent.doubleClick(checkbox)
+    expect(enqueueMock).not.toHaveBeenCalled()
+  })
+
   it('选择模式中双击不触发；行内直接下载不改变已选集合', async () => {
     remoteListMock.mockResolvedValue([remoteFile('a.txt'), remoteFile('b.txt')])
     renderDirect()
@@ -371,11 +389,18 @@ describe('单栏直接下载禁用态', () => {
     }) as HTMLButtonElement
     expect(button.disabled).toBe(true)
     expect(button.title).toBe(UNAVAILABLE)
+    // 禁用原因同时由 aria-describedby 指向 visually-hidden 文本（title 仅补充）。
+    const describedBy = button.getAttribute('aria-describedby')
+    expect(describedBy).toBeTruthy()
+    const reason = document.getElementById(describedBy as string)
+    expect(reason?.className).toContain('visually-hidden')
+    expect(reason?.textContent).toBe(UNAVAILABLE)
 
     fireEvent.contextMenu(row, { clientX: 20, clientY: 20 })
     const item = screen.getByRole('button', { name: '下载' }) as HTMLButtonElement
     expect(item.disabled).toBe(true)
     expect(item.title).toBe(UNAVAILABLE)
+    expect(item.getAttribute('aria-describedby')).toBe(describedBy)
 
     // 关闭菜单后双击：不发起任务。
     fireEvent.click(document.body)
