@@ -792,6 +792,15 @@ describe('带宽限制', () => {
     expect(applyButton().disabled).toBe(true)
   })
 
+  it('状态位于应用按钮左侧，应用按钮是控件行末项（右缘与参数列对齐）', () => {
+    openDialog()
+    const status = screen.getByTestId('settings-bandwidth-applied')
+    const button = applyButton()
+    expect(status.parentElement).toBe(button.parentElement)
+    expect(status.nextElementSibling).toBe(button)
+    expect(button.parentElement?.lastElementChild).toBe(button)
+  })
+
   it('非法输入不发 invoke、不写 store、行内 role=alert 报错', () => {
     openDialog()
     for (const invalid of ['63', '1048577', '1.5', '-1', '', 'abc']) {
@@ -1017,7 +1026,9 @@ describe('完成校验', () => {
     })
     openDialog()
     const on = verifyOn()
-    on.focus()
+    // 从关闭按钮起步：点击前焦点不在目标单选，成功后必须由回调移到
+    // 新选中项（避免用例因“点击前已聚焦目标”而假通过）。
+    screen.getByTestId('settings-close').focus()
     fireEvent.click(on)
 
     await waitFor(() =>
@@ -1085,23 +1096,40 @@ describe('完成校验', () => {
     const transfer = section('transfer')
     const group = () => within(transfer).getByRole('radiogroup', { name: '完成校验' })
     const on = verifyOn()
-    on.focus()
+    const off = verifyOff()
+    // 从已选中的“关”起步；点击未选中的“开”发起请求，焦点仍在“关”。
+    off.focus()
     fireEvent.click(on)
     await waitFor(() => expect(verifyCalls()).toHaveLength(1))
-    expect(group().getAttribute('aria-disabled')).toBe('true')
-
-    fireEvent.click(verifyOff())
-    expect(verifyCalls()).toHaveLength(1)
-    // 忙碌期间点击另一项被阻止：原生 checked 与焦点都不闪变。
-    expect(verifyOn().checked).toBe(false)
-    expect(verifyOff().checked).toBe(true)
-    expect(document.activeElement).toBe(on)
-
     try {
+      expect(group().getAttribute('aria-disabled')).toBe('true')
+      expect(on.checked).toBe(false)
+      expect(off.checked).toBe(true)
+      expect(document.activeElement).toBe(off)
+
+      const changes = vi.fn()
+      on.addEventListener('change', changes)
+      // 忙碌期间 cancelable mousedown 被 capture 阶段 preventDefault（阻止
+      // 原生聚焦/选中），不阻断后续事件传播。
+      const mouseDown = new MouseEvent('mousedown', {
+        bubbles: true,
+        cancelable: true,
+      })
+      on.dispatchEvent(mouseDown)
+      expect(mouseDown.defaultPrevented).toBe(true)
+
+      // 忙碌期间点击未选中的“开”：checked/change/焦点都不闪变，也不重复请求。
+      fireEvent.click(on)
+      expect(verifyCalls()).toHaveLength(1)
+      expect(on.checked).toBe(false)
+      expect(off.checked).toBe(true)
+      expect(changes).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(off)
       expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
         false,
       )
     } finally {
+      // 断言失败也必须结束在途请求，避免污染后续用例。
       await act(async () => {
         pending.resolve(undefined)
         await pending.promise
@@ -2059,6 +2087,56 @@ describe('App 主窗设置入口', () => {
     expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy()
     expect(screen.queryByRole('alert')).toBeNull()
   })
+
+  it('App 根安装 browserChrome：Ctrl+R 取消默认动作且输入关闭原生提示', async () => {
+    installAppBackend()
+    render(<App />)
+
+    await screen.findByRole('button', { name: '设置' })
+    await waitFor(() => {
+      const input = document.querySelector('input')
+      expect(input).not.toBeNull()
+      expect(input?.getAttribute('autocomplete')).toBe('off')
+      expect(input?.getAttribute('spellcheck')).toBe('false')
+      expect(input?.getAttribute('autocorrect')).toBe('off')
+      expect(input?.getAttribute('autocapitalize')).toBe('off')
+    })
+
+    const event = new KeyboardEvent('keydown', {
+      key: 'r',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    document.body.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(true)
+  })
+})
+
+describe('原生表单校验策略', () => {
+  it('Vault/TextPrompt/RemotePermission/GroupForm 均声明 noValidate', () => {
+    const files: Array<[string, string[]]> = [
+      ['VaultOverlay', ['features', 'vault', 'VaultOverlay.tsx']],
+      ['TextPromptDialog', ['components', 'TextPromptDialog.tsx']],
+      [
+        'RemotePermissionDialog',
+        ['features', 'sftp', 'RemotePermissionDialog.tsx'],
+      ],
+      ['GroupForm', ['App.tsx']],
+    ]
+    for (const [name, parts] of files) {
+      const source = readFileSync(
+        join(import.meta.dirname, '..', '..', '..', ...parts),
+        'utf-8',
+      )
+      const forms = source.match(/<form\b/g) ?? []
+      const noValidate = source.match(/\bnoValidate\b/g) ?? []
+      expect(forms.length, `${name} 应包含 form`).toBeGreaterThan(0)
+      expect(noValidate.length, `${name} 的 form 均应 noValidate`).toBe(
+        forms.length,
+      )
+    }
+  })
 })
 
 describe('CSS 规格', () => {
@@ -2092,6 +2170,12 @@ describe('CSS 规格', () => {
     expect(choiceGroup).toContain('outline: 1px solid var(--line)')
     expect(choiceGroup).toContain('outline-offset: -1px')
     expect(cssRule('.settings-choice')).toContain('height: 100%')
+    // 程序化/鼠标初始焦点（:focus，非 :focus-visible）也必须可见。
+    const focusChoice = cssRule(
+      '.settings-choice:has(.settings-radio-input:focus)',
+    )
+    expect(focusChoice).toContain('outline: 1px solid var(--accent)')
+    expect(focusChoice).toContain('outline-offset: -1px')
     const stepper = cssRule('.settings-stepper')
     expect(stepper).toContain('border: 0')
     expect(stepper).toContain('height: 44px')
@@ -2105,6 +2189,39 @@ describe('CSS 规格', () => {
     expect(
       cssRule('.settings-dialog .settings-action-secondary:focus-visible'),
     ).toContain('outline-offset: 2px')
+  })
+
+  it('步进器禁用图标使用可读 dim，并保留禁用交互', () => {
+    const disabled = cssRule(".settings-stepper-btn[aria-disabled='true']")
+    expect(disabled).toContain('color: var(--dim)')
+    expect(disabled).toContain('cursor: default')
+    // 深色 --dim 对 --cell 4.47，不足以覆盖评审要求的 4.5；用 --dim-strong。
+    expect(
+      cssRule(
+        '[data-theme="dark"] .settings-stepper-btn[aria-disabled=\'true\']',
+      ),
+    ).toContain('color: var(--dim-strong)')
+    expect(
+      cssRule(".settings-stepper-btn[aria-disabled='true']:hover"),
+    ).toContain('background: transparent')
+    expect(
+      cssRule(".settings-stepper-btn[aria-disabled='true']:active"),
+    ).toContain('background: transparent')
+
+    const darkTokens = tokenRule(':root')
+    const lightTokens = tokenRule('[data-theme="light"]')
+    expect(
+      contrastRatio(
+        hexToken(lightTokens, 'dim'),
+        hexToken(lightTokens, 'cell'),
+      ),
+    ).toBeGreaterThanOrEqual(4.5)
+    expect(
+      contrastRatio(
+        hexToken(darkTokens, 'dim-strong'),
+        hexToken(darkTokens, 'cell'),
+      ),
+    ).toBeGreaterThanOrEqual(4.5)
   })
 
   it('带宽输入 120×44 等宽，应用按钮 88×44', () => {

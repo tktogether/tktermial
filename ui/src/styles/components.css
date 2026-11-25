@@ -2747,6 +2747,12 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   outline: 1px solid var(--accent);
   outline-offset: -1px;
 }
+/* 程序化/鼠标初始焦点不满足 :focus-visible 启发式；:focus 同样画可见
+ * accent 描边，保证鼠标打开设置时当前主题单选有明确焦点框。 */
+.settings-choice:has(.settings-radio-input:focus) {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
 .settings-radio-input {
   position: absolute;
   width: 1px;
@@ -2799,8 +2805,13 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   outline-offset: -1px;
 }
 .settings-stepper-btn[aria-disabled='true'] {
-  color: var(--disabled);
+  color: var(--dim);
   cursor: default;
+}
+/* 深色 --dim 对 --cell 4.47:1，略低于 4.5；改用 --dim-strong（5.31:1）
+ * 保持可读，同时保留禁用交互（无悬停/按下反馈）。 */
+[data-theme="dark"] .settings-stepper-btn[aria-disabled='true'] {
+  color: var(--dim-strong);
 }
 .settings-stepper-btn[aria-disabled='true']:hover { background: transparent; }
 .settings-stepper-btn[aria-disabled='true']:active { background: transparent; }

@@ -1156,6 +1156,15 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                     {t('settings.unitKBps')}
                   </span>
                 </div>
+                <span
+                  className="settings-action-status"
+                  role="status"
+                  data-testid="settings-bandwidth-applied"
+                >
+                  {bandwidthApplied
+                    ? t('settings.transferBandwidthApplied')
+                    : ''}
+                </span>
                 <button
                   type="button"
                   className="btn btn-primary settings-action-primary settings-bandwidth-apply"
@@ -1166,15 +1175,6 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                 >
                   {t('settings.transferBandwidthApply')}
                 </button>
-                <span
-                  className="settings-action-status"
-                  role="status"
-                  data-testid="settings-bandwidth-applied"
-                >
-                  {bandwidthApplied
-                    ? t('settings.transferBandwidthApplied')
-                    : ''}
-                </span>
               </div>
             </div>
             {bandwidthError !== null && (

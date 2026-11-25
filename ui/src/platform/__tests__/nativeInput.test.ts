@@ -75,6 +75,18 @@ describe('installNativeInputHardening', () => {
     }
   })
 
+  it('stop() 后新插入的输入不再写入关闭属性', async () => {
+    const stop = installNativeInputHardening()
+    stop()
+    const late = document.createElement('input')
+    document.body.appendChild(late)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(late.hasAttribute('autocomplete')).toBe(false)
+    expect(late.hasAttribute('spellcheck')).toBe(false)
+    expect(late.hasAttribute('autocorrect')).toBe(false)
+    expect(late.hasAttribute('autocapitalize')).toBe(false)
+  })
+
   it('不改输入值与已绑定事件', () => {
     const input = document.createElement('input')
     input.value = 'keep-me'
