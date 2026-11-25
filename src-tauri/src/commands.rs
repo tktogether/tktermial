@@ -48,7 +48,9 @@ use tk_core::store::{BookmarkStore, GroupStore};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::local_fs::{LocalEntryDto, LocalProbeDto, LocalRootDto};
+use crate::local_fs::{
+    LocalEntryDto, LocalProbeDto, LocalRootDto, WriteProbeError, WriteProbeFailure,
+};
 use crate::session::{
     AppError, ConnectProgressMark, HostKeyInfo, HostKeyPromptKind, HostKeyReporter, SessionEvent,
     SessionId, SessionKind, SessionService,
@@ -2363,6 +2365,56 @@ pub async fn local_create_dir(path: String) -> Result<(), AppError> {
         crate::local_fs::create_dir_all(&path).map_err(AppError::Io)
     })
     .await
+}
+
+/// 校验下载目录存在且可写（F5 Task 5-1a）。
+///
+/// 语法：必须是绝对目录（允许 `D:\`、`/`、UNC 根；拒绝空/相对/`.`/`..`/
+/// 设备命名空间）。存在性与类型读元数据；可写性在目标目录内创建唯一临时
+/// 文件、写入少量字节并 `sync_all`，随后删除（失败清理尽力而为）。探测
+/// 文件只落在目标目录内，不跟随设备命名空间。
+///
+/// 异步 + `spawn_blocking` + [`LOCAL_LIST_TIMEOUT`]：离线 UNC/断开映射盘
+/// 不得阻塞命令线程。错误为稳定错误码（不含路径）：`invalid-path` /
+/// `not-found` / `not-directory` / `not-writable` / `access-denied` /
+/// `timeout` / `probe-failed: <原因>`；文案映射由前端负责。
+#[tauri::command]
+pub async fn local_check_writable_dir(path: String) -> Result<(), String> {
+    run_local_writable_probe(LOCAL_LIST_TIMEOUT, move || {
+        crate::local_fs::check_writable_dir_detailed(&path)
+    })
+    .await
+}
+
+/// 可写探测失败 → 稳定错误码（不含路径；`probe-failed` 才附带原因）。
+fn local_writable_error_code(error: &WriteProbeError) -> String {
+    match error.failure() {
+        WriteProbeFailure::InvalidPath => String::from("invalid-path"),
+        WriteProbeFailure::NotFound => String::from("not-found"),
+        WriteProbeFailure::NotDirectory => String::from("not-directory"),
+        WriteProbeFailure::AccessDenied => String::from("access-denied"),
+        WriteProbeFailure::NotWritable => String::from("not-writable"),
+        WriteProbeFailure::ProbeFailed => match error.detail() {
+            Some(reason) => format!("probe-failed: {reason}"),
+            None => String::from("probe-failed"),
+        },
+    }
+}
+
+/// 在阻塞线程池执行可写探测并按超时隔离（时间参数显式传入便于测试）。
+///
+/// 超时安全：探测只创建/删除自己的临时文件，超时返回后阻塞线程自行结束
+/// （系统调用不可强制取消）；前端提示可重试。
+async fn run_local_writable_probe<F>(timeout: Duration, work: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), WriteProbeError> + Send + 'static,
+{
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(work)).await {
+        Err(_) => Err(String::from("timeout")),
+        Ok(Err(_)) => Err(String::from("probe-failed: task failed")),
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(error))) => Err(local_writable_error_code(&error)),
+    }
 }
 
 /// 切换本地文件/目录的只读属性（F5 Task 4）。
@@ -5279,5 +5331,125 @@ mod remote_symlink_semantics_tests {
             finalize_target_state(None),
             FinalizeTargetState::default()
         );
+    }
+}
+
+// —— F5 Task 5-1a：下载目录可写探测 ——
+
+#[cfg(test)]
+mod local_check_writable_dir_tests {
+    use super::*;
+    use crate::local_fs::{WriteProbeError, WriteProbeFailure};
+    use std::path::PathBuf;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-writable-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn command_accepts_writable_directory_without_residue() {
+        let dir = temp_dir("ok");
+        local_check_writable_dir(dir.to_string_lossy().into_owned())
+            .await
+            .expect("writable dir accepted");
+        let entries = std::fs::read_dir(&dir).expect("read dir").count();
+        assert_eq!(entries, 0, "probe file removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn command_maps_missing_file_and_relative_paths_to_stable_codes() {
+        let dir = temp_dir("errors");
+        let missing = dir.join("missing");
+        assert_eq!(
+            local_check_writable_dir(missing.to_string_lossy().into_owned())
+                .await
+                .expect_err("missing rejected"),
+            "not-found"
+        );
+
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        assert_eq!(
+            local_check_writable_dir(file.to_string_lossy().into_owned())
+                .await
+                .expect_err("file rejected"),
+            "not-directory"
+        );
+
+        assert_eq!(
+            local_check_writable_dir(String::new())
+                .await
+                .expect_err("empty path rejected"),
+            "invalid-path"
+        );
+        assert_eq!(
+            local_check_writable_dir(String::from("relative"))
+                .await
+                .expect_err("relative path rejected"),
+            "invalid-path"
+        );
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                local_check_writable_dir(String::from(r"\?\C:\temp"))
+                    .await
+                    .expect_err("device path rejected"),
+                "invalid-path"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_timeout_maps_to_timeout_code() {
+        let started = Instant::now();
+        let result = run_local_writable_probe(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_millis(80));
+            Ok(())
+        })
+        .await;
+        assert_eq!(result.expect_err("slow probe times out"), "timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout returns before the blocking probe finishes"
+        );
+    }
+
+    #[test]
+    fn writable_error_codes_are_stable_and_path_free() {
+        let cases = [
+            (WriteProbeFailure::InvalidPath, "invalid-path"),
+            (WriteProbeFailure::NotFound, "not-found"),
+            (WriteProbeFailure::NotDirectory, "not-directory"),
+            (WriteProbeFailure::AccessDenied, "access-denied"),
+            (WriteProbeFailure::NotWritable, "not-writable"),
+        ];
+        for (failure, expected) in cases {
+            let error = WriteProbeError::new(failure, None);
+            assert_eq!(local_writable_error_code(&error), expected);
+        }
+        let with_reason = WriteProbeError::new(
+            WriteProbeFailure::ProbeFailed,
+            Some(String::from("sync failed")),
+        );
+        assert_eq!(
+            local_writable_error_code(&with_reason),
+            "probe-failed: sync failed"
+        );
+        let generic = WriteProbeError::new(WriteProbeFailure::ProbeFailed, None);
+        assert_eq!(local_writable_error_code(&generic), "probe-failed");
     }
 }

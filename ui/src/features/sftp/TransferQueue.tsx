@@ -59,6 +59,13 @@ import {
   type TransferHistoryRecord,
 } from './transferHistory'
 import { useTransferStore, type TransferItemView } from './transferStore'
+import {
+  RETENTION_COUNT_MAX,
+  RETENTION_COUNT_MIN,
+  RETENTION_DAYS_MAX,
+  RETENTION_DAYS_MIN,
+  parseRetentionInput,
+} from './retentionSettings'
 
 /** failed 错误摘要最大字符数（title 始终保留完整原文）。 */
 const ERROR_SUMMARY_LIMIT = 80
@@ -70,12 +77,6 @@ const ACTIVE_STATES: ReadonlySet<TransferItemView['state']> = new Set([
   'paused',
   'restore-pending',
 ])
-
-/** 保留设置 UI 上限（store 只校验正整数，上限由本组件负责）。 */
-const RETENTION_DAYS_MIN = 1
-const RETENTION_DAYS_MAX = 3650
-const RETENTION_COUNT_MIN = 1
-const RETENTION_COUNT_MAX = 5000
 
 const STATE_KEYS = {
   queued: 'transfer.stateQueued',
@@ -313,15 +314,6 @@ function buildHistoryEntries(
     if (leftId !== rightId) return rightId - leftId
     return left.key.localeCompare(right.key)
   })
-}
-
-/** 保留设置输入校验：纯数字且落在 [min, max]；非法返回 null。 */
-function parseRetentionInput(raw: string, min: number, max: number): number | null {
-  const trimmed = raw.trim()
-  if (!/^\d+$/.test(trimmed)) return null
-  const value = Number(trimmed)
-  if (!Number.isSafeInteger(value) || value < min || value > max) return null
-  return value
 }
 
 type TransferAction = (id: number) => Promise<boolean | number | null>

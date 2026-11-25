@@ -56,6 +56,10 @@ import {
   MIN_TERMINAL_ROWS,
   createTerminalFitController,
 } from './terminalFit'
+import {
+  useTerminalSettingsStore,
+  type TerminalSettings,
+} from '../settings/terminalSettings'
 
 // 终端主题（T13 接管，Round 3 扩展）：xterm theme 不支持 var()，运行时经
 // getComputedStyle 读取 tokens.css 变量并合入两主题 ANSI 16×2 调色板与选区
@@ -103,6 +107,14 @@ export default function TerminalView({
   // 终端实例经 ref 暴露给主题跟随 effect：实例随会话绑定 effect 生命周期
   // 创建/销毁，主题切换不重建终端（只换 options.theme，回放区与滚动保持）。
   const termRef = useRef<Terminal | null>(null)
+  // 终端设置（F5 Task 5-1a）：字号/光标闪烁随 store 即时生效。
+  const terminalSettings = useTerminalSettingsStore((state) => state.settings)
+  // 最近一次已应用到终端的设置：构造时写入；设置 effect 对比后决定是否
+  // 更新 options 与 fit（挂载首轮不算设置变化，避免重复 fit）。
+  const appliedSettingsRef = useRef<TerminalSettings | null>(null)
+  // 既有 fit 控制器入口：设置变化后立即 fit；20×5 守卫在控制器内部，
+  // 不绕过、也不直接调用 FitAddon.fit()。
+  const fitNowRef = useRef<(() => boolean) | null>(null)
   // 会话写入通路（Round 4 复制粘贴）：随绑定建立，键盘路由/右键粘贴共用。
   const writeToSessionRef = useRef<(data: string) => void>(() => {})
   // onClose 经 ref 转发：回调身份变化不触发会话重绑。
@@ -154,11 +166,13 @@ export default function TerminalView({
     const host = hostRef.current
     if (!host) return
 
+    // 终端设置在挂载时读取当前值构造；后续变化由下方设置 effect 热更新。
+    const initialSettings = useTerminalSettingsStore.getState().settings
     const term = new Terminal({
       theme: terminalTheme(),
       fontFamily: TERMINAL_FONT_STACK,
-      fontSize: 13,
-      cursorBlink: true,
+      fontSize: initialSettings.fontSize,
+      cursorBlink: initialSettings.cursorBlink,
     })
     termRef.current = term
     const fitAddon = new FitAddon()
@@ -168,6 +182,9 @@ export default function TerminalView({
     // propose 退化尺寸（<20 列 / <5 行）一律不发给 PTY；resize 连续事件按
     // 80ms trailing debounce 只按最终尺寸 fit 一次。
     const fitController = createTerminalFitController({ target: host, addon: fitAddon })
+    // 设置变化后的即时 fit 走同一控制器（含 20×5 守卫）；卸载时清空入口。
+    fitNowRef.current = fitController.fitNow
+    appliedSettingsRef.current = { ...initialSettings }
 
     // 复制粘贴键路由（Round 4 续，权威粘贴路径）：Ctrl+V 由我们处理——
     // e.preventDefault() 阻断浏览器原生 paste，readClipboard + pasteToSession
@@ -302,6 +319,9 @@ export default function TerminalView({
       disposed = true
       // 卸载清定时器：debounce 中的 fit 不得在 xterm dispose 之后触发。
       fitController.dispose()
+      // 设置/repaint 入口先失效，再释放实例（卸载后不得触碰已 dispose 的 xterm）。
+      fitNowRef.current = null
+      appliedSettingsRef.current = null
       resizeObserver?.disconnect()
       resizeObserver = null
       binding?.dispose()
@@ -315,6 +335,28 @@ export default function TerminalView({
       term.dispose()
     }
   }, [activeId])
+
+  // 终端设置跟随（F5 Task 5-1a）：字号/光标闪烁变化只更新存活实例的
+  // options 并调用既有 fit 控制器；不重建终端、不改 sessionId、不清回放
+  // 与滚动。挂载首轮设置与构造值一致时跳过 fit（初始 fit 由绑定路径执行）。
+  useEffect(() => {
+    const term = termRef.current
+    const applied = appliedSettingsRef.current
+    if (term === null || applied === null) return
+    if (
+      applied.fontSize === terminalSettings.fontSize &&
+      applied.cursorBlink === terminalSettings.cursorBlink
+    ) {
+      return
+    }
+    term.options.fontSize = terminalSettings.fontSize
+    term.options.cursorBlink = terminalSettings.cursorBlink
+    appliedSettingsRef.current = {
+      fontSize: terminalSettings.fontSize,
+      cursorBlink: terminalSettings.cursorBlink,
+    }
+    fitNowRef.current?.()
+  }, [terminalSettings])
 
   // 主题跟随（§8 切主题零动效=即时生效）：theme 变化重读 CSS 变量并热更新
   // 终端 theme 项；不重建终端，xterm 回放区与滚动位置保持。

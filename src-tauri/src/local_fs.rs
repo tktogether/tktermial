@@ -4,7 +4,9 @@
 //! 只做文件系统枚举与排序，不触碰传输队列；不存在/无权限等错误原样以
 //! `std::io::Error` 上抛，由命令层映射为 `AppError::Io`。
 
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -512,6 +514,224 @@ pub fn validate_absolute_path(path: &str) -> std::io::Result<PathBuf> {
         ));
     }
     Ok(candidate)
+}
+
+/// 校验“目录”意图的本地绝对路径（F5 Task 5-1a 下载目录）。
+///
+/// 与 [`validate_absolute_path`] 的唯一差别是允许没有文件名的根路径：
+/// `D:\`、`/`、UNC 根 `\\server\share` 都是合法下载目录。拒绝规则相同：
+/// 空串、NUL、相对路径、`.`/`..` 分量、Windows 设备命名空间（`\\?\` /
+/// `\\.\`）。只做语法校验，不访问文件系统；存在性/类型/可写性由
+/// [`check_writable_dir`] 读取元数据与写入探测决定。
+pub fn validate_absolute_directory(path: &str) -> std::io::Result<PathBuf> {
+    if path.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is empty",
+        ));
+    }
+    if path.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ));
+    }
+    let candidate = PathBuf::from(path);
+    if !candidate.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be absolute",
+        ));
+    }
+    for component in candidate.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path contains relative components",
+                ));
+            }
+            Component::Prefix(prefix) => {
+                #[cfg(windows)]
+                {
+                    use std::path::Prefix;
+                    if matches!(
+                        prefix.kind(),
+                        Prefix::Verbatim(_)
+                            | Prefix::VerbatimUNC(_, _)
+                            | Prefix::VerbatimDisk(_)
+                            | Prefix::DeviceNS(_)
+                    ) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "device paths are not supported",
+                        ));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = prefix;
+                }
+            }
+            Component::RootDir | Component::Normal(_) => {}
+        }
+    }
+    Ok(candidate)
+}
+
+/// 可写探测失败类别（命令层据此映射稳定错误码；不含路径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteProbeFailure {
+    /// 路径语法非法（空/相对/`.`/`..`/设备命名空间）。
+    InvalidPath,
+    /// 目标不存在。
+    NotFound,
+    /// 目标存在但不是目录。
+    NotDirectory,
+    /// 无法读取目标元数据（权限/磁盘不可访问）。
+    AccessDenied,
+    /// 目标目录内无法创建/写入/同步临时文件（不可写）。
+    NotWritable,
+    /// 其他探测失败（原因见 [`WriteProbeError::detail`]）。
+    ProbeFailed,
+}
+
+/// 可写探测失败：类别 + 可选原因（原因不包含调用方路径）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteProbeError {
+    failure: WriteProbeFailure,
+    detail: Option<String>,
+}
+
+impl WriteProbeError {
+    /// 构造探测失败；`detail` 用于 `probe-failed: <原因>`，必须不含路径。
+    pub fn new(failure: WriteProbeFailure, detail: Option<String>) -> Self {
+        Self { failure, detail }
+    }
+
+    /// 失败类别（稳定错误码的来源）。
+    pub fn failure(&self) -> WriteProbeFailure {
+        self.failure
+    }
+
+    /// 可选原因（`probe-failed: <原因>` 的来源）。
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+    /// 转为 `io::Error`（保留下层载荷，供 [`check_writable_dir`] 的调用方
+    /// 按 `ErrorKind` 判断；精确分类用 [`Self::failure`]）。
+    fn into_io_error(self) -> std::io::Error {
+        let kind = match self.failure {
+            WriteProbeFailure::InvalidPath => std::io::ErrorKind::InvalidInput,
+            WriteProbeFailure::NotFound => std::io::ErrorKind::NotFound,
+            WriteProbeFailure::NotDirectory => std::io::ErrorKind::NotADirectory,
+            WriteProbeFailure::AccessDenied | WriteProbeFailure::NotWritable => {
+                std::io::ErrorKind::PermissionDenied
+            }
+            WriteProbeFailure::ProbeFailed => std::io::ErrorKind::Other,
+        };
+        std::io::Error::new(kind, self)
+    }
+}
+
+impl std::fmt::Display for WriteProbeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.detail.as_deref() {
+            Some(detail) => formatter.write_str(detail),
+            None => write!(formatter, "{:?}", self.failure),
+        }
+    }
+}
+
+impl std::error::Error for WriteProbeError {}
+
+/// 探测文件序号：同进程并发或同纳秒调用仍生成唯一文件名。
+static WRITE_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// 目标目录内的唯一探测文件名（无路径分量：只在目标目录内创建）。
+fn write_probe_file_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let sequence = WRITE_PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!(
+        ".tktermial-write-probe-{}-{nanos}-{sequence}",
+        std::process::id()
+    )
+}
+
+/// 元数据读取失败的阶段分类（不把路径写进错误）。
+fn classify_metadata_error(error: std::io::Error) -> WriteProbeError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => WriteProbeError::new(WriteProbeFailure::NotFound, None),
+        std::io::ErrorKind::NotADirectory => {
+            WriteProbeError::new(WriteProbeFailure::NotDirectory, None)
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            WriteProbeError::new(WriteProbeFailure::AccessDenied, None)
+        }
+        _ => WriteProbeError::new(WriteProbeFailure::ProbeFailed, Some(error.to_string())),
+    }
+}
+
+/// 探测文件创建/写入/同步失败的阶段分类。
+fn classify_probe_write_error(error: std::io::Error) -> WriteProbeError {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied
+        | std::io::ErrorKind::ReadOnlyFilesystem
+        | std::io::ErrorKind::StorageFull => {
+            WriteProbeError::new(WriteProbeFailure::NotWritable, None)
+        }
+        std::io::ErrorKind::NotFound => WriteProbeError::new(WriteProbeFailure::NotFound, None),
+        _ => WriteProbeError::new(WriteProbeFailure::ProbeFailed, Some(error.to_string())),
+    }
+}
+
+/// 校验目录存在且可写（F5 Task 5-1a 下载目录探测）。
+///
+/// 顺序：语法校验（[`validate_absolute_directory`]）→ 读取元数据（不存在
+/// `NotFound`、非目录 `NotADirectory`）→ 在目标目录内创建唯一临时文件、
+/// 写入少量字节并 `sync_all`，随后删除（失败清理尽力而为）。
+///
+/// 探测文件只用随机文件名拼接到目标目录下，不跟随设备命名空间、不写到
+/// 目标目录之外。错误以 `io::Error` 返回（分类见 [`check_writable_dir_detailed`]）。
+pub fn check_writable_dir(path: &str) -> std::io::Result<()> {
+    check_writable_dir_detailed(path).map_err(WriteProbeError::into_io_error)
+}
+
+/// [`check_writable_dir`] 的分类版本：命令层据此映射稳定错误码。
+pub fn check_writable_dir_detailed(path: &str) -> Result<(), WriteProbeError> {
+    let target = validate_absolute_directory(path)
+        .map_err(|_| WriteProbeError::new(WriteProbeFailure::InvalidPath, None))?;
+    let metadata = std::fs::metadata(&target).map_err(classify_metadata_error)?;
+    if !metadata.is_dir() {
+        return Err(WriteProbeError::new(WriteProbeFailure::NotDirectory, None));
+    }
+    let probe_path = target.join(write_probe_file_name());
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+        .map_err(classify_probe_write_error)?;
+    let write_result = file
+        .write_all(b"tktermial-write-probe")
+        .and_then(|()| file.sync_all());
+    drop(file);
+    // 清理尽力而为：写入失败时也删除探测文件；删除结果在写入成功后才参与
+    // 判定（避免覆盖真正的写入错误）。
+    let cleanup_result = std::fs::remove_file(&probe_path);
+    if let Err(error) = write_result {
+        return Err(classify_probe_write_error(error));
+    }
+    if let Err(error) = cleanup_result {
+        return Err(WriteProbeError::new(
+            WriteProbeFailure::ProbeFailed,
+            Some(format!("probe cleanup failed: {error}")),
+        ));
+    }
+    Ok(())
 }
 
 /// 读取系统拖入条目的元数据（不跟随链接；不存在/不可读原样返回 IO 错误）。
@@ -1356,5 +1576,136 @@ mod tests {
     fn select_argument_uses_backslashes_and_single_argument() {
         let argument = select_argument(Path::new("C:/Users/a b/file.txt"));
         assert_eq!(argument, r"/select,C:\Users\a b\file.txt");
+    }
+
+    // —— F5 Task 5-1a：下载目录可写探测 ——
+
+    #[test]
+    fn validate_absolute_directory_accepts_roots_and_absolute_dirs() {
+        #[cfg(windows)]
+        let accepted = [r"C:\", "C:/", r"\\server\share", r"\\server\share\sub"];
+        #[cfg(not(windows))]
+        let accepted = ["/", "/tmp/downloads"];
+        for path in accepted {
+            let target = validate_absolute_directory(path).expect("absolute directory accepted");
+            assert!(target.is_absolute(), "path stays absolute: {path}");
+        }
+    }
+
+    #[test]
+    fn validate_absolute_directory_rejects_empty_relative_and_traversal() {
+        for invalid in ["", "relative", "../escape", "./local", "a/b"] {
+            let error =
+                validate_absolute_directory(invalid).expect_err("invalid directory rejected");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        let nul = format!("/tmp/a{}b", '\0');
+        let error = validate_absolute_directory(&nul).expect_err("NUL rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_absolute_directory_rejects_device_namespaces_and_drive_relative() {
+        for invalid in [
+            r"\\?\C:\temp",
+            r"\\?\UNC\server\share",
+            r"\\.\PhysicalDrive0",
+            "C:",
+            "C:temp",
+        ] {
+            let error =
+                validate_absolute_directory(invalid).expect_err("device/drive-relative rejected");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "path: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_writable_dir_succeeds_and_leaves_no_residue() {
+        let dir = temp_dir("writable-ok");
+        check_writable_dir(&dir.to_string_lossy()).expect("temp dir is writable");
+        // 探测文件必须落在目标目录内并被删除：目录保持为空。
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read probe dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert!(entries.is_empty(), "no probe residue: {entries:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_writable_dir_rejects_missing_file_and_relative_paths() {
+        let dir = temp_dir("writable-errors");
+        let missing = dir.join("missing");
+        let missing_error =
+            check_writable_dir(&missing.to_string_lossy()).expect_err("missing rejected");
+        assert_eq!(missing_error.kind(), std::io::ErrorKind::NotFound);
+
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        let file_error = check_writable_dir(&file.to_string_lossy()).expect_err("file rejected");
+        assert_eq!(file_error.kind(), std::io::ErrorKind::NotADirectory);
+
+        for invalid in ["", "relative", "../escape"] {
+            let error = check_writable_dir(invalid).expect_err("relative rejected");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "path: {invalid}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let device = check_writable_dir(r"\\?\C:\temp").expect_err("device rejected");
+            assert_eq!(device.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_writable_dir_detailed_reports_stable_phases_without_paths() {
+        let dir = temp_dir("writable-detailed");
+        let missing = dir.join("missing");
+        let missing_error =
+            check_writable_dir_detailed(&missing.to_string_lossy()).expect_err("missing rejected");
+        assert_eq!(missing_error.failure(), WriteProbeFailure::NotFound);
+
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        let file_error =
+            check_writable_dir_detailed(&file.to_string_lossy()).expect_err("file rejected");
+        assert_eq!(file_error.failure(), WriteProbeFailure::NotDirectory);
+
+        let relative_error =
+            check_writable_dir_detailed("relative").expect_err("relative rejected");
+        assert_eq!(relative_error.failure(), WriteProbeFailure::InvalidPath);
+        // 错误文案不携带调用方路径（稳定错误码由命令层生成）。
+        assert!(!relative_error.to_string().contains("relative"));
+
+        check_writable_dir_detailed(&dir.to_string_lossy()).expect("temp dir writable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_writable_dir_reports_read_only_directory_when_enforced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("writable-denied");
+        let readonly = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(&dir, readonly).expect("set read-only permissions");
+        let result = check_writable_dir(&dir.to_string_lossy());
+        let restore = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&dir, restore).expect("restore permissions");
+        match result {
+            Ok(()) => eprintln!("skip read-only assertion: process can still write (root?)"),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

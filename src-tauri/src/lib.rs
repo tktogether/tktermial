@@ -90,6 +90,8 @@ pub fn run() {
       commands::local_reveal_path,
       // 本地目录创建（F4 Task 2：递归下载建目录）
       commands::local_create_dir,
+      // 下载目录可写探测（F5 Task 5-1a）
+      commands::local_check_writable_dir,
       // 本地只读属性切换（F5 Task 4：Windows 文件属性；链接拒绝）
       commands::local_set_readonly,
       // 临时文件（.part）扫描与受保护删除（F2b Task 1）
