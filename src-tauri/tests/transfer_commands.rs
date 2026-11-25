@@ -17,7 +17,7 @@ use tktermial_lib::commands::{
     ensure_overwrite_authorized, finalize_local, item_to_dto, job_to_item,
     part_path_belongs_to_target, part_path_for, remote_rename_mode, resolve_conflict,
     sha256_check_order, sha256_check_paths, validate_resume_request, verify_transfer_complete,
-    verify_transfer_sha256_with, ConflictDecision, ConflictStrategy, ExistsFuture, RemoteRenameMode,
+    verify_transfer_sha256, ConflictDecision, ConflictStrategy, ExistsFuture, RemoteRenameMode,
     Sha256CheckSource, Sha256Reader, TargetProbe, TransferJob,
 };
 use tktermial_lib::local_fs::list_dir;
@@ -594,7 +594,7 @@ fn sha256_check_paths_maps_direction_to_source_and_target_paths() {
 async fn verify_sha256_disabled_reads_nothing() {
     let job = upload_service_job(false);
     let reader = FakeSha256Reader::new(Vec::new());
-    verify_transfer_sha256_with(&job, &reader)
+    verify_transfer_sha256(&job, &reader)
         .await
         .expect("disabled verification passes without reading");
     assert!(
@@ -608,7 +608,7 @@ async fn verify_sha256_disabled_reads_nothing() {
 async fn verify_sha256_upload_reads_local_source_then_remote_part() {
     let job = upload_service_job(true);
     let reader = FakeSha256Reader::new(vec![ok_hash("hash-a"), ok_hash("hash-a")]);
-    verify_transfer_sha256_with(&job, &reader)
+    verify_transfer_sha256(&job, &reader)
         .await
         .expect("matching hashes pass");
     assert_eq!(
@@ -626,7 +626,7 @@ async fn verify_sha256_upload_reads_local_source_then_remote_part() {
 async fn verify_sha256_download_reads_remote_source_then_local_part() {
     let job = download_service_job(true);
     let reader = FakeSha256Reader::new(vec![ok_hash("hash-a"), ok_hash("hash-a")]);
-    verify_transfer_sha256_with(&job, &reader)
+    verify_transfer_sha256(&job, &reader)
         .await
         .expect("matching hashes pass");
     assert_eq!(
@@ -644,7 +644,7 @@ async fn verify_sha256_download_reads_remote_source_then_local_part() {
 async fn verify_sha256_mismatch_fails_with_fixed_message() {
     let job = download_service_job(true);
     let reader = FakeSha256Reader::new(vec![ok_hash("hash-a"), ok_hash("hash-b")]);
-    let error = verify_transfer_sha256_with(&job, &reader)
+    let error = verify_transfer_sha256(&job, &reader)
         .await
         .expect_err("differing hashes must fail");
     assert_eq!(error, "sha256 mismatch: source and target differ");
@@ -663,7 +663,7 @@ async fn verify_sha256_read_failure_is_returned() {
     let reader = FakeSha256Reader::new(vec![err_hash(
         "sha256 local file read failed (NotFound)",
     )]);
-    let error = verify_transfer_sha256_with(&job, &reader)
+    let error = verify_transfer_sha256(&job, &reader)
         .await
         .expect_err("source read failure must fail");
     assert_eq!(error, "sha256 local file read failed (NotFound)");
@@ -677,7 +677,7 @@ async fn verify_sha256_read_failure_is_returned() {
         ok_hash("hash-a"),
         err_hash("sha256 remote file read failed (TimedOut)"),
     ]);
-    let error = verify_transfer_sha256_with(&job, &reader)
+    let error = verify_transfer_sha256(&job, &reader)
         .await
         .expect_err("target read failure must fail");
     assert_eq!(error, "sha256 remote file read failed (TimedOut)");
@@ -690,7 +690,7 @@ async fn verify_sha256_read_errors_do_not_include_paths() {
     let reader = FakeSha256Reader::new(vec![err_hash(
         "sha256 local file read failed (NotFound)",
     )]);
-    let error = verify_transfer_sha256_with(&job, &reader)
+    let error = verify_transfer_sha256(&job, &reader)
         .await
         .expect_err("source read failure must fail");
     for path in [&job.local_path, &job.remote_path, &job.part_path] {

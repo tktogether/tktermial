@@ -1667,47 +1667,119 @@ async fn sha256_local(path: &str) -> Result<String, String> {
         .map_err(|error| format!("sha256 local file read failed ({:?})", error.kind()))
 }
 
-/// 读取远端文件哈希（消费共享带宽预算）；错误不回传路径/服务器原文。
-async fn sha256_remote(
-    sftp: &SftpSession,
-    path: &str,
-    bandwidth: &BandwidthLimiter,
-) -> Result<String, String> {
-    sftp.sha256_remote(path, Some(bandwidth))
-        .await
-        .map_err(|error| match error {
-            SshError::Io(io) => {
-                format!("sha256 remote file read failed ({:?})", io.kind())
-            }
-            _ => String::from("sha256 remote file read failed"),
-        })
+/// 哈希读取 future（内部来源/读取器共用）。
+type Sha256Future<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+
+/// 远端哈希错误映射：IO 错误保留类别，其余固定文案；均不回传路径或服务器
+/// 原文。
+fn sha256_remote_error(error: SshError) -> String {
+    match error {
+        SshError::Io(io) => format!("sha256 remote file read failed ({:?})", io.kind()),
+        _ => String::from("sha256 remote file read failed"),
+    }
 }
 
-/// 生产读取器：`Local` 调本地哈希（不限速）；`Remote` 调
+/// 远端哈希原语（[`SftpSession::sha256_remote`] 的薄适配）：单测可替换，
+/// 用于断言生产来源确实把同一共享带宽预算传给远端读取。
+trait RemoteSha256 {
+    fn hash_remote<'a>(
+        &'a self,
+        path: &'a str,
+        throttle: Option<&'a BandwidthLimiter>,
+    ) -> Sha256Future<'a>;
+}
+
+impl RemoteSha256 for SftpSession {
+    fn hash_remote<'a>(
+        &'a self,
+        path: &'a str,
+        throttle: Option<&'a BandwidthLimiter>,
+    ) -> Sha256Future<'a> {
+        Box::pin(async move {
+            SftpSession::sha256_remote(self, path, throttle)
+                .await
+                .map_err(sha256_remote_error)
+        })
+    }
+}
+
+/// 完成校验的读取来源：把物理读取实现与读取器分派解耦。
+///
+/// - [`Sha256CheckSource::Local`]：读本地文件，不消费网络带宽；
+/// - [`Sha256CheckSource::Remote`]：读远端文件，必须携带共享带宽预算。
+trait Sha256Source {
+    fn local<'a>(&'a self, path: &'a str) -> Sha256Future<'a>;
+    fn remote<'a>(
+        &'a self,
+        path: &'a str,
+        bandwidth: &'a BandwidthLimiter,
+    ) -> Sha256Future<'a>;
+}
+
+/// 生产来源：本地走 [`sha256_local`]（不限速）；远端走
 /// [`SftpSession::sha256_remote`] 并传入共享带宽预算（校验读取不绕过限速）。
-pub struct SftpSha256Reader<'a> {
-    sftp: &'a SftpSession,
+struct SftpSha256Source<'a, H: RemoteSha256 + ?Sized> {
+    hasher: &'a H,
+}
+
+impl<'a, H: RemoteSha256 + ?Sized> SftpSha256Source<'a, H> {
+    fn new(hasher: &'a H) -> Self {
+        Self { hasher }
+    }
+}
+
+impl<H: RemoteSha256 + ?Sized> Sha256Source for SftpSha256Source<'_, H> {
+    fn local<'b>(&'b self, path: &'b str) -> Sha256Future<'b> {
+        Box::pin(sha256_local(path))
+    }
+
+    fn remote<'b>(
+        &'b self,
+        path: &'b str,
+        bandwidth: &'b BandwidthLimiter,
+    ) -> Sha256Future<'b> {
+        self.hasher.hash_remote(path, Some(bandwidth))
+    }
+}
+
+/// 生产读取器：按 [`Sha256CheckSource`] 委派来源读取；`Remote` 携带与 runner
+/// 相同的共享带宽预算。
+struct SftpSha256Reader<'a, S: Sha256Source + ?Sized> {
+    source: &'a S,
     bandwidth: &'a BandwidthLimiter,
 }
 
-impl<'a> Sha256Reader for SftpSha256Reader<'a> {
+impl<'a, S: Sha256Source + ?Sized> SftpSha256Reader<'a, S> {
+    fn new(source: &'a S, bandwidth: &'a BandwidthLimiter) -> Self {
+        Self { source, bandwidth }
+    }
+}
+
+impl<S: Sha256Source + ?Sized> Sha256Reader for SftpSha256Reader<'_, S> {
     fn read<'b>(
         &'b self,
         source: Sha256CheckSource,
         path: &'b str,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'b>> {
         match source {
-            Sha256CheckSource::Local => Box::pin(sha256_local(path)),
-            Sha256CheckSource::Remote => Box::pin(sha256_remote(self.sftp, path, self.bandwidth)),
+            Sha256CheckSource::Local => self.source.local(path),
+            Sha256CheckSource::Remote => self.source.remote(path, self.bandwidth),
         }
     }
 }
 
-/// 完成校验的可注入版本（F5 Task 5-3b R1）：`verify_sha256` 关闭时立即 Ok
-/// 且零读取；开启时按 [`sha256_check_paths`] 先源后目标读取，再
-/// [`tk_core::ssh::ensure_sha256_match`] 比较。任一读取失败原样返回错误
-/// （读取器保证文案不含路径）。
-pub async fn verify_transfer_sha256_with<R: Sha256Reader>(
+/// 完成校验（F5 Task 5-3b）：`job.verify_sha256` 为 true 时在 rename 前
+/// 比较源与目标的 SHA256；关闭时立即 Ok 且零读取。
+///
+/// 开启时按 [`sha256_check_paths`] 先源后目标读取，再
+/// [`tk_core::ssh::ensure_sha256_match`] 比较：
+/// - Upload：源 = 本地文件（不受限速），目标 = 远端 `.part`（受带宽限制）；
+/// - Download：源 = 远端文件（受带宽限制），目标 = 本地 `.part`。
+///
+/// 不一致返回固定错误 `sha256 mismatch: source and target differ`；哈希读取
+/// 失败原样返回读取器错误（文案不含路径）。调用方据此使任务 Failed，
+/// `.part` 保留供重试/排查。
+pub async fn verify_transfer_sha256<R: Sha256Reader>(
     job: &crate::transfers::TransferJob,
     reader: &R,
 ) -> Result<(), String> {
@@ -1720,46 +1792,103 @@ pub async fn verify_transfer_sha256_with<R: Sha256Reader>(
     tk_core::ssh::ensure_sha256_match(&source, &target)
 }
 
-/// 完成校验（F5 Task 5-3b）：`job.verify_sha256` 为 true 时在 rename 前
-/// 比较源与目标的 SHA256。
-///
-/// - Upload：源 = 本地文件（不受限速），目标 = 远端 `.part`（受带宽限制）；
-/// - Download：源 = 远端文件（受带宽限制），目标 = 本地 `.part`。
-///
-/// 不一致返回固定错误 `sha256 mismatch: source and target differ`；哈希读取
-/// 失败同样返回错误。调用方据此使任务 Failed，`.part` 保留供重试/排查。
-/// 开关关闭时不发起任何额外读取。
-pub async fn verify_transfer_sha256(
-    job: &crate::transfers::TransferJob,
-    sftp: &SftpSession,
-    bandwidth: &BandwidthLimiter,
-) -> Result<(), String> {
-    let reader = SftpSha256Reader { sftp, bandwidth };
-    verify_transfer_sha256_with(job, &reader).await
-}
-
-// —— F5 Task 5-3b R1：生产读取器错误文案不含路径 ——
+// —— F5 Task 5-3b R2：生产来源/读取器分派、带宽传递与错误文案 ——
 
 #[cfg(test)]
 mod sha256_reader_tests {
     use super::*;
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn missing_path() -> std::path::PathBuf {
+    /// `abc` 的已知 SHA256 向量。
+    const ABC_HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn unique_path(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock before epoch")
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "tktermial-sha256-missing-{}-{nanos}.bin",
+            "tktermial-sha256-{label}-{}-{nanos}.bin",
             std::process::id()
         ))
+    }
+
+    /// 记录来源调用的伪造实现：不触碰文件系统/网络。
+    #[derive(Default)]
+    struct FakeSha256Source {
+        local_calls: Mutex<Vec<String>>,
+        remote_calls: Mutex<Vec<(String, u64)>>,
+    }
+
+    impl FakeSha256Source {
+        fn local_calls(&self) -> Vec<String> {
+            self.local_calls
+                .lock()
+                .expect("fake source poisoned")
+                .clone()
+        }
+
+        fn remote_calls(&self) -> Vec<(String, u64)> {
+            self.remote_calls
+                .lock()
+                .expect("fake source poisoned")
+                .clone()
+        }
+    }
+
+    impl Sha256Source for FakeSha256Source {
+        fn local<'a>(&'a self, path: &'a str) -> Sha256Future<'a> {
+            self.local_calls
+                .lock()
+                .expect("fake source poisoned")
+                .push(path.to_owned());
+            Box::pin(async { Ok::<String, String>(String::from("local-hash")) })
+        }
+
+        fn remote<'a>(
+            &'a self,
+            path: &'a str,
+            bandwidth: &'a BandwidthLimiter,
+        ) -> Sha256Future<'a> {
+            self.remote_calls
+                .lock()
+                .expect("fake source poisoned")
+                .push((path.to_owned(), bandwidth.limit()));
+            Box::pin(async { Ok::<String, String>(String::from("remote-hash")) })
+        }
+    }
+
+    /// 记录远端哈希调用的伪造实现：断言生产来源传入 `Some(共享限速器)`。
+    #[derive(Default)]
+    struct FakeRemoteHasher {
+        calls: Mutex<Vec<(String, Option<u64>)>>,
+    }
+
+    impl FakeRemoteHasher {
+        fn calls(&self) -> Vec<(String, Option<u64>)> {
+            self.calls.lock().expect("fake hasher poisoned").clone()
+        }
+    }
+
+    impl RemoteSha256 for FakeRemoteHasher {
+        fn hash_remote<'a>(
+            &'a self,
+            path: &'a str,
+            throttle: Option<&'a BandwidthLimiter>,
+        ) -> Sha256Future<'a> {
+            self.calls
+                .lock()
+                .expect("fake hasher poisoned")
+                .push((path.to_owned(), throttle.map(BandwidthLimiter::limit)));
+            Box::pin(async { Ok::<String, String>(String::from("remote-hash")) })
+        }
     }
 
     /// 本地读取失败：错误保留错误类别，但不回传文件路径。
     #[tokio::test]
     async fn local_reader_error_keeps_kind_without_path() {
-        let path_text = missing_path().to_string_lossy().into_owned();
+        let path_text = unique_path("missing").to_string_lossy().into_owned();
         let error = sha256_local(&path_text)
             .await
             .expect_err("missing file must fail");
@@ -1771,6 +1900,110 @@ mod sha256_reader_tests {
             !error.contains(&path_text),
             "error must not leak the file path: {error}"
         );
+    }
+
+    /// 远端错误映射：IO 类别保留，其余固定文案；均不回传路径/服务器原文。
+    #[test]
+    fn remote_error_mapping_keeps_kind_without_detail() {
+        let io_error = SshError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "remote detail /home/user/secret.bin",
+        ));
+        let message = sha256_remote_error(io_error);
+        assert_eq!(message, "sha256 remote file read failed (TimedOut)");
+        assert!(
+            !message.contains("secret.bin") && !message.contains("/home/user"),
+            "mapped error must not leak remote detail: {message}"
+        );
+
+        let connect_error = SshError::Connect(String::from(
+            "connect detail /home/user/secret.bin",
+        ));
+        let message = sha256_remote_error(connect_error);
+        assert_eq!(message, "sha256 remote file read failed");
+        assert!(
+            !message.contains("secret.bin"),
+            "mapped error must not leak remote detail: {message}"
+        );
+    }
+
+    /// 读取器 `Local` 只走来源的本地读取，不触碰远端分支。
+    #[tokio::test]
+    async fn reader_dispatches_local_without_touching_remote() {
+        let source = FakeSha256Source::default();
+        let bandwidth = BandwidthLimiter::new(12_345);
+        let reader = SftpSha256Reader::new(&source, &bandwidth);
+        let hash = reader
+            .read(Sha256CheckSource::Local, "/local/source.bin")
+            .await
+            .expect("local read");
+        assert_eq!(hash, "local-hash");
+        assert_eq!(
+            source.local_calls(),
+            vec![String::from("/local/source.bin")],
+            "local read goes to the local branch"
+        );
+        assert!(
+            source.remote_calls().is_empty(),
+            "local read must not touch the remote branch"
+        );
+    }
+
+    /// 读取器 `Remote` 走来源的远端读取，并携带共享限速器（限额一致）。
+    #[tokio::test]
+    async fn reader_dispatches_remote_with_shared_bandwidth() {
+        let source = FakeSha256Source::default();
+        let bandwidth = BandwidthLimiter::new(12_345);
+        let reader = SftpSha256Reader::new(&source, &bandwidth);
+        let hash = reader
+            .read(Sha256CheckSource::Remote, "/remote/part.bin")
+            .await
+            .expect("remote read");
+        assert_eq!(hash, "remote-hash");
+        assert_eq!(
+            source.remote_calls(),
+            vec![(String::from("/remote/part.bin"), 12_345)],
+            "remote read receives the shared limiter"
+        );
+        assert!(
+            source.local_calls().is_empty(),
+            "remote read must not touch the local branch"
+        );
+    }
+
+    /// 生产来源远端分支：把同一共享限速器以 `Some` 传给远端哈希原语。
+    #[tokio::test]
+    async fn production_source_remote_forwards_shared_bandwidth() {
+        let hasher = FakeRemoteHasher::default();
+        let source = SftpSha256Source::new(&hasher);
+        let bandwidth = BandwidthLimiter::new(12_345);
+        let hash = source
+            .remote("/remote/part.bin", &bandwidth)
+            .await
+            .expect("remote hash");
+        assert_eq!(hash, "remote-hash");
+        assert_eq!(
+            hasher.calls(),
+            vec![(String::from("/remote/part.bin"), Some(12_345))],
+            "production source must pass Some(shared limiter) to the remote hash"
+        );
+    }
+
+    /// 生产来源本地分支：真实读取本地文件（已知向量），不触碰远端哈希。
+    #[tokio::test]
+    async fn production_source_local_hashes_without_remote() {
+        let path = unique_path("abc");
+        std::fs::write(&path, b"abc").expect("write abc");
+        let path_text = path.to_string_lossy().into_owned();
+        let hasher = FakeRemoteHasher::default();
+        let source = SftpSha256Source::new(&hasher);
+        let hash = source.local(&path_text).await.expect("local hash");
+        assert_eq!(hash, ABC_HASH);
+        assert!(
+            hasher.calls().is_empty(),
+            "local read must not use the remote hasher"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -1892,7 +2125,9 @@ fn transfer_hooks(
                 // F5 Task 5-3b：开关开启时在 finalize 前比较源与目标 SHA256
                 // （远端读取按块消费同一带宽预算）；不一致/读取失败即返回
                 // 错误，服务置 Failed 并保留 `.part`。
-                verify_transfer_sha256(&job, &sftp, bandwidth.as_ref()).await
+                let source = SftpSha256Source::new(&sftp);
+                let reader = SftpSha256Reader::new(&source, bandwidth.as_ref());
+                verify_transfer_sha256(&job, &reader).await
             };
             tokio::select! {
                 biased;
