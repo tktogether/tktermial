@@ -2195,6 +2195,52 @@ tr:hover .host-cell .copy-btn,
   .remote-browser .sftp-row:focus-within .sftp-name { padding-right: 0; }
 }
 
+/* ===== 侧栏远端单栏（F5 Task 5b） =====
+ * 主窗文件栏只挂远端浏览器：占满内容区、无本地栏/内部拖拽；外层保持
+ * file-pane 容器，行网格按单栏实际宽度降级。 */
+.remote-only-pane {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+  container-name: file-pane;
+}
+.remote-only-pane[data-drag-over="1"] { box-shadow: inset 0 0 0 1px var(--accent); }
+/* 单栏 280px（Task 5a 最小宽度）的内容宽约 280px，双栏每侧 260px 阈值
+ * 不命中；单栏专用 300px 规则复用同一行降级，且仅作用于 .remote-only-pane，
+ * popout 双栏仍按各自的 260px 阈值降级。 */
+@container file-pane (max-width: 300px) {
+  .remote-only-pane .sftp-row { grid-template-columns: 16px minmax(0, 1fr); }
+  .remote-only-pane .sftp-row.selecting {
+    grid-template-columns: 16px 16px minmax(0, 1fr);
+  }
+  .remote-only-pane .sftp-size,
+  .remote-only-pane .sftp-mtime,
+  .remote-only-pane .sftp-perms { display: none; }
+  .remote-only-pane .sftp-row.skeleton .sftp-skel-meta { display: none; }
+  .remote-only-pane .remote-browser .sftp-row:hover .sftp-name,
+  .remote-only-pane .remote-browser .sftp-row:focus-within .sftp-name {
+    padding-right: 0;
+  }
+}
+/* 下载目录不可用：提示 + “打开设置”（小型动作按钮，保持 12px 提示条语法）。 */
+.sftp-download-dir-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+.sftp-download-dir-notice > span { min-width: 0; }
+.sftp-download-dir-open {
+  flex-shrink: 0;
+  min-height: 24px;
+  padding: 0 8px;
+  font: 500 12px/1 var(--font-ui);
+}
+
 /* 内部跨栏拖拽（F5 Task 3 Pointer Events）：拖拽期间禁止文本选择并显示抓取
  * 光标；行内交互控件（按钮/复选框）保持各自光标。 */
 body.tk-pointer-drag { cursor: grabbing; user-select: none; }

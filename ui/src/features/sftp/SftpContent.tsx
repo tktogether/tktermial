@@ -1,19 +1,22 @@
-//! SFTP 共享内容区（F1 Task 2 从 SftpPanel 提取）：双栏文件浏览 + 传输队列
+//! SFTP 共享内容区（F1 Task 2 从 SftpPanel 提取）：文件浏览 + 传输队列
 //! + 冲突对话框队列。
 //!
 //! - 主文件栏（SftpPanel）与系统弹出窗口（SftpPopout）复用同一实现；
 //!   主面板保留宽度拖拽/收起/键盘行为，弹出窗口只提供标题栏与本内容区；
+//! - 布局（F5 Task 5b）：主窗侧栏传 `layout="remote"` 只挂远端单栏
+//!   （RemoteOnlyPane）；popout 缺省 `dual` 保留本地/远端双栏；
 //! - 阶段与既有面板语义一致：local=禁用提示、disconnected=断开态（可选
-//!   关闭入口）、pending=会话未建立、ready=远端双栏；
+//!   关闭入口）、pending=会话未建立、ready=按 layout 挂文件浏览；
 //! - 传输队列始终随内容挂载，并按当前 hostId/sessionId 过滤（F1 Task 1）；
-//! - 视图上下文（F3 Task 1）：`contextKey` 透传到 DualPane；以
-//!   `${contextKey}:${sessionId}` 作为 DualPane 的 key，页签/pane 或会话
-//!   变化都重挂载双栏，浏览器从各自上下文恢复路径/排序/滚动。
+//! - 视图上下文（F3 Task 1）：`contextKey` 透传到 DualPane/RemoteOnlyPane；
+//!   以 `${contextKey}:${sessionId}` 作为 key，页签/pane 或会话变化都重挂载
+//!   浏览区，浏览器从各自上下文恢复路径/排序/滚动。
 
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import ConflictDialog from './ConflictDialog'
 import DualPane from './DualPane'
+import RemoteOnlyPane from './RemoteOnlyPane'
 import TransferQueue from './TransferQueue'
 import { useSftpConflictQueue } from './useSftpConflictQueue'
 import { DEFAULT_CONTEXT_KEY } from './sftpViewContext'
@@ -43,6 +46,13 @@ export interface SftpContentProps {
   readOnlyHistory?: boolean
   /** popout 不加载主窗历史：禁用远端 reveal（F5 Task 3 R1）。 */
   disableRemoteReveal?: boolean
+  /**
+   * 文件浏览布局（F5 Task 5b）：主窗侧栏 `remote` 只渲染远端单栏；
+   * popout 缺省 `dual` 保留本地/远端双栏、内部拖拽与跨栏传输。
+   */
+  layout?: 'dual' | 'remote'
+  /** 单栏下载目录不可用时打开设置（主窗透传；popout 不传）。 */
+  onOpenSettings?: () => void
   /** 测试/集成诊断缝：冲突处理器就绪时回调（生产不传）。 */
   onConflictHandlerReady?: (handler: ConflictHandler) => void
 }
@@ -58,6 +68,8 @@ export default function SftpContent({
   onClosePane,
   readOnlyHistory = false,
   disableRemoteReveal = false,
+  layout = 'dual',
+  onOpenSettings,
   onConflictHandlerReady,
 }: SftpContentProps) {
   const { t } = useTranslation()
@@ -140,18 +152,36 @@ export default function SftpContent({
             )}
           </div>
         ) : phase === 'ready' && sessionId !== null ? (
-          <div className="sftp-panel-content" data-testid="sftp-panel-content">
+          <div
+            className="sftp-panel-content"
+            data-testid="sftp-panel-content"
+            data-layout={layout}
+          >
             {/* 会话变化与会话上下文（页签/pane/popout）变化都以组合 key
                 重挂载（两侧从各自视图上下文恢复，不跨上下文猜测）；冲突
-                请求统一由本内容区弹窗解析。 */}
-            <DualPane
-              key={`${contextKey}:${sessionId}`}
-              contextKey={contextKey}
-              hostId={hostId}
-              sessionId={sessionId}
-              onConflict={handleConflict}
-              disableRemoteReveal={disableRemoteReveal}
-            />
+                请求统一由本内容区弹窗解析。
+                主窗侧栏单栏（F5 Task 5b）：只挂远端浏览器（下载目标为
+                已探测的下载目录）；popout 缺省双栏不变。 */}
+            {layout === 'remote' ? (
+              <RemoteOnlyPane
+                key={`${contextKey}:${sessionId}`}
+                contextKey={contextKey}
+                hostId={hostId}
+                sessionId={sessionId}
+                onConflict={handleConflict}
+                onOpenSettings={onOpenSettings}
+                disableRemoteReveal={disableRemoteReveal}
+              />
+            ) : (
+              <DualPane
+                key={`${contextKey}:${sessionId}`}
+                contextKey={contextKey}
+                hostId={hostId}
+                sessionId={sessionId}
+                onConflict={handleConflict}
+                disableRemoteReveal={disableRemoteReveal}
+              />
+            )}
           </div>
         ) : (
           <div className="sftp-panel-note" data-testid="sftp-panel-pending">

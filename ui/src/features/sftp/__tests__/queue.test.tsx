@@ -8,10 +8,11 @@
 //!   done 无操作；动作参数为行 id；
 //! - ConflictDialog：覆盖/跳过/重命名三策略、目标路径与 rename_candidate
 //!   展示、覆盖 danger、Esc 与背板取消返回 skip；
-//! - SftpPanel 真实接线：onConflict 注入 DualPane，连续两个冲突按请求
-//!   顺序逐条弹窗并 resolve（不丢请求、不悬挂 Promise）；新实例输入闸门
-//!   防止同一坐标快速双击把上一条选择施加到下一条；卸载时未决请求以
-//!   skip 收尾；
+//! - SftpContent 真实接线（双栏；popout 语义）：onConflict 注入 DualPane，
+//!   连续两个冲突按请求顺序逐条弹窗并 resolve（不丢请求、不悬挂 Promise）；
+//!   新实例输入闸门防止同一坐标快速双击把上一条选择施加到下一条；卸载时
+//!   未决请求以 skip 收尾；主窗侧栏单栏（F5 Task 5b）不再有本地源拖拽，
+//!   故此组集成用例直接渲染双栏内容区；
 //! - 入队闭环（评审 I1）：拖拽成功后经 trackEnqueued 登记 store（hostId/
 //!   size/方向/路径），聚合头计数与持久化恢复门控可用；失败/未决冲突不登记。
 
@@ -22,7 +23,7 @@ import { homeDir } from '@tauri-apps/api/path'
 import TransferQueue from '../TransferQueue'
 import { formatFinishedAt } from '../format'
 import ConflictDialog, { CONFLICT_ARM_WINDOW_MS } from '../ConflictDialog'
-import SftpPanel from '../SftpPanel'
+import SftpContent from '../SftpContent'
 import { useWorkspace, type PaneInit } from '../../../stores/workspace'
 import {
   TRANSFER_STORAGE_KEY,
@@ -1569,7 +1570,7 @@ describe('ConflictDialog：三种策略与安全取消', () => {
   })
 })
 
-describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记', () => {
+describe('SftpContent 真实接线（双栏）：onConflict → ConflictDialog 与入队登记', () => {
   const SSH_KIND: PaneInit['kind'] = { Ssh: { bookmark_id: 'bm-1' } }
   const sessionId = 7
   type TransferResponse = TransferAddResult[] | Error
@@ -1603,15 +1604,17 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记
       kind: SSH_KIND,
     })
     ws.setPaneSession(tabId, paneId, String(sessionId))
-    const view = render(
-      <SftpPanel
-        tabId={tabId}
-        activePaneId={paneId}
+    // F5 Task 5b：主窗侧栏为远端单栏，本地 → 远端内部拖拽只在双栏
+    // （popout）存在；本组用例验证双栏内容区的冲突/入队接线。
+    return render(
+      <SftpContent
+        contextKey={`${tabId}:${paneId}`}
+        hostId="bm-1"
+        sessionId={sessionId}
+        phase="ready"
         onConflictHandlerReady={onConflictHandlerReady}
       />,
     )
-    fireEvent.keyDown(window, { key: 'F', ctrlKey: true, shiftKey: true })
-    return view
   }
 
   async function waitForEntries(): Promise<void> {

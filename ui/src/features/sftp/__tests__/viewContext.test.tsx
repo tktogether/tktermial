@@ -34,7 +34,10 @@ import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
-vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
+vi.mock('@tauri-apps/api/path', () => ({
+  homeDir: vi.fn(),
+  downloadDir: vi.fn().mockResolvedValue('/home/user/Downloads'),
+}))
 
 const invokeMock = vi.mocked(invoke)
 const listenMock = vi.mocked(listen)
@@ -140,7 +143,11 @@ beforeEach(() => {
     '/gone': [localEntry('recovered.txt', '/gone', false, 3)],
   }
   remoteListings = {
-    '/': [remoteEntry('home', '/', true, 30), remoteEntry('root.txt', '/', false, 10)],
+    '/': [
+      remoteEntry('home', '/', true, 30),
+      remoteEntry('restricted', '/', true, 25),
+      remoteEntry('root.txt', '/', false, 10),
+    ],
     '/home': [remoteEntry('user', '/home', true, 20)],
     '/home/user': [remoteEntry('remote.txt', '/home/user', false, 1)],
     '/restricted': [remoteEntry('home', '/restricted', true, 2)],
@@ -184,82 +191,81 @@ afterEach(() => {
   cleanup()
 })
 
-describe('主窗：页签切换按 tab+pane 隔离并恢复', () => {
-  it('本地/远端路径与滚动在切回页签时恢复；新页签不继承旧上下文', async () => {
+describe('主窗：页签切换按 tab+pane 隔离并恢复（远端单栏）', () => {
+  it('远端路径/排序与滚动在切回页签时恢复；新页签不继承旧上下文；无本地栏', async () => {
     const tabA = openEstablishedTab('A', '101')
     const tabB = openEstablishedTab('B', '202')
     const view = render(<SftpPanel tabId={tabA.tabId} activePaneId={tabA.paneId} />)
     openPanel()
 
-    // A：新上下文 → homeDir 起步，contextKey 透传到两侧浏览器。
-    await within(panel()).findByTestId('local-entry-docs')
-    expect(localBrowser().getAttribute('data-context-key')).toBe(
-      `${tabA.tabId}:${tabA.paneId}`,
-    )
+    // A：新上下文 → 远端 `/` 起步，contextKey 透传；侧栏无本地栏。
+    await within(panel()).findByTestId('remote-entry-home')
     expect(remoteBrowser().getAttribute('data-context-key')).toBe(
       `${tabA.tabId}:${tabA.paneId}`,
     )
-    await expectLocalPath(panel(), HOME)
+    expect(screen.getByTestId('remote-only-pane')).toBeTruthy()
+    expect(screen.queryByTestId('local-browser')).toBeNull()
     await expectRemotePath(panel(), '/')
 
-    // A 导航：本地进入 docs，远端进入 /home；本地列表滚动 90。
-    fireEvent.click(within(panel()).getByTestId('local-entry-docs'))
-    await within(panel()).findByTestId('local-entry-notes.txt')
-    await expectLocalPath(panel(), `${HOME}/docs`)
+    // A 导航：远端进入 /home；mtime 降序；列表滚动 90。
     fireEvent.click(within(panel()).getByTestId('remote-entry-home'))
     await within(panel()).findByTestId('remote-entry-user')
     await expectRemotePath(panel(), '/home')
-
-    const listA = within(panel()).getByTestId('local-list')
+    fireEvent.click(within(panel()).getByTestId('remote-sort-mtime'))
+    fireEvent.click(within(panel()).getByTestId('remote-sort-mtime'))
+    expect(getSftpViewContext(`${tabA.tabId}:${tabA.paneId}`).remoteSort).toEqual({
+      key: 'mtime',
+      direction: 'desc',
+    })
+    const listA = within(panel()).getByTestId('remote-list')
     listA.scrollTop = 90
     fireEvent.scroll(listA)
-    expect(getSftpViewContext(`${tabA.tabId}:${tabA.paneId}`).localScrollTop).toBe(90)
+    expect(getSftpViewContext(`${tabA.tabId}:${tabA.paneId}`).remoteScrollTop).toBe(90)
 
-    // 切到 B：B 是独立上下文，本地回到 homeDir、远端回到 `/`、滚动 0。
+    // 切到 B：B 是独立上下文，远端回到 `/`、排序默认、滚动 0。
     view.rerender(<SftpPanel tabId={tabB.tabId} activePaneId={tabB.paneId} />)
-    await within(panel()).findByTestId('local-entry-other')
-    await expectLocalPath(panel(), HOME)
+    await within(panel()).findByTestId('remote-entry-restricted')
     await expectRemotePath(panel(), '/')
-    expect(localBrowser().getAttribute('data-context-key')).toBe(
+    expect(remoteBrowser().getAttribute('data-context-key')).toBe(
       `${tabB.tabId}:${tabB.paneId}`,
     )
     await waitFor(() => {
-      expect(within(panel()).getByTestId('local-list').scrollTop).toBe(0)
+      expect(within(panel()).getByTestId('remote-list').scrollTop).toBe(0)
     })
 
-    // B 导航到 other（与 A 的 docs 不同）。
-    fireEvent.click(within(panel()).getByTestId('local-entry-other'))
-    await within(panel()).findByTestId('local-entry-x.txt')
-    await expectLocalPath(panel(), `${HOME}/other`)
+    // B 导航到 restricted（与 A 的 /home 不同）。
+    fireEvent.click(within(panel()).getByTestId('remote-entry-restricted'))
+    await within(panel()).findByTestId('remote-entry-home')
+    await expectRemotePath(panel(), '/restricted')
 
-    // 切回 A：路径、远端路径与滚动位置恢复；不再重新解析 homeDir。
+    // 切回 A：远端路径、排序与滚动位置恢复。
     view.rerender(<SftpPanel tabId={tabA.tabId} activePaneId={tabA.paneId} />)
-    await within(panel()).findByTestId('local-entry-notes.txt')
-    await expectLocalPath(panel(), `${HOME}/docs`)
+    await within(panel()).findByTestId('remote-entry-user')
     await expectRemotePath(panel(), '/home')
+    expect(within(panel()).getByTestId('remote-sort-mtime').getAttribute('aria-pressed')).toBe(
+      'true',
+    )
     await waitFor(() => {
-      expect(within(panel()).getByTestId('local-list').scrollTop).toBe(90)
+      expect(within(panel()).getByTestId('remote-list').scrollTop).toBe(90)
     })
-    expect(homeMock).toHaveBeenCalledTimes(2)
-    expect(invokeMock).toHaveBeenCalledWith('local_list_dir', { path: `${HOME}/docs` })
+    // 单栏不挂载本地浏览器，也不发起本地目录读取。
+    expect(screen.queryByTestId('local-browser')).toBeNull()
+    expect(invokeMock).not.toHaveBeenCalledWith('local_list_dir', expect.anything())
 
-    // 再切回 B：B 的 other 路径保持。
+    // 再切回 B：B 的 restricted 路径保持。
     view.rerender(<SftpPanel tabId={tabB.tabId} activePaneId={tabB.paneId} />)
-    await within(panel()).findByTestId('local-entry-x.txt')
-    await expectLocalPath(panel(), `${HOME}/other`)
+    await within(panel()).findByTestId('remote-entry-home')
+    await expectRemotePath(panel(), '/restricted')
   })
 })
 
 describe('主窗：同一 pane 会话号变化重挂载后恢复上下文', () => {
-  it('重连落位新 sessionId：本地/远端路径与排序从同一 contextKey 恢复', async () => {
+  it('重连落位新 sessionId：远端路径与排序从同一 contextKey 恢复', async () => {
     const tab = openEstablishedTab('reconnect', '101')
     render(<SftpPanel tabId={tab.tabId} activePaneId={tab.paneId} />)
     openPanel()
 
-    await within(panel()).findByTestId('local-entry-docs')
-    fireEvent.click(within(panel()).getByTestId('local-entry-docs'))
-    await within(panel()).findByTestId('local-entry-notes.txt')
-    await expectLocalPath(panel(), `${HOME}/docs`)
+    await within(panel()).findByTestId('remote-entry-home')
     fireEvent.click(within(panel()).getByTestId('remote-entry-home'))
     await within(panel()).findByTestId('remote-entry-user')
     await expectRemotePath(panel(), '/home')
@@ -272,15 +278,14 @@ describe('主窗：同一 pane 会话号变化重挂载后恢复上下文', () =
       direction: 'desc',
     })
 
-    // 会话替换：DualPane 以组合 key 重挂载，浏览器恢复保存的路径/排序。
+    // 会话替换：单栏以组合 key 重挂载，远端浏览器恢复保存的路径/排序。
     act(() => {
       useWorkspace.getState().setPaneSession(tab.tabId, tab.paneId, '202')
     })
     await waitFor(() => {
       expect(remoteBrowser().getAttribute('data-session-id')).toBe('202')
     })
-    await within(panel()).findByTestId('local-entry-notes.txt')
-    await expectLocalPath(panel(), `${HOME}/docs`)
+    await within(panel()).findByTestId('remote-entry-user')
     await expectRemotePath(panel(), '/home')
     expect(within(panel()).getByTestId('remote-sort-mtime').getAttribute('aria-pressed')).toBe(
       'true',
@@ -289,11 +294,12 @@ describe('主窗：同一 pane 会话号变化重挂载后恢复上下文', () =
       '降序',
     )
     expect(invokeMock).toHaveBeenCalledWith('remote_list', { sessionId: 202, path: '/home' })
+    expect(screen.queryByTestId('local-browser')).toBeNull()
   })
 })
 
 describe('主窗：同一会话不同 pane 使用不同 contextKey', () => {
-  it('两 pane 同 sessionId：路径/远端路径互不串用，切回各自 pane 恢复', async () => {
+  it('两 pane 同 sessionId：远端路径互不串用，切回各自 pane 恢复', async () => {
     const first = openEstablishedTab('split', '42')
     const ws = useWorkspace.getState()
     const second = ws.split(first.tabId, 'vertical') as string
@@ -303,43 +309,38 @@ describe('主窗：同一会话不同 pane 使用不同 contextKey', () => {
     const view = render(<SftpPanel tabId={first.tabId} activePaneId={first.paneId} />)
     openPanel()
 
-    await within(panel()).findByTestId('local-entry-docs')
-    fireEvent.click(within(panel()).getByTestId('local-entry-docs'))
-    await within(panel()).findByTestId('local-entry-notes.txt')
-    await expectLocalPath(panel(), `${HOME}/docs`)
+    await within(panel()).findByTestId('remote-entry-home')
     fireEvent.click(within(panel()).getByTestId('remote-entry-home'))
     await within(panel()).findByTestId('remote-entry-user')
     await expectRemotePath(panel(), '/home')
 
     // 同 sessionId 切到另一 pane：上下文键不同，必须回到各自默认起点。
     view.rerender(<SftpPanel tabId={first.tabId} activePaneId={second} />)
-    await within(panel()).findByTestId('local-entry-other')
-    await expectLocalPath(panel(), HOME)
+    await within(panel()).findByTestId('remote-entry-restricted')
     await expectRemotePath(panel(), '/')
-    expect(localBrowser().getAttribute('data-context-key')).toBe(
+    expect(remoteBrowser().getAttribute('data-context-key')).toBe(
       `${first.tabId}:${second}`,
     )
     expect(remoteBrowser().getAttribute('data-session-id')).toBe('42')
 
-    fireEvent.click(within(panel()).getByTestId('local-entry-other'))
-    await within(panel()).findByTestId('local-entry-x.txt')
-    await expectLocalPath(panel(), `${HOME}/other`)
+    fireEvent.click(within(panel()).getByTestId('remote-entry-restricted'))
+    await within(panel()).findByTestId('remote-entry-home')
+    await expectRemotePath(panel(), '/restricted')
 
-    // 切回首个 pane：恢复 docs；再切回第二 pane：恢复 other。
+    // 切回首个 pane：恢复 /home；再切回第二 pane：恢复 /restricted。
     view.rerender(<SftpPanel tabId={first.tabId} activePaneId={first.paneId} />)
-    await within(panel()).findByTestId('local-entry-notes.txt')
-    await expectLocalPath(panel(), `${HOME}/docs`)
+    await within(panel()).findByTestId('remote-entry-user')
     await expectRemotePath(panel(), '/home')
 
     view.rerender(<SftpPanel tabId={first.tabId} activePaneId={second} />)
-    await within(panel()).findByTestId('local-entry-x.txt')
-    await expectLocalPath(panel(), `${HOME}/other`)
-    await expectRemotePath(panel(), '/')
+    await within(panel()).findByTestId('remote-entry-home')
+    await expectRemotePath(panel(), '/restricted')
+    expect(screen.queryByTestId('local-browser')).toBeNull()
   })
 })
 
 describe('popout：独立 contextKey，不继承主窗', () => {
-  it('主窗与 popout 同 sessionId 路径互不继承；新会话重开使用全新上下文', async () => {
+  it('主窗单栏与 popout 双栏同 sessionId 路径互不继承；新会话重开使用全新上下文', async () => {
     const mainTab = openEstablishedTab('main', '42')
     const context: SftpPopoutContext = { sessionId: 42, hostId: 'bm-1', label: 'web-01' }
     let showPopout = true
@@ -352,23 +353,25 @@ describe('popout：独立 contextKey，不继承主窗', () => {
     openPanel()
 
     const popout = (): HTMLElement => screen.getByTestId('sftp-popout')
-    await within(panel()).findByTestId('local-entry-docs')
+    await within(panel()).findByTestId('remote-entry-home')
     await within(popout()).findByTestId('local-entry-docs')
+    // 主窗只有远端单栏；popout 保留双栏本地浏览器。
+    expect(within(panel()).queryByTestId('local-browser')).toBeNull()
     expect(localBrowser(popout()).getAttribute('data-context-key')).toBe('popout:42')
 
-    // 主窗进入 docs；popout 仍停在 homeDir。
-    fireEvent.click(within(panel()).getByTestId('local-entry-docs'))
-    await within(panel()).findByTestId('local-entry-notes.txt')
-    await expectLocalPath(panel(), `${HOME}/docs`)
+    // 主窗远端进入 /home；popout 本地仍停在 homeDir。
+    fireEvent.click(within(panel()).getByTestId('remote-entry-home'))
+    await within(panel()).findByTestId('remote-entry-user')
+    await expectRemotePath(panel(), '/home')
     await expectLocalPath(popout(), HOME)
 
-    // popout 进入 other；主窗不受影响。
+    // popout 本地进入 other；主窗远端不受影响。
     fireEvent.click(within(popout()).getByTestId('local-entry-other'))
     await within(popout()).findByTestId('local-entry-x.txt')
     await expectLocalPath(popout(), `${HOME}/other`)
-    await expectLocalPath(panel(), `${HOME}/docs`)
+    await expectRemotePath(panel(), '/home')
 
-    // 关闭 popout 后以新会话（43）重开：全新 key，不继承 42 的路径。
+    // 关闭 popout 后以新会话（43）重开：全新 key，不继承 42 的 path。
     showPopout = false
     view.rerender(
       <>
@@ -389,8 +392,8 @@ describe('popout：独立 contextKey，不继承主窗', () => {
     expect(localBrowser(popout()).getAttribute('data-context-key')).toBe('popout:43')
     await expectLocalPath(popout(), HOME)
     await expectRemotePath(popout(), '/')
-    // 主窗上下文仍保持 docs。
-    await expectLocalPath(panel(), `${HOME}/docs`)
+    // 主窗上下文仍保持 /home。
+    await expectRemotePath(panel(), '/home')
   })
 })
 

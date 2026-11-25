@@ -196,6 +196,17 @@ export interface RemoteBrowserProps {
   ) => void
   /** popout 不加载主窗历史：禁用远端 reveal 并提示回主窗（F5 R1 I3）。 */
   disableRemoteReveal?: boolean
+  /**
+   * 内部 Pointer 拖拽源开关（F5 Task 5b）：侧栏单栏没有本地对侧，
+   * false 时行 pointerdown 不登记拖拽、不写 body class/载荷；
+   * 系统资源管理器拖入、下载、权限、右键、reveal 不受影响。
+   */
+  internalDragEnabled?: boolean
+  /**
+   * peerPath 未就绪时下载按钮的禁用说明（F5 Task 5b：单栏下载目录
+   * 不可用）；缺省保持既有的“本地当前路径不可用”文案。
+   */
+  peerPathUnavailableReason?: string
 }
 
 /** 批量操作结果提示：成功/部分失败（含原始错误 title）。 */
@@ -296,6 +307,8 @@ function RemoteBrowserView({
   onBatchDownloaded,
   onSystemUploadReady,
   disableRemoteReveal = false,
+  internalDragEnabled = true,
+  peerPathUnavailableReason,
 }: RemoteBrowserViewProps) {
   const { t } = useTranslation()
   // 当前 contextKey 的初始视图：有保存路径直接加载，否则远端根 `/`。
@@ -565,7 +578,7 @@ function RemoteBrowserView({
   const downloadDisabledReason = !sessionValid
     ? t('sftp.batchSessionDownloadUnavailable')
     : peerPath === undefined
-      ? t('sftp.batchPeerUnavailableDownload')
+      ? (peerPathUnavailableReason ?? t('sftp.batchPeerUnavailableDownload'))
       : selectedCount === 0
         ? t('sftp.batchNoSelection')
         : batchBusy
@@ -1451,6 +1464,8 @@ function RemoteBrowserView({
     entry: RemoteEntry,
     event: ReactPointerEvent<HTMLDivElement>,
   ): void => {
+    // 侧栏单栏没有本地对侧：不登记拖拽源，不写 body class/载荷。
+    if (!internalDragEnabled) return
     if (entry.is_dir) return
     setDropNotice(null)
     setRevealNotice(null)

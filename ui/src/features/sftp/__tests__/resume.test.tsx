@@ -47,9 +47,10 @@ import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
-// SftpPanel 双栏左列起始路径（本机目录）。
+// 侧栏单栏下载目录解析（F5 Task 5b）；App 内本地终端不依赖主目录。
 vi.mock('@tauri-apps/api/path', () => ({
   homeDir: vi.fn().mockResolvedValue('/home/user'),
+  downloadDir: vi.fn().mockResolvedValue('/home/user/Downloads'),
 }))
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {

@@ -1844,6 +1844,7 @@ function AppShell() {
               onSessionReplaced={handleSessionReplaced}
               onReconnectPane={reconnectPane}
               onUserDisconnect={handleUserDisconnect}
+              onOpenSettings={() => setOverlay({ type: 'settings' })}
             />
           ) : (
             <LedgerTable

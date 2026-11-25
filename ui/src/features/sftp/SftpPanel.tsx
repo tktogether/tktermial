@@ -13,8 +13,10 @@
 //! - 宽度拖拽 280-640px（pointer events + clamp），按父容器可用宽度为终端
 //!   预留 480px 后夹取渲染宽度（窗口变宽后恢复期望宽度），
 //!   `tk-sftppanel-width` 持久化用户期望宽度，默认 320；
-//! - 内容区（Task 8/F1 Task 2）：共享 SftpContent 挂 DualPane（左本地/右
-//!   远端固定 50/50）、冲突队列与传输队列；本机会话保持禁用提示；
+//! - 内容区（Task 8/F1 Task 2；F5 Task 5b）：共享 SftpContent 以
+//!   `layout="remote"` 挂远端单栏（无本地栏/内部拖拽；下载目标为设置/系统
+//!   下载目录，不可用时提供“打开设置”入口）、冲突队列与传输队列；本机
+//!   会话保持禁用提示；大窗口 popout 仍用缺省双栏；
 //! - 弹出大窗口入口（F1 Task 2）：仅远端已建立会话可用，命令失败以应用内
 //!   action-error 展示（i18n，不用原生弹窗）；窗口创建/聚焦由 Rust 负责；
 //! - 主面板保留宽度拖拽/收起/键盘行为；弹出窗口只复用标题栏与内容。
@@ -77,6 +79,11 @@ export interface SftpPanelProps {
    * 后直接 await 处理器返回的 Promise，验证未决请求按 skip 收尾。
    */
   onConflictHandlerReady?: (handler: ConflictHandler) => void
+  /**
+   * 打开应用内设置（F5 Task 5b）：单栏下载目录不可用时的 “打开设置”
+   * 入口由 App → SplitPane 透传；缺省不渲染该按钮。
+   */
+  onOpenSettings?: () => void
 }
 
 export default function SftpPanel({
@@ -84,6 +91,7 @@ export default function SftpPanel({
   activePaneId,
   onClosePane,
   onConflictHandlerReady,
+  onOpenSettings,
 }: SftpPanelProps) {
   const { t } = useTranslation()
   // 面板上下文 = 活动 pane；store 后续落位（会话建立/断开）会触发重渲染。
@@ -292,6 +300,8 @@ export default function SftpPanel({
               sessionId={sessionId}
               phase={phase}
               disconnectDetail={pane.failure?.detail ?? undefined}
+              layout="remote"
+              onOpenSettings={onOpenSettings}
               onClosePane={
                 onClosePane === undefined
                   ? undefined

@@ -219,9 +219,12 @@ describe('SftpPopout：标题栏与共享内容', () => {
     expect(screen.getByRole('button', { name: '最小化' })).toBeTruthy()
     expect(screen.getByRole('button', { name: '最大化' })).toBeTruthy()
     expect(screen.getByRole('button', { name: '关闭窗口' })).toBeTruthy()
-    // 共享内容：双栏（左本地/右远端）与按当前会话过滤的队列。
+    // 共享内容：双栏（左本地/右远端）与按当前会话过滤的队列；
+    // F5 Task 5b：popout 不走侧栏单栏布局。
     expect(screen.getByTestId('dual-pane')).toBeTruthy()
     expect(within(screen.getByTestId('dual-pane-remote')).getByTestId('remote-browser')).toBeTruthy()
+    expect(screen.getByTestId('local-browser')).toBeTruthy()
+    expect(screen.queryByTestId('remote-only-pane')).toBeNull()
     expect(screen.getByTestId('transfer-queue')).toBeTruthy()
     // 弹出窗口不渲染主工作区/Vault 覆盖层。
     expect(document.querySelector('.app-main')).toBeNull()

@@ -38,6 +38,8 @@ export interface SplitPaneProps {
   onReconnectPane?: (tabId: string, paneId: string) => void
   /** 用户主动"断开连接"（Task 14）：上层按 sessionId 标记，避免自动重连。 */
   onUserDisconnect?: (tabId: string, paneId: string, sessionId: string) => void
+  /** 文件栏下载目录不可用时的设置入口（F5 Task 5b；App 透传）。 */
+  onOpenSettings?: () => void
 }
 
 export default function SplitPane({
@@ -50,6 +52,7 @@ export default function SplitPane({
   onSessionReplaced,
   onReconnectPane,
   onUserDisconnect,
+  onOpenSettings,
 }: SplitPaneProps) {
   const { t } = useTranslation()
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
@@ -183,6 +186,7 @@ export default function SplitPane({
           tabId={activeTab.id}
           activePaneId={activeTab.activePaneId}
           onClosePane={onClosePane}
+          onOpenSettings={onOpenSettings}
         />
       )}
     </div>
