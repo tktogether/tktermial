@@ -4,6 +4,9 @@
 //!   凭证（owner_bookmark_id = 书签 id，名称自动取主机名，界面不要求输入）。
 //!   创建前先清理本机遗留的孤儿 owned（owner=本机、无任何书签引用）；owner
 //!   冲突时清理孤儿后自动重试一次，仍失败映射为本地化可操作错误。
+//!   保存前孤儿清理失败与 owner 冲突最终失败同样以 [`OwnedCleanupError`]
+//!   上抛（phase=`blocked`/`conflict`），App 可在表单关闭后保留“重试清理”
+//!   入口，且不会把未保存的主机误写为“已保存”。
 //!   成功后 upsert 书签；upsert 失败删除刚建凭证回滚；直接删除失败再按
 //!   owner 幂等清理一次（二次清理成功即上抛原始保存错误，不留不可见 owned；
 //!   两次都失败抛 [`OwnedCleanupError`] phase=`rollback`，不得静默）。
@@ -55,14 +58,18 @@ function describeError(error: unknown): string {
 }
 
 /**
- * 保存失败后的 host-owned 清理失败：按阶段区分用户可见后果。
+ * host-owned 保存/清理失败：按阶段区分用户可见后果。
  *
  * - `saved`：书签已保存，但旧的本机 owned 未清理（App 关闭表单，仅保留
  *   顶部可重试错误条）；
  * - `rollback`：书签保存失败，且本次新建的凭证直接删除与按 owner 清理都
- *   失败（表单保持打开，错误行提示清理重试）。
+ *   失败（表单保持打开，错误行提示清理重试）；
+ * - `blocked`：保存前清理本机遗留孤儿 owned 失败，未创建新凭证、书签未
+ *   保存（遗留 owned 仍在，App 保留可重试清理入口）；
+ * - `conflict`：owner 冲突在清理重试后仍失败，书签未保存（App 保留可重试
+ *   清理/复查入口）。
  */
-export type OwnedCleanupPhase = 'saved' | 'rollback'
+export type OwnedCleanupPhase = 'saved' | 'rollback' | 'blocked' | 'conflict'
 
 /** 携带 bookmarkId，供 App 在表单关闭后继续提供“重试清理”入口。 */
 export class OwnedCleanupError extends Error {
@@ -204,9 +211,16 @@ export async function persistBookmark(
         try {
           await deps.deleteOwnedCredentialForBookmark(input.id)
         } catch (error) {
-          throw new Error(deps.orphanCleanupFailedMessage(describeError(error)), {
-            cause: error,
-          })
+          // 书签未保存、本机遗留 owned 仍在：携带 bookmarkId 上抛，App 在
+          // 表单关闭后仍保留“重试清理”入口（文案统一为“未保存”语义）。
+          const reason = describeError(error)
+          throw new OwnedCleanupError(
+            input.id,
+            reason,
+            'blocked',
+            deps.orphanCleanupFailedMessage(reason),
+            error,
+          )
         }
       }
       const create = (): Promise<string> =>
@@ -228,7 +242,15 @@ export async function persistBookmark(
         try {
           id = await create()
         } catch (retryError) {
-          throw new Error(deps.ownerConflictMessage(), { cause: retryError })
+          // 书签未保存、绑定仍未释放：同样上抛可重试清理错误，App 顶部
+          // 错误条不得写成“主机已保存”。
+          throw new OwnedCleanupError(
+            input.id,
+            describeError(retryError),
+            'conflict',
+            deps.ownerConflictMessage(),
+            retryError,
+          )
         }
       }
       credentialId = id

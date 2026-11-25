@@ -2739,6 +2739,9 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .cred-row .cred-usage { margin-left: auto; color: var(--dim-strong); font-size: 12px; }
 .cred-row .row-actions { visibility: hidden; display: inline-flex; margin-left: 8px; }
 .cred-row:hover .row-actions { visibility: visible; }
+/* 遗留随主机凭证行（H2b R3）：清理是恢复入口而非低频行内编辑，默认可见
+ * 且可 Tab 聚焦；共享凭证行的编辑/删除仍保持 hover 语义。 */
+.cred-row-orphan .row-actions { visibility: visible; }
 /* “转为随主机保存”单条动作：仅 1 台引用时出现，图标按钮与编辑/删除同密度。 */
 .cred-row .cred-convert { color: var(--dim-strong); }
 .cred-empty { font: 13px/1.5 var(--font-ui); color: var(--dim); padding: 12px 0; }

@@ -1271,7 +1271,7 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
     )
   })
 
-  it('保存前孤儿清理失败：不继续创建凭证，抛本地化可操作错误', async () => {
+  it('保存前孤儿清理失败：不继续创建凭证，抛 phase=blocked 的可重试错误', async () => {
     const deps = baseDeps({
       credentials: [
         {
@@ -1286,10 +1286,17 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
         throw new Error('vault write failed')
       }),
     })
-    await expect(persistBookmark(NEW_INPUT, deps)).rejects.toThrow(
+    const error = await persistBookmark(NEW_INPUT, deps).catch((err: unknown) => err)
+    expect(error).toBeInstanceOf(OwnedCleanupError)
+    const cleanup = error as OwnedCleanupError
+    expect(cleanup.phase).toBe('blocked')
+    expect(cleanup.bookmarkId).toBe('b-new')
+    expect(cleanup.reason).toBe('vault write failed')
+    expect(cleanup.message).toContain(
       '本机存在上次保存遗留的随主机凭证，清理失败：vault write failed',
     )
     expect(deps.addCredential).not.toHaveBeenCalled()
+    expect(deps.upsertBookmark).not.toHaveBeenCalled()
   })
 
   it('owner 冲突：清理孤儿后自动重试一次并成功', async () => {
@@ -1309,7 +1316,7 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
     )
   })
 
-  it('owner 冲突重试仍失败：映射为本地化说明，不显示后端英文', async () => {
+  it('owner 冲突重试仍失败：抛 phase=conflict 的本地化错误，不显示后端英文', async () => {
     const deps = baseDeps({
       addCredential: vi.fn(async () => {
         throw new Error('host owner is already bound to another credential')
@@ -1317,11 +1324,14 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
       deleteOwnedCredentialForBookmark: vi.fn(async () => false),
     })
     const error = await persistBookmark(NEW_INPUT, deps).catch((err: unknown) => err)
-    expect(error).toBeInstanceOf(Error)
-    const message = (error as Error).message
-    expect(message).toContain('本机的随主机凭证绑定仍被占用')
-    expect(message).not.toContain('host owner')
+    expect(error).toBeInstanceOf(OwnedCleanupError)
+    const cleanup = error as OwnedCleanupError
+    expect(cleanup.phase).toBe('conflict')
+    expect(cleanup.bookmarkId).toBe('b-new')
+    expect(cleanup.message).toContain('本机的随主机凭证绑定仍被占用')
+    expect(cleanup.message).not.toContain('host owner')
     expect(deps.addCredential).toHaveBeenCalledTimes(2)
+    expect(deps.upsertBookmark).not.toHaveBeenCalled()
   })
 
   it('目标凭证名称取自库中既有名称，更新不改名', async () => {

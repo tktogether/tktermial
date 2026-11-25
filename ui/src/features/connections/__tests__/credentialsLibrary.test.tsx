@@ -10,6 +10,8 @@
 //! - 共享 N 台删除确认语义不回归。
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getVersion } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
@@ -90,6 +92,8 @@ type BackendState = {
   /** 直接删除新建凭证（回滚）调用记录与失败注入。 */
   directDeleteCalls: string[]
   cleanupFail: boolean
+  /** 按 owner 选择性失败（验证多遗留凭证互不吞掉失败提示）。 */
+  cleanupFailOwners: Set<string>
   convertFailNames: Set<string>
   /** bookmarks_upsert 失败注入（新建凭证回滚路径）。 */
   upsertFail: boolean
@@ -130,6 +134,7 @@ function seedState(): BackendState {
     upsertCalls: [],
     directDeleteCalls: [],
     cleanupFail: false,
+    cleanupFailOwners: new Set<string>(),
     convertFailNames: new Set<string>(),
     upsertFail: false,
     deleteCredentialFail: false,
@@ -195,7 +200,9 @@ function installBackend(): void {
       case 'credentials_delete_owned_for_bookmark': {
         const { bookmarkId } = args as { bookmarkId: string }
         state.cleanupCalls.push({ bookmarkId })
-        if (state.cleanupFail) throw new Error('vault write failed')
+        if (state.cleanupFail || state.cleanupFailOwners.has(bookmarkId)) {
+          throw new Error('vault write failed')
+        }
         const owned = state.credentials.find(
           (credential) => credential.owner_bookmark_id === bookmarkId,
         )
@@ -500,43 +507,164 @@ describe('H2b 整理单主机凭证', () => {
 })
 
 describe('H2b 凭证库遗留随主机凭证清理入口', () => {
-  it('无书签引用的 host-owned 显示清理入口，清理后消失', async () => {
-    state.credentials.push({
-      id: 'owned-orphan',
-      name: '遗留秘密',
-      kind: 'password',
-      scope: 'host',
-      owner_bookmark_id: 'b5',
-    })
+  function orphanSummary(id: string, name: string, owner: string): CredentialSummary {
+    return { id, name, kind: 'password', scope: 'host', owner_bookmark_id: owner }
+  }
+
+  function rowOf(name: string): HTMLElement {
+    return screen.getByText(name).closest('.cred-row') as HTMLElement
+  }
+
+  function confirmCleanup(): void {
+    const dialog = screen.getByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '清理遗留凭证' }))
+  }
+
+  it('清理动作默认可见（orphan 行类 + CSS），共享凭证行保持 hover 语义', async () => {
+    state.credentials.push(orphanSummary('owned-orphan', '遗留秘密', 'b5'))
     render(<App />)
     await screen.findByTestId('ledger-b5')
     await openCredentialLibrary()
 
-    expect(screen.getByText('遗留随主机凭证')).toBeTruthy()
-    expect(screen.getByText('遗留秘密')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: '清理遗留凭证' }))
+    const orphanRow = rowOf('遗留秘密')
+    expect(orphanRow.className).toContain('cred-row-orphan')
+    // 默认态即可见/可 Tab：动作在 orphan 行内始终渲染，不依赖 hover。
+    expect(within(orphanRow).getByRole('button', { name: '清理遗留凭证' })).toBeTruthy()
+    // 共享凭证行不带 orphan 类：编辑/删除仍由 .row-actions hover 规则控制。
+    expect(rowOf('共享口令').className).not.toContain('cred-row-orphan')
 
-    await waitFor(() =>
-      expect(state.cleanupCalls).toEqual([{ bookmarkId: 'b5' }]),
+    const css = readFileSync(
+      join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
+      'utf-8',
+    ).replace(/\/\*[\s\S]*?\*\//g, '')
+    expect(css).toMatch(/\.cred-row-orphan \.row-actions \{ visibility: visible; \}/)
+  })
+
+  it('点击清理只打开确认：含名称与不可恢复说明、危险样式、初始焦点取消', async () => {
+    state.credentials.push(orphanSummary('owned-orphan', '遗留秘密', 'b5'))
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    fireEvent.click(
+      within(rowOf('遗留秘密')).getByRole('button', { name: '清理遗留凭证' }),
     )
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('凭证「遗留秘密」已无任何主机引用，清理后不可恢复')
+    // 仅打开确认，尚未执行清理。
+    expect(state.cleanupCalls).toEqual([])
+    expect(screen.getByText('遗留秘密')).toBeTruthy()
+    // danger 主按钮 + 初始焦点在取消（破坏性动作默认不触发）。
+    const confirm = within(dialog).getByRole('button', { name: '清理遗留凭证' })
+    expect(confirm.className).toContain('btn-danger')
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole('button', { name: '取消' }),
+    )
+  })
+
+  it('取消 / Esc / 点击背板均不执行清理', async () => {
+    state.credentials.push(orphanSummary('owned-orphan', '遗留秘密', 'b5'))
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+    const action = within(rowOf('遗留秘密')).getByRole('button', { name: '清理遗留凭证' })
+
+    // 取消按钮。
+    fireEvent.click(action)
+    let dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+
+    // Esc（window 级取消）。
+    fireEvent.click(action)
+    dialog = await screen.findByRole('alertdialog')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+
+    // 点击确认框背板：不关闭、不执行。
+    fireEvent.click(action)
+    dialog = await screen.findByRole('alertdialog')
+    const backdrops = document.querySelectorAll('.overlay-backdrop')
+    const backdrop = backdrops[backdrops.length - 1] as HTMLElement
+    fireEvent.mouseDown(backdrop)
+    fireEvent.mouseUp(backdrop)
+    expect(screen.getByRole('alertdialog')).toBeTruthy()
+    expect(state.cleanupCalls).toEqual([])
+    expect(screen.getByText('遗留秘密')).toBeTruthy()
+  })
+
+  it('确认后按 owner 执行清理并刷新，成功后条目消失', async () => {
+    state.credentials.push(orphanSummary('owned-orphan', '遗留秘密', 'b5'))
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    fireEvent.click(
+      within(rowOf('遗留秘密')).getByRole('button', { name: '清理遗留凭证' }),
+    )
+    await screen.findByRole('alertdialog')
+    confirmCleanup()
+
+    await waitFor(() => expect(state.cleanupCalls).toEqual([{ bookmarkId: 'b5' }]))
     await waitFor(() => expect(screen.queryByText('遗留秘密')).toBeNull())
     expect(screen.queryByText('遗留随主机凭证')).toBeNull()
   })
 
+  it('多个遗留凭证逐条确认；失败提示在确认关闭后可见且不影响其他条目', async () => {
+    state.credentials.push(orphanSummary('owned-orphan-1', '遗留一号', 'b5'))
+    state.credentials.push(orphanSummary('owned-orphan-2', '遗留二号', 'gone-2'))
+    state.cleanupFailOwners.add('b5')
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    // 确认文案与所点行的 owner 对象一致，不混入其他遗留凭证。
+    fireEvent.click(
+      within(rowOf('遗留一号')).getByRole('button', { name: '清理遗留凭证' }),
+    )
+    const firstDialog = await screen.findByRole('alertdialog')
+    expect(firstDialog.textContent).toContain('凭证「遗留一号」')
+    expect(firstDialog.textContent).not.toContain('遗留二号')
+    confirmCleanup()
+
+    const failure = await screen.findByText(
+      /清理遗留随主机凭证「遗留一号」失败：vault write failed/,
+    )
+    // 确认框已关闭，失败提示不被吞掉；两条遗留凭证均仍在。
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(failure.textContent).toContain('遗留一号')
+    expect(screen.getByText('遗留一号')).toBeTruthy()
+    expect(screen.getByText('遗留二号')).toBeTruthy()
+
+    // 另一条独立清理成功，失败条目保持原状。
+    fireEvent.click(
+      within(rowOf('遗留二号')).getByRole('button', { name: '清理遗留凭证' }),
+    )
+    const secondDialog = await screen.findByRole('alertdialog')
+    expect(secondDialog.textContent).toContain('凭证「遗留二号」')
+    confirmCleanup()
+    await waitFor(() =>
+      expect(state.cleanupCalls).toEqual([
+        { bookmarkId: 'b5' },
+        { bookmarkId: 'gone-2' },
+      ]),
+    )
+    await waitFor(() => expect(screen.queryByText('遗留二号')).toBeNull())
+    expect(screen.getByText('遗留一号')).toBeTruthy()
+  })
+
   it('清理失败：凭证库内显示本地化错误，不静默丢失', async () => {
-    state.credentials.push({
-      id: 'owned-orphan',
-      name: '遗留秘密',
-      kind: 'password',
-      scope: 'host',
-      owner_bookmark_id: 'b5',
-    })
+    state.credentials.push(orphanSummary('owned-orphan', '遗留秘密', 'b5'))
     state.cleanupFail = true
     render(<App />)
     await screen.findByTestId('ledger-b5')
     await openCredentialLibrary()
 
-    fireEvent.click(screen.getByRole('button', { name: '清理遗留凭证' }))
+    fireEvent.click(
+      within(rowOf('遗留秘密')).getByRole('button', { name: '清理遗留凭证' }),
+    )
+    await screen.findByRole('alertdialog')
+    confirmCleanup()
     expect(
       await screen.findByText(/清理遗留随主机凭证「遗留秘密」失败：vault write failed/),
     ).toBeTruthy()
@@ -638,6 +766,60 @@ describe('H2b 保存后旧 host-owned 清理失败恢复', () => {
     expect(state.credentials.some((credential) => credential.id === 'owned-new')).toBe(false)
   })
 
+  it('保存前孤儿清理失败：表单保留说明；关闭后顶部“未保存”错误条可重试清理', async () => {
+    state.credentials.push({
+      id: 'owned-b5',
+      name: '回滚遗留',
+      kind: 'password',
+      scope: 'host',
+      owner_bookmark_id: 'b5',
+    })
+    state.cleanupFail = true
+    render(<App />)
+    const row = await screen.findByTestId('ledger-b5')
+    fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
+
+    const form = await screen.findByRole('form', { name: '编辑主机' })
+    fireEvent.click(within(form).getByRole('radio', { name: '口令认证（随主机加密保存）' }))
+    fireEvent.change(within(form).getByLabelText('登录口令'), {
+      target: { value: 's3cret' },
+    })
+    fireEvent.click(within(form).getByRole('button', { name: '保存' }))
+
+    // 表单内仍保留可操作说明；未创建新凭证、书签未保存。
+    expect(
+      await screen.findByText(
+        /本机存在上次保存遗留的随主机凭证，清理失败：vault write failed/,
+      ),
+    ).toBeTruthy()
+    expect(state.addCalls).toHaveLength(0)
+    expect(state.upsertCalls).toHaveLength(0)
+    expect(screen.getByRole('form')).toBeTruthy()
+
+    // App 顶部错误条使用“未保存”语义，不得误写“主机已保存”。
+    const bar = document.querySelector('.app-error-bar') as HTMLElement
+    expect(bar).toBeTruthy()
+    expect(bar.textContent).toContain('主机尚未保存')
+    expect(bar.textContent).not.toContain('已保存')
+    expect(within(bar).getByRole('button', { name: '重试清理' })).toBeTruthy()
+
+    // 关闭表单后入口仍在；重试成功清除错误条并删除遗留凭证。
+    fireEvent.click(within(form).getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(screen.queryByRole('form')).toBeNull())
+    expect(document.querySelector('.app-error-bar')).toBeTruthy()
+
+    state.cleanupFail = false
+    fireEvent.click(within(bar).getByRole('button', { name: '重试清理' }))
+    await waitFor(() =>
+      expect(state.cleanupCalls).toEqual([
+        { bookmarkId: 'b5' },
+        { bookmarkId: 'b5' },
+      ]),
+    )
+    await waitFor(() => expect(document.querySelector('.app-error-bar')).toBeNull())
+    expect(state.credentials.some((credential) => credential.id === 'owned-b5')).toBe(false)
+  })
+
   it('I2：本机遗留孤儿 owned 清理失败不继续保存；再次保存清理成功后正常新建', async () => {
     state.credentials.push({
       id: 'owned-b5',
@@ -679,7 +861,7 @@ describe('H2b 保存后旧 host-owned 清理失败恢复', () => {
     expect(state.credentials.some((credential) => credential.id === 'owned-b5')).toBe(false)
   })
 
-  it('owner 冲突重试仍失败：表单显示本地化说明，不暴露后端英文', async () => {
+  it('owner 冲突重试仍失败：表单显示本地化说明，关闭后顶部错误条可重试清理', async () => {
     state.ownerConflictFail = true
     render(<App />)
     await screen.findByTestId('ledger-b5')
@@ -699,6 +881,18 @@ describe('H2b 保存后旧 host-owned 清理失败恢复', () => {
     expect(error.textContent).not.toContain('host owner')
     expect(state.addCalls).toHaveLength(0)
     expect(state.cleanupCalls).toHaveLength(1)
+
+    // 主机未保存：顶部错误条不得写成“已保存”，且提供重试清理入口。
+    const bar = document.querySelector('.app-error-bar') as HTMLElement
+    expect(bar).toBeTruthy()
+    expect(bar.textContent).toContain('主机尚未保存')
+    expect(bar.textContent).not.toContain('已保存')
+    fireEvent.click(within(form).getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(screen.queryByRole('form')).toBeNull())
+
+    fireEvent.click(within(bar).getByRole('button', { name: '重试清理' }))
+    await waitFor(() => expect(state.cleanupCalls).toHaveLength(2))
+    await waitFor(() => expect(document.querySelector('.app-error-bar')).toBeNull())
   })
 })
 

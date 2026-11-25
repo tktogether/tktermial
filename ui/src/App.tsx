@@ -320,6 +320,11 @@ function AppShell() {
   // 全局传输总览（F3 Task 2）：主窗 header 入口；独立状态，关闭不影响
   // 页签/会话/传输。popout 走 App 顶层路由，不渲染本入口。
   const [overviewOpen, setOverviewOpen] = useState(false)
+  // 待确认清理的遗留随主机凭证（H2b R3）：点击行内动作只打开确认，确认后
+  // 才按 owner 执行清理（危险、初始焦点取消、Esc/背板不执行）。
+  const [pendingOrphanCleanup, setPendingOrphanCleanup] = useState<CredentialSummary | null>(
+    null,
+  )
   // 待确认删除的凭证（R1 C1/C4：打开确认前按最新书签重新计数；usage 为
   // 即时权威引用数，0=普通确认，N>0=danger 确认）。
   const [pendingCredential, setPendingCredential] = useState<{
@@ -1563,18 +1568,26 @@ function AppShell() {
           cleanupFailedMessage: (reason) => t('form.cleanupFailed', { reason }),
         })
       } catch (error) {
-        // 失败可能发生在书签已写入之后（旧 owned 清理失败）：保留 App 级
-        // 可重试入口并刷新快照，避免表单关闭后旧秘密失去恢复路径。
+        // 失败可能发生在书签已写入之后（旧 owned 清理失败），也可能发生在
+        // 保存前（孤儿清理失败/owner 冲突）：均保留 App 级可重试入口并
+        // 刷新快照，避免表单关闭后旧秘密失去恢复路径。
         if (error instanceof OwnedCleanupError) {
+          // 按 phase 选择文案：blocked/conflict 表示主机尚未保存，绝不能
+          // 复述为“主机已保存”（saved 才是书签已写入）。
+          const message =
+            error.phase === 'saved'
+              ? t('app.ownedCleanupPartialFailed', { reason: error.reason })
+              : error.phase === 'rollback'
+                ? t('app.ownedCleanupRollbackFailed', { reason: error.reason })
+                : error.phase === 'conflict'
+                  ? t('app.ownedCleanupConflictFailed')
+                  : t('app.ownedCleanupBlockedFailed', { reason: error.reason })
           upsertOwnedCleanupError({
             bookmarkId: error.bookmarkId,
-            message:
-              error.phase === 'rollback'
-                ? t('app.ownedCleanupRollbackFailed', { reason: error.reason })
-                : t('app.ownedCleanupPartialFailed', { reason: error.reason }),
+            message,
           })
           // phase=saved（主机已保存、旧秘密未清）：关闭表单，避免继续显示
-          // 旧绑定；phase=rollback（主机未保存）保持表单打开供修正重试。
+          // 旧绑定；其余 phase（主机未保存）保持表单打开供修正重试。
           if (error.phase === 'saved') setOverlay(null)
         }
         await refresh().catch(() => {})
@@ -2290,7 +2303,7 @@ function AppShell() {
                 <span className="field-label">{t('credentials.orphanTitle')}</span>
                 <p className="form-note">{t('credentials.orphanNote')}</p>
                 {orphanOwnedCredentials.map((credential) => (
-                  <div key={credential.id} className="cred-row">
+                  <div key={credential.id} className="cred-row cred-row-orphan">
                     <span>{credential.name}</span>
                     <span className="cred-kind">
                       {credential.kind === 'password'
@@ -2298,13 +2311,14 @@ function AppShell() {
                         : t('credentials.kindKey')}
                     </span>
                     <span className="cred-usage">{t('credentials.orphanUsage')}</span>
-                    <span className="row-actions">
+                    <span className="row-actions cred-row-orphan-actions">
                       <button
                         type="button"
                         className="row-btn"
                         aria-label={t('credentials.orphanCleanup')}
+                        title={t('credentials.orphanCleanup')}
                         disabled={convertBusy}
-                        onClick={() => void cleanupOrphanOwned(credential)}
+                        onClick={() => setPendingOrphanCleanup(credential)}
                       >
                         {t('credentials.orphanCleanup')}
                       </button>
@@ -2574,6 +2588,28 @@ function AppShell() {
           if (target !== null && target.length > 0) void runConvertToHost(target)
         }}
         onCancel={() => setPendingConvert(null)}
+      />
+      {/* 遗留随主机凭证清理确认（H2b R3）：点击只打开确认；danger、正文含
+       * 凭证名称与不可恢复说明、初始焦点取消；Esc/背板不执行；确认后才按
+       * owner 调用 deleteOwnedCredentialForBookmark 并刷新。 */}
+      <ConfirmDialog
+        open={pendingOrphanCleanup !== null}
+        title={t('credentials.orphanCleanupConfirmTitle')}
+        message={
+          pendingOrphanCleanup === null
+            ? ''
+            : t('credentials.orphanCleanupConfirmMessage', {
+                name: pendingOrphanCleanup.name,
+              })
+        }
+        danger
+        confirmLabel={t('credentials.orphanCleanup')}
+        onConfirm={() => {
+          const target = pendingOrphanCleanup
+          setPendingOrphanCleanup(null)
+          if (target !== null) void cleanupOrphanOwned(target)
+        }}
+        onCancel={() => setPendingOrphanCleanup(null)}
       />
       {/* 凭证删除确认（S2）：未引用=普通确认；被 N 台引用=danger 确认
        *（正文含 N 与后果、按钮"解除引用并删除"、初始焦点取消由
