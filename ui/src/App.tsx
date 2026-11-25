@@ -105,6 +105,7 @@ import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
 import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
 import {
+  applyTransferBandwidth,
   applyTransferConcurrency,
   useTransferSettingsStore,
 } from './features/settings/transferSettings'
@@ -338,6 +339,8 @@ function AppShell() {
   // 传输并发设置（F5 Task 5-2）：启动时只应用一次当前 store 值（StrictMode
   // 与后续重渲染由 ref 挡住）。设置页的修改由设置页自己串行调用后端。
   const transferConcurrencyAppliedRef = useRef(false)
+  // 传输带宽设置（F5 Task 5-3a）：同上，启动时只应用一次。
+  const transferBandwidthAppliedRef = useRef(false)
   // 指纹缓存刷新代际（E2 顺手②）：并发刷新只采用最后一次请求结果，防止
   // 先发后到的旧快照覆盖新记录。
   const knownHostsRequestGenRef = useRef(0)
@@ -449,6 +452,14 @@ function AppShell() {
     transferConcurrencyAppliedRef.current = true
     const { concurrency } = useTransferSettingsStore.getState().settings
     void applyTransferConcurrency(concurrency).catch(() => {})
+  }, [])
+
+  // 启动应用持久化的传输带宽（F5 Task 5-3a）：同样只执行一次，失败静默。
+  useEffect(() => {
+    if (transferBandwidthAppliedRef.current) return
+    transferBandwidthAppliedRef.current = true
+    const { bandwidthKBps } = useTransferSettingsStore.getState().settings
+    void applyTransferBandwidth(bandwidthKBps).catch(() => {})
   }, [])
 
   useEffect(() => {

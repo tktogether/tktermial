@@ -8,9 +8,10 @@
 //! 行为边界：
 //! - 外观/终端即时生效：只调用 `useTheme`/`useTerminalSettingsStore`，
 //!   终端热更新由 5-1a 的 TerminalView 承担（不重建终端）；
-//! - 传输：步进 1–5，点击即调用 `transfer_set_concurrency`；成功后才写
-//!   store，失败保持旧值并在行内报错（详情入 title）；请求期间按钮
-//!   aria-disabled 防重复，边界同样 aria-disabled 且保留焦点；
+//! - 传输：并发步进 1–5，点击即调用 `transfer_set_concurrency`；带宽行以
+//!   文本输入 + “应用”按钮调用 `transfer_set_bandwidth`（0 或 64–1048576
+//!   KB/s）；两者成功后才写 store，失败保持旧值并在行内报错（详情入 title）；
+//!   请求期间按钮 aria-disabled 防重复，边界同样 aria-disabled 且保留焦点；
 //! - 下载：空输入 = 系统下载目录（store 保持 null，不写入解析路径）；非空只
 //!   做前端绝对路径形态检查，再调用 `local_check_writable_dir` 探测存在/目录/
 //!   可写；错误码由前端映射为 i18n 文案，失败不写 store、输入保留；
@@ -19,7 +20,7 @@
 //! - 关闭：关闭按钮/Esc/背板（mousedown+mouseup 双确认）三条路径都先归还
 //!   入口焦点；关闭丢弃草稿，不弹确认；中文输入法组合期间 Esc 不关闭。
 //!
-//! 明确不显示：带宽限制/SHA256、同步、更新、语言、快捷键等未实现项。
+//! 明确不显示：SHA256、同步、更新、语言、快捷键等未实现项。
 
 import {
   useEffect,
@@ -49,7 +50,9 @@ import {
 import {
   TRANSFER_CONCURRENCY_MAX,
   TRANSFER_CONCURRENCY_MIN,
+  applyTransferBandwidth,
   applyTransferConcurrency,
+  isTransferBandwidth,
   useTransferSettingsStore,
 } from './transferSettings'
 import {
@@ -134,6 +137,19 @@ function errorText(error: unknown): string {
   if (typeof error === 'string') return error
   if (error instanceof Error) return error.message
   return String(error)
+}
+
+/**
+ * 解析带宽输入：仅接受十进制整数文本，且必须为 0 或 64–1048576 KB/s。
+ * 小数、负号、空串、指数形式与非数字一律返回 null（由调用方报错，
+ * 不调用后端）。
+ */
+function parseBandwidthInput(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const value = Number(trimmed)
+  if (!Number.isSafeInteger(value)) return null
+  return isTransferBandwidth(value) ? value : null
 }
 
 /** 恢复默认值后的焦点目标（渲染提交后按按钮可用性决定实际元素）。 */
@@ -298,6 +314,80 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
         setTransferBusy(false)
         setTransferError(t('settings.transferConcurrencyError'))
         setTransferErrorDetail(errorText(error))
+      },
+    )
+  }
+
+  // —— 带宽限制（全局共享额度） ——
+
+  const transferBandwidth = useTransferSettingsStore(
+    (state) => state.settings.bandwidthKBps,
+  )
+  const [bandwidthDraft, setBandwidthDraft] = useState(
+    String(transferBandwidth),
+  )
+  const [bandwidthBusy, setBandwidthBusy] = useState(false)
+  const bandwidthBusyRef = useRef(false)
+  const [bandwidthError, setBandwidthError] = useState<string | null>(null)
+  const [bandwidthErrorDetail, setBandwidthErrorDetail] = useState<
+    string | null
+  >(null)
+  const [bandwidthApplied, setBandwidthApplied] = useState(false)
+  const bandwidthInputRef = useRef<HTMLInputElement>(null)
+  const bandwidthLabelId = `${idSeed}-bandwidth-label`
+  const bandwidthHintId = `${idSeed}-bandwidth-hint`
+  const bandwidthInputId = `${idSeed}-bandwidth-input`
+  const bandwidthErrorId = `${idSeed}-bandwidth-error`
+  const bandwidthDirty = bandwidthDraft.trim() !== String(transferBandwidth)
+  // 当前输入与已应用值一致且无错误时禁用“应用”（无需重复下发）。
+  const bandwidthApplyDisabled = !bandwidthDirty && bandwidthError === null
+
+  const handleBandwidthChange = (value: string): void => {
+    setBandwidthDraft(value)
+    setBandwidthApplied(false)
+    setBandwidthError(null)
+    setBandwidthErrorDetail(null)
+  }
+
+  /**
+   * 校验并应用带宽：非法输入不发 invoke、不写 store，仅行内报错；合法输入
+   * 调用后端，成功写 store 并显示“已应用”，失败保持旧值并显示错误详情。
+   * 请求期间用同步 ref 挡住重复点击（aria-disabled 保留焦点）。
+   */
+  const applyBandwidth = (): void => {
+    if (bandwidthBusyRef.current) return
+    const kbps = parseBandwidthInput(bandwidthDraft)
+    if (kbps === null) {
+      setBandwidthApplied(false)
+      setBandwidthError(t('settings.transferBandwidthInvalid'))
+      setBandwidthErrorDetail(null)
+      bandwidthInputRef.current?.focus()
+      return
+    }
+    if (kbps === transferBandwidth && bandwidthError === null) return
+    bandwidthBusyRef.current = true
+    setBandwidthBusy(true)
+    setBandwidthError(null)
+    setBandwidthErrorDetail(null)
+    setBandwidthApplied(false)
+    void applyTransferBandwidth(kbps).then(
+      () => {
+        bandwidthBusyRef.current = false
+        useTransferSettingsStore.getState().setBandwidthKBps(kbps)
+        if (!aliveRef.current) return
+        setBandwidthBusy(false)
+        setBandwidthDraft(String(kbps))
+        setBandwidthApplied(true)
+        // 应用成功后输入等于已生效值，按钮随即禁用；先把焦点移回输入，
+        // 避免焦点随禁用按钮落到面板/关闭键。
+        bandwidthInputRef.current?.focus()
+      },
+      (error: unknown) => {
+        bandwidthBusyRef.current = false
+        if (!aliveRef.current) return
+        setBandwidthBusy(false)
+        setBandwidthError(t('settings.transferBandwidthError'))
+        setBandwidthErrorDetail(errorText(error))
       },
     )
   }
@@ -932,6 +1022,77 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                 title={transferErrorDetail ?? undefined}
               >
                 {transferError}
+              </p>
+            )}
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <label
+                  className="settings-label"
+                  id={bandwidthLabelId}
+                  htmlFor={bandwidthInputId}
+                >
+                  {t('settings.transferBandwidth')}
+                </label>
+                <p className="settings-description" id={bandwidthHintId}>
+                  {t('settings.transferBandwidthHint')}
+                </p>
+              </div>
+              <div className="settings-bandwidth-controls">
+                <div className="settings-bandwidth-input-row">
+                  <input
+                    ref={bandwidthInputRef}
+                    id={bandwidthInputId}
+                    className="input settings-bandwidth-input"
+                    type="text"
+                    inputMode="numeric"
+                    value={bandwidthDraft}
+                    aria-invalid={
+                      bandwidthError !== null ? true : undefined
+                    }
+                    aria-describedby={
+                      bandwidthError !== null
+                        ? `${bandwidthHintId} ${bandwidthErrorId}`
+                        : bandwidthHintId
+                    }
+                    onChange={(event) =>
+                      handleBandwidthChange(event.target.value)
+                    }
+                    data-testid="settings-bandwidth-input"
+                  />
+                  <span className="settings-bandwidth-unit">
+                    {t('settings.unitKBps')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary settings-action-primary settings-bandwidth-apply"
+                  data-testid="settings-bandwidth-apply"
+                  disabled={bandwidthApplyDisabled}
+                  aria-disabled={bandwidthBusy ? true : undefined}
+                  onClick={applyBandwidth}
+                >
+                  {t('settings.transferBandwidthApply')}
+                </button>
+                <span
+                  className="settings-action-status"
+                  role="status"
+                  data-testid="settings-bandwidth-applied"
+                >
+                  {bandwidthApplied
+                    ? t('settings.transferBandwidthApplied')
+                    : ''}
+                </span>
+              </div>
+            </div>
+            {bandwidthError !== null && (
+              <p
+                className="settings-field-error"
+                id={bandwidthErrorId}
+                role="alert"
+                data-testid="settings-bandwidth-error"
+                title={bandwidthErrorDetail ?? undefined}
+              >
+                {bandwidthError}
               </p>
             )}
           </SettingsSection>

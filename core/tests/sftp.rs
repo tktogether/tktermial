@@ -433,7 +433,7 @@ async fn sftp_offset_resume_upload_and_download_sha256_match() {
     let seed_events = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seed_events);
     let seeded_bytes = sftp
-        .upload_offset(&prefix, upload_part, 0, move |increment| {
+        .upload_offset(&prefix, upload_part, 0, None, move |increment| {
             sink.lock().expect("progress mutex").push(increment);
         })
         .await
@@ -461,7 +461,7 @@ async fn sftp_offset_resume_upload_and_download_sha256_match() {
     let upload_events = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&upload_events);
     let resumed = sftp
-        .upload_offset(&src, upload_part, RESUME_OFFSET, move |increment| {
+        .upload_offset(&src, upload_part, RESUME_OFFSET, None, move |increment| {
             sink.lock().expect("progress mutex").push(increment);
         })
         .await
@@ -503,7 +503,7 @@ async fn sftp_offset_resume_upload_and_download_sha256_match() {
     let noop_events = Arc::new(AtomicU64::new(0));
     let sink = Arc::clone(&noop_events);
     let noop = sftp
-        .upload_offset(&src, upload_part, RESUME_SIZE, move |increment| {
+        .upload_offset(&src, upload_part, RESUME_SIZE, None, move |increment| {
             sink.fetch_add(increment, Ordering::SeqCst);
         })
         .await
@@ -517,7 +517,7 @@ async fn sftp_offset_resume_upload_and_download_sha256_match() {
 
     // 越界（offset > 源大小）必须报错。
     match sftp
-        .upload_offset(&src, upload_part, RESUME_SIZE + 1, |_| {})
+        .upload_offset(&src, upload_part, RESUME_SIZE + 1, None, |_| {})
         .await
     {
         Err(SshError::Io(io)) => assert_eq!(io.kind(), ErrorKind::InvalidInput),
@@ -537,7 +537,7 @@ async fn sftp_offset_resume_upload_and_download_sha256_match() {
     let small_events = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&small_events);
     let small = sftp
-        .download_offset(small_remote, &small_part, 0, move |increment| {
+        .download_offset(small_remote, &small_part, 0, None, move |increment| {
             sink.lock().expect("progress mutex").push(increment);
         })
         .await
@@ -579,7 +579,7 @@ async fn sftp_offset_resume_upload_and_download_sha256_match() {
     let download_events = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&download_events);
     let resumed = sftp
-        .download_offset(download_src, &local_part, RESUME_OFFSET, move |increment| {
+        .download_offset(download_src, &local_part, RESUME_OFFSET, None, move |increment| {
             sink.lock().expect("progress mutex").push(increment);
         })
         .await
@@ -612,12 +612,12 @@ async fn sftp_offset_resume_upload_and_download_sha256_match() {
 
     // 文件尾空续传与越界报错（下载同构）。
     let eof = sftp
-        .download_offset(download_src, &local_part, RESUME_SIZE, |_| {})
+        .download_offset(download_src, &local_part, RESUME_SIZE, None, |_| {})
         .await
         .expect("download resume at EOF");
     assert_eq!(eof, 0, "EOF resume must copy no bytes");
     match sftp
-        .download_offset(download_src, &local_part, RESUME_SIZE + 1, |_| {})
+        .download_offset(download_src, &local_part, RESUME_SIZE + 1, None, |_| {})
         .await
     {
         Err(SshError::Io(io)) => assert_eq!(io.kind(), ErrorKind::InvalidInput),

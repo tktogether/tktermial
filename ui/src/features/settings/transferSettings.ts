@@ -1,15 +1,19 @@
-//! 传输设置 store（F5 Task 5-2）。
+//! 传输设置 store（F5 Task 5-2 / 5-3a）。
 //!
-//! 键 `tk-transfer-settings`，值 `{concurrency: number}`；默认 3，仅接受
-//! 1–5 的整数。损坏/越界逐字段回退默认；写盘失败静默但内存生效。
+//! 键 `tk-transfer-settings`，值 `{concurrency: number, bandwidthKBps: number}`；
+//! 并发默认 3，仅接受 1–5 的整数；带宽默认 0（不限），仅接受 0 或
+//! 64–1_048_576 的整数 KB/s。损坏/越界逐字段回退默认；写盘失败静默但内存
+//! 生效。
 //!
 //! 纪律：
-//! - 并发只调整准入：设置页每次变更经 [`applyTransferConcurrency`] 调后端，
-//!   成功后才写入 store；后端拒绝时保持旧值；
+//! - 并发只调整准入、带宽只调整每块等待：设置页每次变更经
+//!   [`applyTransferConcurrency`] / [`applyTransferBandwidth`] 调后端，成功
+//!   后才写入 store；后端拒绝时保持旧值；
+//! - 写盘始终保留全部字段（setConcurrency 不丢弃 bandwidthKBps，反之亦然）；
 //! - 调用用模块级 promise chain（[`invokeChain`]）串行化：App 启动时读取的
 //!   旧值即使晚到，也不会覆盖用户刚改的新值（顺序即用户操作顺序，最终值
 //!   为最后一次成功调用的值）；
-//! - 不创建带宽/SHA256 等 5-3 键；不新建 `tk-settings` 大对象。
+//! - 不创建 SHA256 等 5-3b 键；不新建 `tk-settings` 大对象。
 
 import { create } from 'zustand'
 import { invoke } from '@tauri-apps/api/core'
@@ -23,16 +27,25 @@ export const TRANSFER_CONCURRENCY_MIN = 1
 export const TRANSFER_CONCURRENCY_MAX = 5
 /** 默认并发（与后端 `DEFAULT_CONCURRENT_TRANSFERS` 一致）。 */
 export const TRANSFER_CONCURRENCY_DEFAULT = 3
+/** 带宽下限（KB/s；0 单独表示不限，与后端 `MIN_BANDWIDTH_KBPS` 一致）。 */
+export const TRANSFER_BANDWIDTH_MIN = 64
+/** 带宽上限（KB/s，与后端 `MAX_BANDWIDTH_KBPS` 一致）。 */
+export const TRANSFER_BANDWIDTH_MAX = 1_048_576
+/** 默认带宽（0 = 不限，与后端 `DEFAULT_BANDWIDTH_KBPS` 一致）。 */
+export const TRANSFER_BANDWIDTH_DEFAULT = 0
 
 /** 传输设置。 */
 export interface TransferSettings {
   /** 同时运行的传输任务上限（1–5）。 */
   concurrency: number
+  /** 全局带宽上限（KB/s；0 = 不限，非 0 为 64–1_048_576）。 */
+  bandwidthKBps: number
 }
 
 /** 传输设置默认值。 */
 export const DEFAULT_TRANSFER_SETTINGS: TransferSettings = {
   concurrency: TRANSFER_CONCURRENCY_DEFAULT,
+  bandwidthKBps: TRANSFER_BANDWIDTH_DEFAULT,
 }
 
 /** 是否为合法并发值（1–5 的整数）。 */
@@ -42,6 +55,16 @@ export function isTransferConcurrency(value: unknown): value is number {
     Number.isInteger(value) &&
     value >= TRANSFER_CONCURRENCY_MIN &&
     value <= TRANSFER_CONCURRENCY_MAX
+  )
+}
+
+/** 是否为合法带宽值（0 或 64–1_048_576 的整数 KB/s）。 */
+export function isTransferBandwidth(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    (value === 0 ||
+      (value >= TRANSFER_BANDWIDTH_MIN && value <= TRANSFER_BANDWIDTH_MAX))
   )
 }
 
@@ -56,6 +79,9 @@ export function parseTransferSettings(value: unknown): TransferSettings {
     concurrency: isTransferConcurrency(value.concurrency)
       ? value.concurrency
       : TRANSFER_CONCURRENCY_DEFAULT,
+    bandwidthKBps: isTransferBandwidth(value.bandwidthKBps)
+      ? value.bandwidthKBps
+      : TRANSFER_BANDWIDTH_DEFAULT,
   }
 }
 
@@ -93,6 +119,11 @@ export interface TransferSettingsStoreState {
    * 是否允许写入由调用方决定（设置页成功调用后端后才写）。
    */
   setConcurrency(concurrency: number): void
+  /**
+   * 写入带宽值：仅接受 0 或 64–1_048_576 的整数 KB/s；非法值无操作，
+   * 相同值不重复写盘。是否允许写入由调用方决定（设置页成功调用后端后才写）。
+   */
+  setBandwidthKBps(bandwidthKBps: number): void
 }
 
 export const useTransferSettingsStore = create<TransferSettingsStoreState>()(
@@ -106,7 +137,17 @@ export const useTransferSettingsStore = create<TransferSettingsStoreState>()(
     setConcurrency(concurrency) {
       if (!isTransferConcurrency(concurrency)) return
       if (get().settings.concurrency === concurrency) return
-      const settings: TransferSettings = { concurrency }
+      // 保留全部字段：只覆盖并发，不丢弃带宽。
+      const settings: TransferSettings = { ...get().settings, concurrency }
+      set({ settings })
+      persistTransferSettings(settings)
+    },
+
+    setBandwidthKBps(bandwidthKBps) {
+      if (!isTransferBandwidth(bandwidthKBps)) return
+      if (get().settings.bandwidthKBps === bandwidthKBps) return
+      // 保留全部字段：只覆盖带宽，不丢弃并发。
+      const settings: TransferSettings = { ...get().settings, bandwidthKBps }
       set({ settings })
       persistTransferSettings(settings)
     },
@@ -130,6 +171,24 @@ let invokeChain: Promise<void> = Promise.resolve()
 export function applyTransferConcurrency(limit: number): Promise<void> {
   const run = invokeChain.then(() =>
     invoke<void>('transfer_set_concurrency', { limit }),
+  )
+  invokeChain = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+/**
+ * 应用全局带宽上限到后端（`transfer_set_bandwidth`，KB/s，0 = 不限）。
+ *
+ * 与并发共用同一 promise chain：启动时读取的旧值即使晚到，也不会覆盖
+ * 用户刚改的新值。返回的 promise 在成功后 resolve、失败后 reject（错误
+ * 详情供设置页 title）。
+ */
+export function applyTransferBandwidth(kbps: number): Promise<void> {
+  const run = invokeChain.then(() =>
+    invoke<void>('transfer_set_bandwidth', { kbps }),
   )
   invokeChain = run.then(
     () => undefined,

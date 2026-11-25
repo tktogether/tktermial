@@ -20,13 +20,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tk_core::ssh::TransferFingerprint;
+use tk_core::ssh::{BandwidthLimiter, TransferFingerprint};
 use tktermial_lib::commands::verify_transfer_complete;
 use tktermial_lib::transfers::{
     CancellationToken, Direction, EventEmitter, FinalizeFn, FingerprintProbe, PartLenProbe,
     ProgressFn, RemovePartFn, TransferEvent, TransferFuture, TransferHooks, TransferItem,
-    TransferJob, TransferRunner, TransferService, TransferState, DEFAULT_CONCURRENT_TRANSFERS,
-    MAX_CONCURRENT_TRANSFERS, MIN_CONCURRENT_TRANSFERS,
+    TransferJob, TransferRunner, TransferService, TransferState, DEFAULT_BANDWIDTH_KBPS,
+    DEFAULT_CONCURRENT_TRANSFERS, MAX_BANDWIDTH_KBPS, MAX_CONCURRENT_TRANSFERS,
+    MIN_BANDWIDTH_KBPS, MIN_CONCURRENT_TRANSFERS,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -309,7 +310,8 @@ fn make_fake(
 }
 
 /// 以假传输记录装配 TransferService。
-fn make_service(fake: &Arc<Fake>) -> TransferService {
+/// 以假传输记录装配注入钩子（`make_service` 与带宽用例共用）。
+fn make_hooks(fake: &Arc<Fake>) -> TransferHooks {
     let emit: EventEmitter = {
         let fake = Arc::clone(fake);
         Arc::new(move |event| fake.events.lock().expect("events lock").push(event))
@@ -391,14 +393,27 @@ fn make_service(fake: &Arc<Fake>) -> TransferService {
             }) as TransferFuture<Result<(), String>>
         })
     };
-    TransferService::new(TransferHooks {
+    TransferHooks {
         transfer,
         finalize,
         remove_part,
         fingerprint,
         part_len,
         emit,
-    })
+    }
+}
+
+/// 以假传输记录装配默认 TransferService（带宽不限）。
+fn make_service(fake: &Arc<Fake>) -> TransferService {
+    TransferService::new(make_hooks(fake))
+}
+
+/// 以假传输记录 + 注入的共享限速器装配 TransferService。
+fn make_service_with_bandwidth(
+    fake: &Arc<Fake>,
+    bandwidth: Arc<BandwidthLimiter>,
+) -> TransferService {
+    TransferService::new_with_bandwidth(make_hooks(fake), bandwidth)
 }
 
 fn item(session_id: u64, part_path: &str, size: u64) -> TransferItem {
@@ -1200,4 +1215,59 @@ async fn pause_and_cancel_release_concurrency_slots() {
     service.cancel(c).expect("cancel running transfer");
     service.cancel(a).expect("cancel paused transfer");
     eventually(|| service.list().is_empty()).await;
+}
+
+/// 21. 带宽设置：默认 0（不限）；0 / 64 / 1048576 接受，63 / 1048577 拒绝
+/// 且不改变现值；KB/s 换算为字节/秒写入共享限速器（生产 runner 同一实例）。
+#[tokio::test]
+async fn bandwidth_setting_validates_range_and_updates_shared_limiter() {
+    assert_eq!(DEFAULT_BANDWIDTH_KBPS, 0);
+    assert_eq!(MIN_BANDWIDTH_KBPS, 64);
+    assert_eq!(MAX_BANDWIDTH_KBPS, 1_048_576);
+
+    let (fake, _stops, _gate) = make_fake(FakeMode::Block, 0);
+    let limiter = Arc::new(BandwidthLimiter::new(0));
+    let service = make_service_with_bandwidth(&fake, Arc::clone(&limiter));
+    assert_eq!(service.bandwidth_limit_bytes_per_sec(), 0);
+    assert_eq!(limiter.limit(), 0);
+
+    service.set_bandwidth_kbps(64).expect("64 KB/s accepted");
+    assert_eq!(service.bandwidth_limit_bytes_per_sec(), 64 * 1024);
+    assert_eq!(
+        limiter.limit(),
+        64 * 1024,
+        "service and runner share one limiter"
+    );
+
+    service
+        .set_bandwidth_kbps(MAX_BANDWIDTH_KBPS)
+        .expect("upper bound accepted");
+    assert_eq!(limiter.limit(), MAX_BANDWIDTH_KBPS * 1024);
+
+    for invalid in [63u64, MAX_BANDWIDTH_KBPS + 1, u64::MAX] {
+        assert!(
+            service.set_bandwidth_kbps(invalid).is_err(),
+            "bandwidth {invalid} KB/s must be rejected"
+        );
+        assert_eq!(
+            limiter.limit(),
+            MAX_BANDWIDTH_KBPS * 1024,
+            "invalid value must not change the current limit"
+        );
+    }
+
+    service.set_bandwidth_kbps(0).expect("0 = unlimited");
+    assert_eq!(limiter.limit(), 0);
+    assert!(
+        limiter.reserve(1024).is_none(),
+        "unlimited limit must not reserve budget"
+    );
+}
+
+/// 22. 默认服务（new）带宽不限。
+#[tokio::test]
+async fn bandwidth_defaults_to_unlimited() {
+    let (fake, _stops, _gate) = make_fake(FakeMode::Block, 0);
+    let service = make_service(&fake);
+    assert_eq!(service.bandwidth_limit_bytes_per_sec(), 0);
 }

@@ -2793,6 +2793,40 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-unit { font: 12px/1 var(--font-note); color: var(--dim-strong); }
 
+/* 带宽限制：120×44 等宽输入 + 单位 + 88×44 应用按钮；与并发步进器独立。 */
+.settings-bandwidth-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.settings-bandwidth-input-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.settings-bandwidth-input {
+  width: 120px;
+  height: 44px;
+  font-family: var(--font-mono);
+}
+.settings-bandwidth-input[aria-invalid='true'] { border-color: var(--danger); }
+.settings-bandwidth-input[aria-invalid='true']:focus {
+  border-color: var(--danger);
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+.settings-bandwidth-unit {
+  font: 12px/1.5 var(--font-note);
+  color: var(--dim-strong);
+}
+.settings-bandwidth-apply {
+  width: 88px;
+  min-width: 88px;
+  height: 44px;
+  padding: 0;
+}
+
 /* 下载/历史：输入与动作整块上下排布。 */
 .settings-block-form {
   display: flex;

@@ -75,6 +75,7 @@ pub fn run() {
       commands::transfer_cancel,
       commands::transfer_retry,
       commands::transfer_set_concurrency,
+      commands::transfer_set_bandwidth,
       commands::remote_list,
       commands::remote_stat_exists,
       // 远端管理动作（M2a Task 7：新建目录/重命名/删除薄封装）

@@ -1,12 +1,13 @@
 //! F5 Task 5-1b：应用内设置覆盖层（TDD）。
 //!
 //! 覆盖：
-//! - 默认渲染：五个分区（外观/终端/下载/历史/关于）、当前主题/字号/闪烁/
-//!   历史保留策略/版本/许可，且不出现传输、同步、更新、语言、快捷键等未
-//!   实现分区；
+//! - 默认渲染：六个分区（外观/终端/传输/下载/历史/关于）与各自默认值，
+//!   不出现同步、更新、语言、快捷键等未实现项；
 //! - 外观：主题单选即时生效、方向键切换、焦点保留；
 //! - 终端：字号步进（12–18，边界 aria-disabled 保留焦点）、光标闪烁即时
 //!   写入共享 store；
+//! - 传输：并发步进成功写 store、失败/忙碌/边界行为；带宽输入校验、应用
+//!   成功/失败、忙碌防重复与当前值禁用；
 //! - 下载：系统默认解析/无法解析、空输入禁用、相对路径前端拦截、合法路径
 //!   后端探测成功写入、后端错误码映射、恢复默认只改草稿、打开时探测失败
 //!   警告；
@@ -29,7 +30,7 @@ import {
 } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { useState } from 'react'
+import { StrictMode, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getVersion } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
@@ -523,7 +524,9 @@ describe('终端分区', () => {
 describe('传输分区', () => {
   function setConcurrency(value: number): void {
     act(() => {
-      useTransferSettingsStore.setState({ settings: { concurrency: value } })
+      useTransferSettingsStore.setState({
+        settings: { concurrency: value, bandwidthKBps: 0 },
+      })
     })
   }
 
@@ -612,7 +615,10 @@ describe('传输分区', () => {
       ).toBe('4'),
     )
     expect(useTransferSettingsStore.getState().settings.concurrency).toBe(4)
-    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({ concurrency: 4 })
+    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
+      concurrency: 4,
+      bandwidthKBps: 0,
+    })
   })
 
   it('步进减小同样调用后端 {limit:2}', async () => {
@@ -686,6 +692,188 @@ describe('传输分区', () => {
     )
     expect(increase.getAttribute('aria-disabled')).toBe('false')
     expect(decrease.getAttribute('aria-disabled')).toBe('false')
+  })
+})
+
+describe('带宽限制', () => {
+  function setBandwidth(value: number, concurrency = 3): void {
+    act(() => {
+      useTransferSettingsStore.setState({
+        settings: { concurrency, bandwidthKBps: value },
+      })
+    })
+  }
+
+  function bandwidthCalls(): unknown[][] {
+    return invokeMock.mock.calls.filter(
+      ([command]) => command === 'transfer_set_bandwidth',
+    )
+  }
+
+  function concurrencyCalls(): unknown[][] {
+    return invokeMock.mock.calls.filter(
+      ([command]) => command === 'transfer_set_concurrency',
+    )
+  }
+
+  function bandwidthInput(): HTMLInputElement {
+    return screen.getByTestId('settings-bandwidth-input') as HTMLInputElement
+  }
+
+  function applyButton(): HTMLButtonElement {
+    return screen.getByTestId('settings-bandwidth-apply') as HTMLButtonElement
+  }
+
+  it('默认显示 0、范围说明与 KB/s 单位，应用按钮禁用', () => {
+    openDialog()
+    const transfer = section('transfer')
+    expect(within(transfer).getByText('带宽限制')).toBeTruthy()
+    const hint = within(transfer).getByText(/0 表示不限/)
+    expect(hint.textContent).toContain('64–1048576 KB/s')
+    expect(hint.textContent).toContain('作用于所有传输')
+    expect(bandwidthInput().value).toBe('0')
+    expect(bandwidthInput().getAttribute('inputmode')).toBe('numeric')
+    expect(within(transfer).getByText('KB/s')).toBeTruthy()
+    expect(applyButton().textContent).toBe('应用')
+    expect(applyButton().disabled).toBe(true)
+  })
+
+  it('非法输入不发 invoke、不写 store、行内 role=alert 报错', () => {
+    openDialog()
+    for (const invalid of ['63', '1048577', '1.5', '-1', '', 'abc']) {
+      fireEvent.change(bandwidthInput(), { target: { value: invalid } })
+      fireEvent.click(applyButton())
+      const error = within(section('transfer')).getByTestId(
+        'settings-bandwidth-error',
+      )
+      expect(error.textContent).toBe('请输入 0 或 64–1048576 之间的整数')
+      expect(error.getAttribute('role')).toBe('alert')
+      expect(bandwidthInput().getAttribute('aria-invalid')).toBe('true')
+      expect(bandwidthCalls()).toHaveLength(0)
+      expect(useTransferSettingsStore.getState().settings.bandwidthKBps).toBe(0)
+    }
+  })
+
+  it('合法应用：调用 {kbps}，成功写 store/持久化并显示已应用', async () => {
+    openDialog()
+    fireEvent.change(bandwidthInput(), { target: { value: ' 512 ' } })
+    fireEvent.click(applyButton())
+
+    await waitFor(() =>
+      expect(bandwidthCalls()).toEqual([
+        ['transfer_set_bandwidth', { kbps: 512 }],
+      ]),
+    )
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('settings-bandwidth-applied').textContent,
+      ).toBe('已应用'),
+    )
+    expect(useTransferSettingsStore.getState().settings).toEqual({
+      concurrency: 3,
+      bandwidthKBps: 512,
+    })
+    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
+      concurrency: 3,
+      bandwidthKBps: 512,
+    })
+    expect(bandwidthInput().value).toBe('512')
+    expect(applyButton().disabled).toBe(true)
+  })
+
+  it('后端失败：保持旧值与草稿，错误 role=alert，详情入 title', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'transfer_set_bandwidth') {
+        throw new Error('backend rejected: out of range')
+      }
+      return undefined
+    })
+    setBandwidth(256)
+    openDialog()
+    fireEvent.change(bandwidthInput(), { target: { value: '512' } })
+    fireEvent.click(applyButton())
+
+    const error = await within(section('transfer')).findByTestId(
+      'settings-bandwidth-error',
+    )
+    expect(error.getAttribute('role')).toBe('alert')
+    expect(error.textContent).toBe('带宽设置未生效，请重试')
+    expect(error.getAttribute('title')).toContain('out of range')
+    expect(useTransferSettingsStore.getState().settings).toEqual({
+      concurrency: 3,
+      bandwidthKBps: 256,
+    })
+    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toBeNull()
+    expect(bandwidthInput().value).toBe('512')
+    expect(applyButton().disabled).toBe(false)
+  })
+
+  it('应用期间 aria-disabled 保留焦点并防重复，完成后恢复可用', async () => {
+    const pending = deferred<undefined>()
+    invokeMock.mockImplementation((command: string) =>
+      command === 'transfer_set_bandwidth'
+        ? pending.promise
+        : Promise.resolve(undefined),
+    )
+    openDialog()
+    fireEvent.change(bandwidthInput(), { target: { value: '1024' } })
+    applyButton().focus()
+    fireEvent.click(applyButton())
+    await waitFor(() => expect(bandwidthCalls()).toHaveLength(1))
+    expect(applyButton().getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(applyButton())
+
+    fireEvent.click(applyButton())
+    expect(bandwidthCalls()).toHaveLength(1)
+
+    try {
+      expect(useTransferSettingsStore.getState().settings.bandwidthKBps).toBe(0)
+    } finally {
+      await act(async () => {
+        pending.resolve(undefined)
+        await pending.promise
+      })
+    }
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('settings-bandwidth-applied').textContent,
+      ).toBe('已应用'),
+    )
+    expect(applyButton().getAttribute('aria-disabled')).toBeNull()
+    // 成功后按钮因“无改动”禁用，焦点先回到输入，避免落到面板/关闭键。
+    expect(document.activeElement).toBe(bandwidthInput())
+    expect(useTransferSettingsStore.getState().settings.bandwidthKBps).toBe(1024)
+  })
+
+  it('输入等于当前 store 且无错误时按钮禁用，改动后可用，改回再禁用', () => {
+    setBandwidth(512)
+    openDialog()
+    expect(bandwidthInput().value).toBe('512')
+    expect(applyButton().disabled).toBe(true)
+    fireEvent.change(bandwidthInput(), { target: { value: '513' } })
+    expect(applyButton().disabled).toBe(false)
+    fireEvent.change(bandwidthInput(), { target: { value: '512' } })
+    expect(applyButton().disabled).toBe(true)
+  })
+
+  it('与并发步进器互不影响，写盘保留全部字段', async () => {
+    openDialog()
+    fireEvent.change(bandwidthInput(), { target: { value: '512' } })
+    fireEvent.click(applyButton())
+    await waitFor(() => expect(bandwidthCalls()).toHaveLength(1))
+    expect(concurrencyCalls()).toHaveLength(0)
+    expect(useTransferSettingsStore.getState().settings.concurrency).toBe(3)
+
+    fireEvent.click(screen.getByTestId('settings-concurrency-increase'))
+    await waitFor(() => expect(concurrencyCalls()).toHaveLength(1))
+    expect(useTransferSettingsStore.getState().settings).toEqual({
+      concurrency: 4,
+      bandwidthKBps: 512,
+    })
+    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
+      concurrency: 4,
+      bandwidthKBps: 512,
+    })
   })
 })
 
@@ -1446,7 +1634,9 @@ describe('App 主窗设置入口', () => {
 
   it('启动时把已保存的并发应用一次（不随重渲染重复）', async () => {
     act(() => {
-      useTransferSettingsStore.setState({ settings: { concurrency: 2 } })
+      useTransferSettingsStore.setState({
+        settings: { concurrency: 2, bandwidthKBps: 0 },
+      })
     })
     installAppBackend()
     render(<App />)
@@ -1468,9 +1658,47 @@ describe('App 主窗设置入口', () => {
     ).toHaveLength(1)
   })
 
-  it('启动并发应用失败时静默，不阻断界面', async () => {
+  it('启动时把已保存的带宽应用一次（StrictMode 下不重复）', async () => {
+    act(() => {
+      useTransferSettingsStore.setState({
+        settings: { concurrency: 2, bandwidthKBps: 512 },
+      })
+    })
+    installAppBackend()
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    )
+
+    await waitFor(() =>
+      expect(
+        invokeMock.mock.calls.filter(
+          ([command]) => command === 'transfer_set_bandwidth',
+        ),
+      ).toEqual([['transfer_set_bandwidth', { kbps: 512 }]]),
+    )
+    expect(
+      invokeMock.mock.calls.filter(
+        ([command]) => command === 'transfer_set_concurrency',
+      ),
+    ).toEqual([['transfer_set_concurrency', { limit: 2 }]])
+    const entry = await screen.findByRole('button', { name: '设置' })
+    fireEvent.click(entry)
+    await screen.findByRole('dialog', { name: '设置' })
+    expect(
+      invokeMock.mock.calls.filter(
+        ([command]) => command === 'transfer_set_bandwidth',
+      ),
+    ).toHaveLength(1)
+  })
+
+  it('启动并发与带宽应用失败时静默，不阻断界面', async () => {
     invokeMock.mockImplementation(async (command: string) => {
-      if (command === 'transfer_set_concurrency') {
+      if (
+        command === 'transfer_set_concurrency' ||
+        command === 'transfer_set_bandwidth'
+      ) {
         throw new Error('transfer service is not initialized')
       }
       switch (command) {
@@ -1539,5 +1767,15 @@ describe('CSS 规格', () => {
     expect(
       cssRule('.settings-dialog .settings-action-secondary:focus-visible'),
     ).toContain('outline-offset: 2px')
+  })
+
+  it('带宽输入 120×44 等宽，应用按钮 88×44', () => {
+    const input = cssRule('.settings-bandwidth-input')
+    expect(input).toContain('width: 120px')
+    expect(input).toContain('height: 44px')
+    expect(input).toContain('font-family: var(--font-mono)')
+    const button = cssRule('.settings-bandwidth-apply')
+    expect(button).toContain('width: 88px')
+    expect(button).toContain('height: 44px')
   })
 })

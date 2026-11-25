@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tk_core::ssh::TransferFingerprint;
+use tk_core::ssh::{BandwidthLimiter, TransferFingerprint};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
@@ -42,6 +42,12 @@ pub const MIN_CONCURRENT_TRANSFERS: usize = 1;
 pub const MAX_CONCURRENT_TRANSFERS: usize = 5;
 /// 默认并发（brief：默认 3）。
 pub const DEFAULT_CONCURRENT_TRANSFERS: usize = 3;
+/// 带宽限制下限（KB/s；0 单独表示不限）。
+pub const MIN_BANDWIDTH_KBPS: u64 = 64;
+/// 带宽限制上限（KB/s = 1 GiB/s）。
+pub const MAX_BANDWIDTH_KBPS: u64 = 1_048_576;
+/// 默认带宽限制（0 = 不限）。
+pub const DEFAULT_BANDWIDTH_KBPS: u64 = 0;
 /// 进度聚合窗口（brief 固定：每任务 ≤10Hz）。
 pub const PROGRESS_WINDOW: Duration = Duration::from_millis(100);
 
@@ -293,6 +299,8 @@ pub struct TransferService {
 struct ServiceInner {
     hooks: TransferHooks,
     gate: Arc<ConcurrencyGate>,
+    /// 全局限速器：所有任务与之后发起的任务共享同一额度（0 = 不限）。
+    bandwidth: Arc<BandwidthLimiter>,
     records: Mutex<HashMap<u64, Arc<Record>>>,
     /// 已关闭会话；其 bound 任务不得 resume，排队任务启动前即转 Paused。
     closed_sessions: Mutex<HashSet<u64>>,
@@ -327,11 +335,22 @@ struct RecordData {
 }
 
 impl TransferService {
+    /// 装配默认服务：并发 3、带宽不限。
     pub fn new(hooks: TransferHooks) -> Self {
+        Self::new_with_bandwidth(hooks, Arc::new(BandwidthLimiter::new(0)))
+    }
+
+    /// 装配服务并注入共享限速器（生产与测试共用同一实例；runner 内按块
+    /// 消费其预算）。
+    pub fn new_with_bandwidth(
+        hooks: TransferHooks,
+        bandwidth: Arc<BandwidthLimiter>,
+    ) -> Self {
         Self {
             inner: Arc::new(ServiceInner {
                 hooks,
                 gate: Arc::new(ConcurrencyGate::new(DEFAULT_CONCURRENT_TRANSFERS)),
+                bandwidth,
                 records: Mutex::new(HashMap::new()),
                 closed_sessions: Mutex::new(HashSet::new()),
                 next_id: AtomicU64::new(1),
@@ -352,6 +371,27 @@ impl TransferService {
         }
         self.inner.gate.set_limit(limit);
         Ok(())
+    }
+
+    /// 设置全局带宽上限（KB/s）：0 = 不限，非 0 仅接受
+    /// 64–1_048_576（KB/s）。非法值拒绝且不改变现值；成功后立即作用于
+    /// 所有正在与之后发起的传输（共享同一限速器）。
+    pub fn set_bandwidth_kbps(&self, kbps: u64) -> Result<(), AppError> {
+        if kbps != 0 && !(MIN_BANDWIDTH_KBPS..=MAX_BANDWIDTH_KBPS).contains(&kbps) {
+            return Err(AppError::Transfer(format!(
+                "transfer bandwidth {kbps} KB/s out of range (0 or {}..={})",
+                MIN_BANDWIDTH_KBPS, MAX_BANDWIDTH_KBPS
+            )));
+        }
+        self.inner
+            .bandwidth
+            .set_limit(kbps.saturating_mul(1024));
+        Ok(())
+    }
+
+    /// 当前带宽限额（字节/秒，0 = 不限；设置页回读/测试用）。
+    pub fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
+        self.inner.bandwidth.limit()
     }
 
     /// 入队并返回任务 id（`item.id` 被服务覆盖）。

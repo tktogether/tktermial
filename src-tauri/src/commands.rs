@@ -40,8 +40,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tk_core::credentials::{CredError, Credential, CredentialKind, CredentialStore};
 use tk_core::ssh::{
-    HostKeyConfirm, KnownHostEntry, KnownHosts, RemoteEntry, SftpSession, SshAuth, SshConfig,
-    SshError, SshSession, TransferFingerprint,
+    BandwidthLimiter, HostKeyConfirm, KnownHostEntry, KnownHosts, RemoteEntry, SftpSession, SshAuth,
+    SshConfig, SshError, SshSession, TransferFingerprint,
 };
 use tk_core::model::Bookmark;
 use tk_core::store::{BookmarkStore, GroupStore};
@@ -299,17 +299,21 @@ impl AppState {
     }
 
     /// 装配传输服务（Tauri setup 调用一次）：事件经 `app.emit` 转发，
-    /// SFTP/指纹钩子读取本状态的会话槽位与下载指纹缓存。
+    /// SFTP/指纹钩子读取本状态的会话槽位与下载指纹缓存。带宽限速器在此
+    /// 创建一次并同时交给生产 runner 与服务（设置命令改同一实例）。
     pub fn install_transfers(&self, app: AppHandle) {
+        let bandwidth = Arc::new(BandwidthLimiter::new(0));
         let hooks = transfer_hooks(
             app,
             Arc::clone(&self.service),
             Arc::clone(&self.download_fingerprints),
+            Arc::clone(&bandwidth),
         );
         *self
             .transfers
             .write()
-            .expect("transfers lock poisoned") = Some(Arc::new(TransferService::new(hooks)));
+            .expect("transfers lock poisoned") =
+            Some(Arc::new(TransferService::new_with_bandwidth(hooks, bandwidth)));
     }
 
     /// 已装配的传输服务；未装配（仅测试装配路径）时 `None`。
@@ -1607,6 +1611,7 @@ fn transfer_hooks(
     app: AppHandle,
     service_slot: Arc<RwLock<Option<Arc<SessionService>>>>,
     download_fingerprints: DownloadFingerprints,
+    bandwidth: Arc<BandwidthLimiter>,
 ) -> TransferHooks {
     let emit_app = app.clone();
     let emit: EventEmitter = Arc::new(move |event| match event {
@@ -1679,8 +1684,10 @@ fn transfer_hooks(
     });
 
     let service_for_runner = Arc::clone(&service_slot);
+    let bandwidth_for_runner = Arc::clone(&bandwidth);
     let transfer: TransferRunner = Arc::new(move |job, progress, token| {
         let service = Arc::clone(&service_for_runner);
+        let bandwidth = Arc::clone(&bandwidth_for_runner);
         Box::pin(async move {
             let work = async {
                 let sftp = open_sftp_for(&service, job.session_id).await?;
@@ -1690,6 +1697,7 @@ fn transfer_hooks(
                             Path::new(&job.local_path),
                             &job.part_path,
                             job.offset,
+                            Some(bandwidth.as_ref()),
                             {
                                 let progress = Arc::clone(&progress);
                                 move |delta| progress(delta)
@@ -1702,6 +1710,7 @@ fn transfer_hooks(
                             &job.remote_path,
                             Path::new(&job.part_path),
                             job.offset,
+                            Some(bandwidth.as_ref()),
                             {
                                 let progress = Arc::clone(&progress);
                                 move |delta| progress(delta)
@@ -2153,6 +2162,16 @@ pub fn transfer_set_concurrency(
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     require_transfers(&state)?.set_concurrency(limit)
+}
+
+/// 设置全局传输带宽上限（KB/s）：0 = 不限，非 0 仅接受 64–1_048_576。
+///
+/// 即时生效：正在运行与之后发起的传输共享同一限速器（总吞吐不超过上限，
+/// 不按任务翻倍）；降低限额不中断任务，只延长每块之间的等待。非法值由
+/// 服务拒绝且不改变现值。
+#[tauri::command]
+pub fn transfer_set_bandwidth(kbps: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    require_transfers(&state)?.set_bandwidth_kbps(kbps)
 }
 
 /// 列出远端目录（Task 1 `SftpSession::list_dir` 的 DTO 映射）。

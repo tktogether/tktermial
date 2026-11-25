@@ -35,6 +35,7 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, Status, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+use super::bandwidth::BandwidthLimiter;
 use super::SshError;
 
 /// SFTP 客户端管线配置：为高延迟广域链路抬高在途请求数与写包粒度。
@@ -329,11 +330,15 @@ impl SftpSession {
     ///
     /// `offset > 本地文件大小` 返回 `Io(InvalidInput)`；既有 `.part` 长度与
     /// `offset` 不符返回 `Io(InvalidData)`。
+    ///
+    /// `throttle` 为共享带宽限速器：每块写入并回调进度后消费该块预算
+    /// （`None` 不限速）。等待为异步 sleep，取消由外层 select 令牌负责。
     pub async fn upload_offset(
         &self,
         local: &Path,
         remote: &str,
         offset: u64,
+        throttle: Option<&BandwidthLimiter>,
         on_progress: impl Fn(u64) + Send + Sync,
     ) -> Result<u64, SshError> {
         let mut file = tokio::fs::File::open(local).await?;
@@ -364,6 +369,9 @@ impl SftpSession {
             remote_file.write_all(&buf[..n]).await?;
             total += n as u64;
             on_progress(n as u64);
+            if let Some(limiter) = throttle {
+                limiter.consume(n as u64).await;
+            }
         }
         // 显式 close：等待全部在途写入与关闭确认，丢包在此处显式报错。
         remote_file.shutdown().await?;
@@ -379,11 +387,15 @@ impl SftpSession {
     ///
     /// `offset > 远端文件大小` 返回 `Io(InvalidInput)`；既有本地 `.part`
     /// 长度与 `offset` 不符返回 `Io(InvalidData)`。
+    ///
+    /// `throttle` 为共享带宽限速器：每块写盘并回调进度后消费该块预算
+    /// （`None` 不限速）。等待为异步 sleep，取消由外层 select 令牌负责。
     pub async fn download_offset(
         &self,
         remote: &str,
         local: &Path,
         offset: u64,
+        throttle: Option<&BandwidthLimiter>,
         on_progress: impl Fn(u64) + Send + Sync,
     ) -> Result<u64, SshError> {
         let mut remote_file = self.inner.open(remote).await?;
@@ -416,6 +428,9 @@ impl SftpSession {
             file.write_all(&buf[..n]).await?;
             total += n as u64;
             on_progress(n as u64);
+            if let Some(limiter) = throttle {
+                limiter.consume(n as u64).await;
+            }
         }
         file.flush().await?;
         Ok(total)

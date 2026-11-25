@@ -11,10 +11,12 @@
 //!   本模块只提供协议层原语，状态推进由上层会话服务（Task 8）驱动。
 
 mod auth;
+mod bandwidth;
 mod hostkeys;
 mod sftp;
 
 pub use auth::{load_key, SshAuth};
+pub use bandwidth::BandwidthLimiter;
 pub use hostkeys::{
     HostKeyConfirm, HostKeyDecision, HostKeyPrompt, HostKeyPromptInfo, KnownHostEntry, KnownHosts,
     ReplaceOutcome,
