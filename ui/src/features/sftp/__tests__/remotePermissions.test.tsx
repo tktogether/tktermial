@@ -209,6 +209,12 @@ describe('权限修改对话框', () => {
       expect(listMock.mock.calls.filter(([, path]) => path === '/').length).toBeGreaterThanOrEqual(2),
     )
     expect(dialog.isConnected).toBe(false)
+    // 保存成功会刷新列表（行可能重挂载）：焦点回退到工具栏刷新按钮。
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: '刷新' }),
+      ),
+    )
   })
 
   it('接受 9 位权限串与 setuid 特殊位', async () => {
@@ -265,6 +271,35 @@ describe('权限修改对话框', () => {
     // 再次保存成功：对话框关闭并刷新。
     fireEvent.click(screen.getByTestId('permission-save'))
     await waitFor(() => expect(chmodMock).toHaveBeenCalledTimes(2))
+    await waitFor(() =>
+      expect(screen.queryByTestId('remote-permission-dialog')).toBeNull(),
+    )
+  })
+
+  it('保存中所有控件禁用：焦点落在对话框面板，Tab 不逃逸', async () => {
+    let resolve: (() => void) | undefined
+    chmodMock.mockReturnValueOnce(
+      new Promise<void>((res) => {
+        resolve = res
+      }),
+    )
+    const dialog = await openPermissionDialog(fileEntry('a.txt', { mode: 0o644 }))
+    fireEvent.change(screen.getByTestId('permission-input'), {
+      target: { value: '755' },
+    })
+    const save = screen.getByTestId('permission-save')
+    save.focus()
+    fireEvent.click(save)
+    await waitFor(() => expect(chmodMock).toHaveBeenCalled())
+
+    // 输入/取消/保存全部 disabled：面板自身可聚焦并保持 Tab 陷阱。
+    expect(document.activeElement).toBe(dialog)
+    fireEvent.keyDown(dialog, { key: 'Tab' })
+    expect(document.activeElement).toBe(dialog)
+    fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(dialog)
+
+    resolve?.()
     await waitFor(() =>
       expect(screen.queryByTestId('remote-permission-dialog')).toBeNull(),
     )

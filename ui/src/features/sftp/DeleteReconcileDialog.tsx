@@ -10,7 +10,7 @@
 //!
 //! 复用 ConfirmDialog 的面板语法；重试为危险动作，初始焦点在关闭按钮。
 
-import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useCallback, useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlertDialogLayer } from '../../components/alertDialogStack'
 
@@ -47,6 +47,15 @@ export interface DeleteReconcileDialogProps {
   onClose: () => void
 }
 
+/** 可聚焦控件（排除 disabled 与面板自身 tabindex=-1）。 */
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+function focusableElements(panel: HTMLElement | null): HTMLElement[] {
+  if (panel === null) return []
+  return Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
+}
+
 export default function DeleteReconcileDialog({
   state,
   onRetry,
@@ -56,27 +65,42 @@ export default function DeleteReconcileDialog({
   const { isTop, zIndex } = useAlertDialogLayer(state !== null)
   const panelRef = useRef<HTMLDivElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
-  const busy = state !== null && state.phase !== 'ready'
   const open = state !== null
+  const phase = state?.phase
+  // 只有重试阶段禁止关闭；reconciling 可关闭（父层 seq 作废晚到结果）。
+  const retrying = phase === 'retrying'
 
-  // 初始焦点只落在打开时（阶段变化不重复抢焦点，避免重试时焦点丢失）。
+  /** 初始/阶段变化焦点：优先首个可用控件（关闭优先），无可用控件时焦点落面板。 */
+  const focusFirstAvailable = useCallback((): void => {
+    const panel = panelRef.current
+    if (panel === null) return
+    const items = focusableElements(panel)
+    if (items.length > 0) {
+      items[0].focus()
+      return
+    }
+    panel.focus()
+  }, [])
+
+  // 打开与阶段变化（reconciling → ready/retrying）都把焦点放进对话框：
+  // 不能只依赖 [open,isTop]（打开时关闭按钮可能因阶段禁用/后续阶段无焦点）。
   useEffect(() => {
     if (!open || !isTop) return
-    closeRef.current?.focus()
-  }, [open, isTop])
+    focusFirstAvailable()
+  }, [open, isTop, phase, focusFirstAvailable])
 
   useEffect(() => {
     if (!open || !isTop) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       event.stopPropagation()
-      // 核对/重试进行中不关闭：避免丢弃在途操作结果。
-      if (busy) return
+      // 只有重试进行中不关闭；reconciling 关闭由父层作废晚到结果。
+      if (retrying) return
       onClose()
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, isTop, onClose, busy])
+  }, [open, isTop, onClose, retrying])
 
   if (state === null) return null
 
@@ -92,25 +116,31 @@ export default function DeleteReconcileDialog({
       : state.phase === 'reconciling'
         ? t('sftp.deleteReconciling')
         : t('sftp.deleteRetry')
-  const retryDisabled = busy || state.targetExists === false || state.typeChanged
+  const retryDisabled =
+    state.phase !== 'ready' || state.targetExists === false || state.typeChanged
   const targetExistsAttr =
     state.targetExists === null ? 'unknown' : state.targetExists ? '1' : '0'
 
-  /** Tab 在对话框内循环（与现有 dialog 的初始焦点/键盘阻断一致的小步增强）。 */
+  /** Tab 在对话框内循环；无可聚焦控件时焦点留在面板。 */
   const trapFocus = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
     if (event.key !== 'Tab') return
-    const focusables = Array.from(
-      panelRef.current?.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [href], select, textarea, [tabindex]:not([tabindex="-1"])',
-      ) ?? [],
-    )
-    if (focusables.length === 0) return
+    const panel = panelRef.current
+    const focusables = focusableElements(panel)
+    if (focusables.length === 0) {
+      event.preventDefault()
+      panel?.focus()
+      return
+    }
     const first = focusables[0]
     const last = focusables[focusables.length - 1]
-    if (event.shiftKey && document.activeElement === first) {
+    const active = document.activeElement
+    if (active === panel || active === null || !panel?.contains(active)) {
+      event.preventDefault()
+      ;(event.shiftKey ? last : first).focus()
+    } else if (event.shiftKey && active === first) {
       event.preventDefault()
       last.focus()
-    } else if (!event.shiftKey && document.activeElement === last) {
+    } else if (!event.shiftKey && active === last) {
       event.preventDefault()
       first.focus()
     }
@@ -127,7 +157,8 @@ export default function DeleteReconcileDialog({
         role="alertdialog"
         aria-modal="true"
         aria-label={t('sftp.deleteIncompleteTitle')}
-        aria-busy={busy}
+        aria-busy={state.phase !== 'ready'}
+        tabIndex={-1}
         className="overlay-panel confirm-dialog delete-reconcile-dialog"
         data-testid="remote-delete-reconcile"
         data-phase={state.phase}
@@ -208,7 +239,7 @@ export default function DeleteReconcileDialog({
             type="button"
             className="btn"
             onClick={onClose}
-            disabled={busy}
+            disabled={retrying}
             data-testid="delete-reconcile-close"
           >
             {t('sftp.deleteClose')}

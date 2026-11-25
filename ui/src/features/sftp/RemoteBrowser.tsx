@@ -1059,9 +1059,9 @@ function RemoteBrowserView({
       () => {
         setPermissionBusy(false)
         setPermissionTarget(null)
-        const focusTarget = permissionReturnFocusRef.current
+        // 成功保存会刷新列表（行可能重挂载）：焦点回退到稳定的刷新按钮。
         permissionReturnFocusRef.current = null
-        restoreFocus(focusTarget, refreshButtonRef.current)
+        restoreFocus(null, refreshButtonRef.current)
         setBatchNotice({
           kind: 'success',
           message: t('sftp.permissionSaved', {
@@ -1313,8 +1313,8 @@ function RemoteBrowserView({
   }
 
   /** 对账对话框关闭/目标消失/重试成功后的焦点归还（行已删除则回退刷新）。 */
-  const restoreDeleteFocus = (): void => {
-    const target = deleteReturnFocusRef.current
+  const restoreDeleteFocus = (preferRefresh = false): void => {
+    const target = preferRefresh ? null : deleteReturnFocusRef.current
     deleteReturnFocusRef.current = null
     restoreFocus(target, refreshButtonRef.current)
   }
@@ -1345,7 +1345,7 @@ function RemoteBrowserView({
           kind: 'info',
           message: t('sftp.deleteTargetAbsent'),
         })
-        restoreDeleteFocus()
+        restoreDeleteFocus(true)
         reload()
         return
       }
@@ -1374,7 +1374,7 @@ function RemoteBrowserView({
             kind: 'success',
             message: t('sftp.deleteRetrySucceeded', { path: current.path }),
           })
-          restoreDeleteFocus()
+          restoreDeleteFocus(true)
           reload()
         },
         (reason: unknown) => {
@@ -1385,9 +1385,9 @@ function RemoteBrowserView({
     })
   }
 
-  /** 关闭对账对话框：仅 ready 阶段可关闭（核对/重试进行中不丢结果）。 */
+  /** 关闭对账对话框：仅重试进行中拒绝（reconciling 可关闭并作废晚到结果）。 */
   const closeDeleteReconcile = (): void => {
-    if (deleteReconcile !== null && deleteReconcile.phase !== 'ready') return
+    if (deleteReconcile?.phase === 'retrying') return
     deleteReconcileSeqRef.current += 1
     setDeleteReconcile(null)
     restoreDeleteFocus()

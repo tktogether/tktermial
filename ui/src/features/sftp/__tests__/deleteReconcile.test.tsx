@@ -47,6 +47,8 @@ let remainingEntries: RemoteEntry[]
 let failParentReads: boolean
 /** 置 true 后目标子项读取失败（父目录仍可读）。 */
 let failChildReads: boolean
+/** 非空时父目录读取挂起（模拟慢核对，对话框停在 reconciling）。 */
+let parentReadGate: Promise<void> | null
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -67,10 +69,12 @@ beforeEach(() => {
   ]
   failParentReads = false
   failChildReads = false
+  parentReadGate = null
   listMock.mockReset()
   listMock.mockImplementation(async (_sessionId, path) => {
     if (path === '/') {
       if (failParentReads) throw new Error('connection closed')
+      if (parentReadGate !== null) await parentReadGate
       return parentEntries
     }
     if (path === '/docs') {
@@ -145,6 +149,12 @@ describe('远端目录删除失败对账', () => {
     const notice = await screen.findByTestId('remote-batch-notice')
     expect(notice.textContent).toContain('重试删除成功')
     expect(notice.getAttribute('role')).toBe('status')
+    // 重试成功（行已删除）：焦点回退到工具栏刷新按钮，不留在 body。
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: '刷新' }),
+      ),
+    )
   })
 
   it('重试前目标被替换为链接/文件：拒绝递归删除并显示类型变化', async () => {
@@ -184,6 +194,12 @@ describe('远端目录删除失败对账', () => {
     expect(notice.className).toContain('info')
     expect(notice.className).not.toContain('success')
     expect(removeMock).toHaveBeenCalledTimes(1)
+    // 目标不存在：焦点回退刷新按钮（行可能已消失）。
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: '刷新' }),
+      ),
+    )
   })
 
   it('对账读取失败：明确“无法读取剩余项”，不声称已无剩余项', async () => {
@@ -283,6 +299,58 @@ describe('远端目录删除失败对账', () => {
     expect(screen.queryByTestId('delete-reconcile-list-error')).toBeNull()
   })
 
+  it('打开即 reconciling：初始焦点在对话框内，关闭可用且可取消慢核对', async () => {
+    const gate = deferred<void>()
+    removeMock.mockImplementationOnce(async () => {
+      parentReadGate = gate.promise
+      throw new Error('partial delete failed')
+    })
+    render(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} />)
+    await requestDirDelete()
+
+    const dialog = await screen.findByTestId('remote-delete-reconcile')
+    await waitFor(() =>
+      expect(dialog.getAttribute('data-phase')).toBe('reconciling'),
+    )
+    const close = screen.getByTestId('delete-reconcile-close')
+    expect(close.hasAttribute('disabled')).toBe(false)
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true))
+    expect(document.activeElement).toBe(close)
+
+    // reconciling 可关闭：seq 作废晚到核对结果。
+    fireEvent.click(close)
+    await waitFor(() =>
+      expect(screen.queryByTestId('remote-delete-reconcile')).toBeNull(),
+    )
+    gate.resolve()
+    await waitFor(() =>
+      expect(screen.queryByTestId('remote-delete-reconcile')).toBeNull(),
+    )
+  })
+
+  it('ready 阶段把焦点放到首个可用控件（不依赖仅打开时聚焦）', async () => {
+    const gate = deferred<void>()
+    removeMock.mockImplementationOnce(async () => {
+      parentReadGate = gate.promise
+      throw new Error('partial delete failed')
+    })
+    render(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} />)
+    await requestDirDelete()
+    const dialog = await screen.findByTestId('remote-delete-reconcile')
+    await waitFor(() =>
+      expect(dialog.getAttribute('data-phase')).toBe('reconciling'),
+    )
+    const close = screen.getByTestId('delete-reconcile-close')
+
+    // 模拟焦点离开：ready 后必须重新落入对话框内首个可用控件。
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    expect(dialog.contains(document.activeElement)).toBe(false)
+
+    gate.resolve()
+    await waitFor(() => expect(dialog.getAttribute('data-phase')).toBe('ready'))
+    await waitFor(() => expect(document.activeElement).toBe(close))
+  })
+
   it('重试进行中：禁用关闭/Esc，按钮文案按 phase 显示', async () => {
     removeMock.mockRejectedValueOnce(new Error('first failure'))
     render(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} />)
@@ -327,6 +395,9 @@ describe('远端目录删除失败对账', () => {
     retry.focus()
     fireEvent.keyDown(retry, { key: 'Tab' })
     expect(document.activeElement).toBe(close)
+    // 反向：首个控件 Shift+Tab 回到最后一个控件，焦点不逃逸。
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(retry)
 
     fireEvent.click(close)
     await waitFor(() =>

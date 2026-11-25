@@ -74,6 +74,11 @@ function PermissionBody({
     inputRef.current?.select()
   }, [])
 
+  // 保存中所有控件 disabled：焦点落到面板自身，保持对话框内焦点与 Tab 陷阱。
+  useEffect(() => {
+    if (busy) panelRef.current?.focus()
+  }, [busy])
+
   // Esc 关闭（进行中不关闭，避免提交中丢失上下文）；仅顶层响应。
   useEffect(() => {
     if (!isTop) return
@@ -100,18 +105,27 @@ function PermissionBody({
   /** Tab 在对话框内循环（与现有 dialog 的初始焦点/键盘阻断一致的小步增强）。 */
   const trapFocus = (event: ReactKeyboardEvent<HTMLFormElement>): void => {
     if (event.key !== 'Tab') return
+    const panel = panelRef.current
     const focusables = Array.from(
-      panelRef.current?.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [href], select, textarea, [tabindex]:not([tabindex="-1"])',
+      panel?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
       ) ?? [],
     )
-    if (focusables.length === 0) return
+    if (focusables.length === 0) {
+      event.preventDefault()
+      panel?.focus()
+      return
+    }
     const first = focusables[0]
     const last = focusables[focusables.length - 1]
-    if (event.shiftKey && document.activeElement === first) {
+    const active = document.activeElement
+    if (active === panel || active === null || !panel?.contains(active)) {
+      event.preventDefault()
+      ;(event.shiftKey ? last : first).focus()
+    } else if (event.shiftKey && active === first) {
       event.preventDefault()
       last.focus()
-    } else if (!event.shiftKey && document.activeElement === last) {
+    } else if (!event.shiftKey && active === last) {
       event.preventDefault()
       first.focus()
     }
@@ -129,6 +143,7 @@ function PermissionBody({
         aria-modal="true"
         aria-label={t('sftp.permissionTitle')}
         aria-busy={busy}
+        tabIndex={-1}
         className="overlay-panel confirm-dialog permission-dialog"
         data-testid="remote-permission-dialog"
         onSubmit={(event) => {
