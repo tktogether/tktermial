@@ -400,7 +400,7 @@ describe('远端链接不跟随（目录树/批量下载）', () => {
       join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
       'utf-8',
     )
-    // R2：运行性小字 10px → 11px，行高保持 14px（不改变行盒高度）。
+    // R3 M3：运行性小字 11px → 12px，行高保持 14px（不改变行盒高度）。
     for (const [selector, family] of [
       ['.sftp-link-badge', '--font-ui'],
       ['.sftp-perms', '--font-mono'],
@@ -408,7 +408,7 @@ describe('远端链接不跟随（目录树/批量下载）', () => {
     ] as const) {
       expect(css, selector).toMatch(
         new RegExp(
-          `${selector.replace('.', '\\.')}\\s*\\{[^}]*font:\\s*11px/14px[^}]*var\\(${family}\\)`,
+          `${selector.replace('.', '\\.')}\\s*\\{[^}]*font:\\s*12px/14px[^}]*var\\(${family}\\)`,
         ),
       )
     }

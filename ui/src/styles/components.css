@@ -90,7 +90,7 @@
 .hostkey-fingerprint-label { font: 12px var(--font-ui); color: var(--dim-strong); }
 .hostkey-fingerprint-group .hostkey-fingerprint { color: var(--text); }
 .hostkey-fingerprint { user-select: text; }
-.overlay-hint.hostkey-risk { color: var(--danger); }
+.overlay-hint.hostkey-risk { color: var(--danger-text); }
 /* 变更确认动作区：DOM 顺序=取消→复选框→更新（Tab 契约）；grid 区域把
  * 复选框置于按钮行上方（尚未勾选时 danger 按钮禁用）。 */
 .hostkey-changed-footer {
@@ -237,7 +237,7 @@ select.input {
 /* 运行性表单文字（标签/错误/说明）统一 --font-ui：--font-note 在本机回退
  * 仿宋，12px 笔画过细（审计 Important 4）。--font-note 仅留给图签短标签。 */
 .field-label { font: 12px var(--font-ui); color: var(--dim-strong); }
-.field-error { font: 12px var(--font-ui); color: var(--danger); }
+.field-error { font: 12px var(--font-ui); color: var(--danger-text); }
 
 /* ===== 覆盖层（§8：透明度 + 4px 位移 160ms） ===== */
 
@@ -272,7 +272,7 @@ select.input {
 .overlay-hint { font: 12px/1.6 var(--font-ui); color: var(--note-text); margin: 0; }
 .overlay-actions { display: flex; justify-content: flex-end; gap: 10px; }
 .overlay-actions .test-spacer { margin-right: auto; }
-.overlay-error { font: 12px/1.5 var(--font-ui); color: var(--danger); margin: 0; }
+.overlay-error { font: 12px/1.5 var(--font-ui); color: var(--danger-text); margin: 0; }
 
 /* 主机删除后 host-owned 凭证清理失败（H2b）：内容区顶部可重试提示条。 */
 .app-error-bar {
@@ -283,7 +283,7 @@ select.input {
   border-bottom: 1px solid var(--line);
   background: var(--panel);
   font: 12px/1.5 var(--font-ui);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .app-error-bar span { min-width: 0; }
 .app-error-bar .app-error-retry {
@@ -299,16 +299,17 @@ select.input {
 /* 测试连接内联结果行（Round 4）：成功绿 / 失败红，随表单动作区左侧展开。 */
 .test-result { display: flex; align-items: center; gap: 6px; min-height: 20px; font: 12px/1.5 var(--font-ui); }
 .test-result.ok { color: var(--green-text); }
-.test-result.fail { color: var(--danger); }
+.test-result.fail { color: var(--danger-text); }
 .test-result .reason { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 确认对话框（polish #3）：窄面板 + §6 语法（继承 .overlay-panel 直角/描边/
  * cell 底），挂载动效沿用 overlay-in 160ms（§8 ③）。 */
 .confirm-dialog { min-width: 360px; max-width: 440px; }
-/* 焦点可见（复审 R2-2）：初始焦点经 .focus() 落在取消按钮，程序化焦点
- * 不触发 :focus-visible 启发式——对话框内按钮一律 :focus 即显 1px focus-ring
- * 描边（spec §6 聚焦描边；复审像素扫描 accent=0 的问题修正）。实心主/危险
- * 按钮的环外移 2px，落在面板底色而非实心面上。 */
+/* 焦点可见（复审 R2-2，R3 M5 修正说明）：初始焦点经 .focus() 落在取消按钮，
+ * 程序化焦点不触发 :focus-visible 启发式——对话框内**所有**按钮一律 :focus
+ * 即显 1px focus-ring 描边（spec §6 聚焦描边；复审像素扫描 accent=0 的问题
+ * 修正）。偏移统一 2px：取消按钮与实心主/危险按钮的环都落在面板底色上，
+ * 不压按钮自身 1px 边框。 */
 .confirm-dialog .btn:focus { outline: 1px solid var(--focus-ring); outline-offset: 2px; }
 
 /* ===== 应用骨架（§3 布局） ===== */
@@ -395,11 +396,12 @@ select.input {
  * 主机行选中态（accent 竖条与编号 accent 色仍归选中主机行）。 */
 .tree-row.context { background: var(--sel); }
 .tree-row:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
-/* 子树主机计数徽章（Round 5）：行尾缀 (n)，与过滤语义一致。 */
+/* 子树主机计数徽章（Round 5）：行尾缀 (n)，与过滤语义一致。
+ * R3 M6：--dim 在暗色 cell/sel 仅 4.47/4.30，次级文字改 --dim-strong。 */
 .tree-count {
   margin-left: auto;
   font: 12px/1.4 var(--font-mono);
-  color: var(--dim);
+  color: var(--dim-strong);
   flex-shrink: 0;
 }
 .tree-row:hover .tree-count { display: none; } /* 悬停让位行内动作组 */
@@ -516,7 +518,7 @@ select.input {
  * 当前项底色与悬停一致，保证焦点位置始终可见。 */
 .ctx-item:focus { background: var(--sel); }
 .ctx-item:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
-.ctx-item.danger { color: var(--danger); }
+.ctx-item.danger { color: var(--danger-text); }
 /* 置灰项（终端右键菜单：无选区的复制 / 空剪贴板的粘贴）。 */
 .ctx-item:disabled { color: var(--disabled-text); cursor: default; }
 .ctx-item:disabled:hover { background: transparent; }
@@ -562,7 +564,9 @@ select.input {
   padding: 0 10px;
   text-align: left;
   background: var(--panel);
-  border-bottom: 1px solid var(--line);
+  /* 主要数据网格分隔线升级 --line-strong（R3 M2：浅色 --line 对底
+   * 1.38–1.70 过淡）；装饰线仍保留 --line。 */
+  border-bottom: 1px solid var(--line-strong);
   font: 500 13px/1 var(--font-ui);
   color: var(--dim-strong);
   white-space: nowrap;
@@ -570,13 +574,17 @@ select.input {
 .ledger-table td {
   height: 28px;
   padding: 0 10px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-strong);
   font: 13px/1.4 var(--font-ui);
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 操作列例外（R3 I1）：td 的 overflow:hidden 是名称/地址省略号的前提；操作
+ * 列只有按钮、无文本，允许溢出——实心主按钮 focus-ring 外移 2px（环占
+ * 按钮外 3px，行内垂直余量仅 2px），否则上下环被裁成仅左右两段。 */
+.ledger-table td.ledger-ops-cell { overflow: visible; }
 .ledger-table td.mono { font-family: var(--font-mono); color: var(--dim-strong); }
 /* 地址列复制（Round 5）：hover 浮现复制图标，点击后"已复制"1.5s。 */
 .host-cell { display: inline-flex; align-items: flex-start; gap: 4px; min-width: 0; max-width: 100%; }
@@ -602,9 +610,10 @@ tr:hover .host-cell .copy-btn,
 .ledger-table tbody tr:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .ledger-table tbody tr.selected { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
 .ledger-table tbody tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
-/* 失败行（fix wave A5）：行首 2px danger 细线（首列 inset 承载；后于
- * selected 规则声明，同选中时 danger 优先——失败警示高于选中指示）。 */
-.ledger-table tbody tr.row-failed td:first-child { box-shadow: inset 2px 0 0 var(--danger); }
+/* 失败行（fix wave A5；R3 I4 改 --danger-text）：行首 2px 危险细线（首列
+ * inset 承载；后于 selected 规则声明，同选中时危险优先——失败警示高于
+ * 选中指示）。--danger 在暗色对 cell 仅 2.37:1，图形线改用 danger-text。 */
+.ledger-table tbody tr.row-failed td:first-child { box-shadow: inset 2px 0 0 var(--danger-text); }
 /* 操作列悬停浮现（fix wave C2）：默认隐藏，行悬停或行内聚焦（键盘可达）
  * 时显示。 */
 .ledger-table .ops { display: inline-flex; gap: 2px; visibility: hidden; }
@@ -612,15 +621,25 @@ tr:hover .host-cell .copy-btn,
 .ledger-table tbody tr:focus-within .ops { visibility: visible; }
 .ledger-empty {
   padding: 48px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
   text-align: center;
   font: 13px/1.5 var(--font-ui);
   color: var(--dim);
+}
+/* 空态"清除筛选"（R3 M4）：32px 内联按钮，避免 44px 主按钮尺寸压过空态文案。 */
+.ledger-empty-clear {
+  min-height: 32px;
+  padding: 0 14px;
+  font-size: 12px;
 }
 .ledger-status-dot { display: inline-block; width: 10px; height: 10px; vertical-align: middle; }
 .status-line { background: var(--line); }
 .status-green { background: var(--green); }
 .status-warn { background: var(--warn); }
-.status-danger { background: var(--danger); }
+.status-danger { background: var(--danger-text); }
 
 /* ===== 会话页签行（32px，连接后出现） ===== */
 
@@ -693,13 +712,13 @@ tr:hover .host-cell .copy-btn,
   gap: 8px;
   padding: 6px 12px;
   background: var(--cell);
-  border: 1px solid var(--danger);
+  border: 1px solid var(--danger-text);
   border-radius: 0;
   flex-shrink: 0;
 }
-.disconnect-dot { width: 10px; height: 10px; flex-shrink: 0; background: var(--danger); }
+.disconnect-dot { width: 10px; height: 10px; flex-shrink: 0; background: var(--danger-text); }
 .disconnect-label {
-  color: var(--danger);
+  color: var(--danger-text);
   font: 13px/1.4 var(--font-ui);
   white-space: nowrap;
   overflow: hidden;
@@ -746,7 +765,7 @@ tr:hover .host-cell .copy-btn,
 .connect-stage-ms { font: 12px/1 var(--font-mono); color: var(--dim); }
 .connect-error {
   font: 12px/1.5 var(--font-ui);
-  color: var(--danger);
+  color: var(--danger-text);
   word-break: break-all;
   white-space: normal;
 }
@@ -879,7 +898,7 @@ tr:hover .host-cell .copy-btn,
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--cell);
-  color: var(--danger);
+  color: var(--danger-text);
   font: 12px/1.5 var(--font-ui);
   word-break: break-all;
 }
@@ -952,7 +971,7 @@ tr:hover .host-cell .copy-btn,
   margin: 0;
   max-width: 560px;
   font: 13px/1.6 var(--font-ui);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .popout-error-hint {
   margin: 0;
@@ -1045,7 +1064,7 @@ tr:hover .host-cell .copy-btn,
   padding: 0 4px;
   background: var(--cell);
   color: var(--dim-strong);
-  font: 11px/16px var(--font-mono);
+  font: 12px/16px var(--font-mono);
   text-align: center;
 }
 .transfer-view-tab[aria-selected="true"] .transfer-tab-count {
@@ -1059,7 +1078,7 @@ tr:hover .host-cell .copy-btn,
   gap: 3px;
   flex-shrink: 0;
   color: var(--danger-text);
-  font: 11px/16px var(--font-mono);
+  font: 12px/16px var(--font-mono);
 }
 .transfer-tab-danger-dot {
   width: 4px;
@@ -1168,7 +1187,7 @@ tr:hover .host-cell .copy-btn,
 .transfer-history-command:hover { background: var(--cell); color: var(--text); }
 .transfer-history-command:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .transfer-history-command.danger { color: var(--danger-text); }
-.transfer-history-command.danger:hover { border-color: var(--danger); }
+.transfer-history-command.danger:hover { border-color: var(--danger-text); }
 .transfer-history-command:disabled {
   background: transparent;
   border-color: var(--line);
@@ -1210,8 +1229,14 @@ tr:hover .host-cell .copy-btn,
   border-radius: 0;
   font: 12px var(--font-mono);
 }
-.transfer-history-input:focus { outline: none; border-color: var(--accent); }
-.transfer-history-input[aria-invalid="true"] { border-color: var(--danger); }
+/* 非 .input 字段（R3 I3）：与 .input:focus 同一焦点语言——边框切
+ * focus-ring + 框外 1px 描边；错误态规则随后只改边框色，不覆盖 outline。 */
+.transfer-history-input:focus {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--focus-ring);
+}
+.transfer-history-input[aria-invalid="true"] { border-color: var(--danger-text); }
 .transfer-history-field-error { font: 12px/1.4 var(--font-ui); color: var(--danger-text); }
 .transfer-history-settings-save { flex: 0 0 auto; height: 24px; }
 .transfer-history-size {
@@ -1313,7 +1338,7 @@ tr:hover .host-cell .copy-btn,
 .transfer-speed {
   flex-shrink: 0;
   font: 12px/1 var(--font-mono);
-  color: var(--dim);
+  color: var(--dim-strong);
 }
 .transfer-error {
   margin: 0;
@@ -1394,7 +1419,11 @@ tr:hover .host-cell .copy-btn,
   background-size: 5px 5px, 5px 5px;
   background-repeat: no-repeat;
 }
-.transfer-overview-select:focus { outline: none; border-color: var(--accent); }
+.transfer-overview-select:focus {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--focus-ring);
+}
 .transfer-overview-body {
   display: flex;
   flex: 1;
@@ -1625,8 +1654,12 @@ tr:hover .host-cell .copy-btn,
   border-radius: 0;
   font: 12px/1 var(--font-mono);
 }
-.sftp-path-input:focus { outline: none; border-color: var(--accent); }
-.sftp-path-input.invalid { border-color: var(--danger); }
+.sftp-path-input:focus {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--focus-ring);
+}
+.sftp-path-input.invalid { border-color: var(--danger-text); }
 .sftp-path-error {
   flex-shrink: 0;
   padding: 5px 10px;
@@ -1675,7 +1708,11 @@ tr:hover .host-cell .copy-btn,
   border-radius: 0;
   font: 12px/1 var(--font-ui);
 }
-.sftp-filter-input:focus { outline: none; border-color: var(--accent); }
+.sftp-filter-input:focus {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--focus-ring);
+}
 .sftp-filter-input::placeholder { color: var(--placeholder); }
 .sftp-filter-input:disabled { color: var(--disabled-text); }
 .sftp-filter-clear {
@@ -1807,7 +1844,7 @@ tr:hover .host-cell .copy-btn,
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--cell);
-  color: var(--danger);
+  color: var(--danger-text);
   font: 12px/1.5 var(--font-ui);
   word-break: break-all;
 }
@@ -2124,7 +2161,7 @@ tr:hover .host-cell .copy-btn,
   border: 1px solid var(--line);
   border-radius: 2px;
   color: var(--dim-strong);
-  font: 11px/14px var(--font-ui);
+  font: 12px/14px var(--font-ui);
 }
 /* 远端权限（F5 Task 4）：行内只展示 rwx 串，八进制/属主在 title 与权限
  * 对话框中展示；窄栏由名称格省略号与 hover 隐藏兜底，不撑破 280px 行。 */
@@ -2133,8 +2170,8 @@ tr:hover .host-cell .copy-btn,
   padding: 0 3px;
   border: 1px solid var(--line);
   border-radius: 2px;
-  color: var(--dim);
-  font: 11px/14px var(--font-mono);
+  color: var(--dim-strong);
+  font: 12px/14px var(--font-mono);
   vertical-align: 1px;
 }
 /* 本地只读徽标（F5 Task 4）：可点击取消只读；无只读属性时不渲染。 */
@@ -2145,7 +2182,7 @@ tr:hover .host-cell .copy-btn,
   border: 1px solid var(--line-strong);
   border-radius: 2px;
   color: var(--dim-strong);
-  font: 11px/14px var(--font-ui);
+  font: 12px/14px var(--font-ui);
   cursor: pointer;
 }
 .sftp-readonly-badge:hover { color: var(--text); border-color: var(--dim-strong); }
@@ -2153,7 +2190,21 @@ tr:hover .host-cell .copy-btn,
   outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
-.sftp-readonly-badge:disabled { cursor: default; opacity: 0.6; }
+/* 禁用只读徽标（R3 I2）：不再用整块 opacity（0.6 会把文字/边框一起淡化）；
+ * 文字 --disabled-text 对 panel/cell/sel 浅色 4.18/3.86/3.61、暗色
+ * 4.93/4.47/4.30；边框 --line-strong 对 panel ≥3.5、hover 的 sel 最低
+ * 3.23/3.05（非文字边界按 ≥3:1）。hover 保持禁用观感。 */
+.sftp-readonly-badge:disabled {
+  color: var(--disabled-text);
+  border-color: var(--line-strong);
+  background: transparent;
+  cursor: default;
+}
+.sftp-readonly-badge:disabled:hover {
+  color: var(--disabled-text);
+  border-color: var(--line-strong);
+  background: transparent;
+}
 .sftp-size { text-align: right; font: 12px/1.4 var(--font-mono); color: var(--dim); }
 .sftp-mtime {
   white-space: nowrap;
@@ -2264,7 +2315,39 @@ tr:hover .host-cell .copy-btn,
   outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
-.sftp-row-check input[type='checkbox']:disabled { cursor: default; opacity: 0.5; }
+.sftp-row-check input[type='checkbox']:disabled {
+  /* R3 I2：Chromium 对禁用的原生复选框强制降级为浅灰字形，无论 CSS
+   * opacity/accent-color 都不可控（实测浅色框线对 cell 仅约 1.3:1）。
+   * 禁用态改为自绘 14px 方框：--line-strong 边框（对底 ≥3:1）+ --bg 面；
+   * 勾选面用 --disabled-text（对 panel/cell/sel ≥3.61:1），勾线用 --bg
+   * （对 disabled-text 浅 4.47 / 暗 5.51），保证禁用可读。 */
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  cursor: default;
+}
+.sftp-row-check input[type='checkbox']:disabled:checked {
+  background: var(--disabled-text);
+  border-color: var(--disabled-text);
+}
+/* 勾线由 1.5px 双边框旋转 45° 绘制（input 不支持伪元素，落在包装层）。 */
+.sftp-row-check:has(input[type='checkbox']:disabled:checked) { position: relative; }
+.sftp-row-check:has(input[type='checkbox']:disabled:checked)::after {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 2px;
+  width: 4px;
+  height: 7px;
+  border: solid var(--bg);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
 /* 已选行：accent 左侧内描边 + cell 底，与悬停 --sel 区分。 */
 .sftp-row.selected { background: var(--cell); box-shadow: inset 2px 0 0 var(--accent); }
 .sftp-row.selected:hover { background: var(--sel); }
@@ -2465,7 +2548,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   align-items: center;
   justify-content: center;
   font: 13px/1 var(--font-ui);
-  color: var(--dim);
+  color: var(--dim-strong);
 }
 
 /* ===== 图签栏（88px 常驻，§3/§9 七格 + 动作位） ===== */
@@ -2485,7 +2568,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   gap: 6px;
   min-width: 0;
   padding: 8px 14px;
-  border-right: 1px solid var(--line);
+  /* 图签分格升级 --line-strong（R3 M2）：--line 在浅色对 cell 1.47:1。 */
+  border-right: 1px solid var(--line-strong);
 }
 .tb-label { font: 12px/1.2 var(--font-note); color: var(--dim-strong); white-space: nowrap; }
 .tb-value {
@@ -2549,7 +2633,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .tb-cell.status .tb-value.negotiating { color: var(--warn); }
 .tb-cell.status .tb-value.established { color: var(--green-text); }
 .tb-cell.status .tb-value.failed,
-.tb-cell.status .tb-value.disconnected { color: var(--danger); }
+.tb-cell.status .tb-value.disconnected { color: var(--danger-text); }
 .tb-action {
   margin-left: auto;
   align-self: center;
@@ -2701,7 +2785,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .inline-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .form-warning { font: 12px/1.5 var(--font-ui); color: var(--warn); }
 .form-note { font: 12px/1.5 var(--font-ui); color: var(--note-text); }
-.form-error { font: 12px/1.5 var(--font-ui); color: var(--danger); padding: 6px 0; }
+.form-error { font: 12px/1.5 var(--font-ui); color: var(--danger-text); padding: 6px 0; }
 .checkbox-item { display: inline-flex; align-items: center; gap: 6px; font: 13px/1 var(--font-ui); color: var(--text); cursor: pointer; min-height: 32px; }
 .checkbox-item input[type='checkbox'] { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
 .checkbox-item input[type='checkbox']:focus-visible { outline: 1px solid var(--focus-ring); }
@@ -2959,9 +3043,9 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   height: 44px;
   font-family: var(--font-mono);
 }
-.settings-bandwidth-input[aria-invalid='true'] { border-color: var(--danger); }
+.settings-bandwidth-input[aria-invalid='true'] { border-color: var(--danger-text); }
 .settings-bandwidth-input[aria-invalid='true']:focus {
-  border-color: var(--danger);
+  border-color: var(--danger-text);
   outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
@@ -2994,9 +3078,9 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   max-width: 560px;
   font-family: var(--font-mono);
 }
-.settings-download-input[aria-invalid='true'] { border-color: var(--danger); }
+.settings-download-input[aria-invalid='true'] { border-color: var(--danger-text); }
 .settings-download-input[aria-invalid='true']:focus {
-  border-color: var(--danger);
+  border-color: var(--danger-text);
   outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }

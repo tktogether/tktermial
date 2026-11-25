@@ -1206,11 +1206,11 @@ describe('App 主窗总览入口', () => {
   })
 })
 
-describe('CSS 规格（R2 运行性文字）', () => {
-  it('传输 tab 计数与失败计数为 11px/16px（行高保持 16px）', () => {
+describe('CSS 规格（R3 运行性文字）', () => {
+  it('传输 tab 计数与失败计数为 12px/16px（行高保持 16px）', () => {
     for (const selector of ['.transfer-tab-count', '.transfer-tab-danger']) {
       const rule = cssRule(selector)
-      expect(rule, selector).toContain('font: 11px/16px var(--font-mono)')
+      expect(rule, selector).toContain('font: 12px/16px var(--font-mono)')
       expect(rule, selector).not.toContain('font: 10px')
     }
   })

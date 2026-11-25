@@ -170,13 +170,20 @@ describe('LedgerTable 台账', () => {
     window.removeEventListener('keydown', onWindowKeyDown)
   })
 
-  it('筛选无结果时显示空态文案；Enter 无选中不触发接通', () => {
+  it('筛选无结果时显示空态与“清除筛选”；Enter 无选中不触发接通', () => {
     const onConnect = vi.fn()
     render(<Harness onConnect={onConnect} />)
     const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除') as HTMLInputElement
 
     fireEvent.change(input, { target: { value: 'no-such-host' } })
-    expect(screen.getByText('没有匹配的主机；按 Esc 清除筛选')).toBeTruthy()
+    expect(screen.getByText('没有匹配的主机')).toBeTruthy()
+    // M4：空态提供显式清除入口（不依赖筛选框焦点与 Esc）。
+    const clear = screen.getByRole('button', { name: '清除筛选' })
+    fireEvent.click(clear)
+    expect(input.value).toBe('')
+    expect(screen.getByTestId('ledger-b1')).toBeTruthy()
+
+    fireEvent.change(input, { target: { value: 'no-such-host' } })
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(onConnect).not.toHaveBeenCalled()
   })
@@ -189,10 +196,24 @@ describe('Round 4 续：分组过滤（与文本筛选叠加，可移除 chip）
     expect(screen.getByTestId('ledger-b2')).toBeTruthy() // g1 内
     expect(screen.queryByTestId('ledger-b3')).toBeNull() // 未分组（不在子树）
     cleanup()
-    // 空匹配集：无可见行（空态文案）。
+    // 空匹配集：无可见行（空态文案 + 清除筛选）。
     render(<Harness onConnect={vi.fn()} groupFilterIds={new Set<string>()} />)
     expect(screen.queryByTestId('ledger-b1')).toBeNull()
-    expect(screen.getByText('没有匹配的主机；按 Esc 清除筛选')).toBeTruthy()
+    expect(screen.getByText('没有匹配的主机')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '清除筛选' })).toBeTruthy()
+  })
+
+  it('空态“清除筛选”回调 onClearGroupFilter（分组/收藏/未分组同一入口）', () => {
+    const onClearGroupFilter = vi.fn()
+    render(
+      <Harness
+        onConnect={vi.fn()}
+        groupFilterIds={new Set<string>()}
+        onClearGroupFilter={onClearGroupFilter}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '清除筛选' }))
+    expect(onClearGroupFilter).toHaveBeenCalledTimes(1)
   })
 
   it('chip 展示分组名；Esc 与 chip ✕ 均回调 onClearGroupFilter', () => {
@@ -230,6 +251,9 @@ describe('Round 5：行级动作组 / 地址复制 / 面包屑 / 收藏星标', 
     const onToggleFavorite = vi.fn()
     render(<Harness onConnect={onConnect} onToggleFavorite={onToggleFavorite} />)
     const row = screen.getByTestId('ledger-b1')
+
+    // R3 I1：操作列标记 class，供 CSS 解除 overflow 裁剪（焦点环上下可见）。
+    expect(row.lastElementChild?.className).toBe('ledger-ops-cell')
 
     fireEvent.click(within(row).getByRole('button', { name: '连接' }))
     expect(onConnect).toHaveBeenCalledTimes(1)
@@ -293,8 +317,9 @@ describe('Round 5：行级动作组 / 地址复制 / 面包屑 / 收藏星标', 
     expect(screen.queryByTestId('ledger-b1')).toBeNull()
     expect(screen.queryByTestId('ledger-b2')).toBeNull()
     expect(screen.queryByTestId('ledger-b3')).toBeNull()
-    // 无 favorite 主机 → 空态。
-    expect(screen.getByText('没有匹配的主机；按 Esc 清除筛选')).toBeTruthy()
+    // 无 favorite 主机 → 空态（含显式清除筛选入口）。
+    expect(screen.getByText('没有匹配的主机')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '清除筛选' })).toBeTruthy()
     cleanup()
     const favoriteBookmarks = BOOKMARKS.map((b, i) => ({ ...b, favorite: i === 1 }))
     render(

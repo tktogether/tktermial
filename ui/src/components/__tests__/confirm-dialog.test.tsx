@@ -66,7 +66,7 @@ describe('ConfirmDialog 确认对话框', () => {
     expect(screen.getByRole('button', { name: '删除' }).className).toContain('btn-danger')
   })
 
-  it('CSS：对话框按钮 :focus 显 1px focus-ring 描边，实心主/危险按钮焦点环外移 2px 落面板底（复审 R2-2/R2）', () => {
+  it('CSS：对话框所有按钮 :focus 显 1px focus-ring 描边，环统一外移 2px 落面板底（复审 R2-2/R3 M5）', () => {
     const css = readFileSync(
       join(import.meta.dirname, '..', '..', 'styles', 'components.css'),
       'utf-8',
@@ -92,8 +92,8 @@ describe('ConfirmDialog 确认对话框', () => {
       expect(rule, selector).toContain('outline-offset: 2px')
       expect(rule, selector).not.toContain('outline-offset: -1px')
     }
-    // 程序化初始焦点不触发 :focus-visible，对话框按钮 :focus 即显描边；
-    // 实心按钮同样外移 2px。
+    // 程序化初始焦点不触发 :focus-visible，对话框所有按钮 :focus 即显描边；
+    // 环统一外移 2px（含取消按钮），落在面板底色而非按钮自身 1px 边框上。
     const dialogRule = ruleBody('.confirm-dialog .btn:focus')
     expect(dialogRule).toContain('outline: 1px solid var(--focus-ring)')
     expect(dialogRule).toContain('outline-offset: 2px')

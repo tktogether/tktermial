@@ -2315,7 +2315,7 @@ describe('CSS 规格', () => {
       ".settings-download-input[aria-invalid='true']:focus",
     ]) {
       const invalid = cssRule(selector)
-      expect(invalid, selector).toContain('border-color: var(--danger)')
+      expect(invalid, selector).toContain('border-color: var(--danger-text)')
       expect(invalid, selector).toContain('outline: 1px solid var(--focus-ring)')
       expect(invalid, selector).toContain('outline-offset: 1px')
     }

@@ -252,6 +252,13 @@ export default function LedgerTable(props: LedgerTableProps) {
       ? selectedId
       : (rows[0]?.id ?? null)
 
+  /** 任一过滤生效（文本/分组/收藏/未分组）：空态显示"清除筛选"入口。 */
+  const hasActiveFilter =
+    filter.trim() !== '' ||
+    (props.groupFilterIds !== undefined && props.groupFilterIds !== null) ||
+    props.favoritesOnly === true ||
+    props.ungroupedOnly === true
+
   /** 筛选结果内移动选中行（§7.1）：↑/↓ 相对当前选中行步进（无选中则
    * 分别取末行/首行，到边停住）；选中即上抛 onSelect（图签填充）。
    * moveFocus=true 时焦点随行（行内按键路径）；false 保持当前焦点
@@ -374,12 +381,21 @@ export default function LedgerTable(props: LedgerTableProps) {
       >
         {rows.length === 0 ? (
           <div className="ledger-empty">
-            {filter.trim() !== '' ||
-            (props.groupFilterIds !== undefined && props.groupFilterIds !== null) ||
-            props.favoritesOnly === true ||
-            props.ungroupedOnly === true
-              ? t('ledger.emptyFiltered')
-              : t('ledger.empty')}
+            <span>{hasActiveFilter ? t('ledger.emptyFiltered') : t('ledger.empty')}</span>
+            {hasActiveFilter ? (
+              <button
+                type="button"
+                className="btn ledger-empty-clear"
+                onClick={() => {
+                  // M4：一次清除文本筛选与分组/收藏/未分组过滤（父层同一
+                  // groupFilterId 状态承载三种虚拟/分组过滤）。
+                  setFilter('')
+                  props.onClearGroupFilter?.()
+                }}
+              >
+                {t('ledger.clearFilters')}
+              </button>
+            ) : null}
           </div>
         ) : (
           <table className="ledger-table">
@@ -472,7 +488,7 @@ export default function LedgerTable(props: LedgerTableProps) {
                         />
                       )}
                     </td>
-                    <td>
+                    <td className="ledger-ops-cell">
                       <span className="ops ops-actions">
                         <button
                           type="button"

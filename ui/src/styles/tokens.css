@@ -28,9 +28,12 @@
   --green: #529E6E;
   --green-text: #63B57F;
   --warn: #B98A3C;
+  /* 实心危险面专用（危险按钮底、窗口关闭 hover 底）。--danger 对暗色底
+   * 仅 2.28–2.92:1，禁止再作文本/状态点/失败行/无效边框色（R3 I4）。 */
   --danger: #B03A4A;
-  /* 危险文本专用色（F2 Task 2 评审 I2）：--danger 保留边框/危险面语义，
-   * 深色正文改用本 token：对 panel 5.38:1 / cell 4.89:1 / sel 4.64:1。 */
+  /* 危险文本与图形专用色（F2 Task 2 评审 I2；R3 扩展到状态点/失败行/
+   * 无效边框）：深色正文改用本 token：对 bg/panel/cell/sel
+   * 6.01/5.39/4.88/4.70（文字 ≥4.5，图形 ≥3）。 */
   --danger-text: #E07A87;
   /* 危险主按钮（确认对话框删除键）配对：on-danger 对 danger 及其 hover/
    * active 档 ≥4.5:1（暗 5.3 / 6.3 / 7.5，机验）。 */
@@ -99,8 +102,10 @@
   --green: #2F7D4E;
   --green-text: #1F6B44;
   --warn: #7A5A1A;
+  /* 实心危险面专用（危险按钮底、窗口关闭 hover 底）；文本/图形/边框统一
+   * 使用 --danger-text（浅色同名 #9C3342，对 cell 5.53:1）。 */
   --danger: #9C3342;
-  /* 危险文本专用色（浅色沿用危险深红；对 panel/cell 均 ≥4.5:1）。 */
+  /* 危险文本/图形专用色（浅色沿用危险深红；对 panel/cell 均 ≥4.5:1）。 */
   --danger-text: #9C3342;
   /* 危险主按钮配对（浅色）：--on-accent 深字对 danger 面仅 2.1:1 不达
    * §11，故 on-danger 取浅字（对 danger 6.3:1，hover/active 更深档更高）。 */
