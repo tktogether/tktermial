@@ -130,6 +130,7 @@ import {
 } from './features/connections/workspace-prefs'
 import { ThemeProvider } from './theme/ThemeProvider'
 import { useTheme } from './theme/theme-utils'
+import { installBrowserChrome } from './platform/browserChrome'
 import { useRestoreRepaint } from './platform/terminalRestore'
 import {
   closeWindow,
@@ -223,6 +224,10 @@ const AUTO_RECONNECT_STABLE_WINDOW_MS = 60_000
 const AUTO_RECONNECT_CODES: ReadonlySet<string> = new Set(['remote_channel_closed'])
 
 function App() {
+  // 浏览器 chrome 集中策略（App 根挂载一次）：输入原生提示治理 + 加速键
+  // 抑制；MutationObserver 覆盖后续挂载的覆盖层/弹层输入。不改值、事件与
+  // IME，只取消浏览器默认动作。
+  useEffect(() => installBrowserChrome(), [])
   // 弹出窗口启动路由（F1 Task 2）：Rust initialization_script 注入上下文时
   // 只渲染 SftpPopout / 非法参数错误态，绕过主工作区与 Vault 覆盖层；主题
   // Provider 仍然包裹（深浅主题跟随本机持久化）。无注入/无 query → 主窗口。
@@ -2353,6 +2358,7 @@ function GroupForm(props: {
         role="form"
         aria-label={title}
         style={{ minWidth: 360 }}
+        noValidate
         onSubmit={(e) => {
           e.preventDefault()
           if (name.trim().length === 0) {

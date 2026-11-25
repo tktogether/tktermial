@@ -164,6 +164,8 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const titleId = `${idSeed}-title`
   const panelRef = useRef<HTMLDivElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
+  const darkRadioRef = useRef<HTMLInputElement>(null)
+  const lightRadioRef = useRef<HTMLInputElement>(null)
   const aliveRef = useRef(true)
   const pendingFocusRef = useRef<PendingFocusTarget | null>(null)
   const onCloseRef = useRef(onClose)
@@ -178,10 +180,19 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     }
   }, [])
 
+  // 初始焦点：当前选中的主题单选（用户最先需要确认的即时生效项），不再
+  // 默认落右上关闭按钮。稳定 ref 只更新目标、不移动焦点——切换主题不重跑
+  // 焦点陷阱，也不改变关闭后的入口归位。
+  const initialFocusRef = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    initialFocusRef.current =
+      theme === 'dark' ? darkRadioRef.current : lightRadioRef.current
+  }, [theme])
+
   useModalFocusTrap({
     open: true,
     panelRef,
-    initialFocusRef: closeRef,
+    initialFocusRef,
   })
 
   // Esc 关闭：中文输入法组合中（isComposing）不关闭；alertdialog 打开时
@@ -209,8 +220,6 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
 
   // —— 外观 ——
 
-  const darkRadioRef = useRef<HTMLInputElement>(null)
-  const lightRadioRef = useRef<HTMLInputElement>(null)
   const themeGroupLabelId = `${idSeed}-theme-label`
   const themeRadioName = `${idSeed}-theme`
 
@@ -420,9 +429,18 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const verifyErrorId = `${idSeed}-verify-error`
   const verifyRadioName = `${idSeed}-verify`
 
+  /** 焦点落回当前已生效（tabIndex=0）的完成校验单选。 */
+  const focusSelectedVerify = (): void => {
+    const selected = useTransferSettingsStore.getState().settings.verifySha256
+    const target = selected ? verifyOnRef : verifyOffRef
+    target.current?.focus()
+  }
+
   /**
    * 切换完成校验并立即应用：成功才写 store；失败保持旧值并显示行内错误。
-   * 请求期间用同步 ref 挡住重复点击（aria-disabled 保留焦点）。
+   * 请求期间用同步 ref 挡住重复点击（aria-disabled 保留焦点）。成功把焦点
+   * 落到新选中项；失败把焦点送回当前已选中项，绝不留在未选中（tabIndex=-1）
+   * 的单选或 body。
    */
   const changeVerifySha256 = (next: boolean): void => {
     if (verifyBusyRef.current) return
@@ -431,12 +449,14 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     setVerifyBusy(true)
     setVerifyError(null)
     setVerifyErrorDetail(null)
+    const targetRef = next ? verifyOnRef : verifyOffRef
     void applyTransferSha256(next).then(
       () => {
         verifyBusyRef.current = false
         useTransferSettingsStore.getState().setVerifySha256(next)
         if (!aliveRef.current) return
         setVerifyBusy(false)
+        targetRef.current?.focus()
       },
       (error: unknown) => {
         verifyBusyRef.current = false
@@ -444,6 +464,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
         setVerifyBusy(false)
         setVerifyError(t('settings.transferVerifyError'))
         setVerifyErrorDetail(errorText(error))
+        focusSelectedVerify()
       },
     )
   }
@@ -459,10 +480,8 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     }
     event.preventDefault()
     if (verifyBusyRef.current) return
-    const next = !verifySha256
-    changeVerifySha256(next)
-    const target = next ? verifyOnRef : verifyOffRef
-    target.current?.focus()
+    // 焦点由请求结果决定：成功落到新选中项，失败回已选中项。
+    changeVerifySha256(!verifySha256)
   }
 
   // —— 下载 ——
@@ -1189,6 +1208,15 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                 aria-disabled={verifyBusy ? true : undefined}
                 className="settings-choice-group settings-verify-group"
                 onKeyDown={onVerifyKeyDown}
+                onMouseDownCapture={(event) => {
+                  // 请求期间阻止按下的默认行为（原生聚焦/选中），避免目标
+                  // 单选短暂变成未提交的新值；aria-disabled 焦点描边保留。
+                  if (verifyBusyRef.current) event.preventDefault()
+                }}
+                onClickCapture={(event) => {
+                  // 请求期间阻止点击默认动作（原生 checked 切换）。
+                  if (verifyBusyRef.current) event.preventDefault()
+                }}
               >
                 <label
                   className={`settings-choice${verifySha256 ? '' : ' selected'}`}

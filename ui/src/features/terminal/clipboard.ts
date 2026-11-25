@@ -1,7 +1,9 @@
 //! 剪贴板读写（Round 4 终端复制粘贴）：优先 Tauri clipboard-manager 插件
 //! （WebView2 对 navigator.clipboard.readText 的权限策略不可靠，插件走
-//! IPC 通道稳定可用）；插件不可用（浏览器/jest 环境）时回退 Web API，
-//! 全部失败返回 null——粘贴/复制按无操作处理，不抛错打断终端交互。
+//! IPC 通道稳定可用）；仅在非 Tauri 环境（浏览器/jest）回退 Web API。
+//! Tauri 运行时插件失败直接返回 null/false——不再回退 navigator.clipboard，
+//! 避免 WebView2 弹出原生剪贴板权限提示。全部失败按无操作处理，不抛错打断
+//! 终端交互。
 
 import { readText as pluginReadText, writeText as pluginWriteText } from '@tauri-apps/plugin-clipboard-manager'
 
@@ -18,7 +20,8 @@ export async function readClipboardText(): Promise<string | null> {
       // 插件返回 null（剪贴板空/非文本）视为无内容。
       return typeof text === 'string' && text.length > 0 ? text : null
     } catch {
-      // 插件失败（权限/版本）回落 Web API。
+      // Tauri 下插件失败（权限/版本）直接视为无内容：不回退 Web API。
+      return null
     }
   }
   try {
@@ -37,7 +40,8 @@ export async function writeClipboardText(text: string): Promise<boolean> {
       await pluginWriteText(text)
       return true
     } catch {
-      // 回落 Web API。
+      // Tauri 下插件失败直接返回 false：不回退 Web API（避免原生权限弹窗）。
+      return false
     }
   }
   try {

@@ -8,12 +8,24 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup } from '@testing-library/react'
-import { pasteToSession, readClipboardText, routeCopyPasteKey } from '../clipboard'
+import {
+  readText as pluginReadText,
+  writeText as pluginWriteText,
+} from '@tauri-apps/plugin-clipboard-manager'
+import {
+  pasteToSession,
+  readClipboardText,
+  routeCopyPasteKey,
+  writeClipboardText,
+} from '../clipboard'
 
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   readText: vi.fn(async () => null),
   writeText: vi.fn(async () => undefined),
 }))
+
+const pluginReadMock = vi.mocked(pluginReadText)
+const pluginWriteMock = vi.mocked(pluginWriteText)
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -21,6 +33,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
 })
 
 function key(key: string, mods: Partial<{ ctrl: boolean; meta: boolean; shift: boolean }> = {}) {
@@ -91,5 +104,61 @@ describe('readClipboardText 剪贴板读取兜底', () => {
     // jsdom 无 __TAURI_INTERNALS__（hasTauri=false）且 navigator.clipboard
     // 未实现：走 catch 回退 → null。
     await expect(readClipboardText()).resolves.toBeNull()
+  })
+})
+
+describe('Tauri 运行时剪贴板不回退 Web API（避免原生权限弹窗）', () => {
+  function stubWebClipboard(): {
+    readText: ReturnType<typeof vi.fn>
+    writeText: ReturnType<typeof vi.fn>
+    restore: () => void
+  } {
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const readText = vi.fn(async () => 'web-text')
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText, writeText },
+    })
+    return {
+      readText,
+      writeText,
+      restore: () => {
+        if (descriptor === undefined) {
+          delete (navigator as unknown as Record<string, unknown>).clipboard
+        } else {
+          Object.defineProperty(navigator, 'clipboard', descriptor)
+        }
+      },
+    }
+  }
+
+  it('插件 reject 时 read/write 返回空值且不调用 navigator.clipboard', async () => {
+    const web = stubWebClipboard()
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
+    pluginReadMock.mockRejectedValueOnce(new Error('plugin denied'))
+    pluginWriteMock.mockRejectedValueOnce(new Error('plugin denied'))
+    try {
+      await expect(readClipboardText()).resolves.toBeNull()
+      await expect(writeClipboardText('secret')).resolves.toBe(false)
+      expect(web.readText).not.toHaveBeenCalled()
+      expect(web.writeText).not.toHaveBeenCalled()
+    } finally {
+      web.restore()
+    }
+  })
+
+  it('非 Tauri 环境保留 navigator.clipboard 回退', async () => {
+    const web = stubWebClipboard()
+    try {
+      await expect(readClipboardText()).resolves.toBe('web-text')
+      await expect(writeClipboardText('plain')).resolves.toBe(true)
+      expect(web.readText).toHaveBeenCalledTimes(1)
+      expect(web.writeText).toHaveBeenCalledWith('plain')
+      expect(pluginReadMock).not.toHaveBeenCalled()
+      expect(pluginWriteMock).not.toHaveBeenCalled()
+    } finally {
+      web.restore()
+    }
   })
 })

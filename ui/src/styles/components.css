@@ -2571,6 +2571,12 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
  * 面板尺寸只由主窗视口决定：640×544（1024×640）至 640×640（高度上限）。
  * 标题行固定 56px，内容区单列滚动；0 圆角、1px 线、44px 控件。 */
 
+/* 设置页说明/状态专用色：暗色沿用 dim-strong；浅色取更深的绿灰 #35413A
+ * （对 --cell #DFE5DE 约 8.3:1、对 --panel #E9EDE8 约 8.9:1），只在本覆盖层
+ * 作用域覆盖，不改其他页面的 --dim-strong。 */
+.settings-dialog { --settings-note: var(--dim-strong); }
+[data-theme="light"] .settings-dialog { --settings-note: #35413A; }
+
 .overlay-panel.settings-dialog {
   width: min(640px, calc(100vw - 48px));
   max-width: 640px;
@@ -2640,8 +2646,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--text);
 }
 .settings-section-effect {
-  font: 12px/1.5 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--settings-note);
 }
 .settings-section-effect.settings-effect-unsaved { color: var(--warn); }
 /* 分区内联错误（如传输并发应用失败）：与参数行留 4px，不贴分隔线。 */
@@ -2670,8 +2676,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-description {
   margin: 0;
-  font: 12px/1.5 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--settings-note);
 }
 
 /* 二选一选项（主题 / 光标闪烁 / 完成校验）：视觉 1px 外框用内描边，内部 label
@@ -2793,7 +2799,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   font: 13px/1 var(--font-mono);
   color: var(--text);
 }
-.settings-unit { font: 12px/1 var(--font-note); color: var(--dim-strong); }
+.settings-unit { font: 12px/1 var(--font-ui); color: var(--settings-note); }
 
 /* 带宽限制：120×44 等宽输入 + 单位 + 88×44 应用按钮；与并发步进器独立。 */
 .settings-bandwidth-controls {
@@ -2819,8 +2825,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   outline-offset: 1px;
 }
 .settings-bandwidth-unit {
-  font: 12px/1.5 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--settings-note);
 }
 .settings-bandwidth-apply {
   width: 88px;
@@ -2853,15 +2859,34 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   outline: 1px solid var(--accent);
   outline-offset: 1px;
 }
+/* 设置页占位文字：不用接近不可见的全局 --dim，改用说明色并略降不透明度，
+ * 与已填值（--text/等宽）仍可区分。 */
+.settings-dialog .input::placeholder {
+  color: var(--settings-note);
+  opacity: 0.85;
+}
 
+/* 操作行右对齐：状态文字留左（margin-right:auto），按钮贴右；窄宽按 flex
+ * 换行，状态与按钮各自保持可读，不横向溢出。 */
 .settings-action-row {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 10px;
   flex-wrap: wrap;
 }
 .settings-action-primary { min-width: 88px; height: 44px; }
 .settings-action-secondary { min-width: 120px; height: 44px; }
+/* 设置页禁用按钮：不再整块 --disabled 填充，改为 --line 与 --cell 混合的
+ * 浅一档中性底 + 1px --line 边 + 可读说明色、无阴影；保留 44px 与禁用交互，
+ * 避免看起来像加载失败或坏控件。 */
+.settings-dialog .btn:disabled,
+.settings-dialog .btn-primary:disabled {
+  background: color-mix(in srgb, var(--line) 26%, var(--cell));
+  border-color: var(--line);
+  color: var(--settings-note);
+  box-shadow: none;
+}
 /* 主/次按钮聚焦描边落在面板底上（offset 2px，避免 accent 压在 accent 面）。 */
 .settings-dialog .settings-action-primary:focus-visible,
 .settings-dialog .settings-action-secondary:focus-visible {
@@ -2870,20 +2895,21 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-action-status {
   min-width: 44px;
   min-height: 18px;
-  font: 12px/1.5 var(--font-note);
+  margin-right: auto;
+  font: 12px/1.5 var(--font-ui);
   color: var(--green-text);
 }
 
 .settings-field-error {
   margin: 0;
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   color: var(--danger-text);
   overflow-wrap: anywhere;
 }
 .settings-status-line {
   margin: 0;
-  font: 12px/1.5 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--settings-note);
   overflow-wrap: anywhere;
 }
 /* 动作行与状态行、状态行与不可逆提示：8px（表单 gap 10px 抵消 2px）。 */
@@ -2908,8 +2934,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   gap: 6px;
 }
 .settings-history-label {
-  font: 12px/1.5 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--settings-note);
 }
 .settings-history-input-row {
   display: inline-flex;
@@ -2922,8 +2948,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   font-family: var(--font-mono);
 }
 .settings-history-suffix {
-  font: 12px/1.5 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--settings-note);
 }
 
 /* 关于：四行只读字段，前三行 44px，摘要行可换行增高。 */
@@ -2945,7 +2971,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-about-row:last-child { border-bottom: none; }
 .settings-about-row dt {
   font: 13px/1.4 var(--font-ui);
-  color: var(--dim-strong);
+  color: var(--settings-note);
 }
 .settings-about-row dd {
   margin: 0;
@@ -2956,6 +2982,6 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-about-mono { font-family: var(--font-mono); }
 .settings-about-row-summary { align-items: start; padding: 10px 0; }
 .settings-about-summary {
-  font: 12px/1.6 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.6 var(--font-ui);
+  color: var(--settings-note);
 }

@@ -88,6 +88,7 @@ function PromptBody({
         aria-modal="true"
         aria-label={title}
         className="overlay-panel confirm-dialog prompt-dialog"
+        noValidate
         onSubmit={(e) => {
           e.preventDefault()
           submit()

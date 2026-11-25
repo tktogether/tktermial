@@ -145,6 +145,7 @@ function PermissionBody({
         aria-busy={busy}
         tabIndex={-1}
         className="overlay-panel confirm-dialog permission-dialog"
+        noValidate
         data-testid="remote-permission-dialog"
         onSubmit={(event) => {
           event.preventDefault()

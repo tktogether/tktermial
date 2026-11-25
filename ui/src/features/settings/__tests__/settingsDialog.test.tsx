@@ -13,7 +13,7 @@
 //!   警告；
 //! - 历史：非法值（空/0/3651/5001/小数/科学计数法）不写 store、双错误与
 //!   首错聚焦、合法保存共享 useTransferHistoryStore 并立即裁剪、恢复默认；
-//! - 焦点/关闭：初始焦点关闭按钮、Tab 循环、焦点外逃收回、Esc（isComposing
+//! - 焦点/关闭：初始焦点当前选中主题单选、Tab 循环、焦点外逃收回、Esc（isComposing
 //!   不关闭）、背板 mousedown/mouseup 双确认、alertdialog 让出、关闭回入口；
 //! - 关于：getVersion 成功/失败（未知）；
 //! - App 入口：Settings 按钮非禁用、点击打开、设置打开期间全局快捷键不生效；
@@ -38,6 +38,7 @@ import { listen } from '@tauri-apps/api/event'
 import { downloadDir } from '@tauri-apps/api/path'
 import SettingsDialog from '../SettingsDialog'
 import { ThemeProvider } from '../../../theme/ThemeProvider'
+import { THEME_STORAGE_KEY } from '../../../theme/theme-utils'
 import {
   DEFAULT_TERMINAL_SETTINGS,
   useTerminalSettingsStore,
@@ -197,17 +198,66 @@ function historyRecord(
   }
 }
 
-/** 读取组件样式表并返回指定选择器规则体（支持逗号选择器组；CSS 断言用）。 */
-function cssRule(selector: string): string {
-  const styles = readFileSync(
-    join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
-    'utf-8',
-  ).replace(/\/\*[\s\S]*?\*\//g, '')
-  for (const match of styles.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+/** 读取样式表并返回指定选择器规则体（支持逗号选择器组；CSS 断言用）。 */
+function cssRuleIn(styles: string, selector: string): string {
+  const source = styles.replace(/\/\*[\s\S]*?\*\//g, '')
+  for (const match of source.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     const selectors = match[1].split(',').map((entry) => entry.trim())
     if (selectors.includes(selector)) return match[2]
   }
   throw new Error(`CSS rule not found: ${selector}`)
+}
+
+function cssFile(name: 'components.css' | 'tokens.css'): string {
+  return readFileSync(
+    join(import.meta.dirname, '..', '..', '..', 'styles', name),
+    'utf-8',
+  )
+}
+
+function cssRule(selector: string): string {
+  return cssRuleIn(cssFile('components.css'), selector)
+}
+
+function tokenRule(selector: string): string {
+  return cssRuleIn(cssFile('tokens.css'), selector)
+}
+
+/** 从规则体读取 #RRGGBB 字面量 token（用于对比度计算）。 */
+function hexToken(rule: string, name: string): string {
+  const match = new RegExp(`--${name}:\\s*(#[0-9A-Fa-f]{6})`).exec(rule)
+  if (match === null) throw new Error(`Hex token not found: --${name}`)
+  return match[1]
+}
+
+/** WCAG 2.x 相对亮度与对比度（与 tokens.test.ts 同口径）。 */
+function srgbChannel(channel: number): number {
+  const value = channel / 255
+  return value <= 0.04045
+    ? value / 12.92
+    : ((value + 0.055) / 1.055) ** 2.4
+}
+
+function relativeLuminance(hex: string): number {
+  const value = hex.replace('#', '')
+  const [r, g, b] = [
+    Number.parseInt(value.slice(0, 2), 16),
+    Number.parseInt(value.slice(2, 4), 16),
+    Number.parseInt(value.slice(4, 6), 16),
+  ]
+  return (
+    0.2126 * srgbChannel(r) +
+    0.7152 * srgbChannel(g) +
+    0.0722 * srgbChannel(b)
+  )
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const first = relativeLuminance(foreground)
+  const second = relativeLuminance(background)
+  const lighter = Math.max(first, second)
+  const darker = Math.min(first, second)
+  return (lighter + 0.05) / (darker + 0.05)
 }
 
 beforeEach(() => {
@@ -992,9 +1042,10 @@ describe('完成校验', () => {
     })
     expect(verifyOn().checked).toBe(true)
     expect(document.activeElement).toBe(verifyOn())
+    expect(verifyOn().tabIndex).toBe(0)
   })
 
-  it('后端失败：保持关闭、错误 role=alert、详情入 title，焦点保留', async () => {
+  it('后端失败：保持关闭、错误 role=alert、详情入 title，焦点回到已选中项', async () => {
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'transfer_set_sha256') {
         throw new Error('backend rejected: not initialized')
@@ -1017,7 +1068,10 @@ describe('完成校验', () => {
     )
     expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toBeNull()
     expect(verifyOff().checked).toBe(true)
-    expect(document.activeElement).toBe(on)
+    // 失败不把焦点留在未提交、tabIndex=-1 的“开”上，而是回到已选中的“关”。
+    expect(document.activeElement).toBe(verifyOff())
+    expect(verifyOff().tabIndex).toBe(0)
+    expect(verifyOn().tabIndex).toBe(-1)
   })
 
   it('请求期间 aria-disabled 防重复，完成后恢复并选中新值', async () => {
@@ -1038,6 +1092,10 @@ describe('完成校验', () => {
 
     fireEvent.click(verifyOff())
     expect(verifyCalls()).toHaveLength(1)
+    // 忙碌期间点击另一项被阻止：原生 checked 与焦点都不闪变。
+    expect(verifyOn().checked).toBe(false)
+    expect(verifyOff().checked).toBe(true)
+    expect(document.activeElement).toBe(on)
 
     try {
       expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
@@ -1057,6 +1115,7 @@ describe('完成校验', () => {
     expect(group().getAttribute('aria-disabled')).toBeNull()
     expect(verifyOn().checked).toBe(true)
     expect(document.activeElement).toBe(on)
+    expect(verifyOn().tabIndex).toBe(0)
   })
 
   it('方向键在关/开之间切换并保留焦点', async () => {
@@ -1642,8 +1701,28 @@ describe('历史分区', () => {
 })
 
 describe('焦点与关闭协议', () => {
-  it('初始焦点落关闭按钮', () => {
+  it('初始焦点落当前选中的主题单选（深色）', () => {
     openDialog()
+    const dark = screen.getByTestId('settings-theme-dark') as HTMLInputElement
+    expect(dark.checked).toBe(true)
+    expect(document.activeElement).toBe(dark)
+  })
+
+  it('浅色主题初始焦点落“浅色”单选', () => {
+    window.localStorage.setItem(THEME_STORAGE_KEY, 'light')
+    openDialog()
+    const light = screen.getByTestId('settings-theme-light') as HTMLInputElement
+    expect(light.checked).toBe(true)
+    expect(document.activeElement).toBe(light)
+  })
+
+  it('初始焦点后 Shift+Tab 可回到内容区与关闭按钮', () => {
+    openDialog()
+    const dark = screen.getByTestId('settings-theme-dark')
+    expect(document.activeElement).toBe(dark)
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(screen.getByTestId('settings-content'))
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
     expect(document.activeElement).toBe(screen.getByTestId('settings-close'))
   })
 
@@ -1664,7 +1743,10 @@ describe('焦点与关闭协议', () => {
     outside.textContent = '面板外'
     document.body.appendChild(outside)
     outside.focus()
-    expect(document.activeElement).toBe(close)
+    // 焦点外逃收回初始焦点（当前选中主题单选）。
+    expect(document.activeElement).toBe(
+      screen.getByTestId('settings-theme-dark'),
+    )
     outside.remove()
   })
 
@@ -2033,5 +2115,96 @@ describe('CSS 规格', () => {
     const button = cssRule('.settings-bandwidth-apply')
     expect(button).toContain('width: 88px')
     expect(button).toContain('height: 44px')
+  })
+
+  it('说明/状态文字使用 note token 与 UI 字体，语义色保持不变', () => {
+    expect(cssRule('.settings-dialog')).toContain(
+      '--settings-note: var(--dim-strong)',
+    )
+    expect(cssRule('[data-theme="light"] .settings-dialog')).toContain(
+      '--settings-note: #35413A',
+    )
+
+    const noteRules: Array<[string, string]> = [
+      ['.settings-description', '12px/1.5'],
+      ['.settings-section-effect', '12px/1.5'],
+      ['.settings-status-line', '12px/1.5'],
+      ['.settings-history-label', '12px/1.5'],
+      ['.settings-unit', '12px/1'],
+      ['.settings-bandwidth-unit', '12px/1.5'],
+      ['.settings-history-suffix', '12px/1.5'],
+      ['.settings-about-summary', '12px/1.6'],
+    ]
+    for (const [selector, size] of noteRules) {
+      const rule = cssRule(selector)
+      expect(rule).toContain(`${size} var(--font-ui)`)
+      expect(rule).toContain('color: var(--settings-note)')
+    }
+    const aboutKey = cssRule('.settings-about-row dt')
+    expect(aboutKey).toContain('13px/1.4 var(--font-ui)')
+    expect(aboutKey).toContain('color: var(--settings-note)')
+
+    // 未保存 warn / 已保存 green / 错误 danger-text 仍走语义色。
+    expect(
+      cssRule('.settings-section-effect.settings-effect-unsaved'),
+    ).toContain('color: var(--warn)')
+    expect(cssRule('.settings-status-line.settings-status-warn')).toContain(
+      'color: var(--warn)',
+    )
+    expect(cssRule('.settings-action-status')).toContain(
+      'color: var(--green-text)',
+    )
+    expect(cssRule('.settings-field-error')).toContain(
+      'color: var(--danger-text)',
+    )
+  })
+
+  it('设置页禁用按钮为软中性底 + 1px 线 + note 文字，不再整块 --disabled', () => {
+    for (const selector of [
+      '.settings-dialog .btn:disabled',
+      '.settings-dialog .btn-primary:disabled',
+    ]) {
+      const rule = cssRule(selector)
+      expect(rule).toContain(
+        'background: color-mix(in srgb, var(--line) 26%, var(--cell))',
+      )
+      expect(rule).toContain('border-color: var(--line)')
+      expect(rule).toContain('color: var(--settings-note)')
+      expect(rule).toContain('box-shadow: none')
+      expect(rule).not.toContain('var(--disabled)')
+    }
+  })
+
+  it('操作行按钮右对齐、状态留左，占位文字使用 note 色', () => {
+    expect(cssRule('.settings-action-row')).toContain(
+      'justify-content: flex-end',
+    )
+    expect(cssRule('.settings-action-status')).toContain('margin-right: auto')
+    expect(cssRule('.settings-action-primary')).toContain('height: 44px')
+    expect(cssRule('.settings-action-secondary')).toContain('height: 44px')
+    const placeholder = cssRule('.settings-dialog .input::placeholder')
+    expect(placeholder).toContain('color: var(--settings-note)')
+    expect(placeholder).toContain('opacity: 0.85')
+  })
+
+  it('说明色对 cell/panel 的对比度 ≥4.5:1（浅色 ≥8:1）', () => {
+    const darkTokens = tokenRule(':root')
+    const lightTokens = tokenRule('[data-theme="light"]')
+    const darkNote = hexToken(darkTokens, 'dim-strong')
+    const lightNote = hexToken(
+      cssRule('[data-theme="light"] .settings-dialog'),
+      'settings-note',
+    )
+    const darkCell = hexToken(darkTokens, 'cell')
+    const darkPanel = hexToken(darkTokens, 'panel')
+    const lightCell = hexToken(lightTokens, 'cell')
+    const lightPanel = hexToken(lightTokens, 'panel')
+
+    expect(contrastRatio(lightNote, lightCell)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(lightNote, lightPanel)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(darkNote, darkCell)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(darkNote, darkPanel)).toBeGreaterThanOrEqual(4.5)
+    // 浅色说明文字应明显深于旧 dim-strong，不是勉强达标的 4.5:1。
+    expect(contrastRatio(lightNote, lightCell)).toBeGreaterThanOrEqual(8)
   })
 })

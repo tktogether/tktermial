@@ -57,7 +57,14 @@ export default function VaultOverlay({ mode, onSubmit }: VaultOverlayProps) {
           {t('app.workspace')} · {today}
         </span>
       </div>
-      <form className="vault-card" role="form" aria-label={t(mode === 'create' ? 'vault.createTitle' : 'vault.unlockTitle')} onSubmit={handleSubmit}>
+      <form
+        className="vault-card"
+        role="form"
+        aria-label={t(mode === 'create' ? 'vault.createTitle' : 'vault.unlockTitle')}
+        // 原生校验关闭：口令/确认口令的必填与一致性统一由应用内校验反馈。
+        noValidate
+        onSubmit={handleSubmit}
+      >
         {/* 图签角标记（Round 8）：四角 8px tick 线 + 顶部标注行。 */}
         <span className="vault-tick tl" aria-hidden="true" />
         <span className="vault-tick tr" aria-hidden="true" />

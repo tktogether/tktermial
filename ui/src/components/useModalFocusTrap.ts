@@ -6,7 +6,7 @@
 //! - Tab/Shift+Tab 在面板内首尾循环；焦点落到面板外或 body 时收回；
 //! - `role="alertdialog"`（指纹/确认/冲突）打开时让出焦点与 Tab，不抢回；
 //!   记录设置页内最后一个焦点元素，alertdialog 移除后立即还给该元素
-//!   （不可用时回初始焦点/关闭按钮），不依赖下一次 Tab；
+//!   （不可用时回初始焦点/面板首个可聚焦控件），不依赖下一次 Tab；
 //! - 关闭（卸载）时把焦点归还入口；入口已不在文档时不把焦点留在 body。
 //!
 //! 可聚焦查询排除禁用控件、`tabindex="-1"` 控件与 roving tabindex 的非当前
@@ -23,7 +23,7 @@ export interface ModalFocusTrapOptions {
   open: boolean
   /** 模态面板（`tabindex="-1"` 兜底焦点）。 */
   panelRef: RefObject<HTMLElement | null>
-  /** 初始焦点目标（通常是关闭按钮）。 */
+  /** 初始焦点目标（由调用方指定；设置页为当前选中的主题单选）。 */
   initialFocusRef?: RefObject<HTMLElement | null>
 }
 
@@ -115,13 +115,13 @@ export function useModalFocusTrap({
         ;(event.shiftKey ? items[items.length - 1] : items[0]).focus()
         return
       }
-      if (event.shiftKey && index === 0) {
-        event.preventDefault()
-        items[items.length - 1].focus()
-      } else if (!event.shiftKey && index === items.length - 1) {
-        event.preventDefault()
-        items[0].focus()
-      }
+      // 完全接管 Tab/Shift+Tab：按可聚焦列表前后移动并在首尾循环。不依赖
+      // 浏览器原生 Tab 顺序，保证 roving tabindex / 焦点外逃收回等场景在
+      // 各环境（含无原生 Tab 导航的测试环境）一致。
+      event.preventDefault()
+      const step = event.shiftKey ? -1 : 1
+      const nextIndex = (index + step + items.length) % items.length
+      items[nextIndex].focus()
     }
     // 焦点被移除/失焦到 body（relatedTarget=null）时立即回到面板；在同一
     // 面板内正常切换（relatedTarget 在面板内）不干预。
