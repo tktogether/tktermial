@@ -349,7 +349,7 @@ describe('App 凭证删除（引用计数确认 + 先清引用后删）', () => 
     })
 
     // 两处刷新：凭证库清空；书签引用解除 → 台账认证列回 "—"。
-    expect(await screen.findByText('尚无凭证')).toBeTruthy()
+    expect(await screen.findByText('尚无共享凭证')).toBeTruthy()
     await waitFor(() => {
       expect(authCell(screen.getByTestId('ledger-b1'))).toBe('—')
       expect(authCell(screen.getByTestId('ledger-b2'))).toBe('—')

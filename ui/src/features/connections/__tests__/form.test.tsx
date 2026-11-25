@@ -61,13 +61,13 @@ describe('ConnectionForm 书签表单', () => {
     // 默认不使用凭证：无认证字段。
     expect(screen.queryByLabelText('登录口令')).toBeNull()
 
-    fireEvent.click(screen.getByRole('radio', { name: '口令认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证（随主机加密保存）' }))
     const secret = screen.getByLabelText('登录口令')
     expect(secret).toBeTruthy()
     expect(secret.getAttribute('type')).toBe('password')
     expect(screen.queryByLabelText('私钥（OpenSSH PEM）')).toBeNull()
 
-    fireEvent.click(screen.getByRole('radio', { name: '密钥认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '密钥认证（随主机加密保存）' }))
     expect(screen.getByLabelText('私钥（OpenSSH PEM）')).toBeTruthy()
     expect(screen.getByLabelText('密钥口令（可选）')).toBeTruthy()
     expect(screen.queryByLabelText('登录口令')).toBeNull()
@@ -81,7 +81,7 @@ describe('ConnectionForm 书签表单', () => {
     fireEvent.change(screen.getByLabelText('主机'), { target: { value: '10.0.0.8' } })
     fireEvent.change(screen.getByLabelText('端口'), { target: { value: '2222' } })
     fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'ops' } })
-    fireEvent.click(screen.getByRole('radio', { name: '口令认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证（随主机加密保存）' }))
     fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
 
@@ -202,7 +202,7 @@ describe('Round 4 测试连接（表单内联结果）', () => {
     fireEvent.change(screen.getByLabelText('主机'), { target: { value: '10.0.0.8' } })
     fireEvent.change(screen.getByLabelText('端口'), { target: { value: '2222' } })
     fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'ops' } })
-    fireEvent.click(screen.getByRole('radio', { name: '口令认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证（随主机加密保存）' }))
     fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
 
     fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
@@ -237,7 +237,7 @@ describe('Round 4 测试连接（表单内联结果）', () => {
       hostKey: { state: 'unrecorded' },
     })
     render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
-    fireEvent.click(screen.getByRole('radio', { name: '口令认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证（随主机加密保存）' }))
     fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
     fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
 
@@ -254,7 +254,7 @@ describe('Round 4 测试连接（表单内联结果）', () => {
       hostKey: { state: 'changed', stored: 'SHA256:old', presented: 'SHA256:new' },
     })
     render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={[]} onSave={vi.fn()} onCancel={() => {}} />)
-    fireEvent.click(screen.getByRole('radio', { name: '口令认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证（随主机加密保存）' }))
     fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
     fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
 
@@ -306,6 +306,18 @@ const BOUND_BOOKMARK: Bookmark = {
   last_connected_at: null,
 }
 
+/** 编辑 host-owned 凭证的主机与 summary（名称不作为表单输入显示）。 */
+const HOST_BOOKMARK: Bookmark = { ...BOUND_BOOKMARK, credential_id: 'owned-1' }
+const HOST_CREDENTIALS = [
+  {
+    id: 'owned-1',
+    name: 'db-01',
+    kind: 'password' as const,
+    scope: 'host' as const,
+    owner_bookmark_id: 'b1',
+  },
+]
+
 /** 新建表单必填字段（名称/主机/用户名）一次性填写。 */
 function fillBookmarkBasics(name = 'web-01'): void {
   fireEvent.change(screen.getByLabelText('名称'), { target: { value: name } })
@@ -314,7 +326,7 @@ function fillBookmarkBasics(name = 'web-01'): void {
 }
 
 describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
-  it('新建口令认证：认证区四选、凭证名默认「<主机名> 凭证」可改、固定说明可见', async () => {
+  it('新建口令认证：认证区四选、无凭证名称输入，保存载荷为新建 host-owned（target 为空）', async () => {
     const onSave = vi.fn()
     render(
       <ConnectionForm
@@ -330,75 +342,126 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
     // 凭证库非空：四选齐全（暂不配置 / 选择已有 / 口令 / 密钥）。
     expect(screen.getByRole('radio', { name: '暂不配置凭证' })).toBeTruthy()
     expect(screen.getByRole('radio', { name: '选择已有凭证' })).toBeTruthy()
-    expect(screen.getByRole('radio', { name: '口令认证（保存到凭证库）' })).toBeTruthy()
-    expect(screen.getByRole('radio', { name: '密钥认证（保存到凭证库）' })).toBeTruthy()
+    expect(screen.getByRole('radio', { name: '口令认证（随主机加密保存）' })).toBeTruthy()
+    expect(screen.getByRole('radio', { name: '密钥认证（随主机加密保存）' })).toBeTruthy()
 
     fillBookmarkBasics('web-01')
-    fireEvent.click(screen.getByRole('radio', { name: '口令认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证（随主机加密保存）' }))
 
-    const credentialName = screen.getByLabelText('凭证名称') as HTMLInputElement
-    expect(credentialName.value).toBe('web-01 凭证')
-    expect(screen.getByText('秘密写入本机加密凭证库，保存后界面不回显')).toBeTruthy()
+    // H2b：不再要求凭证名称；host-owned 名称由保存层按主机名自动生成。
+    expect(screen.queryByLabelText('凭证名称')).toBeNull()
+    expect(screen.getByText('保存到本机加密凭证库，随该主机管理；界面不回显')).toBeTruthy()
 
-    fireEvent.change(credentialName, { target: { value: '运维口令' } })
     fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
 
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
     const input = onSave.mock.calls[0][0] as BookmarkFormInput
     expect(input.auth).toEqual({ type: 'password', secret: 's3cret' })
-    expect(input.credentialName).toBe('运维口令')
     expect(input.targetCredentialId).toBeNull()
+    expect('credentialName' in input).toBe(false)
   })
 
-  it('编辑已绑定凭证（N=1）：显示当前绑定；更新材料留空保留并回传目标 id', async () => {
+  it('编辑 host-owned：显示随主机保存 · 口令认证；留空更新同一 credential_id', async () => {
     const onSave = vi.fn()
     render(
       <ConnectionForm
-        bookmark={BOUND_BOOKMARK}
+        bookmark={HOST_BOOKMARK}
         groups={GROUPS}
-        credentials={CREDENTIALS}
-        credentialUsage={{ c1: 1 }}
+        credentials={HOST_CREDENTIALS}
+        credentialUsage={{ 'owned-1': 1 }}
         onSave={onSave}
         onCancel={() => {}}
       />,
     )
 
-    expect(screen.getByText('当前凭证：跳板机口令 · 口令认证 · 1 台主机')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: '更新凭证材料' }))
-
-    expect((screen.getByLabelText('凭证名称') as HTMLInputElement).value).toBe('跳板机口令')
+    expect(screen.getByText('随主机保存 · 口令认证')).toBeTruthy()
+    expect((screen.getByRole('radio', { name: '口令认证（随主机加密保存）' }) as HTMLInputElement).checked).toBe(true)
     expect((screen.getByLabelText('登录口令') as HTMLInputElement).placeholder).toBe('留空则保留')
-    fireEvent.change(screen.getByLabelText('凭证名称'), { target: { value: '日常口令' } })
 
-    // 秘密留空：保留既有口令（auth.secret 为空，target 指向既有凭证）。
+    // 秘密留空：保留既有口令，目标仍是同一 host-owned 凭证。
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
     const input = onSave.mock.calls[0][0] as BookmarkFormInput
     expect(input.auth).toEqual({ type: 'password', secret: '' })
-    expect(input.credentialName).toBe('日常口令')
-    expect(input.targetCredentialId).toBe('c1')
+    expect(input.targetCredentialId).toBe('owned-1')
+    expect('credentialName' in input).toBe(false)
   })
 
-  it('编辑密钥凭证：已设置口令可清除（复选框仅 has_passphrase 时出现）', async () => {
+  it('编辑 host-owned：更新新材料仍指向同一 id，不新增', async () => {
     const onSave = vi.fn()
     render(
       <ConnectionForm
-        bookmark={BOUND_BOOKMARK}
+        bookmark={HOST_BOOKMARK}
         groups={GROUPS}
-        credentials={[{ id: 'c1', name: '部署密钥', kind: 'key' as const, has_passphrase: true }]}
-        credentialUsage={{ c1: 1 }}
+        credentials={HOST_CREDENTIALS}
+        credentialUsage={{ 'owned-1': 1 }}
         onSave={onSave}
         onCancel={() => {}}
       />,
     )
 
-    expect(screen.getByText('当前凭证：部署密钥 · 密钥认证 · 1 台主机')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: '更新凭证材料' }))
-    expect(screen.getByText('密钥口令已设置，不回显')).toBeTruthy()
-    expect((screen.getByLabelText('私钥（OpenSSH PEM）') as HTMLTextAreaElement).placeholder).toBe('留空则保留')
-    expect((screen.getByLabelText('密钥口令（可选）') as HTMLInputElement).placeholder).toBe('留空则保留')
+    fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 'rotated' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    const input = onSave.mock.calls[0][0] as BookmarkFormInput
+    expect(input.auth).toEqual({ type: 'password', secret: 'rotated' })
+    expect(input.targetCredentialId).toBe('owned-1')
+  })
 
+  it('编辑 host-owned 类型切换：必须新材料，保存仍更新同一 id', async () => {
+    const onSave = vi.fn()
+    render(
+      <ConnectionForm
+        bookmark={HOST_BOOKMARK}
+        groups={GROUPS}
+        credentials={HOST_CREDENTIALS}
+        credentialUsage={{ 'owned-1': 1 }}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+    fireEvent.click(screen.getByRole('radio', { name: '密钥认证（随主机加密保存）' }))
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    expect(await screen.findByText('私钥必填')).toBeTruthy()
+    expect(onSave).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('私钥（OpenSSH PEM）'), {
+      target: { value: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    const input = onSave.mock.calls[0][0] as BookmarkFormInput
+    expect(input.auth).toEqual({ type: 'key', pem: expect.stringContaining('OPENSSH PRIVATE KEY') })
+    expect(input.targetCredentialId).toBe('owned-1')
+    expect(input.clearKeyPassphrase).toBeUndefined()
+  })
+
+  it('编辑 host-owned 密钥：已设置口令可清除，保存仍更新同一 id', async () => {
+    const onSave = vi.fn()
+    render(
+      <ConnectionForm
+        bookmark={HOST_BOOKMARK}
+        groups={GROUPS}
+        credentials={[
+          {
+            id: 'owned-1',
+            name: 'db-01',
+            kind: 'key',
+            has_passphrase: true,
+            scope: 'host',
+            owner_bookmark_id: 'b1',
+          },
+        ]}
+        credentialUsage={{ 'owned-1': 1 }}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+
+    expect(screen.getByText('随主机保存 · 密钥认证')).toBeTruthy()
+    expect(screen.getByText('密钥口令已设置，不回显')).toBeTruthy()
     fireEvent.click(screen.getByLabelText('清除密钥口令'))
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
 
@@ -406,27 +469,7 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
     const input = onSave.mock.calls[0][0] as BookmarkFormInput
     expect(input.auth).toEqual({ type: 'key', pem: '' })
     expect(input.clearKeyPassphrase).toBe(true)
-    expect(input.targetCredentialId).toBe('c1')
-  })
-
-  it('类型切换必须新材料：空私钥提交被拦截', async () => {
-    const onSave = vi.fn()
-    render(
-      <ConnectionForm
-        bookmark={BOUND_BOOKMARK}
-        groups={GROUPS}
-        credentials={CREDENTIALS}
-        credentialUsage={{ c1: 1 }}
-        onSave={onSave}
-        onCancel={() => {}}
-      />,
-    )
-    fireEvent.click(screen.getByRole('button', { name: '更新凭证材料' }))
-    fireEvent.click(screen.getByRole('radio', { name: '密钥认证（保存到凭证库）' }))
-    fireEvent.click(screen.getByRole('button', { name: '保存' }))
-
-    expect(await screen.findByText('私钥必填')).toBeTruthy()
-    expect(onSave).not.toHaveBeenCalled()
+    expect(input.targetCredentialId).toBe('owned-1')
   })
 
   it('保存防重入：新书签 id 打开表单时生成一次；保存中禁用按钮且只提交一次', async () => {
@@ -449,7 +492,7 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
       />,
     )
     fillBookmarkBasics('web-01')
-    fireEvent.click(screen.getByRole('radio', { name: '口令认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证（随主机加密保存）' }))
     fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
 
     expect(randomUUID).toHaveBeenCalledTimes(1)
@@ -468,7 +511,7 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
     })
   })
 
-  it('共享凭证（N>1）：显示警告；默认另存为新凭证并仅绑定本主机，不按共享 id 更新', async () => {
+  it('共享凭证（N>1）：默认改口令为新建 host-owned 并仅绑定本主机，不按共享 id 更新', async () => {
     const onSave = vi.fn()
     render(
       <ConnectionForm
@@ -481,19 +524,96 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
       />,
     )
 
-    expect(screen.getByText('该凭证同时被 2 台主机使用，修改材料会影响全部主机')).toBeTruthy()
-    expect(screen.queryByRole('button', { name: '更新凭证材料' })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '另存为新凭证并仅绑定本主机' }))
+    expect(screen.getByText('共享凭证 · 跳板机口令 · 口令认证 · 2 台主机')).toBeTruthy()
+    expect(
+      screen.getByText('输入口令或密钥将新建随主机保存的凭证并仅绑定本主机，共享凭证不受影响'),
+    ).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '更新随主机保存的材料' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '改为随主机保存' }))
 
-    expect((screen.getByLabelText('凭证名称') as HTMLInputElement).value).toBe('db-01 凭证')
+    expect(screen.queryByLabelText('凭证名称')).toBeNull()
     fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 'only-this-host' } })
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
 
+    // 默认路径不弹共享危险确认：只新建 host-owned（target=null）。
+    expect(screen.queryByRole('alertdialog')).toBeNull()
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
     const input = onSave.mock.calls[0][0] as BookmarkFormInput
     expect(input.auth).toEqual({ type: 'password', secret: 'only-this-host' })
-    expect(input.credentialName).toBe('db-01 凭证')
     expect(input.targetCredentialId).toBeNull()
+    expect('credentialName' in input).toBe(false)
+  })
+
+  it('共享凭证：显式“更新共享凭证”经危险确认后才回传共享 id', async () => {
+    const onSave = vi.fn()
+    render(
+      <ConnectionForm
+        bookmark={BOUND_BOOKMARK}
+        groups={GROUPS}
+        credentials={CREDENTIALS}
+        credentialUsage={{ c1: 2 }}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '更新共享凭证' }))
+    expect(screen.getByText('正在更新共享凭证：该凭证同时被 2 台主机使用，修改材料会影响全部主机')).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 'shared-new' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('该凭证同时被 2 台主机使用')
+    expect(onSave).not.toHaveBeenCalled()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '更新共享凭证（影响 2 台主机）' }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    const input = onSave.mock.calls[0][0] as BookmarkFormInput
+    expect(input.auth).toEqual({ type: 'password', secret: 'shared-new' })
+    expect(input.targetCredentialId).toBe('c1')
+  })
+
+  it('选择已有凭证：下拉只列共享凭证，host-owned 不出现在选项中', () => {
+    const onSave = vi.fn()
+    render(
+      <ConnectionForm
+        bookmark={null}
+        groups={GROUPS}
+        credentials={[
+          ...CREDENTIALS,
+          {
+            id: 'owned-1',
+            name: 'db-01',
+            kind: 'password',
+            scope: 'host',
+            owner_bookmark_id: 'b1',
+          },
+        ]}
+        credentialUsage={{ c1: 1, 'owned-1': 1 }}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: '选择已有凭证' }))
+    const options = within(screen.getByLabelText('选择凭证')).getAllByRole('option')
+    expect(options).toHaveLength(1)
+    expect(options[0]!.textContent).toContain('跳板机口令')
+    expect(screen.getByText('仅显示共享凭证；随主机保存的凭证在编辑主机中管理')).toBeTruthy()
+  })
+
+  it('只有 host-owned 凭证时不出现“选择已有凭证”选项', () => {
+    render(
+      <ConnectionForm
+        bookmark={null}
+        groups={GROUPS}
+        credentials={HOST_CREDENTIALS}
+        credentialUsage={{ 'owned-1': 1 }}
+        onSave={vi.fn()}
+        onCancel={() => {}}
+      />,
+    )
+    expect(screen.queryByRole('radio', { name: '选择已有凭证' })).toBeNull()
   })
 
   it('悬空 credential_id：默认暂不配置、提示原凭证已删除，保存解绑', async () => {
@@ -517,7 +637,6 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
     const input = onSave.mock.calls[0][0] as BookmarkFormInput
     expect(input.auth).toEqual({ type: 'none' })
-    expect(input.credentialName).toBeUndefined()
     expect(input.targetCredentialId).toBeUndefined()
   })
 
@@ -545,7 +664,6 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
     const input = onSave.mock.calls[0][0] as BookmarkFormInput
     expect(input.auth).toEqual({ type: 'none' })
-    expect(input.credentialName).toBeUndefined()
     expect(input.targetCredentialId).toBeUndefined()
     expect(input.id).toBe('b1')
   })
@@ -594,18 +712,18 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
       />,
     )
     fillBookmarkBasics('web-01')
-    fireEvent.click(screen.getByRole('radio', { name: '口令认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '口令认证（随主机加密保存）' }))
     fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 's3cret' } })
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
 
-    expect(await screen.findByText('保存失败：vault write failed')).toBeTruthy()
+    expect(await screen.findByText('保存未完成：vault write failed')).toBeTruthy()
     expect(screen.getByRole('form')).toBeTruthy()
     // 失败后保存按钮恢复可用（允许修正后重试）。
     expect((screen.getByRole('button', { name: '保存' }) as HTMLButtonElement).disabled).toBe(false)
   })
 })
 
-describe('书签保存流程（persistBookmark：凭证创建/更新/回滚）', () => {
+describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理/回滚）', () => {
   const NEW_INPUT: BookmarkFormInput = {
     id: 'b-new',
     name: 'web-01',
@@ -614,41 +732,93 @@ describe('书签保存流程（persistBookmark：凭证创建/更新/回滚）',
     username: 'ops',
     groupId: null,
     auth: { type: 'password', secret: 's3cret' },
-    credentialName: '运维口令',
     targetCredentialId: null,
   }
 
-  it('新建：只创建一条具名凭证，成功后 upsert 书签绑定该 id', async () => {
-    const add = vi.fn(async () => 'new-cred')
-    const update = vi.fn(async (_input: CredentialUpdateInput) => {})
-    const upsert = vi.fn(async () => {})
-    const remove = vi.fn(async () => {})
-    await persistBookmark(NEW_INPUT, {
-      bookmarks: [],
-      addCredential: add,
-      updateCredential: update,
-      upsertBookmark: upsert,
-      deleteCredential: remove,
-      rollbackKeptMessage: (name) => `凭证「${name}」已创建但未绑定，已保留为未使用`,
-    })
+  const HOST_SUMMARY = {
+    id: 'owned-1',
+    name: 'db-01',
+    kind: 'password' as const,
+    scope: 'host' as const,
+    owner_bookmark_id: 'b1',
+  }
 
-    expect(add).toHaveBeenCalledTimes(1)
-    expect(add).toHaveBeenCalledWith({
-      name: '运维口令',
+  type BookmarkSaveMockDeps = Parameters<typeof persistBookmark>[1] & {
+    addCredential: ReturnType<typeof vi.fn>
+    updateCredential: ReturnType<typeof vi.fn>
+    upsertBookmark: ReturnType<typeof vi.fn>
+    deleteCredential: ReturnType<typeof vi.fn>
+    deleteOwnedCredentialForBookmark: ReturnType<typeof vi.fn>
+  }
+
+  function baseDeps(
+    overrides: Partial<Parameters<typeof persistBookmark>[1]> = {},
+  ): BookmarkSaveMockDeps {
+    const deps = {
+      bookmarks: [] as Bookmark[],
+      credentials: [] as {
+        id: string
+        name: string
+        kind: 'password' | 'key'
+        scope?: 'shared' | 'host'
+        owner_bookmark_id?: string | null
+      }[],
+      addCredential: vi.fn(async () => 'new-cred'),
+      updateCredential: vi.fn(async (_input: CredentialUpdateInput) => {}),
+      upsertBookmark: vi.fn(async () => {}),
+      deleteCredential: vi.fn(async () => {}),
+      deleteOwnedCredentialForBookmark: vi.fn(async () => false),
+      rollbackKeptMessage: (name: string) => `凭证「${name}」已创建但未绑定，已保留为未使用`,
+      cleanupFailedMessage: (reason: string) => `旧的本机凭证清理失败：${reason}`,
+      ...overrides,
+    }
+    return deps as BookmarkSaveMockDeps
+  }
+
+  it('新建口令：创建一条 host-owned 凭证（owner=书签 id、名称自动取主机名），upsert 绑定该 id', async () => {
+    const deps = baseDeps()
+    await persistBookmark(NEW_INPUT, deps)
+
+    expect(deps.addCredential).toHaveBeenCalledTimes(1)
+    expect(deps.addCredential).toHaveBeenCalledWith({
+      name: 'web-01',
       kind: { Password: { secret: 's3cret' } },
+      owner_bookmark_id: 'b-new',
     })
-    expect(update).not.toHaveBeenCalled()
-    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+    expect(deps.updateCredential).not.toHaveBeenCalled()
+    expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({
       id: 'b-new',
       credential_id: 'new-cred',
     }))
-    expect(remove).not.toHaveBeenCalled()
+    expect(deps.deleteCredential).not.toHaveBeenCalled()
+    expect(deps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
   })
 
-  it('编辑：目标凭证 id + 空白秘密 → 仅更新名称/元数据，不新增凭证', async () => {
-    const add = vi.fn(async () => 'must-not-happen')
-    const update = vi.fn(async (_input: CredentialUpdateInput) => {})
-    const upsert = vi.fn(async () => {})
+  it('新建密钥：host-owned 名称同样自动生成，秘密不进入书签', async () => {
+    const deps = baseDeps()
+    await persistBookmark(
+      {
+        ...NEW_INPUT,
+        auth: { type: 'key', pem: 'PEM-BODY', passphrase: 'keypass' },
+      },
+      deps,
+    )
+
+    expect(deps.addCredential).toHaveBeenCalledWith({
+      name: 'web-01',
+      kind: { Key: { pem: 'PEM-BODY', passphrase: 'keypass' } },
+      owner_bookmark_id: 'b-new',
+    })
+    const upserted = deps.upsertBookmark.mock.calls[0]![0]!
+    expect(upserted.credential_id).toBe('new-cred')
+    expect(JSON.stringify(upserted)).not.toContain('PEM-BODY')
+  })
+
+  it('编辑 host-owned：留空秘密保留，更新同一 id 且不新增、不清理', async () => {
+    const deps = baseDeps({
+      bookmarks: [HOST_BOOKMARK],
+      credentials: [HOST_SUMMARY],
+    })
     await persistBookmark(
       {
         id: 'b1',
@@ -658,35 +828,29 @@ describe('书签保存流程（persistBookmark：凭证创建/更新/回滚）',
         username: 'root',
         groupId: null,
         auth: { type: 'password', secret: '' },
-        credentialName: '日常口令',
-        targetCredentialId: 'c1',
+        targetCredentialId: 'owned-1',
       },
-      {
-        bookmarks: [BOUND_BOOKMARK],
-        addCredential: add,
-        updateCredential: update,
-        upsertBookmark: upsert,
-        deleteCredential: vi.fn(async () => {}),
-        rollbackKeptMessage: (name) => `${name} 未使用`,
-      },
+      deps,
     )
 
-    expect(add).not.toHaveBeenCalled()
-    expect(update).toHaveBeenCalledTimes(1)
-    const updated = update.mock.calls[0]![0]!
-    expect(updated.id).toBe('c1')
-    expect(updated.name).toBe('日常口令')
+    expect(deps.addCredential).not.toHaveBeenCalled()
+    expect(deps.updateCredential).toHaveBeenCalledTimes(1)
+    const updated = deps.updateCredential.mock.calls[0]![0]!
+    expect(updated.id).toBe('owned-1')
+    expect(updated.name).toBe('db-01')
     expect(updated.kind).toBeUndefined()
-    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+    expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({
       id: 'b1',
-      credential_id: 'c1',
+      credential_id: 'owned-1',
     }))
+    expect(deps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
   })
 
-  it('编辑改口令：走 update 携带新材料，不新增凭证', async () => {
-    const add = vi.fn(async () => 'must-not-happen')
-    const update = vi.fn(async (_input: CredentialUpdateInput) => {})
-    const upsert = vi.fn(async () => {})
+  it('编辑 host-owned 改口令/切换类型：更新同一 id 新材料，不新增', async () => {
+    const deps = baseDeps({
+      bookmarks: [HOST_BOOKMARK],
+      credentials: [HOST_SUMMARY],
+    })
     await persistBookmark(
       {
         id: 'b1',
@@ -695,31 +859,22 @@ describe('书签保存流程（persistBookmark：凭证创建/更新/回滚）',
         port: 22,
         username: 'root',
         groupId: null,
-        auth: { type: 'password', secret: 'rotated' },
-        credentialName: '日常口令',
-        targetCredentialId: 'c1',
+        auth: { type: 'key', pem: 'NEW-PEM' },
+        targetCredentialId: 'owned-1',
       },
-      {
-        bookmarks: [BOUND_BOOKMARK],
-        addCredential: add,
-        updateCredential: update,
-        upsertBookmark: upsert,
-        deleteCredential: vi.fn(async () => {}),
-        rollbackKeptMessage: (name) => `${name} 未使用`,
-      },
+      deps,
     )
 
-    expect(add).not.toHaveBeenCalled()
-    expect(update).toHaveBeenCalledTimes(1)
-    const updated = update.mock.calls[0]![0]!
-    expect(updated.id).toBe('c1')
-    expect(updated.kind).toEqual({ Password: { secret: 'rotated' } })
-    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({ credential_id: 'c1' }))
+    expect(deps.addCredential).not.toHaveBeenCalled()
+    expect(deps.updateCredential.mock.calls[0]![0]!.kind).toEqual({ Key: { pem: 'NEW-PEM' } })
+    expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({ credential_id: 'owned-1' }))
   })
 
-  it('编辑密钥：仅空白 PEM 视为留空保留，不覆盖原私钥', async () => {
-    const add = vi.fn(async () => 'must-not-happen')
-    const update = vi.fn(async (_input: CredentialUpdateInput) => {})
+  it('编辑 host-owned 密钥：仅空白 PEM 视为留空保留，不覆盖原私钥', async () => {
+    const deps = baseDeps({
+      bookmarks: [HOST_BOOKMARK],
+      credentials: [{ ...HOST_SUMMARY, kind: 'key' }],
+    })
     await persistBookmark(
       {
         id: 'b1',
@@ -729,30 +884,195 @@ describe('书签保存流程（persistBookmark：凭证创建/更新/回滚）',
         username: 'root',
         groupId: null,
         auth: { type: 'key', pem: '   \n\t ' },
-        credentialName: '部署密钥',
-        targetCredentialId: 'c1',
+        targetCredentialId: 'owned-1',
       },
-      {
-        bookmarks: [BOUND_BOOKMARK],
-        addCredential: add,
-        updateCredential: update,
-        upsertBookmark: vi.fn(async () => {}),
-        deleteCredential: vi.fn(async () => {}),
-        rollbackKeptMessage: (name) => `${name} 未使用`,
-      },
+      deps,
     )
 
-    expect(add).not.toHaveBeenCalled()
-    expect(update).toHaveBeenCalledTimes(1)
-    expect(update.mock.calls[0]![0]!.kind).toBeUndefined()
+    expect(deps.addCredential).not.toHaveBeenCalled()
+    expect(deps.updateCredential.mock.calls[0]![0]!.kind).toBeUndefined()
+  })
+
+  it('共享凭证改口令：新建 host-owned 并绑定本机，不修改共享凭证', async () => {
+    const deps = baseDeps({
+      bookmarks: [BOUND_BOOKMARK],
+      credentials: [{ id: 'c1', name: '跳板机口令', kind: 'password' }],
+    })
+    await persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'password', secret: 'only-this-host' },
+        targetCredentialId: null,
+      },
+      deps,
+    )
+
+    expect(deps.updateCredential).not.toHaveBeenCalled()
+    expect(deps.addCredential).toHaveBeenCalledWith({
+      name: 'db-01',
+      kind: { Password: { secret: 'only-this-host' } },
+      owner_bookmark_id: 'b1',
+    })
+    expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'b1',
+      credential_id: 'new-cred',
+    }))
+    // 旧绑定是共享凭证：不触发 host-owned 清理。
+    expect(deps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
+  })
+
+  it('显式更新共享凭证：按共享 id 更新材料，不新建 host-owned', async () => {
+    const deps = baseDeps({
+      bookmarks: [BOUND_BOOKMARK],
+      credentials: [{ id: 'c1', name: '跳板机口令', kind: 'password' }],
+    })
+    await persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'password', secret: 'shared-new' },
+        targetCredentialId: 'c1',
+      },
+      deps,
+    )
+
+    expect(deps.addCredential).not.toHaveBeenCalled()
+    expect(deps.updateCredential.mock.calls[0]![0]).toEqual({
+      id: 'c1',
+      name: '跳板机口令',
+      kind: { Password: { secret: 'shared-new' } },
+      clearKeyPassphrase: false,
+    })
+    expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({ credential_id: 'c1' }))
+    expect(deps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
+  })
+
+  it('host-owned 切换为共享/暂不配置：upsert 成功后清理旧 owned 凭证', async () => {
+    const deps = baseDeps({
+      bookmarks: [HOST_BOOKMARK],
+      credentials: [
+        HOST_SUMMARY,
+        { id: 'c1', name: '跳板机口令', kind: 'password' },
+      ],
+      deleteOwnedCredentialForBookmark: vi.fn(async () => true),
+    })
+    await persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'existing', credentialId: 'c1' },
+      },
+      deps,
+    )
+
+    expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({ credential_id: 'c1' }))
+    expect(deps.deleteOwnedCredentialForBookmark).toHaveBeenCalledWith('b1')
+
+    const noneDeps = baseDeps({
+      bookmarks: [HOST_BOOKMARK],
+      credentials: [HOST_SUMMARY],
+      deleteOwnedCredentialForBookmark: vi.fn(async () => true),
+    })
+    await persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'none' },
+      },
+      noneDeps,
+    )
+    expect(noneDeps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({ credential_id: null }))
+    expect(noneDeps.deleteOwnedCredentialForBookmark).toHaveBeenCalledWith('b1')
+  })
+
+  it('旧绑定悬空或共享：不触发 host-owned 清理（不误删共享/未知凭证）', async () => {
+    const danglingDeps = baseDeps({
+      bookmarks: [{ ...BOUND_BOOKMARK, credential_id: 'deleted-cred' }],
+      credentials: [],
+      deleteOwnedCredentialForBookmark: vi.fn(async () => true),
+    })
+    await persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'none' },
+      },
+      danglingDeps,
+    )
+    expect(danglingDeps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
+
+    const sharedDeps = baseDeps({
+      bookmarks: [BOUND_BOOKMARK],
+      credentials: [{ id: 'c1', name: '跳板机口令', kind: 'password' }],
+      deleteOwnedCredentialForBookmark: vi.fn(async () => true),
+    })
+    await persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'none' },
+      },
+      sharedDeps,
+    )
+    expect(sharedDeps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
+  })
+
+  it('旧 owned 清理失败：书签已保存但上抛可重试说明（不静默）', async () => {
+    const deps = baseDeps({
+      bookmarks: [HOST_BOOKMARK],
+      credentials: [HOST_SUMMARY],
+      deleteOwnedCredentialForBookmark: vi.fn(async () => {
+        throw new Error('vault write failed')
+      }),
+    })
+    await expect(persistBookmark(
+      {
+        id: 'b1',
+        name: 'db-01',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'none' },
+      },
+      deps,
+    )).rejects.toThrow('旧的本机凭证清理失败：vault write failed')
+    // 绑定已改为未配置；重试保存可再次尝试清理。
+    expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({ credential_id: null }))
   })
 
   it('更新材料成功但书签 upsert 失败：不回滚已更新凭证，错误上抛可重试', async () => {
-    const add = vi.fn(async () => 'must-not-happen')
-    const update = vi.fn(async (_input: CredentialUpdateInput) => {})
-    const remove = vi.fn(async () => {})
-    const upsert = vi.fn(async () => {
-      throw new Error('bookmarks write failed')
+    const deps = baseDeps({
+      bookmarks: [HOST_BOOKMARK],
+      credentials: [HOST_SUMMARY],
+      upsertBookmark: vi.fn(async () => {
+        throw new Error('bookmarks write failed')
+      }),
     })
     await expect(persistBookmark(
       {
@@ -763,56 +1083,62 @@ describe('书签保存流程（persistBookmark：凭证创建/更新/回滚）',
         username: 'root',
         groupId: null,
         auth: { type: 'password', secret: 'rotated' },
-        credentialName: '日常口令',
-        targetCredentialId: 'c1',
+        targetCredentialId: 'owned-1',
       },
-      {
-        bookmarks: [BOUND_BOOKMARK],
-        addCredential: add,
-        updateCredential: update,
-        upsertBookmark: upsert,
-        deleteCredential: remove,
-        rollbackKeptMessage: (name) => `${name} 未使用`,
-      },
+      deps,
     )).rejects.toThrow('bookmarks write failed')
 
     // 材料轮换已持久化（重试保存安全）；不得删除既有凭证或误报回滚。
-    expect(update).toHaveBeenCalledTimes(1)
-    expect(add).not.toHaveBeenCalled()
-    expect(remove).not.toHaveBeenCalled()
+    expect(deps.updateCredential).toHaveBeenCalledTimes(1)
+    expect(deps.addCredential).not.toHaveBeenCalled()
+    expect(deps.deleteCredential).not.toHaveBeenCalled()
+    expect(deps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
   })
 
-  it('upsert 失败：删除刚建凭证回滚，错误继续上抛', async () => {
-    const add = vi.fn(async () => 'new-cred')
-    const remove = vi.fn(async () => {})
-    const upsert = vi.fn(async () => {
-      throw new Error('bookmarks write failed')
-    })
-    await expect(persistBookmark(NEW_INPUT, {
-      bookmarks: [],
-      addCredential: add,
-      updateCredential: vi.fn(async () => {}),
-      upsertBookmark: upsert,
-      deleteCredential: remove,
-      rollbackKeptMessage: (name) => `${name} 未使用`,
-    })).rejects.toThrow('bookmarks write failed')
-    expect(remove).toHaveBeenCalledWith('new-cred')
-  })
-
-  it('回滚删除也失败：不得静默，错误标注凭证保留为「未使用」', async () => {
-    const remove = vi.fn(async () => {
-      throw new Error('delete failed')
-    })
-    await expect(persistBookmark(NEW_INPUT, {
-      bookmarks: [],
-      addCredential: vi.fn(async () => 'new-cred'),
-      updateCredential: vi.fn(async () => {}),
+  it('upsert 失败：删除刚建 host-owned 凭证回滚，错误继续上抛', async () => {
+    const deps = baseDeps({
       upsertBookmark: vi.fn(async () => {
         throw new Error('bookmarks write failed')
       }),
-      deleteCredential: remove,
-      rollbackKeptMessage: (name) => `凭证「${name}」已创建但未绑定，已保留为未使用`,
-    })).rejects.toThrow('已保留为未使用')
+    })
+    await expect(persistBookmark(NEW_INPUT, deps)).rejects.toThrow('bookmarks write failed')
+    expect(deps.deleteCredential).toHaveBeenCalledWith('new-cred')
+    expect(deps.deleteOwnedCredentialForBookmark).not.toHaveBeenCalled()
+  })
+
+  it('回滚删除也失败：不得静默，错误标注凭证保留为「未使用」', async () => {
+    const deps = baseDeps({
+      addCredential: vi.fn(async () => 'new-cred'),
+      upsertBookmark: vi.fn(async () => {
+        throw new Error('bookmarks write failed')
+      }),
+      deleteCredential: vi.fn(async () => {
+        throw new Error('delete failed')
+      }),
+      rollbackKeptMessage: (name: string) => `凭证「${name}」已创建但未绑定，已保留为未使用`,
+    })
+    await expect(persistBookmark(NEW_INPUT, deps)).rejects.toThrow('已保留为未使用')
+  })
+
+  it('目标凭证名称取自库中既有名称，更新不改名', async () => {
+    const deps = baseDeps({
+      bookmarks: [BOUND_BOOKMARK],
+      credentials: [{ id: 'c1', name: '原名', kind: 'password' }],
+    })
+    await persistBookmark(
+      {
+        id: 'b1',
+        name: '改名后的主机',
+        host: '10.0.0.9',
+        port: 22,
+        username: 'root',
+        groupId: null,
+        auth: { type: 'password', secret: 'rotated' },
+        targetCredentialId: 'c1',
+      },
+      deps,
+    )
+    expect(deps.updateCredential.mock.calls[0]![0]!.name).toBe('原名')
   })
 })
 

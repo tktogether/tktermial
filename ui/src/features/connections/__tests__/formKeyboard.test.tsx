@@ -324,7 +324,7 @@ describe('S7 ConnectionForm 焦点与键盘', () => {
     render(<ConnectionForm bookmark={null} groups={GROUPS} credentials={CREDENTIALS} onSave={onSave} onCancel={() => {}} />)
 
     fillConnectionBasics()
-    fireEvent.click(screen.getByRole('radio', { name: '密钥认证（保存到凭证库）' }))
+    fireEvent.click(screen.getByRole('radio', { name: '密钥认证（随主机加密保存）' }))
     fireEvent.change(screen.getByLabelText('私钥（OpenSSH PEM）'), {
       target: { value: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----' },
     })

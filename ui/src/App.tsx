@@ -21,6 +21,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
+  ArrowRightLeft,
   KeyRound,
   ListChecks,
   Maximize2,
@@ -47,10 +48,12 @@ import HostKeyDialog from './components/HostKeyDialog'
 import OverlayBackdrop from './components/OverlayBackdrop'
 import {
   addCredential,
+  convertCredentialToHost,
   deleteBookmark as apiDeleteBookmark,
   deleteCredential,
   deleteCredentialWithCleanup,
   deleteGroup as apiDeleteGroup,
+  deleteOwnedCredentialForBookmark,
   forgetKnownHost,
   listBookmarks,
   listCredentials,
@@ -283,6 +286,23 @@ function AppShell() {
     }
     return counts
   }, [bookmarks])
+  // H2：凭证库只管理共享凭证（旧数据无 scope 视为共享）；host-owned 随主机
+  // 管理，只在编辑主机中作为当前绑定出现。
+  const sharedCredentials = useMemo(
+    () => credentials.filter((credential) => credential.scope !== 'host'),
+    [credentials],
+  )
+  // “整理单主机凭证”候选：共享且仅被 1 台主机引用（只加 owner 绑定，不复制
+  // 或删除秘密，也不改主机 credential_id）。
+  const singleHostShared = useMemo(
+    () =>
+      sharedCredentials.filter(
+        (credential) =>
+          credentialUsage[credential.id] === 1 &&
+          bookmarks.some((bookmark) => bookmark.credential_id === credential.id),
+      ),
+    [bookmarks, credentialUsage, sharedCredentials],
+  )
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
   // 全局传输总览（F3 Task 2）：主窗 header 入口；独立状态，关闭不影响
@@ -300,6 +320,17 @@ function AppShell() {
   // 凭证/书签数据刷新失败（R1 C4）：独立于删除状态显示，提供[重试刷新]，
   // 两阶段失败与刷新失败可同时可见。
   const [credentialRefreshError, setCredentialRefreshError] = useState<string | null>(null)
+  // H2b：删除主机后清理 host-owned 凭证失败（书签已删除，秘密仍在）；保留
+  // 可重试入口，不把主机恢复为已存在。
+  const [ownedCleanupError, setOwnedCleanupError] = useState<{
+    bookmarkId: string
+    message: string
+  } | null>(null)
+  // H2b “整理单主机凭证”：待确认列表（批量或单条）、忙碌、部分失败汇总与成功提示。
+  const [pendingConvert, setPendingConvert] = useState<CredentialSummary[] | null>(null)
+  const [convertBusy, setConvertBusy] = useState(false)
+  const [convertError, setConvertError] = useState<string | null>(null)
+  const [convertNotice, setConvertNotice] = useState<string | null>(null)
   // 接通前预检拦截（S2）：未配置/悬空凭证 → 确认对话框 → 打开主机编辑表单，
   // 不创建页签。
   const [pendingConnectBlock, setPendingConnectBlock] = useState<{
@@ -1488,17 +1519,28 @@ function AppShell() {
 
   const saveBookmark = useCallback(
     async (input: BookmarkFormInput): Promise<void> => {
-      // S1 显式保存：凭证库单一真相；新建凭证→书签 upsert，失败回滚删凭证。
+      // S1/H2 显式保存：主机口令/密钥创建或更新 host-owned 凭证；书签 upsert
+      // 失败回滚刚建凭证，切换到共享/暂不配置后清理旧 host-owned。
       // 失败错误上抛给表单（表单内错误行 + 保持覆盖层打开）。
-      await persistBookmark(input, {
-        bookmarks,
-        addCredential,
-        updateCredential,
-        upsertBookmark,
-        deleteCredential,
-        rollbackKeptMessage: (credentialName) =>
-          t('form.rollbackKept', { name: credentialName }),
-      })
+      try {
+        await persistBookmark(input, {
+          bookmarks,
+          credentials,
+          addCredential,
+          updateCredential,
+          upsertBookmark,
+          deleteCredential,
+          deleteOwnedCredentialForBookmark,
+          rollbackKeptMessage: (credentialName) =>
+            t('form.rollbackKept', { name: credentialName }),
+          cleanupFailedMessage: (reason) => t('form.cleanupFailed', { reason }),
+        })
+      } catch (error) {
+        // 失败可能发生在书签已写入之后（旧 owned 清理失败）：刷新快照，
+        // 避免用户取消后列表仍显示旧绑定；原始错误优先上抛。
+        await refresh().catch(() => {})
+        throw error
+      }
       setOverlay(null)
       const fresh = await refresh()
       // I1：本次编辑的主机若正处于凭证类失败态且已恢复可接通，清除失败态
@@ -1512,7 +1554,7 @@ function AppShell() {
         )
       }
     },
-    [bookmarks, refresh, resumeFailedPaneAfterRepair, t],
+    [bookmarks, credentials, refresh, resumeFailedPaneAfterRepair, t],
   )
 
   /** 新建/编辑分组（Round 4 分组编辑）：existing 提供时按同 id upsert 更新
@@ -1530,10 +1572,41 @@ function AppShell() {
     async (bookmark: Bookmark): Promise<void> => {
       await apiDeleteBookmark(bookmark.id)
       setSelectedId((prev) => (prev === bookmark.id ? null : prev))
+      // H2b：书签删除后清理其 host-owned 凭证；失败保留可重试错误（不恢复
+      // 书签）。共享凭证不在此路径删除。
+      try {
+        await deleteOwnedCredentialForBookmark(bookmark.id)
+        setOwnedCleanupError((prev) =>
+          prev !== null && prev.bookmarkId === bookmark.id ? null : prev,
+        )
+      } catch (error) {
+        setOwnedCleanupError({
+          bookmarkId: bookmark.id,
+          message: t('app.ownedCleanupFailed', {
+            name: bookmark.name,
+            reason: describeError(error),
+          }),
+        })
+      }
       await refresh()
     },
-    [refresh],
+    [refresh, t],
   )
+
+  /** 重试清理已删除主机遗留的 host-owned 凭证（幂等；无绑定返回 false）。 */
+  const retryOwnedCleanup = useCallback(async (): Promise<void> => {
+    const target = ownedCleanupError
+    if (target === null) return
+    try {
+      await deleteOwnedCredentialForBookmark(target.bookmarkId)
+      setOwnedCleanupError(null)
+    } catch (error) {
+      setOwnedCleanupError({
+        ...target,
+        message: t('app.ownedCleanupRetryFailed', { reason: describeError(error) }),
+      })
+    }
+  }, [ownedCleanupError, t])
 
   const removeGroup = useCallback(
     async (group: Group): Promise<void> => {
@@ -1564,6 +1637,8 @@ function AppShell() {
    * 失败保留错误并提供[重试刷新]，不静默丢弃。 */
   const openCredentials = useCallback((): void => {
     setOverlay({ type: 'credentials' })
+    setConvertError(null)
+    setConvertNotice(null)
     void reloadCredentialData()
   }, [reloadCredentialData])
 
@@ -1614,6 +1689,47 @@ function AppShell() {
       }
     },
     [reloadCredentialData, t],
+  )
+
+  /** 把仅在单台主机使用的共享凭证转为随主机保存（H2b）：逐条执行并汇总
+   * 部分失败；不复制/删除秘密，不改主机 credential_id。 */
+  const runConvertToHost = useCallback(
+    async (list: CredentialSummary[]): Promise<void> => {
+      setConvertBusy(true)
+      setConvertError(null)
+      setConvertNotice(null)
+      const failures: string[] = []
+      let converted = 0
+      for (const credential of list) {
+        const owner = bookmarks.find((bookmark) => bookmark.credential_id === credential.id)
+        if (owner === undefined) {
+          failures.push(
+            `${credential.name}：${t('credentials.convertNotReferenced')}`,
+          )
+          continue
+        }
+        try {
+          await convertCredentialToHost(credential.id, owner.id)
+          converted += 1
+        } catch (error) {
+          failures.push(`${credential.name}：${describeError(error)}`)
+        }
+      }
+      await reloadCredentialData()
+      setConvertBusy(false)
+      if (failures.length > 0) {
+        setConvertError(
+          t('credentials.convertPartial', {
+            converted,
+            failed: failures.length,
+            items: failures.join('；'),
+          }),
+        )
+      } else {
+        setConvertNotice(t('credentials.convertDone', { count: converted }))
+      }
+    },
+    [bookmarks, reloadCredentialData, t],
   )
 
   const saveCredential = useCallback(
@@ -1764,6 +1880,7 @@ function AppShell() {
           <button
             type="button"
             className="icon-btn"
+            data-testid="credentials-open"
             aria-label={t('app.credentials')}
             title={t('app.credentials')}
             onClick={openCredentials}
@@ -1865,6 +1982,18 @@ function AppShell() {
         </>
         )}
         <section className="content-area">
+          {ownedCleanupError !== null && (
+            <div className="app-error-bar" role="alert">
+              <span>{ownedCleanupError.message}</span>
+              <button
+                type="button"
+                className="row-btn app-error-retry"
+                onClick={() => void retryOwnedCleanup()}
+              >
+                {t('app.ownedCleanupRetry')}
+              </button>
+            </div>
+          )}
           {tabs.length > 0 && (
             <TabBar
               tabs={tabs}
@@ -1995,9 +2124,24 @@ function AppShell() {
                 </button>
               </div>
             )}
+            <p className="form-note">{t('credentials.libraryNote')}</p>
+            {convertError !== null && (
+              <p className="overlay-error" role="alert">
+                {convertError}
+              </p>
+            )}
+            {convertNotice !== null && (
+              <p className="form-note" role="status">
+                {convertNotice}
+              </p>
+            )}
             <div className="cred-list">
-              {credentials.length === 0 && <div className="cred-empty">{t('credentials.empty')}</div>}
-              {credentials.map((c) => (
+              {sharedCredentials.length === 0 && (
+                <div className="cred-empty">
+                  {convertBusy ? t('credentials.converting') : t('credentials.empty')}
+                </div>
+              )}
+              {sharedCredentials.map((c) => (
                 <div key={c.id} className="cred-row">
                   <span>{c.name}</span>
                   <span className="cred-kind">{c.kind === 'password' ? t('credentials.kindPassword') : t('credentials.kindKey')}</span>
@@ -2007,10 +2151,23 @@ function AppShell() {
                       : t('credentials.unused')}
                   </span>
                   <span className="row-actions">
+                    {credentialUsage[c.id] === 1 && (
+                      <button
+                        type="button"
+                        className="row-btn cred-convert"
+                        aria-label={t('credentials.convertOne')}
+                        title={t('credentials.convertOne')}
+                        disabled={convertBusy}
+                        onClick={() => setPendingConvert([c])}
+                      >
+                        <ArrowRightLeft size={14} strokeWidth={1.5} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="row-btn"
                       aria-label={t('credentials.edit')}
+                      disabled={convertBusy}
                       onClick={() => setOverlay({ type: 'editCredential', credential: c })}
                     >
                       <Pencil size={14} strokeWidth={1.5} />
@@ -2019,6 +2176,7 @@ function AppShell() {
                       type="button"
                       className="row-btn"
                       aria-label={t('credentials.delete')}
+                      disabled={convertBusy}
                       onClick={() => void requestCredentialDelete(c)}
                     >
                       <Trash2 size={14} strokeWidth={1.5} />
@@ -2028,10 +2186,36 @@ function AppShell() {
               ))}
             </div>
             <div className="overlay-actions">
-              <button type="button" className="btn" onClick={() => setOverlay(null)}>
+              <button
+                type="button"
+                className="btn test-spacer"
+                disabled={convertBusy || singleHostShared.length === 0}
+                title={
+                  singleHostShared.length === 0
+                    ? t('credentials.organizeNone')
+                    : t('credentials.organize')
+                }
+                onClick={() => setPendingConvert(singleHostShared)}
+              >
+                <ArrowRightLeft size={14} strokeWidth={1.5} />
+                {convertBusy
+                  ? t('credentials.converting')
+                  : t('credentials.organizeCount', { count: singleHostShared.length })}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={convertBusy}
+                onClick={() => setOverlay(null)}
+              >
                 {t('credentials.cancel')}
               </button>
-              <button type="button" className="btn btn-primary" onClick={() => setOverlay({ type: 'newCredential' })}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={convertBusy}
+                onClick={() => setOverlay({ type: 'newCredential' })}
+              >
                 <Plus size={14} strokeWidth={1.5} />
                 {t('credentials.add')}
               </button>
@@ -2244,6 +2428,24 @@ function AppShell() {
         storedFingerprint={hostkeyPrompt?.stored_fingerprint ?? null}
         onAccept={() => resolveHostkeyPrompt(true, hostkeyPrompt?.token)}
         onReject={() => resolveHostkeyPrompt(false, hostkeyPrompt?.token)}
+      />
+      {/* 整理单主机凭证确认（H2b）：批量/单条共用；只加 owner 绑定，不复制
+       * 或删除秘密，不改主机 credential_id；失败逐条汇总并保留共享。 */}
+      <ConfirmDialog
+        open={pendingConvert !== null}
+        title={t('credentials.convertConfirmTitle')}
+        message={t('credentials.convertConfirmMessage', {
+          count: pendingConvert?.length ?? 0,
+        })}
+        confirmLabel={t('credentials.convertConfirmAction', {
+          count: pendingConvert?.length ?? 0,
+        })}
+        onConfirm={() => {
+          const target = pendingConvert
+          setPendingConvert(null)
+          if (target !== null && target.length > 0) void runConvertToHost(target)
+        }}
+        onCancel={() => setPendingConvert(null)}
       />
       {/* 凭证删除确认（S2）：未引用=普通确认；被 N 台引用=danger 确认
        *（正文含 N 与后果、按钮"解除引用并删除"、初始焦点取消由

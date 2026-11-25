@@ -274,6 +274,28 @@ select.input {
 .overlay-actions .test-spacer { margin-right: auto; }
 .overlay-error { font: 12px/1.5 var(--font-ui); color: var(--danger); margin: 0; }
 
+/* 主机删除后 host-owned 凭证清理失败（H2b）：内容区顶部可重试提示条。 */
+.app-error-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--danger);
+}
+.app-error-bar span { min-width: 0; }
+.app-error-bar .app-error-retry {
+  flex-shrink: 0;
+  width: auto;
+  height: 24px;
+  padding: 0 8px;
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  font: 12px var(--font-ui);
+}
+
 /* 测试连接内联结果行（Round 4）：成功绿 / 失败红，随表单动作区左侧展开。 */
 .test-result { display: flex; align-items: center; gap: 6px; min-height: 20px; font: 12px/1.5 var(--font-ui); }
 .test-result.ok { color: var(--green-text); }
@@ -2605,6 +2627,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .cred-row .cred-usage { margin-left: auto; color: var(--dim-strong); font-size: 12px; }
 .cred-row .row-actions { visibility: hidden; display: inline-flex; margin-left: 8px; }
 .cred-row:hover .row-actions { visibility: visible; }
+/* “转为随主机保存”单条动作：仅 1 台引用时出现，图标按钮与编辑/删除同密度。 */
+.cred-row .cred-convert { color: var(--dim-strong); }
 .cred-empty { font: 13px/1.5 var(--font-ui); color: var(--dim); padding: 12px 0; }
 
 /* 主机指纹记录列表（S5）：三列对齐（主机:端口 / 指纹 / 清除），行分隔线
