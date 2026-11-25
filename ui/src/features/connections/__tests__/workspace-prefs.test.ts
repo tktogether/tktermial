@@ -4,6 +4,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   clampSidebarWidth,
+  FAVORITES_FILTER_ID,
+  groupFilterForBookmark,
   groupSubtreeIds,
   loadSidebarCollapsed,
   loadSidebarWidth,
@@ -13,6 +15,8 @@ import {
   saveWorkspacePrefs,
   SIDEBAR_KEY,
   SIDEBAR_WIDTH_KEY,
+  toggleGroupFilterId,
+  UNGROUPED_FILTER_ID,
   WORKSPACE_PREFS_KEY,
 } from '../workspace-prefs'
 import type { Group } from '../store'
@@ -80,6 +84,46 @@ describe('groupSubtreeIds（分组过滤匹配域）', () => {
       { id: 'c', name: 'C', parent_id: 'b' },
     ]
     expect(groupSubtreeIds(deep, 'a')).toEqual(new Set(['a', 'b', 'c']))
+  })
+})
+
+describe('H1 主机单击分组过滤与 toggle', () => {
+  it('单击主机激活直接父分组（嵌套组同样取 group_id），子树匹配域包含该主机', () => {
+    // b2 属于嵌套组 g2：激活 g2（不是根 g1）；g2 子树含自身。
+    expect(groupFilterForBookmark({ group_id: 'g2' })).toBe('g2')
+    const ids = groupSubtreeIds(GROUPS, groupFilterForBookmark({ group_id: 'g2' }))
+    expect(ids.has('g2')).toBe(true)
+    expect(ids.has('g1')).toBe(false) // 父级不在子组过滤域内
+    // 根组主机激活根组，其子树包含后代组主机。
+    expect(groupFilterForBookmark({ group_id: 'g1' })).toBe('g1')
+    expect(groupSubtreeIds(GROUPS, 'g1')).toEqual(new Set(['g1', 'g2']))
+  })
+
+  it('未分组主机映射 UNGROUPED 哨兵；收藏/其他分组可来回切换', () => {
+    expect(groupFilterForBookmark({ group_id: null })).toBe(UNGROUPED_FILTER_ID)
+    expect(toggleGroupFilterId(FAVORITES_FILTER_ID, 'g1')).toBe('g1')
+    expect(toggleGroupFilterId('g1', FAVORITES_FILTER_ID)).toBe(FAVORITES_FILTER_ID)
+    expect(toggleGroupFilterId(FAVORITES_FILTER_ID, UNGROUPED_FILTER_ID)).toBe(UNGROUPED_FILTER_ID)
+    // 同组再点 = 解除过滤。
+    expect(toggleGroupFilterId('g1', 'g1')).toBeNull()
+    expect(toggleGroupFilterId(UNGROUPED_FILTER_ID, UNGROUPED_FILTER_ID)).toBeNull()
+  })
+
+  it('主机单击过滤沿用 tk-workspace-state（不新增键），哨兵可持久化回读', () => {
+    window.localStorage.clear()
+    const prefs = {
+      groupFilterId: groupFilterForBookmark({ group_id: 'g2' }),
+      collapsedIds: ['g1'],
+    }
+    saveWorkspacePrefs(window.localStorage, prefs)
+    expect(loadWorkspacePrefs(window.localStorage)).toEqual(prefs)
+    expect(window.localStorage.length).toBe(1)
+    expect(window.localStorage.key(0)).toBe(WORKSPACE_PREFS_KEY)
+    expect(WORKSPACE_PREFS_KEY).toBe('tk-workspace-state')
+
+    const ungrouped = { groupFilterId: UNGROUPED_FILTER_ID, collapsedIds: [] }
+    saveWorkspacePrefs(window.localStorage, ungrouped)
+    expect(loadWorkspacePrefs(window.localStorage)).toEqual(ungrouped)
   })
 })
 

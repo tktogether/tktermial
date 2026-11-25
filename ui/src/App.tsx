@@ -118,6 +118,7 @@ import {
   FAVORITES_FILTER_ID,
   UNGROUPED_FILTER_ID,
   clampSidebarWidth,
+  groupFilterForBookmark,
   groupSubtreeIds,
   loadSidebarCollapsed,
   loadSidebarWidth,
@@ -126,6 +127,7 @@ import {
   saveSidebarWidth,
   saveWorkspacePrefs,
   SIDEBAR_WIDTH_DEFAULT,
+  toggleGroupFilterId,
   type WorkspacePrefs,
 } from './features/connections/workspace-prefs'
 import { ThemeProvider } from './theme/ThemeProvider'
@@ -1182,7 +1184,16 @@ function AppShell() {
     // 同组再点 = 解除过滤（toggle）。
     setPrefs((prev) => ({
       ...prev,
-      groupFilterId: prev.groupFilterId === groupId ? null : groupId,
+      groupFilterId: toggleGroupFilterId(prev.groupFilterId, groupId),
+    }))
+  }, [])
+  /** 目录树主机行单击（H1）：选中主机并把台账过滤切到直接父分组；
+   * group_id=null → UNGROUPED 哨兵。双击仍由 onConnectBookmark 连接。 */
+  const selectBookmarkFromTree = useCallback((bookmark: Bookmark): void => {
+    setSelectedId(bookmark.id)
+    setPrefs((prev) => ({
+      ...prev,
+      groupFilterId: groupFilterForBookmark(bookmark),
     }))
   }, [])
   const toggleGroupCollapse = useCallback((groupId: string): void => {
@@ -1828,7 +1839,8 @@ function AppShell() {
           onUngroupedActivate={toggleGroupFilter.bind(null, UNGROUPED_FILTER_ID)}
           collapsedIds={new Set(prefs.collapsedIds)}
           onToggleCollapse={toggleGroupCollapse}
-          onSelectBookmark={(bookmark) => setSelectedId(bookmark.id)}
+          onToggleFavorite={toggleFavorite}
+          onSelectBookmark={selectBookmarkFromTree}
           onOpenLocal={openLocal}
           onOpenCredentials={openCredentials}
           onOpenKnownHosts={openKnownHosts}
@@ -1887,6 +1899,9 @@ function AppShell() {
               favoritesOnly={favoritesOnly}
               ungroupedOnly={ungroupedOnly}
               onToggleFavorite={toggleFavorite}
+              newItemGroupId={effectiveGroupFilterId}
+              onNewBookmark={(groupId) => setOverlay({ type: 'newBookmark', groupId })}
+              onNewGroup={(parentId) => setOverlay({ type: 'newGroup', parentId })}
               onSelect={(bookmark) => setSelectedId(bookmark.id)}
               onConnect={connectBookmark}
               onEdit={(bookmark) => setOverlay({ type: 'editBookmark', bookmark })}

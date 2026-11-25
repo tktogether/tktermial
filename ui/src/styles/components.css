@@ -432,6 +432,9 @@
   cursor: pointer;
 }
 .ctx-item:hover { background: var(--sel); }
+/* 程序化聚焦（右键打开后方向键移动）在键盘模态下可能不命中 focus-visible；
+ * 当前项底色与悬停一致，保证焦点位置始终可见。 */
+.ctx-item:focus { background: var(--sel); }
 .ctx-item:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .ctx-item.danger { color: var(--danger); }
 /* 置灰项（终端右键菜单：无选区的复制 / 空剪贴板的粘贴）。 */

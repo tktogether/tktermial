@@ -13,11 +13,16 @@
 //! ↑/↓/Enter 同效——Tab 即可进入表格，键盘路径闭环。
 //! 失败行（fix wave A5）：行首 2px danger 细线（tr.row-failed，CSS 承载）。
 //! 删除确认（polish #3）：ConfirmDialog 替代 window.confirm，回调语义不变。
+//!
+//! 右键菜单（H1）：行菜单（连接/编辑/收藏切换/删除）与空白菜单（新建主机/
+//! 新建分组/显示全部主机）统一走共享 ContextMenu；行内"更多"复用同一实现。
+//! 菜单只挂表格滚动区，筛选输入框保留原生编辑菜单。
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, Copy, MoreHorizontal, Pencil, Star, X } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
+import ContextMenu, { type ContextMenuEntry } from '../../components/ContextMenu'
 import { writeClipboardText } from '../../features/terminal/clipboard'
 import { formatLastConnected } from './time-format'
 import type { Bookmark, Group } from './store'
@@ -32,6 +37,11 @@ const STATUS_DOT_CLASS: Record<LedgerStatus, string> = {
   failed: 'status-danger',
   disconnected: 'status-danger',
 }
+
+/** 打开中的菜单：行菜单记录主机 id，空白菜单只记锚点。 */
+type LedgerMenu =
+  | { kind: 'row'; id: string; x: number; y: number; fromMore: boolean }
+  | { kind: 'blank'; x: number; y: number }
 
 export interface LedgerTableProps {
   bookmarks: Bookmark[]
@@ -53,6 +63,12 @@ export interface LedgerTableProps {
   ungroupedOnly?: boolean
   /** 收藏星标 toggle（上抛完整书签，App 层 upsert 持久化）。 */
   onToggleFavorite?: (bookmark: Bookmark) => void
+  /** 空白右键菜单的新建入口（H1）：groupId 由 App 按当前真实分组预置；
+   * 收藏/未分组/无过滤时为 null。 */
+  onNewBookmark?: (groupId: string | null) => void
+  onNewGroup?: (parentId: string | null) => void
+  /** 空白菜单预置归属分组 id（仅为真实分组；虚拟过滤为 null）。 */
+  newItemGroupId?: string | null
   onSelect: (bookmark: Bookmark) => void
   /** 接通选中行（筛选框 Enter / 行 Enter；§7.1 键盘动线）。 */
   onConnect: (bookmark: Bookmark) => void
@@ -68,26 +84,14 @@ export default function LedgerTable(props: LedgerTableProps) {
   const rowRefs = useRef(new Map<string, HTMLTableRowElement>())
   // 待确认删除（polish #3，UI 层状态）：确认后执行原 onDelete 回调。
   const [pendingDelete, setPendingDelete] = useState<Bookmark | null>(null)
-  // 行级"更多"下拉（Round 5）：行 id + 屏幕坐标；Esc/外部点击关闭。
-  const [moreMenu, setMoreMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  // 行/空白右键菜单（H1）：统一状态，`fromMore` 区分"更多"按钮入口（保留
+  // `.ledger-more` 类与再次点击关闭）。
+  const [menu, setMenu] = useState<LedgerMenu | null>(null)
+  const menuReturnRef = useRef<HTMLElement | null>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
   // 地址复制态（Round 5）：1.5s 后回落。
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const copiedTimerRef = useRef<number | null>(null)
-
-  // 下拉打开期间：Esc / 点击外部关闭。
-  useEffect(() => {
-    if (moreMenu === null) return
-    const close = (): void => setMoreMenu(null)
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') close()
-    }
-    window.addEventListener('click', close)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('click', close)
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [moreMenu])
 
   /** 复制地址（Round 5）：写剪贴板 + "已复制"1.5s。 */
   const copyHost = (bookmark: Bookmark): void => {
@@ -121,6 +125,96 @@ export default function LedgerTable(props: LedgerTableProps) {
       )
     })
   }, [bookmarks, filter, props.groups, props.groupFilterIds, props.favoritesOnly, props.ungroupedOnly])
+
+  /** 行菜单条目（H1）：连接/编辑/收藏切换/删除；收藏或删除确认沿用既有回调。 */
+  const rowMenuEntries = (bookmark: Bookmark): ContextMenuEntry[] => [
+    { label: t('tree.ctxConnect'), action: () => props.onConnect(bookmark) },
+    { label: t('tree.ctxEdit'), action: () => props.onEdit(bookmark) },
+    {
+      label: bookmark.favorite ? t('tree.ctxUnfavorite') : t('tree.ctxFavorite'),
+      action: () => props.onToggleFavorite?.(bookmark),
+      disabled: props.onToggleFavorite === undefined,
+    },
+    {
+      label: t('tree.ctxDelete'),
+      danger: true,
+      action: () => setPendingDelete(bookmark),
+    },
+  ]
+
+  /** 空白菜单条目（H1）：新建主机/新建分组按当前真实分组预置；显示全部主机。 */
+  const blankMenuEntries = (): ContextMenuEntry[] => [
+    {
+      label: t('tree.ctxNewBookmark'),
+      action: () => props.onNewBookmark?.(props.newItemGroupId ?? null),
+      disabled: props.onNewBookmark === undefined,
+    },
+    {
+      label: t('tree.ctxNewGroup'),
+      action: () => props.onNewGroup?.(props.newItemGroupId ?? null),
+      disabled: props.onNewGroup === undefined,
+    },
+    {
+      label: t('tree.ctxShowAll'),
+      action: () => props.onClearGroupFilter?.(),
+      disabled: props.onClearGroupFilter === undefined,
+    },
+  ]
+
+  /** 打开行菜单（右键行/更多按钮共用）；来源元素记录用于关闭回焦。 */
+  const openRowMenu = (
+    bookmark: Bookmark,
+    e: React.MouseEvent<HTMLElement>,
+    fromMore: boolean,
+  ): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    const trigger = e.currentTarget
+    menuReturnRef.current = trigger
+    trigger.focus({ preventScroll: true })
+    setMenu({ kind: 'row', id: bookmark.id, x: e.clientX, y: e.clientY, fromMore })
+  }
+
+  /** "更多"按钮：同钮再次点击关闭，其余情况切到该行菜单。 */
+  const toggleMoreMenu = (
+    bookmark: Bookmark,
+    e: React.MouseEvent<HTMLButtonElement>,
+  ): void => {
+    if (menu?.kind === 'row' && menu.id === bookmark.id && menu.fromMore) {
+      e.preventDefault()
+      e.stopPropagation()
+      setMenu(null)
+      return
+    }
+    openRowMenu(bookmark, e, true)
+  }
+
+  /** 台账空白菜单（H1）：锚点与关闭回焦均为表格滚动区。 */
+  const openBlankMenu = (e: React.MouseEvent<HTMLDivElement>): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    const trigger = e.currentTarget
+    menuReturnRef.current = trigger
+    trigger.focus({ preventScroll: true })
+    setMenu({ kind: 'blank', x: e.clientX, y: e.clientY })
+  }
+
+  const menuBookmark =
+    menu?.kind === 'row' ? (rows.find((bookmark) => bookmark.id === menu.id) ?? null) : null
+  const menuEntries: ContextMenuEntry[] =
+    menu?.kind === 'row'
+      ? menuBookmark !== null
+        ? rowMenuEntries(menuBookmark)
+        : []
+      : menu?.kind === 'blank'
+        ? blankMenuEntries()
+        : []
+  const menuLabel =
+    menu?.kind === 'row'
+      ? t('ledger.menuRow')
+      : menu?.kind === 'blank'
+        ? t('ledger.menuBlank')
+        : undefined
 
   /** 筛选结果内移动选中行（§7.1）：↑/↓ 相对当前选中行步进（无选中则
    * 分别取末行/首行，到边停住）；选中即上抛 onSelect（图签填充）。
@@ -204,7 +298,13 @@ export default function LedgerTable(props: LedgerTableProps) {
           </span>
         ) : null}
       </div>
-      <div className="ledger-scroll">
+      <div
+        ref={scrollRef}
+        className="ledger-scroll"
+        // 空白右键菜单只挂表格滚动区：筛选输入框保留原生编辑菜单。
+        tabIndex={-1}
+        onContextMenu={openBlankMenu}
+      >
         {rows.length === 0 ? (
           <div className="ledger-empty">{t('ledger.empty')}</div>
         ) : (
@@ -244,6 +344,7 @@ export default function LedgerTable(props: LedgerTableProps) {
                     // 双击直接连接（Round 9）：与行内"连接"按钮/图签"接通"
                     // 同一连接流（App connectBookmark 含代际守卫）。
                     onDoubleClick={() => props.onConnect(b)}
+                    onContextMenu={(e) => openRowMenu(b, e, false)}
                     onKeyDown={(e) => onRowKeyDown(e, b)}
                   >
                     <td title={b.name}>{b.name}</td>
@@ -346,13 +447,8 @@ export default function LedgerTable(props: LedgerTableProps) {
                           aria-label={t('ledger.rowMore')}
                           title={t('ledger.rowMore')}
                           onClick={(e) => {
-                            e.stopPropagation()
-                            // 复审 R5-closing 3：近右窗沿时向左翻转弹出。
-                            const flip = e.clientX + 140 > window.innerWidth
-                            const x = flip ? window.innerWidth - 148 : e.clientX
-                            setMoreMenu((prev) =>
-                              prev?.id === b.id ? null : { id: b.id, x, y: e.clientY },
-                            )
+                            // 近右/下窗沿翻转由共享 ContextMenu 统一处理。
+                            toggleMoreMenu(b, e)
                           }}
                         >
                           <MoreHorizontal size={14} strokeWidth={1.5} />
@@ -366,26 +462,17 @@ export default function LedgerTable(props: LedgerTableProps) {
           </table>
         )}
       </div>
-      {moreMenu !== null && (
-        <div
-          className="ctx-menu ledger-more"
-          style={{ left: moreMenu.x, top: moreMenu.y, zIndex: 60 }}
-          onClick={(e) => e.stopPropagation()}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          <button
-            type="button"
-            className="ctx-item danger"
-            onClick={() => {
-              setMoreMenu(null)
-              const target = rows.find((b) => b.id === moreMenu.id)
-              if (target !== undefined) setPendingDelete(target)
-            }}
-          >
-            {t('tree.ctxDelete')}
-          </button>
-        </div>
-      )}
+      <ContextMenu
+        open={menu !== null && menuEntries.length > 0}
+        x={menu?.x ?? 0}
+        y={menu?.y ?? 0}
+        entries={menuEntries}
+        onClose={() => setMenu(null)}
+        returnFocusRef={menuReturnRef}
+        label={menuLabel}
+        className={menu?.kind === 'row' && menu.fromMore ? 'ledger-more' : undefined}
+        testId={menu?.kind === 'blank' ? 'ledger-blank-menu' : 'ledger-row-menu'}
+      />
       <ConfirmDialog
         open={pendingDelete !== null}
         title={t('confirm.deleteTitle')}

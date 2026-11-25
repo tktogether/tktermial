@@ -14,6 +14,7 @@ import { useState } from 'react'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import BookmarkTree from '../BookmarkTree'
 import { reparentChildrenOnDelete, type Bookmark, type Group } from '../store'
+import { groupFilterForBookmark } from '../workspace-prefs'
 import '../../../i18n'
 
 const GROUPS: Group[] = [
@@ -568,5 +569,217 @@ describe('Round 9：树行双击连接', () => {
     fireEvent.doubleClick(row)
     expect(onConnectBookmark).toHaveBeenCalledTimes(1)
     expect(onConnectBookmark.mock.calls[0][0].id).toBe('b1')
+  })
+})
+
+describe('H1：目录空白菜单', () => {
+  it('空白菜单含新建主机/新建分组/显示全部主机；按当前真实分组预置，键盘可达', () => {
+    const onNewBookmark = vi.fn()
+    const onNewGroup = vi.fn()
+    const onAllActivate = vi.fn()
+    renderTree({ contextGroupId: 'g1', onNewBookmark, onNewGroup, onAllActivate })
+    const root = screen.getByTestId('tree-root')
+
+    fireEvent.contextMenu(root)
+    const menu = screen.getByRole('menu', { name: '目录操作' })
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '新建主机',
+      '新建分组',
+      '显示全部主机',
+    ])
+    // 首项聚焦 → Enter 执行新建主机（归属当前真实分组 g1）。
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '新建主机' }))
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Enter' })
+    expect(onNewBookmark).toHaveBeenCalledWith('g1')
+    expect(screen.queryByRole('menu')).toBeNull()
+
+    // ArrowDown → 新建分组，Enter 执行。
+    fireEvent.contextMenu(root)
+    fireEvent.keyDown(document.activeElement as Element, { key: 'ArrowDown' })
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Enter' })
+    expect(onNewGroup).toHaveBeenCalledWith('g1')
+
+    // End → 显示全部主机；Esc 关闭回焦目录滚动区。
+    fireEvent.contextMenu(root)
+    fireEvent.keyDown(document.activeElement as Element, { key: 'End' })
+    expect(document.activeElement).toBe(
+      within(screen.getByRole('menu')).getByRole('menuitem', { name: '显示全部主机' }),
+    )
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(root)
+
+    fireEvent.contextMenu(root)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '显示全部主机' }))
+    expect(onAllActivate).toHaveBeenCalledTimes(1)
+  })
+
+  it('收藏/未分组/无过滤时空白菜单新建归属为 null（不沿用虚拟哨兵）', () => {
+    const onNewBookmark = vi.fn()
+    const onNewGroup = vi.fn()
+    renderTree({ contextGroupId: '__favorites__', onNewBookmark, onNewGroup })
+    fireEvent.contextMenu(screen.getByTestId('tree-root'))
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '新建主机' }))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+
+    fireEvent.contextMenu(screen.getByTestId('tree-root'))
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '新建分组' }))
+    expect(onNewGroup).toHaveBeenLastCalledWith(null)
+
+    cleanup()
+    renderTree({ contextGroupId: '__ungrouped__', onNewBookmark })
+    fireEvent.contextMenu(screen.getByTestId('tree-root'))
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '新建主机' }))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+  })
+})
+
+describe('H1：主机行右键菜单', () => {
+  it('连接/编辑/收藏切换/删除齐备；Enter 连接、删除走 ConfirmDialog', () => {
+    const onConnectBookmark = vi.fn()
+    const onEditBookmark = vi.fn()
+    const onToggleFavorite = vi.fn()
+    const onDeleteBookmark = vi.fn()
+    renderTree({ onConnectBookmark, onEditBookmark, onToggleFavorite, onDeleteBookmark })
+    const row = screen.getByTestId('bookmark-b2') // favorite=true → 取消收藏
+
+    fireEvent.contextMenu(row)
+    const menu = screen.getByRole('menu', { name: '主机操作' })
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '连接',
+      '编辑',
+      '取消收藏',
+      '删除',
+    ])
+    const deleteItem = within(menu).getByRole('menuitem', { name: '删除' })
+    expect(deleteItem.className).toContain('danger')
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '连接' }))
+
+    // 键盘 Enter 执行首项：连接；菜单关闭并回焦主机行。
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Enter' })
+    expect(onConnectBookmark).toHaveBeenCalledTimes(1)
+    expect(onConnectBookmark.mock.calls[0][0].id).toBe('b2')
+    expect(document.activeElement).toBe(row)
+
+    fireEvent.contextMenu(row)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '编辑' }))
+    expect(onEditBookmark).toHaveBeenCalledTimes(1)
+
+    fireEvent.contextMenu(row)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '取消收藏' }))
+    expect(onToggleFavorite).toHaveBeenCalledTimes(1)
+    expect(onToggleFavorite.mock.calls[0][0].id).toBe('b2')
+
+    fireEvent.contextMenu(row)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '删除' }))
+    const dialog = screen.getByRole('alertdialog')
+    expect(within(dialog).getByText('删除主机「web-02」？')).toBeTruthy()
+    expect(onDeleteBookmark).not.toHaveBeenCalled()
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除' }))
+    expect(onDeleteBookmark).toHaveBeenCalledTimes(1)
+    expect(onDeleteBookmark.mock.calls[0][0].id).toBe('b2')
+  })
+
+  it('收藏回调缺失时条目置灰并被键盘跳过；Esc 关闭回焦主机行', () => {
+    renderTree()
+    const row = screen.getByTestId('bookmark-b1')
+    fireEvent.contextMenu(row)
+    const menu = screen.getByRole('menu', { name: '主机操作' })
+    const favorite = within(menu).getByRole('menuitem', { name: '收藏' })
+    expect(favorite.hasAttribute('disabled')).toBe(true)
+
+    // 首项=连接 → ArrowUp 循环到末项删除（跳过禁用的收藏）。
+    fireEvent.keyDown(document.activeElement as Element, { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '删除' }))
+
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(row)
+  })
+
+  it('分组行菜单改用共享组件：条目不变，关闭回焦分组行', () => {
+    renderTree()
+    const groupRow = screen.getByTestId('group-g1').querySelector(':scope > .tree-row') as HTMLElement
+    fireEvent.contextMenu(groupRow)
+    const menu = screen.getByRole('menu', { name: '分组操作' })
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '新建主机',
+      '新建分组',
+      '编辑分组',
+      '删除分组',
+    ])
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(document.activeElement).toBe(groupRow)
+  })
+})
+
+describe('H1：主机行单击激活直接父分组', () => {
+  it('嵌套组主机激活其直接父组；未分组映射未分组；双击连接且过滤保持', () => {
+    const onConnectBookmark = vi.fn()
+
+    /** App 同构：onSelectBookmark = 选中 + groupFilterForBookmark 写过滤。 */
+    function Harness() {
+      const [selectedId, setSelectedId] = useState<string | null>(null)
+      const [contextGroupId, setContextGroupId] = useState<string | null>(null)
+      return (
+        <BookmarkTree
+          width={200}
+          groups={GROUPS}
+          bookmarks={BOOKMARKS}
+          selectedId={selectedId}
+          contextGroupId={contextGroupId}
+          onGroupActivate={vi.fn()}
+          onAllActivate={vi.fn()}
+          onFavoritesActivate={vi.fn()}
+          onUngroupedActivate={vi.fn()}
+          collapsedIds={new Set<string>()}
+          onToggleCollapse={vi.fn()}
+          onSelectBookmark={(bookmark) => {
+            setSelectedId(bookmark.id)
+            setContextGroupId(groupFilterForBookmark(bookmark))
+          }}
+          onConnectBookmark={onConnectBookmark}
+          onOpenLocal={vi.fn()}
+          onOpenCredentials={vi.fn()}
+          onOpenKnownHosts={vi.fn()}
+          onNewBookmark={vi.fn()}
+          onNewGroup={vi.fn()}
+          onEditGroup={vi.fn()}
+          onEditBookmark={vi.fn()}
+          onDeleteBookmark={vi.fn()}
+          onDeleteGroup={vi.fn()}
+        />
+      )
+    }
+
+    render(<Harness />)
+
+    // b2 在嵌套组 g2：激活 g2 而非根 g1；主机行选中高亮。
+    fireEvent.click(screen.getByTestId('bookmark-b2'))
+    expect(screen.getByTestId('bookmark-b2').className).toContain('selected')
+    expect(screen.getByTestId('group-g2').querySelector('.tree-row')!.className).toContain('context')
+    expect(screen.getByTestId('group-g1').querySelector('.tree-row')!.className).not.toContain(
+      'context',
+    )
+
+    // b3 未分组：切到未分组虚拟组。
+    fireEvent.click(screen.getByTestId('bookmark-b3'))
+    expect(screen.getByTestId('tree-ungrouped').querySelector('.tree-row')!.className).toContain(
+      'context',
+    )
+    expect(screen.getByTestId('group-g2').querySelector('.tree-row')!.className).not.toContain(
+      'context',
+    )
+
+    // b1 根组：切到 g1。
+    fireEvent.click(screen.getByTestId('bookmark-b1'))
+    expect(screen.getByTestId('group-g1').querySelector('.tree-row')!.className).toContain('context')
+
+    // 双击 b2：单击先切 g2，双击仍连接（用户决策：单击切组、双击连接）。
+    fireEvent.click(screen.getByTestId('bookmark-b2'))
+    fireEvent.doubleClick(screen.getByTestId('bookmark-b2'))
+    expect(onConnectBookmark).toHaveBeenCalledTimes(1)
+    expect(onConnectBookmark.mock.calls[0][0].id).toBe('b2')
+    expect(screen.getByTestId('group-g2').querySelector('.tree-row')!.className).toContain('context')
   })
 })

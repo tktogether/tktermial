@@ -18,8 +18,12 @@
 //! 删除；主机行悬停 = 编辑/删除。选中主机行 = --sel 底 + 左缘 3px accent
 //! 竖条 + 编号 accent 色。删除经 ConfirmDialog 确认，数据操作归上层（App）。
 //! 分组折叠由 App 持久化（tk-workspace-state）。
+//!
+//! 右键菜单（H1）：目录空白 / 主机行 / 分组行统一走共享 ContextMenu（键盘、
+//! 外部点击、窗沿翻转、关闭回焦）；主机行菜单 = 连接/编辑/收藏切换/删除，
+//! 空白菜单 = 新建主机/新建分组/显示全部主机（归属按当前真实分组预置）。
 
-import { useMemo, useRef, useState, useEffect } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   ChevronRight,
@@ -35,6 +39,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
+import ContextMenu, { type ContextMenuEntry } from '../../components/ContextMenu'
 import type { Bookmark, Group } from './store'
 import { FAVORITES_FILTER_ID, UNGROUPED_FILTER_ID } from './workspace-prefs'
 import type { LedgerStatus } from './LedgerTable'
@@ -46,18 +51,12 @@ const INDENT_STEP = 16
 const guideOffset = (parentDepth: number): number =>
   ROW_BASE_PADDING + (parentDepth + 1) * INDENT_STEP - 3
 
-/** 右键菜单条目。 */
-interface CtxEntry {
-  label: string
-  danger?: boolean
-  action: () => void
-}
-
-/** 打开的右键菜单：屏幕坐标 + 条目。 */
+/** 打开的右键菜单：屏幕坐标 + 可访问名称 + 条目快照。 */
 interface CtxMenu {
   x: number
   y: number
-  entries: CtxEntry[]
+  label: string
+  entries: ContextMenuEntry[]
 }
 
 /** 待确认的删除动作（UI 层状态）：标题/正文 + 确认后执行的原回调。 */
@@ -91,6 +90,8 @@ export interface BookmarkTreeProps {
   onSelectBookmark: (bookmark: Bookmark) => void
   /** 双击直接连接（Round 9）：与台账行内"连接"/图签"接通"同一连接流。 */
   onConnectBookmark: (bookmark: Bookmark) => void
+  /** 右键"收藏/取消收藏"（H1）：上抛完整书签，App 层 upsert 持久化。 */
+  onToggleFavorite?: (bookmark: Bookmark) => void
   onOpenLocal: () => void
   onOpenCredentials: () => void
   /** 附录区"主机指纹"入口：主机指纹记录列表覆盖层（S5）。 */
@@ -108,25 +109,17 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   const { t } = useTranslation()
   const { groups, bookmarks, selectedId, contextGroupId, collapsedIds } = props
   const [menu, setMenu] = useState<CtxMenu | null>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
+  // 菜单关闭后的回焦来源（行/滚动容器；ContextMenu 读取，不参与渲染）。
+  const menuReturnRef = useRef<HTMLElement | null>(null)
+  const treeScrollRef = useRef<HTMLDivElement>(null)
   const [pending, setPending] = useState<PendingConfirm | null>(null)
 
-  // 菜单打开期间：点击任意处 / Esc 关闭。
-  useEffect(() => {
-    if (menu === null) return
-    const close = () => setMenu(null)
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close()
-    }
-    window.addEventListener('click', close)
-    window.addEventListener('resize', close)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('click', close)
-      window.removeEventListener('resize', close)
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [menu])
+  /** 当前过滤对应的真实分组 id：收藏/未分组哨兵、空过滤与已删除分组均回落
+   * null（空白菜单新建主机/分组默认根级/未分组）。 */
+  const realContextGroupId =
+    contextGroupId !== null && groups.some((group) => group.id === contextGroupId)
+      ? contextGroupId
+      : null
 
   const childrenOf = (parentId: string | null): Group[] =>
     groups.filter((g) => g.parent_id === parentId)
@@ -166,40 +159,69 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
     })
   }
 
-  const groupMenu = (group: Group, e: React.MouseEvent): void => {
-    e.preventDefault()
-    e.stopPropagation()
-    setMenu({
-      x: e.clientX,
-      y: e.clientY,
-      entries: [
-        { label: t('tree.ctxNewBookmark'), action: () => props.onNewBookmark(group.id) },
-        { label: t('tree.ctxNewGroup'), action: () => props.onNewGroup(group.id) },
-        { label: t('tree.ctxEditGroup'), action: () => props.onEditGroup(group) },
-        {
-          label: t('tree.ctxDeleteGroup'),
-          danger: true,
-          action: () => confirmDeleteGroup(group),
-        },
-      ],
-    })
+  /** 统一开菜单：记录/聚焦来源元素（关闭回焦），保存锚点与条目快照。 */
+  const openMenu = (
+    trigger: HTMLElement,
+    x: number,
+    y: number,
+    label: string,
+    entries: ContextMenuEntry[],
+  ): void => {
+    menuReturnRef.current = trigger
+    trigger.focus({ preventScroll: true })
+    setMenu({ x, y, label, entries })
   }
 
-  const bookmarkMenu = (bookmark: Bookmark, e: React.MouseEvent): void => {
+  const groupMenu = (group: Group, e: React.MouseEvent<HTMLElement>): void => {
     e.preventDefault()
     e.stopPropagation()
-    setMenu({
-      x: e.clientX,
-      y: e.clientY,
-      entries: [
-        { label: t('tree.ctxEdit'), action: () => props.onEditBookmark(bookmark) },
-        {
-          label: t('tree.ctxDelete'),
-          danger: true,
-          action: () => confirmDeleteBookmark(bookmark),
-        },
-      ],
-    })
+    openMenu(e.currentTarget, e.clientX, e.clientY, t('tree.menuGroup'), [
+      { label: t('tree.ctxNewBookmark'), action: () => props.onNewBookmark(group.id) },
+      { label: t('tree.ctxNewGroup'), action: () => props.onNewGroup(group.id) },
+      { label: t('tree.ctxEditGroup'), action: () => props.onEditGroup(group) },
+      {
+        label: t('tree.ctxDeleteGroup'),
+        danger: true,
+        action: () => confirmDeleteGroup(group),
+      },
+    ])
+  }
+
+  /** 主机行菜单（H1）：连接/编辑/收藏切换/删除；收藏回调缺失时置灰。 */
+  const bookmarkMenu = (bookmark: Bookmark, e: React.MouseEvent<HTMLElement>): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    openMenu(e.currentTarget, e.clientX, e.clientY, t('tree.menuHost'), [
+      { label: t('tree.ctxConnect'), action: () => props.onConnectBookmark(bookmark) },
+      { label: t('tree.ctxEdit'), action: () => props.onEditBookmark(bookmark) },
+      {
+        label: bookmark.favorite ? t('tree.ctxUnfavorite') : t('tree.ctxFavorite'),
+        action: () => props.onToggleFavorite?.(bookmark),
+        disabled: props.onToggleFavorite === undefined,
+      },
+      {
+        label: t('tree.ctxDelete'),
+        danger: true,
+        action: () => confirmDeleteBookmark(bookmark),
+      },
+    ])
+  }
+
+  /** 目录空白菜单（H1）：新建主机/新建分组按当前真实分组预置归属。 */
+  const blankMenu = (e: React.MouseEvent<HTMLDivElement>): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    openMenu(e.currentTarget, e.clientX, e.clientY, t('tree.menuBlank'), [
+      {
+        label: t('tree.ctxNewBookmark'),
+        action: () => props.onNewBookmark(realContextGroupId),
+      },
+      {
+        label: t('tree.ctxNewGroup'),
+        action: () => props.onNewGroup(realContextGroupId),
+      },
+      { label: t('tree.ctxShowAll'), action: () => props.onAllActivate() },
+    ])
   }
 
   /** 主机叶子（Round 5 方案 A，纯名称）：编号 + Server 图标 + 名称（ellipsis，
@@ -221,6 +243,8 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         data-testid={`bookmark-${bookmark.id}`}
         className={`tree-row tree-bookmark${selectedId === bookmark.id ? ' selected' : ''}`}
         style={{ paddingLeft: ROW_BASE_PADDING + depth * INDENT_STEP }}
+        // tabIndex=-1：可被右键菜单关闭后回焦，不增加 Tab 停靠点。
+        tabIndex={-1}
         onClick={() => props.onSelectBookmark(bookmark)}
         onDoubleClick={() => props.onConnectBookmark(bookmark)}
         onContextMenu={(e) => bookmarkMenu(bookmark, e)}
@@ -269,6 +293,7 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
           className={`tree-row${contextGroupId === group.id ? ' context' : ''}`}
           style={{ paddingLeft: ROW_BASE_PADDING + depth * INDENT_STEP }}
           title={group.name}
+          tabIndex={-1}
           // 点击分组 = 上下文/过滤 toggle（App 侧：同组再点解除过滤）。
           onClick={() => props.onGroupActivate(group)}
           onContextMenu={(e) => groupMenu(group, e)}
@@ -357,7 +382,11 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
           className={`tree-row${contextGroupId === UNGROUPED_FILTER_ID ? ' context' : ''}`}
           title={t('tree.ungrouped')}
           onClick={() => props.onUngroupedActivate()}
-          onContextMenu={(e) => e.preventDefault()}
+          onContextMenu={(e) => {
+            // 虚拟分组无应用内菜单；阻断冒泡避免命中目录空白菜单。
+            e.preventDefault()
+            e.stopPropagation()
+          }}
         >
           <button
             type="button"
@@ -402,7 +431,11 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
       className={`tree-row tree-virtual${props_.active ? ' context' : ''}`}
       title={props_.label}
       onClick={props_.onActivate}
-      onContextMenu={(e) => e.preventDefault()}
+      onContextMenu={(e) => {
+        // 置顶虚拟节点（全部/收藏）无应用内菜单；阻断冒泡到目录空白。
+        e.preventDefault()
+        e.stopPropagation()
+      }}
     >
       <span
         className={`tree-icon${props_.iconActive ? ' tree-icon-active' : ''}`}
@@ -418,7 +451,14 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   return (
     <aside className="tree-panel" style={{ width: props.width }}>
       <div className="tree-title">{t('tree.title')}</div>
-      <div className="tree-scroll" data-testid="tree-root">
+      <div
+        ref={treeScrollRef}
+        className="tree-scroll"
+        data-testid="tree-root"
+        // 空白右键菜单的落点与关闭回焦目标；不增加 Tab 停靠点。
+        tabIndex={-1}
+        onContextMenu={blankMenu}
+      >
         {renderVirtual({
           testid: 'tree-all',
           icon: <LayoutGrid size={14} strokeWidth={1.5} />,
@@ -495,23 +535,16 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
           {t('tree.newGroup')}
         </button>
       </div>
-      {menu !== null && (
-        <div ref={menuRef} className="ctx-menu" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
-          {menu.entries.map((entry) => (
-            <button
-              key={entry.label}
-              type="button"
-              className={`ctx-item${entry.danger ? ' danger' : ''}`}
-              onClick={() => {
-                setMenu(null)
-                entry.action()
-              }}
-            >
-              {entry.label}
-            </button>
-          ))}
-        </div>
-      )}
+      <ContextMenu
+        open={menu !== null}
+        x={menu?.x ?? 0}
+        y={menu?.y ?? 0}
+        label={menu?.label}
+        entries={menu?.entries ?? []}
+        onClose={() => setMenu(null)}
+        returnFocusRef={menuReturnRef}
+        testId="tree-context-menu"
+      />
       <ConfirmDialog
         open={pending !== null}
         title={pending?.title ?? ''}

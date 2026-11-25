@@ -6,7 +6,7 @@
 //! - 存档里的分组 id 可能已删除（跨会话失效）：调用方以 groups 校验后再用
 //!   （load 只做形态规整，不做数据校验）。
 
-import type { Group } from './store'
+import type { Bookmark, Group } from './store'
 
 /** 停留状态形态（localStorage JSON）。 */
 export interface WorkspacePrefs {
@@ -120,4 +120,15 @@ export function groupSubtreeIds(groups: Group[], rootId: string): Set<string> {
   }
   walk(rootId)
   return ids
+}
+
+/** 目录树主机行单击 → 台账过滤：切到该主机的直接父分组（group_id），
+ * 未分组主机映射 UNGROUPED 哨兵（H1 用户决策；沿用 tk-workspace-state）。 */
+export function groupFilterForBookmark(bookmark: Pick<Bookmark, 'group_id'>): string {
+  return bookmark.group_id ?? UNGROUPED_FILTER_ID
+}
+
+/** 分组节点过滤 toggle：同组再点解除（null），否则切到目标组。 */
+export function toggleGroupFilterId(current: string | null, groupId: string): string | null {
+  return current === groupId ? null : groupId
 }

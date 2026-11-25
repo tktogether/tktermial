@@ -36,6 +36,9 @@ function Harness(props: {
   onToggleFavorite?: (b: Bookmark) => void
   onEdit?: (b: Bookmark) => void
   onDelete?: (b: Bookmark) => void
+  onNewBookmark?: (groupId: string | null) => void
+  onNewGroup?: (parentId: string | null) => void
+  newItemGroupId?: string | null
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   return (
@@ -51,6 +54,9 @@ function Harness(props: {
       favoritesOnly={props.favoritesOnly}
       ungroupedOnly={props.ungroupedOnly}
       onToggleFavorite={props.onToggleFavorite}
+      onNewBookmark={props.onNewBookmark}
+      onNewGroup={props.onNewGroup}
+      newItemGroupId={props.newItemGroupId}
       onSelect={(b) => setSelectedId(b.id)}
       onConnect={props.onConnect}
       onEdit={props.onEdit ?? vi.fn()}
@@ -243,6 +249,9 @@ describe('Round 5：行级动作组 / 地址复制 / 面包屑 / 收藏星标', 
     fireEvent.click(within(row).getByRole('button', { name: '更多操作' }))
     const menu = document.querySelector('.ledger-more') as HTMLElement
     expect(menu).toBeTruthy()
+    // 共享 ContextMenu：role=menu/menuitem，首项聚焦，删除仍在末项。
+    expect(menu.getAttribute('role')).toBe('menu')
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '连接' }))
     fireEvent.click(within(menu).getByText('删除'))
     const dialog = screen.getByRole('alertdialog')
     expect(within(dialog).getByText('删除主机「web-01」？')).toBeTruthy()
@@ -332,5 +341,129 @@ describe('Round 9：双击连接 + 上次连接时间', () => {
     expect(lastCell.textContent!.trim()).toMatch(/^\d{2}:\d{2}$/)
     const b2Row = screen.getByTestId('ledger-b2')
     expect((b2Row.querySelectorAll('td')[3] as HTMLElement).textContent!.trim()).toBe('—')
+  })
+})
+
+describe('H1：台账右键菜单（行/空白）', () => {
+  it('行右键：连接/编辑/收藏/删除；Enter 连接、Esc 回焦行、删除确认', () => {
+    const onConnect = vi.fn()
+    const onEdit = vi.fn()
+    const onToggleFavorite = vi.fn()
+    const onDelete = vi.fn()
+    render(
+      <Harness
+        onConnect={onConnect}
+        onEdit={onEdit}
+        onToggleFavorite={onToggleFavorite}
+        onDelete={onDelete}
+      />,
+    )
+    const row = screen.getByTestId('ledger-b1')
+
+    fireEvent.contextMenu(row)
+    const menu = screen.getByRole('menu', { name: '主机操作' })
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '连接',
+      '编辑',
+      '收藏',
+      '删除',
+    ])
+    expect(within(menu).getByRole('menuitem', { name: '删除' }).className).toContain('danger')
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '连接' }))
+
+    // 键盘 Enter = 连接；关闭并回焦行。
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Enter' })
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0].id).toBe('b1')
+    expect(document.activeElement).toBe(row)
+
+    // Esc 关闭回焦行。
+    fireEvent.contextMenu(row)
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(row)
+
+    fireEvent.contextMenu(row)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '编辑' }))
+    expect(onEdit).toHaveBeenCalledTimes(1)
+
+    fireEvent.contextMenu(row)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '收藏' }))
+    expect(onToggleFavorite).toHaveBeenCalledTimes(1)
+
+    fireEvent.contextMenu(row)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '删除' }))
+    const dialog = screen.getByRole('alertdialog')
+    expect(within(dialog).getByText('删除主机「web-01」？')).toBeTruthy()
+    expect(onDelete).not.toHaveBeenCalled()
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除' }))
+    expect(onDelete).toHaveBeenCalledTimes(1)
+    expect(onDelete.mock.calls[0][0].id).toBe('b1')
+  })
+
+  it('空白右键：新建主机/新建分组按当前真实分组，显示全部解除过滤；Esc 回焦滚动区', () => {
+    const onNewBookmark = vi.fn()
+    const onNewGroup = vi.fn()
+    const onClearGroupFilter = vi.fn()
+    render(
+      <Harness
+        onConnect={vi.fn()}
+        onNewBookmark={onNewBookmark}
+        onNewGroup={onNewGroup}
+        newItemGroupId="g1"
+        onClearGroupFilter={onClearGroupFilter}
+      />,
+    )
+    const scroll = document.querySelector('.ledger-scroll') as HTMLElement
+
+    fireEvent.contextMenu(scroll)
+    const menu = screen.getByRole('menu', { name: '主机列表操作' })
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '新建主机',
+      '新建分组',
+      '显示全部主机',
+    ])
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: '新建主机' }))
+
+    // 键盘 Enter 执行新建主机（预置当前真实分组 g1）。
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Enter' })
+    expect(onNewBookmark).toHaveBeenCalledWith('g1')
+
+    fireEvent.contextMenu(scroll)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '新建分组' }))
+    expect(onNewGroup).toHaveBeenCalledWith('g1')
+
+    fireEvent.contextMenu(scroll)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '显示全部主机' }))
+    expect(onClearGroupFilter).toHaveBeenCalledTimes(1)
+
+    fireEvent.contextMenu(scroll)
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(scroll)
+
+    // 虚拟过滤（收藏/未分组/无过滤）→ 新建归属 null。
+    cleanup()
+    render(<Harness onConnect={vi.fn()} onNewBookmark={onNewBookmark} newItemGroupId={null} />)
+    const scroll2 = document.querySelector('.ledger-scroll') as HTMLElement
+    fireEvent.contextMenu(scroll2)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '新建主机' }))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+  })
+
+  it('新建回调缺失时空白菜单条目置灰（不隐式创建）', () => {
+    render(<Harness onConnect={vi.fn()} />)
+    fireEvent.contextMenu(document.querySelector('.ledger-scroll') as HTMLElement)
+    const menu = screen.getByRole('menu', { name: '主机列表操作' })
+    for (const name of ['新建主机', '新建分组', '显示全部主机']) {
+      expect(within(menu).getByRole('menuitem', { name }).hasAttribute('disabled')).toBe(true)
+    }
+  })
+
+  it('筛选输入框不挂应用内菜单（保留原生编辑菜单）：右键输入框不出现 role=menu', () => {
+    render(<Harness onConnect={vi.fn()} onNewBookmark={vi.fn()} />)
+    const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除')
+    fireEvent.contextMenu(input)
+    expect(screen.queryByRole('menu')).toBeNull()
   })
 })
