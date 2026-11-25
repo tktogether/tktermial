@@ -1623,6 +1623,43 @@ pub fn sha256_check_order(direction: Direction) -> (Sha256CheckSource, Sha256Che
     }
 }
 
+/// 完成校验的读取映射 `[(source, path), (target, path)]`：按方向确定两侧
+/// 属于本地还是远端，并给出各自路径（顺序与 [`sha256_check_order`] 一致）。
+///
+/// - Upload：源 = 本地 `local_path`，目标 = 远端 `part_path`——校验对象是
+///   即将 rename 的 `.part`，**不是** `remote_path`；
+/// - Download：源 = 远端 `remote_path`，目标 = 本地 `part_path`。
+pub fn sha256_check_paths(
+    job: &crate::transfers::TransferJob,
+) -> [(Sha256CheckSource, &str); 2] {
+    let (source_kind, target_kind) = sha256_check_order(job.direction);
+    match job.direction {
+        Direction::Upload => [
+            (source_kind, job.local_path.as_str()),
+            (target_kind, job.part_path.as_str()),
+        ],
+        Direction::Download => [
+            (source_kind, job.remote_path.as_str()),
+            (target_kind, job.part_path.as_str()),
+        ],
+    }
+}
+
+/// 完成校验的哈希读取器（F5 Task 5-3b R1）：把“本地/远端读取”从 runner
+/// 语义中解耦，测试可注入记录调用的伪造实现。
+///
+/// 约定：
+/// - [`Sha256CheckSource::Local`]：读本地文件，不消费网络带宽；
+/// - [`Sha256CheckSource::Remote`]：读远端文件，按块消费共享带宽预算；
+/// - 错误文案由实现负责映射为固定文本（不含路径）。
+pub trait Sha256Reader {
+    fn read<'a>(
+        &'a self,
+        source: Sha256CheckSource,
+        path: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+}
+
 /// 读取本地文件哈希；错误只保留错误类别，不回传路径。
 async fn sha256_local(path: &str) -> Result<String, String> {
     tk_core::ssh::sha256_local_file(Path::new(path))
@@ -1646,6 +1683,43 @@ async fn sha256_remote(
         })
 }
 
+/// 生产读取器：`Local` 调本地哈希（不限速）；`Remote` 调
+/// [`SftpSession::sha256_remote`] 并传入共享带宽预算（校验读取不绕过限速）。
+pub struct SftpSha256Reader<'a> {
+    sftp: &'a SftpSession,
+    bandwidth: &'a BandwidthLimiter,
+}
+
+impl<'a> Sha256Reader for SftpSha256Reader<'a> {
+    fn read<'b>(
+        &'b self,
+        source: Sha256CheckSource,
+        path: &'b str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'b>> {
+        match source {
+            Sha256CheckSource::Local => Box::pin(sha256_local(path)),
+            Sha256CheckSource::Remote => Box::pin(sha256_remote(self.sftp, path, self.bandwidth)),
+        }
+    }
+}
+
+/// 完成校验的可注入版本（F5 Task 5-3b R1）：`verify_sha256` 关闭时立即 Ok
+/// 且零读取；开启时按 [`sha256_check_paths`] 先源后目标读取，再
+/// [`tk_core::ssh::ensure_sha256_match`] 比较。任一读取失败原样返回错误
+/// （读取器保证文案不含路径）。
+pub async fn verify_transfer_sha256_with<R: Sha256Reader>(
+    job: &crate::transfers::TransferJob,
+    reader: &R,
+) -> Result<(), String> {
+    if !job.verify_sha256 {
+        return Ok(());
+    }
+    let [(source_kind, source_path), (target_kind, target_path)] = sha256_check_paths(job);
+    let source = reader.read(source_kind, source_path).await?;
+    let target = reader.read(target_kind, target_path).await?;
+    tk_core::ssh::ensure_sha256_match(&source, &target)
+}
+
 /// 完成校验（F5 Task 5-3b）：`job.verify_sha256` 为 true 时在 rename 前
 /// 比较源与目标的 SHA256。
 ///
@@ -1660,18 +1734,44 @@ pub async fn verify_transfer_sha256(
     sftp: &SftpSession,
     bandwidth: &BandwidthLimiter,
 ) -> Result<(), String> {
-    if !job.verify_sha256 {
-        return Ok(());
+    let reader = SftpSha256Reader { sftp, bandwidth };
+    verify_transfer_sha256_with(job, &reader).await
+}
+
+// —— F5 Task 5-3b R1：生产读取器错误文案不含路径 ——
+
+#[cfg(test)]
+mod sha256_reader_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn missing_path() -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "tktermial-sha256-missing-{}-{nanos}.bin",
+            std::process::id()
+        ))
     }
-    let source = match job.direction {
-        Direction::Upload => sha256_local(&job.local_path).await?,
-        Direction::Download => sha256_remote(sftp, &job.remote_path, bandwidth).await?,
-    };
-    let target = match job.direction {
-        Direction::Upload => sha256_remote(sftp, &job.part_path, bandwidth).await?,
-        Direction::Download => sha256_local(&job.part_path).await?,
-    };
-    tk_core::ssh::ensure_sha256_match(&source, &target)
+
+    /// 本地读取失败：错误保留错误类别，但不回传文件路径。
+    #[tokio::test]
+    async fn local_reader_error_keeps_kind_without_path() {
+        let path_text = missing_path().to_string_lossy().into_owned();
+        let error = sha256_local(&path_text)
+            .await
+            .expect_err("missing file must fail");
+        assert!(
+            error.starts_with("sha256 local file read failed (NotFound)"),
+            "error keeps the io kind: {error}"
+        );
+        assert!(
+            !error.contains(&path_text),
+            "error must not leak the file path: {error}"
+        );
+    }
 }
 
 /// 装配生产传输钩子：事件转发、SFTP/本地字节搬运、收尾（30s 超时）、

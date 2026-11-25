@@ -4,9 +4,11 @@
 //! stat/存在性探针的 true/false 两路）、local_list_dir（临时目录真实文件）
 //! 与事件名常量。命令本体只做参数装配，后端服务由 Task 3 测试覆盖。
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,8 +16,9 @@ use tk_core::ssh::TransferFingerprint;
 use tktermial_lib::commands::{
     ensure_overwrite_authorized, finalize_local, item_to_dto, job_to_item,
     part_path_belongs_to_target, part_path_for, remote_rename_mode, resolve_conflict,
-    sha256_check_order, validate_resume_request, verify_transfer_complete, ConflictDecision,
-    ConflictStrategy, ExistsFuture, RemoteRenameMode, Sha256CheckSource, TargetProbe, TransferJob,
+    sha256_check_order, sha256_check_paths, validate_resume_request, verify_transfer_complete,
+    verify_transfer_sha256_with, ConflictDecision, ConflictStrategy, ExistsFuture, RemoteRenameMode,
+    Sha256CheckSource, Sha256Reader, TargetProbe, TransferJob,
 };
 use tktermial_lib::local_fs::list_dir;
 use tktermial_lib::transfers::{
@@ -58,6 +61,58 @@ impl TargetProbe for FakeProbe {
     }
 }
 
+/// 注入哈希读取器：同步记录 `(来源, 路径)` 调用，并按队列返回预置结果。
+/// 队列耗尽返回固定错误，避免漏配响应时把“未读取”误判为成功。
+struct FakeSha256Reader {
+    calls: Mutex<Vec<(Sha256CheckSource, String)>>,
+    responses: Mutex<VecDeque<Result<String, String>>>,
+}
+
+impl FakeSha256Reader {
+    fn new(responses: Vec<Result<String, String>>) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            responses: Mutex::new(responses.into()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(Sha256CheckSource, String)> {
+        self.calls.lock().expect("fake sha reader poisoned").clone()
+    }
+}
+
+impl Sha256Reader for FakeSha256Reader {
+    fn read<'a>(
+        &'a self,
+        source: Sha256CheckSource,
+        path: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        self.calls
+            .lock()
+            .expect("fake sha reader poisoned")
+            .push((source, path.to_owned()));
+        let response = self
+            .responses
+            .lock()
+            .expect("fake sha reader poisoned")
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(String::from(
+                    "fake sha reader: no response configured for this read",
+                ))
+            });
+        Box::pin(async move { response })
+    }
+}
+
+fn ok_hash(hash: &str) -> Result<String, String> {
+    Ok(hash.to_owned())
+}
+
+fn err_hash(message: &str) -> Result<String, String> {
+    Err(message.to_owned())
+}
+
 /// 唯一临时目录（并行用例互不干扰）。
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -95,6 +150,35 @@ fn download_job() -> TransferJob {
         part_path: None,
         offset: None,
         source_fingerprint: None,
+    }
+}
+
+/// 一次尝试的服务层任务快照（SHA 校验路径映射/runner 语义测试用）。
+fn upload_service_job(verify_sha256: bool) -> ServiceTransferJob {
+    ServiceTransferJob {
+        id: 1,
+        session_id: 7,
+        direction: Direction::Upload,
+        local_path: String::from("/local/source.bin"),
+        remote_path: String::from("/remote/target.bin"),
+        part_path: String::from("/remote/target.bin.1.part"),
+        offset: 0,
+        size: 4096,
+        verify_sha256,
+    }
+}
+
+fn download_service_job(verify_sha256: bool) -> ServiceTransferJob {
+    ServiceTransferJob {
+        id: 2,
+        session_id: 7,
+        direction: Direction::Download,
+        local_path: String::from("/local/target.bin"),
+        remote_path: String::from("/remote/source.bin"),
+        part_path: String::from("/local/target.bin.2.part"),
+        offset: 0,
+        size: 4096,
+        verify_sha256,
     }
 }
 
@@ -467,6 +551,154 @@ fn sha256_check_order_maps_direction_to_source_and_target() {
         (Sha256CheckSource::Remote, Sha256CheckSource::Local),
         "download compares the remote source with the local .part"
     );
+}
+
+/// 完成校验路径映射：Upload 源 = 本地 `local_path`、目标 = 远端 `part_path`
+/// （不是 `remote_path`）；Download 源 = 远端 `remote_path`、目标 = 本地
+/// `part_path`（不是 `local_path`）。
+#[test]
+fn sha256_check_paths_maps_direction_to_source_and_target_paths() {
+    let upload = upload_service_job(true);
+    assert_eq!(
+        sha256_check_paths(&upload),
+        [
+            (Sha256CheckSource::Local, "/local/source.bin"),
+            (Sha256CheckSource::Remote, "/remote/target.bin.1.part"),
+        ],
+        "upload compares the local source with the remote .part"
+    );
+    assert_ne!(
+        sha256_check_paths(&upload)[1].1,
+        upload.remote_path.as_str(),
+        "upload target must not be the final remote path"
+    );
+
+    let download = download_service_job(true);
+    assert_eq!(
+        sha256_check_paths(&download),
+        [
+            (Sha256CheckSource::Remote, "/remote/source.bin"),
+            (Sha256CheckSource::Local, "/local/target.bin.2.part"),
+        ],
+        "download compares the remote source with the local .part"
+    );
+    assert_ne!(
+        sha256_check_paths(&download)[0].1,
+        download.local_path.as_str(),
+        "download source must not be the final local path"
+    );
+}
+
+/// 开关关闭：零读取直接 Ok（读取器未配置响应也不会被调用）。
+#[tokio::test]
+async fn verify_sha256_disabled_reads_nothing() {
+    let job = upload_service_job(false);
+    let reader = FakeSha256Reader::new(Vec::new());
+    verify_transfer_sha256_with(&job, &reader)
+        .await
+        .expect("disabled verification passes without reading");
+    assert!(
+        reader.calls().is_empty(),
+        "disabled verification must not read any hash"
+    );
+}
+
+/// Upload 校验：先读本地源，再读远端 `.part`；哈希相等通过。
+#[tokio::test]
+async fn verify_sha256_upload_reads_local_source_then_remote_part() {
+    let job = upload_service_job(true);
+    let reader = FakeSha256Reader::new(vec![ok_hash("hash-a"), ok_hash("hash-a")]);
+    verify_transfer_sha256_with(&job, &reader)
+        .await
+        .expect("matching hashes pass");
+    assert_eq!(
+        reader.calls(),
+        vec![
+            (Sha256CheckSource::Local, job.local_path.clone()),
+            (Sha256CheckSource::Remote, job.part_path.clone()),
+        ],
+        "upload reads the local source first, then the remote .part"
+    );
+}
+
+/// Download 校验：先读远端源，再读本地 `.part`；哈希相等通过。
+#[tokio::test]
+async fn verify_sha256_download_reads_remote_source_then_local_part() {
+    let job = download_service_job(true);
+    let reader = FakeSha256Reader::new(vec![ok_hash("hash-a"), ok_hash("hash-a")]);
+    verify_transfer_sha256_with(&job, &reader)
+        .await
+        .expect("matching hashes pass");
+    assert_eq!(
+        reader.calls(),
+        vec![
+            (Sha256CheckSource::Remote, job.remote_path.clone()),
+            (Sha256CheckSource::Local, job.part_path.clone()),
+        ],
+        "download reads the remote source first, then the local .part"
+    );
+}
+
+/// 哈希不一致：固定文案失败，不泄漏任何任务路径。
+#[tokio::test]
+async fn verify_sha256_mismatch_fails_with_fixed_message() {
+    let job = download_service_job(true);
+    let reader = FakeSha256Reader::new(vec![ok_hash("hash-a"), ok_hash("hash-b")]);
+    let error = verify_transfer_sha256_with(&job, &reader)
+        .await
+        .expect_err("differing hashes must fail");
+    assert_eq!(error, "sha256 mismatch: source and target differ");
+    for path in [&job.local_path, &job.remote_path, &job.part_path] {
+        assert!(
+            !error.contains(path.as_str()),
+            "mismatch error must not leak {path}: {error}"
+        );
+    }
+}
+
+/// 读取失败：源读取错误原样返回且不再读目标；目标读取错误同样返回。
+#[tokio::test]
+async fn verify_sha256_read_failure_is_returned() {
+    let job = upload_service_job(true);
+    let reader = FakeSha256Reader::new(vec![err_hash(
+        "sha256 local file read failed (NotFound)",
+    )]);
+    let error = verify_transfer_sha256_with(&job, &reader)
+        .await
+        .expect_err("source read failure must fail");
+    assert_eq!(error, "sha256 local file read failed (NotFound)");
+    assert_eq!(
+        reader.calls().len(),
+        1,
+        "target must not be read after a source failure"
+    );
+
+    let reader = FakeSha256Reader::new(vec![
+        ok_hash("hash-a"),
+        err_hash("sha256 remote file read failed (TimedOut)"),
+    ]);
+    let error = verify_transfer_sha256_with(&job, &reader)
+        .await
+        .expect_err("target read failure must fail");
+    assert_eq!(error, "sha256 remote file read failed (TimedOut)");
+}
+
+/// 读取失败文案由读取器提供，校验本身不拼接任务路径。
+#[tokio::test]
+async fn verify_sha256_read_errors_do_not_include_paths() {
+    let job = upload_service_job(true);
+    let reader = FakeSha256Reader::new(vec![err_hash(
+        "sha256 local file read failed (NotFound)",
+    )]);
+    let error = verify_transfer_sha256_with(&job, &reader)
+        .await
+        .expect_err("source read failure must fail");
+    for path in [&job.local_path, &job.remote_path, &job.part_path] {
+        assert!(
+            !error.contains(path.as_str()),
+            "read failure must not leak {path}: {error}"
+        );
+    }
 }
 
 /// 收尾覆盖授权：未授权且目标已存在 → 拒绝、原目标与 `.part` 均保留；
