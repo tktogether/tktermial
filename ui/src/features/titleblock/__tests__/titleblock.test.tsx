@@ -49,6 +49,25 @@ describe('TitleBlock 图签栏', () => {
     expect(match![1]).toMatch(/to\s*\{\s*background:\s*transparent/)
   })
 
+  it('名称/主机格布局：host 独立类 + 两格保底 120px（本地会话名称不再竖排）', () => {
+    renderBlock('unverified')
+    const cells = document.querySelectorAll('.titleblock .tb-cell')
+    expect(cells[0].className).toContain('grow')
+    expect(cells[1].className).toContain('host')
+    const css = readFileSync(
+      join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
+      'utf-8',
+    ).replace(/\/\*[\s\S]*?\*\//g, '')
+    const grow = css.match(/\.tb-cell\.grow\s*\{([^}]*)\}/)
+    const host = css.match(/\.tb-cell\.host\s*\{([^}]*)\}/)
+    expect(grow).not.toBeNull()
+    expect(host).not.toBeNull()
+    expect(grow![1]).toMatch(/flex:\s*1 1 160px/)
+    expect(grow![1]).toMatch(/min-width:\s*120px/)
+    expect(host![1]).toMatch(/flex:\s*1 1 0/)
+    expect(host![1]).toMatch(/min-width:\s*120px/)
+  })
+
   it('A5 状态格翻转：phase 变化挂 flash 类，200ms 后移除；首挂不闪', () => {
     const view = renderBlock('negotiating')
     const cell = () => document.querySelector('.tb-cell.status')!

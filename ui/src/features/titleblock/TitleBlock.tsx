@@ -96,7 +96,7 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
     opts: {
       grow?: boolean
       wrap2?: boolean
-      kind?: 'note' | 'last' | 'fingerprint'
+      kind?: 'note' | 'last' | 'fingerprint' | 'host'
       title?: string
       /** 提供时值渲染为按钮（Enter/Space 原生激活）。 */
       onActivate?: () => void
@@ -134,7 +134,7 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
   return (
     <footer className="titleblock" aria-label={t('titleblock.title')}>
       {cell(t('titleblock.name'), fields.name, { grow: true, wrap2: true })}
-      {cell(t('titleblock.host'), fields.hostPort)}
+      {cell(t('titleblock.host'), fields.hostPort, { kind: 'host' })}
       {cell(t('titleblock.auth'), fields.authLabel)}
       {cell(t('titleblock.fingerprint'), fields.fingerprint, {
         kind: 'fingerprint',

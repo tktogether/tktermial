@@ -227,6 +227,73 @@ describe('tokens.css（design-spec §4）', () => {
     expectContrastAtLeast(lightVars['--on-accent'], lightVars['--accent-strong'], 4.5, 'on-accent/accent-strong(light 按钮)')
   })
 
+  it('审计新增 token：两主题均存在且 light 关键配对达标', () => {
+    for (const name of [
+      '--line-strong',
+      '--disabled-text',
+      '--disabled-surface',
+      '--focus-ring',
+      '--placeholder',
+      '--note-text',
+    ]) {
+      expect(darkVars[name], `dark ${name}`).toBeDefined()
+      expect(lightVars[name], `light ${name}`).toBeDefined()
+    }
+
+    // 交互边界（非文字）：≥3:1，四种底色均覆盖。
+    for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
+      expectContrastAtLeast(lightVars['--line-strong'], lightVars[bg], 3, `line-strong/${bg}(light)`)
+    }
+    // 禁用文字：审计期望 ≥3.5:1（禁用态豁免 4.5）。
+    for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
+      expectContrastAtLeast(lightVars['--disabled-text'], lightVars[bg], 3.5, `disabled-text/${bg}(light)`)
+    }
+    // 焦点描边：审计实测对 sel 4.49，按 4.4 下限锁定。
+    for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
+      expectContrastAtLeast(lightVars['--focus-ring'], lightVars[bg], 4.4, `focus-ring/${bg}(light)`)
+    }
+    // 占位文字按普通文本 4.5:1。
+    for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
+      expectContrastAtLeast(lightVars['--placeholder'], lightVars[bg], 4.5, `placeholder/${bg}(light)`)
+    }
+    // 说明/状态文字：比 dim-strong 更清晰（审计要求 ≥8:1 于 cell）。
+    for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
+      expectContrastAtLeast(lightVars['--note-text'], lightVars[bg], 7.5, `note-text/${bg}(light)`)
+    }
+    expectContrastAtLeast(lightVars['--note-text'], lightVars['--cell'], 8, 'note-text/cell(light ≥8)')
+    // 浅色禁用面为 --line 与 --cell 的 26% 混合（与设置页已验收值一致），
+    // 计算值约 #D4DBD3；禁用文字对禁用面 ≥3.5:1。
+    expect(lightVars['--disabled-surface']).toContain('color-mix(in srgb, var(--line) 26%, var(--cell))')
+    expectContrastAtLeast(lightVars['--disabled-text'], '#D4DBD3', 3.5, 'disabled-text/disabled-surface(light)')
+  })
+
+  it('审计新增 token：暗色映射可读且不降低既有观感', () => {
+    expect(darkVars['--line-strong']).toBe('#6F7B6F')
+    expect(darkVars['--focus-ring']).toBe('var(--accent)')
+    expect(darkVars['--placeholder']).toBe('var(--dim-strong)')
+    expect(darkVars['--note-text']).toBe('var(--dim-strong)')
+    // 交互边界（非文字）在四种底色上 ≥3:1；不把 --line-strong 退化为 --line。
+    for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
+      expectContrastAtLeast(darkVars['--line-strong'], darkVars[bg], 3, `line-strong/${bg}(dark)`)
+    }
+    // 禁用文字对 panel/cell ≥4:1、sel ≥4.2；禁用面与前景 ≥3.5:1。
+    for (const bg of ['--panel', '--cell'] as const) {
+      expectContrastAtLeast(darkVars['--disabled-text'], darkVars[bg], 4, `disabled-text/${bg}(dark)`)
+    }
+    expectContrastAtLeast(darkVars['--disabled-text'], darkVars['--sel'], 4.2, 'disabled-text/sel(dark)')
+    expectContrastAtLeast(darkVars['--disabled-text'], '#2B352F', 3.5, 'disabled-text/disabled-surface(dark)')
+    // 焦点描边对 cell/sel ≥3:1（非文字焦点指示）。
+    for (const bg of ['--cell', '--sel'] as const) {
+      expectContrastAtLeast(darkVars['--accent'], darkVars[bg], 3, `focus-ring/${bg}(dark)`)
+    }
+    // 占位与说明文字按普通文本 4.5:1（四种底色）。
+    for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
+      // 两 token 在暗色都映射到 --dim-strong，按解析后的字面值计算。
+      expectContrastAtLeast(darkVars['--dim-strong'], darkVars[bg], 4.5, `placeholder/${bg}(dark)`)
+      expectContrastAtLeast(darkVars['--dim-strong'], darkVars[bg], 4.5, `note-text/${bg}(dark)`)
+    }
+  })
+
   it('暗色按钮文字（--on-accent）对 accent-strong ≥4.5:1（§11，b0b759f 勘误后）', () => {
     expectContrastAtLeast(darkVars['--on-accent'], darkVars['--accent-strong'], 4.5, 'on-accent/accent-strong(dark 按钮)')
   })

@@ -783,7 +783,7 @@ describe('窄栏（280/520px）过滤栏布局', () => {
     expect(styles).toMatch(/\.sftp-filter-toggle\s*\{[^}]*white-space:\s*nowrap/)
     // 开关沿用选择按钮的 flex-shrink: 0，窄栏下换行而非压缩。
     expect(styles).toMatch(/\.sftp-select-btn\s*\{[^}]*flex-shrink:\s*0/)
-    expect(styles).toMatch(/\.sftp-filter-toggle:disabled\s*\{[^}]*var\(--disabled\)/)
+    expect(styles).toMatch(/\.sftp-filter-toggle:disabled\s*\{[^}]*var\(--disabled-text\)/)
   })
 
   it('过滤与开关控件在本地/远端工具栏均存在且可访问', async () => {

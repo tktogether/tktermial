@@ -1203,7 +1203,7 @@ describe('远端目录树（F4 Task 3：懒加载、导航与键盘）', () => {
     )
     expect(styles).toMatch(/\.sftp-tree-panel\s*\{[^}]*border:\s*1px solid var\(--line\)/)
     expect(styles).toMatch(
-      /\.sftp-tree-node:focus-visible\s*>\s*\.sftp-tree-row\s*\{[^}]*outline:\s*1px solid var\(--accent\)/,
+      /\.sftp-tree-node:focus-visible\s*>\s*\.sftp-tree-row\s*\{[^}]*outline:\s*1px solid var\(--focus-ring\)/,
     )
     // 焦点描边不得再围住整个 treeitem（展开后会框住整棵子树）。
     expect(styles).not.toMatch(/\.sftp-tree-node:focus-visible\s*\{/)

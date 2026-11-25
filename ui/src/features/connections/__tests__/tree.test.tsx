@@ -247,6 +247,8 @@ describe('BookmarkTree 编号目录', () => {
 
     const row = screen.getByTestId('bookmark-b2')
     expect(row.className).toContain('selected')
+    // 选中竖条定位到层级缩进起点（depth 2 → 10 + 2*16 = 42px）。
+    expect(row.style.getPropertyValue('--row-indent')).toBe('42px')
 
     fireEvent.click(row)
     expect(onSelectBookmark).toHaveBeenCalledTimes(1)

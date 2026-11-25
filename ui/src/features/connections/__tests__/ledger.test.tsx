@@ -174,7 +174,7 @@ describe('LedgerTable 台账', () => {
     const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除') as HTMLInputElement
 
     fireEvent.change(input, { target: { value: 'no-such-host' } })
-    expect(screen.getByText('键入以筛选，或新建主机（Ctrl+N）')).toBeTruthy()
+    expect(screen.getByText('没有匹配的主机；按 Esc 清除筛选')).toBeTruthy()
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(onConnect).not.toHaveBeenCalled()
   })
@@ -190,7 +190,7 @@ describe('Round 4 续：分组过滤（与文本筛选叠加，可移除 chip）
     // 空匹配集：无可见行（空态文案）。
     render(<Harness onConnect={vi.fn()} groupFilterIds={new Set<string>()} />)
     expect(screen.queryByTestId('ledger-b1')).toBeNull()
-    expect(screen.getByText('键入以筛选，或新建主机（Ctrl+N）')).toBeTruthy()
+    expect(screen.getByText('没有匹配的主机；按 Esc 清除筛选')).toBeTruthy()
   })
 
   it('chip 展示分组名；Esc 与 chip ✕ 均回调 onClearGroupFilter', () => {
@@ -292,7 +292,7 @@ describe('Round 5：行级动作组 / 地址复制 / 面包屑 / 收藏星标', 
     expect(screen.queryByTestId('ledger-b2')).toBeNull()
     expect(screen.queryByTestId('ledger-b3')).toBeNull()
     // 无 favorite 主机 → 空态。
-    expect(screen.getByText('键入以筛选，或新建主机（Ctrl+N）')).toBeTruthy()
+    expect(screen.getByText('没有匹配的主机；按 Esc 清除筛选')).toBeTruthy()
     cleanup()
     const favoriteBookmarks = BOOKMARKS.map((b, i) => ({ ...b, favorite: i === 1 }))
     render(

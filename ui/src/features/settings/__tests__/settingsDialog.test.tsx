@@ -2152,7 +2152,7 @@ describe('CSS 规格', () => {
     expect(cssRule('.settings-dialog-close')).toContain('width: 44px')
     expect(cssRule('.settings-dialog-close')).toContain('height: 44px')
     expect(cssRule('.settings-dialog-close:focus')).toContain(
-      'outline: 1px solid var(--accent)',
+      'outline: 1px solid var(--focus-ring)',
     )
   })
 
@@ -2167,19 +2167,19 @@ describe('CSS 规格', () => {
     const choiceGroup = cssRule('.settings-choice-group')
     expect(choiceGroup).toContain('border: 0')
     expect(choiceGroup).toContain('height: 44px')
-    expect(choiceGroup).toContain('outline: 1px solid var(--line)')
+    expect(choiceGroup).toContain('outline: 1px solid var(--line-strong)')
     expect(choiceGroup).toContain('outline-offset: -1px')
     expect(cssRule('.settings-choice')).toContain('height: 100%')
     // 程序化/鼠标初始焦点（:focus，非 :focus-visible）也必须可见。
     const focusChoice = cssRule(
       '.settings-choice:has(.settings-radio-input:focus)',
     )
-    expect(focusChoice).toContain('outline: 1px solid var(--accent)')
+    expect(focusChoice).toContain('outline: 1px solid var(--focus-ring)')
     expect(focusChoice).toContain('outline-offset: -1px')
     const stepper = cssRule('.settings-stepper')
     expect(stepper).toContain('border: 0')
     expect(stepper).toContain('height: 44px')
-    expect(stepper).toContain('outline: 1px solid var(--line)')
+    expect(stepper).toContain('outline: 1px solid var(--line-strong)')
     expect(stepper).toContain('outline-offset: -1px')
     expect(cssRule('.settings-stepper-btn')).toContain('height: 100%')
 
@@ -2191,16 +2191,14 @@ describe('CSS 规格', () => {
     ).toContain('outline-offset: 2px')
   })
 
-  it('步进器禁用图标使用可读 dim，并保留禁用交互', () => {
+  it('步进器禁用图标使用全局 --disabled-text，并保留禁用交互', () => {
     const disabled = cssRule(".settings-stepper-btn[aria-disabled='true']")
-    expect(disabled).toContain('color: var(--dim)')
+    expect(disabled).toContain('color: var(--disabled-text)')
     expect(disabled).toContain('cursor: default')
-    // 深色 --dim 对 --cell 4.47，不足以覆盖评审要求的 4.5；用 --dim-strong。
-    expect(
-      cssRule(
-        '[data-theme="dark"] .settings-stepper-btn[aria-disabled=\'true\']',
-      ),
-    ).toContain('color: var(--dim-strong)')
+    // 局部深色覆盖已删除：两主题统一走 --disabled-text。
+    expect(cssFile('components.css')).not.toContain(
+      '[data-theme="dark"] .settings-stepper-btn',
+    )
     expect(
       cssRule(".settings-stepper-btn[aria-disabled='true']:hover"),
     ).toContain('background: transparent')
@@ -2210,18 +2208,19 @@ describe('CSS 规格', () => {
 
     const darkTokens = tokenRule(':root')
     const lightTokens = tokenRule('[data-theme="light"]')
+    // 禁用态豁免 4.5，但保持 ≥3.5:1 的可读下限（审计 §6.1）。
     expect(
       contrastRatio(
-        hexToken(lightTokens, 'dim'),
+        hexToken(lightTokens, 'disabled-text'),
         hexToken(lightTokens, 'cell'),
       ),
-    ).toBeGreaterThanOrEqual(4.5)
+    ).toBeGreaterThanOrEqual(3.5)
     expect(
       contrastRatio(
-        hexToken(darkTokens, 'dim-strong'),
+        hexToken(darkTokens, 'disabled-text'),
         hexToken(darkTokens, 'cell'),
       ),
-    ).toBeGreaterThanOrEqual(4.5)
+    ).toBeGreaterThanOrEqual(3.5)
   })
 
   it('带宽输入 120×44 等宽，应用按钮 88×44', () => {
@@ -2234,13 +2233,9 @@ describe('CSS 规格', () => {
     expect(button).toContain('height: 44px')
   })
 
-  it('说明/状态文字使用 note token 与 UI 字体，语义色保持不变', () => {
-    expect(cssRule('.settings-dialog')).toContain(
-      '--settings-note: var(--dim-strong)',
-    )
-    expect(cssRule('[data-theme="light"] .settings-dialog')).toContain(
-      '--settings-note: #35413A',
-    )
+  it('说明/状态文字使用全局 note token 与 UI 字体，语义色保持不变', () => {
+    // 设置页局部 --settings-note 已删除，统一引用 tokens.css --note-text。
+    expect(cssFile('components.css')).not.toContain('--settings-note')
 
     const noteRules: Array<[string, string]> = [
       ['.settings-description', '12px/1.5'],
@@ -2255,11 +2250,11 @@ describe('CSS 规格', () => {
     for (const [selector, size] of noteRules) {
       const rule = cssRule(selector)
       expect(rule).toContain(`${size} var(--font-ui)`)
-      expect(rule).toContain('color: var(--settings-note)')
+      expect(rule).toContain('color: var(--note-text)')
     }
     const aboutKey = cssRule('.settings-about-row dt')
     expect(aboutKey).toContain('13px/1.4 var(--font-ui)')
-    expect(aboutKey).toContain('color: var(--settings-note)')
+    expect(aboutKey).toContain('color: var(--note-text)')
 
     // 未保存 warn / 已保存 green / 错误 danger-text 仍走语义色。
     expect(
@@ -2276,18 +2271,18 @@ describe('CSS 规格', () => {
     )
   })
 
-  it('设置页禁用按钮为软中性底 + 1px 线 + note 文字，不再整块 --disabled', () => {
+  it('设置页禁用按钮复用全局禁用 token（无局部覆盖）', () => {
+    // 局部覆盖已删除：全局 .btn*:disabled 的浅面 + 线 + 可读文字即设置页样式。
+    expect(cssFile('components.css')).not.toContain('.settings-dialog .btn:disabled')
     for (const selector of [
-      '.settings-dialog .btn:disabled',
-      '.settings-dialog .btn-primary:disabled',
+      '.btn:disabled',
+      '.btn-primary:disabled',
+      '.btn-danger:disabled',
     ]) {
       const rule = cssRule(selector)
-      expect(rule).toContain(
-        'background: color-mix(in srgb, var(--line) 26%, var(--cell))',
-      )
+      expect(rule).toContain('background: var(--disabled-surface)')
       expect(rule).toContain('border-color: var(--line)')
-      expect(rule).toContain('color: var(--settings-note)')
-      expect(rule).toContain('box-shadow: none')
+      expect(rule).toContain('color: var(--disabled-text)')
       expect(rule).not.toContain('var(--disabled)')
     }
   })
@@ -2300,7 +2295,7 @@ describe('CSS 规格', () => {
     expect(cssRule('.settings-action-primary')).toContain('height: 44px')
     expect(cssRule('.settings-action-secondary')).toContain('height: 44px')
     const placeholder = cssRule('.settings-dialog .input::placeholder')
-    expect(placeholder).toContain('color: var(--settings-note)')
+    expect(placeholder).toContain('color: var(--note-text)')
     expect(placeholder).toContain('opacity: 0.85')
   })
 
@@ -2308,10 +2303,8 @@ describe('CSS 规格', () => {
     const darkTokens = tokenRule(':root')
     const lightTokens = tokenRule('[data-theme="light"]')
     const darkNote = hexToken(darkTokens, 'dim-strong')
-    const lightNote = hexToken(
-      cssRule('[data-theme="light"] .settings-dialog'),
-      'settings-note',
-    )
+    expect(darkTokens).toContain('--note-text: var(--dim-strong)')
+    const lightNote = hexToken(lightTokens, 'note-text')
     const darkCell = hexToken(darkTokens, 'cell')
     const darkPanel = hexToken(darkTokens, 'panel')
     const lightCell = hexToken(lightTokens, 'cell')

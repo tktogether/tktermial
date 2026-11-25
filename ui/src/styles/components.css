@@ -6,16 +6,17 @@
  */
 
 /* ===== 滚动条（Round 8：全局自定义，禁止原生灰条） =====
- * WebView2（Chromium）::-webkit-scrollbar：宽 8px、无箭头按钮、thumb --line、
- * hover --dim、track 透明；scrollbar-width: thin 兜底。终端区隐藏浏览器
- * 滚动条（滚轮仍经 xterm 回看区可用）。 */
+ * WebView2（Chromium）::-webkit-scrollbar：宽 8px、无箭头按钮、thumb
+ * --line-strong（审计：原 --line 对面板 1.59:1 过淡）、hover --dim、
+ * track 透明；scrollbar-width: thin 兜底。终端区隐藏浏览器滚动条
+ * （滚轮仍经 xterm 回看区可用）。 */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
+  scrollbar-color: var(--line-strong) transparent;
 }
 *::-webkit-scrollbar { width: 8px; height: 8px; }
 *::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
-*::-webkit-scrollbar-thumb { background: var(--line); border: 0; }
+*::-webkit-scrollbar-thumb { background: var(--line-strong); border: 0; }
 *::-webkit-scrollbar-thumb:hover { background: var(--dim); }
 *::-webkit-scrollbar-track { background: transparent; }
 .terminal-host .xterm-viewport::-webkit-scrollbar { display: none; }
@@ -32,18 +33,21 @@
   padding: 0 16px;
   background: var(--panel);
   color: var(--text);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 0;
   font: 500 13px/1 var(--font-ui);
   cursor: pointer;
 }
 .btn:hover { background: var(--hover-step); }
 .btn:active { background: var(--active-step); }
-.btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+/* 全局统一禁用语言（审计 Important 1/8）：浅中性面 + 低饱和但可读的禁用
+ * 文字 + 1px --line 边界；不再用 --disabled 整块深色填充（会显得比启用中
+ * 的次按钮更重）。设置页局部覆盖已删除，全部走同一组 token。 */
 .btn:disabled {
-  background: var(--disabled);
-  border-color: var(--disabled);
-  color: var(--text);
+  background: var(--disabled-surface);
+  border-color: var(--line);
+  color: var(--disabled-text);
   cursor: default;
 }
 
@@ -56,7 +60,11 @@
 }
 .btn-primary:hover { background: var(--accent-strong-hover); border-color: var(--accent-strong-hover); }
 .btn-primary:active { background: var(--accent-strong-active); border-color: var(--accent-strong-active); }
-.btn-primary:disabled { background: var(--disabled); border-color: var(--disabled); }
+.btn-primary:disabled {
+  background: var(--disabled-surface);
+  border-color: var(--line);
+  color: var(--disabled-text);
+}
 
 /* 首连指纹确认对话框（Round 10）：主机:端口行 + 等宽指纹块 + 提示。 */
 .hostkey-target { font: 13px/1.4 var(--font-mono); color: var(--text); }
@@ -79,7 +87,7 @@
   flex-direction: column;
   gap: 6px;
 }
-.hostkey-fingerprint-label { font: 12px var(--font-note); color: var(--dim-strong); }
+.hostkey-fingerprint-label { font: 12px var(--font-ui); color: var(--dim-strong); }
 .hostkey-fingerprint-group .hostkey-fingerprint { color: var(--text); }
 .hostkey-fingerprint { user-select: text; }
 .overlay-hint.hostkey-risk { color: var(--danger); }
@@ -117,7 +125,11 @@
 }
 .btn-danger:hover { background: var(--danger-hover); border-color: var(--danger-hover); }
 .btn-danger:active { background: var(--danger-active); border-color: var(--danger-active); }
-.btn-danger:disabled { background: var(--disabled); border-color: var(--disabled); }
+.btn-danger:disabled {
+  background: var(--disabled-surface);
+  border-color: var(--line);
+  color: var(--disabled-text);
+}
 
 /* 图标按钮（polish #5：文件头凭证库/主题/设置）：44px 触控目标、幽灵底
  * （沿用 .row-btn 无描边语言），悬停 cell 一档、聚焦 accent 描边。 */
@@ -136,8 +148,8 @@
 }
 .icon-btn:hover { background: var(--cell); color: var(--text); }
 .icon-btn:active { background: var(--active-step); }
-.icon-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.icon-btn:disabled { color: var(--disabled); background: transparent; cursor: default; }
+.icon-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.icon-btn:disabled { color: var(--disabled-text); background: transparent; cursor: default; }
 .header-actions { margin-left: auto; display: flex; align-items: center; gap: 2px; }
 /* 视觉隐藏但保留给读屏/aria-describedby 的说明文本（M3）。 */
 .visually-hidden {
@@ -178,7 +190,7 @@
 }
 .win-btn:hover { background: var(--cell); color: var(--text); }
 .win-btn:active { background: var(--active-step); }
-.win-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.win-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .win-btn-close:hover { background: var(--danger); color: var(--on-danger); }
 .win-btn-close:active { background: var(--danger-active); color: var(--on-danger); }
 
@@ -187,16 +199,32 @@
   padding: 0 10px;
   background: var(--bg);
   color: var(--text);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 0;
   font: 13px var(--font-ui);
 }
 .input:focus { outline: none; border-color: var(--accent); }
-.input::placeholder { color: var(--dim); }
+.input::placeholder { color: var(--placeholder); }
+/* 原生 select 统一自绘箭头（审计 §4.5）：去掉系统下拉钮，用两层 45°/
+ * 135° 线性渐变拼 V 形，颜色随 --dim-strong 切主题。 */
+select.input {
+  appearance: none;
+  padding-right: 28px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--dim-strong) 50%),
+    linear-gradient(135deg, var(--dim-strong) 50%, transparent 50%);
+  background-position:
+    calc(100% - 15px) calc(50% - 2px),
+    calc(100% - 10px) calc(50% - 2px);
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
 
 .field { display: flex; flex-direction: column; gap: 6px; }
-.field-label { font: 12px var(--font-note); color: var(--dim-strong); }
-.field-error { font: 12px var(--font-note); color: var(--danger); }
+/* 运行性表单文字（标签/错误/说明）统一 --font-ui：--font-note 在本机回退
+ * 仿宋，12px 笔画过细（审计 Important 4）。--font-note 仅留给图签短标签。 */
+.field-label { font: 12px var(--font-ui); color: var(--dim-strong); }
+.field-error { font: 12px var(--font-ui); color: var(--danger); }
 
 /* ===== 覆盖层（§8：透明度 + 4px 位移 160ms） ===== */
 
@@ -228,10 +256,10 @@
   to { opacity: 1; transform: none; }
 }
 .overlay-title { font: 500 15px/1.3 var(--font-ui); color: var(--text); margin: 0; }
-.overlay-hint { font: 12px/1.6 var(--font-note); color: var(--dim-strong); margin: 0; }
+.overlay-hint { font: 12px/1.6 var(--font-ui); color: var(--note-text); margin: 0; }
 .overlay-actions { display: flex; justify-content: flex-end; gap: 10px; }
 .overlay-actions .test-spacer { margin-right: auto; }
-.overlay-error { font: 12px/1.5 var(--font-note); color: var(--danger); margin: 0; }
+.overlay-error { font: 12px/1.5 var(--font-ui); color: var(--danger); margin: 0; }
 
 /* 测试连接内联结果行（Round 4）：成功绿 / 失败红，随表单动作区左侧展开。 */
 .test-result { display: flex; align-items: center; gap: 6px; min-height: 20px; font: 12px/1.5 var(--font-ui); }
@@ -245,7 +273,7 @@
 /* 焦点可见（复审 R2-2）：初始焦点经 .focus() 落在取消按钮，程序化焦点
  * 不触发 :focus-visible 启发式——对话框内按钮一律 :focus 即显 1px accent
  * 描边（spec §6 聚焦描边；复审像素扫描 accent=0 的问题修正）。 */
-.confirm-dialog .btn:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+.confirm-dialog .btn:focus { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 
 /* ===== 应用骨架（§3 布局） ===== */
 
@@ -281,7 +309,7 @@
   width: 4px;
   flex-shrink: 0;
   cursor: col-resize;
-  background: var(--line);
+  background: var(--line-strong);
 }
 .tree-resizer:hover { background: var(--accent); }
 .tree-title {
@@ -311,11 +339,24 @@
   white-space: nowrap;
 }
 .tree-row:hover { background: var(--sel); }
-.tree-row.selected { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
+/* 选中主机行：accent 竖条画在层级缩进起点左侧（--row-indent 为内容起点，
+ * BookmarkTree 按 depth 内联），不再贴面板最左缘与文字脱离（审计 Minor 10），
+ * 也不覆盖主机图标。 */
+.tree-row.selected { background: var(--sel); }
+.tree-row.selected::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--row-indent, 0px) - 3px);
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--accent);
+  pointer-events: none;
+}
 /* 上下文分组（Round 4-5）：点击分组行设为归属上下文——底色提示、不抢
  * 主机行选中态（accent 竖条与编号 accent 色仍归选中主机行）。 */
 .tree-row.context { background: var(--sel); }
-.tree-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.tree-row:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 /* 子树主机计数徽章（Round 5）：行尾缀 (n)，与过滤语义一致。 */
 .tree-count {
   margin-left: auto;
@@ -343,10 +384,11 @@
 .tree-row:focus-within .row-actions { display: inline-flex; }
 
 /* 树形层级（Round 2 修正）：depth 每级 16px 作用在行内容起点（行内联
- * padding-left，BookmarkTree 承载）；辅助线为子级容器内的 1px --line
- * 纵向元素，从父级缩进位延伸到子级列表底部（含嵌套层级）。 */
+ * padding-left，BookmarkTree 承载）；辅助线为子级容器内的 1px --line-strong
+ * 纵向元素（审计 Minor 9：原 --line 对面板 1.59:1 过淡），从父级缩进位
+ * 延伸到子级列表底部（含嵌套层级）。 */
 .tree-children { position: relative; }
-.tree-guide { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+.tree-guide { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line-strong); }
 .tree-row .tree-icon { flex-shrink: 0; color: var(--dim-strong); }
 .tree-group > .tree-row .tree-name { font-weight: 500; }
 .tree-chevron {
@@ -364,7 +406,7 @@
   cursor: pointer;
 }
 .tree-chevron:hover { color: var(--text); }
-.tree-chevron:focus-visible { outline: 1px solid var(--accent); }
+.tree-chevron:focus-visible { outline: 1px solid var(--focus-ring); }
 /* 折叠旋转（§8 上限 200ms；仅切换时触发，切主题零动效不受影响）。 */
 .tree-chevron svg { transition: transform 160ms ease-out; }
 .tree-chevron[aria-expanded='true'] svg { transform: rotate(90deg); }
@@ -382,9 +424,9 @@
   cursor: pointer;
 }
 .row-btn:hover { background: var(--cell); color: var(--text); }
-.row-btn:focus-visible { outline: 1px solid var(--accent); }
+.row-btn:focus-visible { outline: 1px solid var(--focus-ring); }
 /* 禁用图标按钮（M6）：保持禁用文字色，不响应悬停底色。 */
-.row-btn:disabled { color: var(--disabled); cursor: default; }
+.row-btn:disabled { color: var(--disabled-text); cursor: default; }
 .row-btn:disabled:hover { background: transparent; }
 .tree-footer {
   flex-shrink: 0;
@@ -435,10 +477,10 @@
 /* 程序化聚焦（右键打开后方向键移动）在键盘模态下可能不命中 focus-visible；
  * 当前项底色与悬停一致，保证焦点位置始终可见。 */
 .ctx-item:focus { background: var(--sel); }
-.ctx-item:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.ctx-item:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .ctx-item.danger { color: var(--danger); }
 /* 置灰项（终端右键菜单：无选区的复制 / 空剪贴板的粘贴）。 */
-.ctx-item:disabled { color: var(--disabled); cursor: default; }
+.ctx-item:disabled { color: var(--disabled-text); cursor: default; }
 .ctx-item:disabled:hover { background: transparent; }
 
 /* ===== 台账表（未连接态主角） ===== */
@@ -455,7 +497,7 @@
   padding: 0 4px 0 8px;
   min-height: 28px;
   background: var(--sel);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   font: 12px/1 var(--font-ui);
   color: var(--text);
   white-space: nowrap;
@@ -505,7 +547,7 @@
 .host-cell .copy-btn { width: 20px; height: 20px; visibility: hidden; }
 tr:hover .host-cell .copy-btn,
 .host-cell:hover .copy-btn { visibility: visible; }
-.copied-hint { font: 11px/1 var(--font-ui); color: var(--green-text); white-space: nowrap; }
+.copied-hint { font: 12px/1 var(--font-ui); color: var(--green-text); white-space: nowrap; }
 /* 行级动作组（Round 5）：连接主按钮 + 编辑/星标/更多；hover 浮现。 */
 .ops-actions { gap: 4px; align-items: center; }
 .btn-row-connect {
@@ -514,9 +556,10 @@ tr:hover .host-cell .copy-btn,
   font: 500 12px/1 var(--font-ui);
   white-space: nowrap;
 }
-.star-btn { color: var(--line); }
+.star-btn { color: var(--dim-strong); }
 .ledger-table tbody tr { cursor: pointer; }
 .ledger-table tbody tr:hover { background: var(--sel); }
+.ledger-table tbody tr:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .ledger-table tbody tr.selected { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
 .ledger-table tbody tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 /* 失败行（fix wave A5）：行首 2px danger 细线（首列 inset 承载；后于
@@ -564,7 +607,7 @@ tr:hover .host-cell .copy-btn,
 .session-tab:hover { background: var(--sel); }
 /* 当前页签指示：accent 仅作图形（§4），顶缘 2px 竖条 */
 .session-tab.active { box-shadow: inset 0 2px 0 var(--accent); }
-.session-tab:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.session-tab:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .tab-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -655,14 +698,14 @@ tr:hover .host-cell .copy-btn,
   text-align: left;
 }
 .connect-toggle:hover { background: var(--sel); color: var(--text); }
-.connect-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.connect-toggle:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .connect-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .connect-stages { display: flex; flex-direction: column; padding: 2px 10px 6px 10px; }
 .connect-stage { display: flex; align-items: center; gap: 8px; min-height: 22px; }
 .connect-stage-name { font: 12px/1 var(--font-ui); color: var(--text); }
 .connect-stage-ms { font: 12px/1 var(--font-mono); color: var(--dim); }
 .connect-error {
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   color: var(--danger);
   word-break: break-all;
   white-space: normal;
@@ -685,7 +728,7 @@ tr:hover .host-cell .copy-btn,
 .terminal-host .xterm .xterm-viewport,
 .terminal-host .xterm .xterm-screen { background: var(--bg); }
 .split-divider {
-  background: var(--line);
+  background: var(--line-strong);
   cursor: col-resize;
 }
 .split-divider[aria-orientation='horizontal'] { cursor: row-resize; }
@@ -746,7 +789,7 @@ tr:hover .host-cell .copy-btn,
   top: 0;
   bottom: 0;
   width: 1px;
-  background: var(--line);
+  background: var(--line-strong);
 }
 .sftp-panel-resizer:hover::before { background: var(--accent); }
 
@@ -784,9 +827,9 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .sftp-panel-collapse:hover { background: var(--cell); color: var(--text); }
-.sftp-panel-collapse:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-panel-collapse:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .sftp-panel-collapse:disabled {
-  color: var(--disabled);
+  color: var(--disabled-text);
   background: transparent;
   cursor: default;
 }
@@ -797,7 +840,7 @@ tr:hover .host-cell .copy-btn,
   border-bottom: 1px solid var(--line);
   background: var(--cell);
   color: var(--danger);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   word-break: break-all;
 }
 .sftp-panel-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
@@ -809,8 +852,8 @@ tr:hover .host-cell .copy-btn,
   justify-content: center;
   padding: 0 16px;
   text-align: center;
-  font: 12px/1.6 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.6 var(--font-ui);
+  color: var(--note-text);
 }
 /* 会话断开态：提示 + 可执行关闭入口（纵向排布）。 */
 .sftp-panel-disconnected { flex-direction: column; gap: 12px; }
@@ -828,7 +871,7 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .sftp-panel-rail:hover { background: var(--cell); color: var(--text); }
-.sftp-panel-rail:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-panel-rail:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 
 /* ===== SFTP 弹出大窗口（F1 Task 2） =====
  * 独立无边框窗口：复用文件头 52px 标题栏语法（拖拽区/标识/主机名/窗口
@@ -868,14 +911,14 @@ tr:hover .host-cell .copy-btn,
 .popout-error-message {
   margin: 0;
   max-width: 560px;
-  font: 13px/1.6 var(--font-note);
+  font: 13px/1.6 var(--font-ui);
   color: var(--danger);
 }
 .popout-error-hint {
   margin: 0;
   max-width: 560px;
-  font: 12px/1.6 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.6 var(--font-ui);
+  color: var(--note-text);
 }
 
 /* ===== 传输队列抽屉（SFTP 面板底部，M2a Task 10；F2 Task 2 活动/历史） =====
@@ -908,7 +951,7 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .transfer-queue-toggle:hover { background: var(--cell); color: var(--text); }
-.transfer-queue-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-queue-toggle:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .transfer-queue-summary {
   flex: 1;
   min-width: 0;
@@ -955,7 +998,7 @@ tr:hover .host-cell .copy-btn,
   color: var(--text);
   box-shadow: inset 0 -1px 0 var(--accent);
 }
-.transfer-view-tab:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-view-tab:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .transfer-queue-tabs .transfer-view-tab:last-child { border-right: none; }
 .transfer-tab-count {
   min-width: 16px;
@@ -1007,8 +1050,8 @@ tr:hover .host-cell .copy-btn,
 }
 .transfer-queue-empty {
   padding: 12px 10px;
-  font: 12px/1.5 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--note-text);
 }
 .transfer-queue-error {
   flex-shrink: 0;
@@ -1016,7 +1059,7 @@ tr:hover .host-cell .copy-btn,
   border-bottom: 1px solid var(--line);
   background: var(--cell);
   color: var(--danger-text);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   word-break: break-all;
 }
 .transfer-history-toolbar {
@@ -1042,16 +1085,16 @@ tr:hover .host-cell .copy-btn,
 .transfer-filter-label {
   flex-shrink: 0;
   color: var(--dim);
-  font: 11px var(--font-ui);
+  font: 12px var(--font-ui);
 }
 .transfer-filter-button {
   height: 22px;
   padding: 0 6px;
   background: transparent;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 0;
   color: var(--dim-strong);
-  font: 11px/1 var(--font-ui);
+  font: 12px/1 var(--font-ui);
   cursor: pointer;
 }
 .transfer-filter-button + .transfer-filter-button { margin-left: -1px; }
@@ -1063,7 +1106,7 @@ tr:hover .host-cell .copy-btn,
   background: var(--sel);
   color: var(--text);
 }
-.transfer-filter-button:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-filter-button:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .transfer-history-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1076,28 +1119,28 @@ tr:hover .host-cell .copy-btn,
   height: 22px;
   padding: 0 8px;
   background: transparent;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 0;
   color: var(--dim-strong);
-  font: 11px/1 var(--font-ui);
+  font: 12px/1 var(--font-ui);
   cursor: pointer;
 }
 .transfer-history-command:hover { background: var(--cell); color: var(--text); }
-.transfer-history-command:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-history-command:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .transfer-history-command.danger { color: var(--danger-text); }
 .transfer-history-command.danger:hover { border-color: var(--danger); }
 .transfer-history-command:disabled {
   background: transparent;
   border-color: var(--line);
-  color: var(--disabled);
+  color: var(--disabled-text);
   cursor: default;
 }
 .transfer-history-readonly {
   margin: 0;
   padding: 6px 8px;
   border-bottom: 1px solid var(--line);
-  color: var(--dim-strong);
-  font: 11px/1.5 var(--font-note);
+  color: var(--note-text);
+  font: 12px/1.5 var(--font-ui);
 }
 .transfer-history-settings {
   display: flex;
@@ -1115,7 +1158,7 @@ tr:hover .host-cell .copy-btn,
   gap: 4px;
   min-width: 96px;
 }
-.transfer-history-field label { font: 11px var(--font-note); color: var(--dim-strong); }
+.transfer-history-field label { font: 12px var(--font-ui); color: var(--dim-strong); }
 .transfer-history-input {
   width: 100%;
   box-sizing: border-box;
@@ -1123,23 +1166,23 @@ tr:hover .host-cell .copy-btn,
   padding: 0 6px;
   background: var(--bg);
   color: var(--text);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 0;
-  font: 11px var(--font-mono);
+  font: 12px var(--font-mono);
 }
 .transfer-history-input:focus { outline: none; border-color: var(--accent); }
 .transfer-history-input[aria-invalid="true"] { border-color: var(--danger); }
-.transfer-history-field-error { font: 11px/1.4 var(--font-note); color: var(--danger-text); }
+.transfer-history-field-error { font: 12px/1.4 var(--font-ui); color: var(--danger-text); }
 .transfer-history-settings-save { flex: 0 0 auto; height: 24px; }
 .transfer-history-size {
   flex-shrink: 0;
-  font: 11px/1 var(--font-mono);
+  font: 12px/1 var(--font-mono);
   color: var(--dim-strong);
 }
 .transfer-history-time {
   flex-shrink: 0;
   margin-left: auto;
-  font: 11px/1 var(--font-mono);
+  font: 12px/1 var(--font-mono);
   color: var(--dim);
 }
 .transfer-row {
@@ -1180,7 +1223,7 @@ tr:hover .host-cell .copy-btn,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font: 11px/1.4 var(--font-ui);
+  font: 12px/1.4 var(--font-ui);
   color: var(--dim-strong);
 }
 .transfer-actions { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
@@ -1191,13 +1234,13 @@ tr:hover .host-cell .copy-btn,
   border: none;
   border-radius: 0;
   color: var(--dim-strong);
-  font: 11px/1 var(--font-ui);
+  font: 12px/1 var(--font-ui);
   cursor: pointer;
 }
 .transfer-action:hover { background: var(--cell); color: var(--text); }
-.transfer-action:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-action:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .transfer-action:disabled {
-  color: var(--disabled);
+  color: var(--disabled-text);
   cursor: default;
   background: transparent;
 }
@@ -1218,18 +1261,18 @@ tr:hover .host-cell .copy-btn,
 .transfer-progress-fill { height: 100%; background: var(--accent); }
 .transfer-percent {
   flex-shrink: 0;
-  font: 11px/1 var(--font-mono);
+  font: 12px/1 var(--font-mono);
   color: var(--dim-strong);
 }
 .transfer-state {
   flex-shrink: 0;
-  font: 11px/1 var(--font-ui);
+  font: 12px/1 var(--font-ui);
   color: var(--dim-strong);
 }
 .transfer-state[data-state="failed"] { color: var(--danger-text); }
 .transfer-speed {
   flex-shrink: 0;
-  font: 11px/1 var(--font-mono);
+  font: 12px/1 var(--font-mono);
   color: var(--dim);
 }
 .transfer-error {
@@ -1237,7 +1280,7 @@ tr:hover .host-cell .copy-btn,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font: 11px/1.4 var(--font-note);
+  font: 12px/1.4 var(--font-ui);
   color: var(--danger-text);
 }
 
@@ -1275,7 +1318,7 @@ tr:hover .host-cell .copy-btn,
 .transfer-overview-close { width: 32px; height: 32px; }
 /* 初始焦点经程序化 .focus() 落关闭按钮；focus-visible 启发式可能不触发，
  * 显式给出 1px accent 描边（与 ConfirmDialog 同一处理）。 */
-.transfer-overview-close:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+.transfer-overview-close:focus { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .transfer-overview-filter {
   display: flex;
   flex-shrink: 0;
@@ -1295,12 +1338,21 @@ tr:hover .host-cell .copy-btn,
   min-width: 200px;
   max-width: 100%;
   height: 26px;
-  padding: 0 6px;
+  padding: 0 28px 0 6px;
   background: var(--bg);
   color: var(--text);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 0;
   font: 12px var(--font-ui);
+  appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--dim-strong) 50%),
+    linear-gradient(135deg, var(--dim-strong) 50%, transparent 50%);
+  background-position:
+    calc(100% - 15px) calc(50% - 2px),
+    calc(100% - 10px) calc(50% - 2px);
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
 }
 .transfer-overview-select:focus { outline: none; border-color: var(--accent); }
 .transfer-overview-body {
@@ -1344,7 +1396,7 @@ tr:hover .host-cell .copy-btn,
  * 目标/候选路径等宽、可选中、长路径换行。 */
 .conflict-dialog { min-width: 400px; max-width: 520px; }
 .conflict-row { display: flex; flex-direction: column; gap: 4px; }
-.conflict-label { font: 12px var(--font-note); color: var(--dim-strong); }
+.conflict-label { font: 12px var(--font-ui); color: var(--dim-strong); }
 .conflict-path {
   font: 12px/1.5 var(--font-mono);
   color: var(--text);
@@ -1357,12 +1409,12 @@ tr:hover .host-cell .copy-btn,
   align-items: center;
   gap: 6px;
   color: var(--text);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   cursor: pointer;
 }
 .conflict-apply-all input[type='checkbox'] { margin: 0; accent-color: var(--accent); }
 .conflict-apply-all input[type='checkbox']:focus-visible {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -1406,9 +1458,9 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .sftp-crumb:hover { background: var(--cell); color: var(--text); }
-.sftp-crumb:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-crumb:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .sftp-crumb.current { color: var(--text); }
-.sftp-crumb:disabled { color: var(--disabled); cursor: default; }
+.sftp-crumb:disabled { color: var(--disabled-text); cursor: default; }
 .sftp-crumb:disabled:hover { background: transparent; }
 .sftp-new-folder { flex-shrink: 0; }
 
@@ -1444,7 +1496,7 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .sftp-root-btn:hover { background: var(--cell); color: var(--text); }
-.sftp-root-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-root-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .sftp-root-btn[aria-expanded='true'] { background: var(--cell); color: var(--text); }
 .sftp-root-label {
   overflow: hidden;
@@ -1468,7 +1520,7 @@ tr:hover .host-cell .copy-btn,
 .sftp-root-menu-title {
   padding: 6px 10px 4px;
   color: var(--dim);
-  font: 11px/1.3 var(--font-ui);
+  font: 12px/1.3 var(--font-ui);
   letter-spacing: 0.04em;
 }
 .sftp-root-item {
@@ -1487,7 +1539,7 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .sftp-root-item:hover { background: var(--sel); }
-.sftp-root-item:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-root-item:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .sftp-root-item[aria-current='true'] { color: var(--text); }
 .sftp-root-item-name { flex-shrink: 0; font: 12px/1 var(--font-mono); }
 .sftp-root-item-path {
@@ -1495,27 +1547,27 @@ tr:hover .host-cell .copy-btn,
   margin-left: auto;
   overflow: hidden;
   color: var(--dim);
-  font: 11px/1 var(--font-mono);
+  font: 12px/1 var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .sftp-root-menu-state {
   padding: 6px 10px;
-  color: var(--dim-strong);
-  font: 12px/1.5 var(--font-note);
+  color: var(--note-text);
+  font: 12px/1.5 var(--font-ui);
   word-break: break-all;
 }
 .sftp-root-menu-state.error { color: var(--danger-text); }
 .sftp-root-menu-stale {
   display: block;
   margin-top: 2px;
-  color: var(--dim-strong);
-  font: 11px/1.5 var(--font-note);
+  color: var(--note-text);
+  font: 12px/1.5 var(--font-ui);
 }
 .sftp-root-menu-list { display: flex; flex-direction: column; }
-.sftp-root-menu-list:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-root-menu-list:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .sftp-root-menu .sftp-select-btn[aria-disabled='true'] {
-  color: var(--disabled);
+  color: var(--disabled-text);
   cursor: default;
 }
 .sftp-root-menu .sftp-select-btn[aria-disabled='true']:hover { background: transparent; }
@@ -1529,7 +1581,7 @@ tr:hover .host-cell .copy-btn,
   padding: 0 8px;
   background: var(--bg);
   color: var(--text);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 0;
   font: 12px/1 var(--font-mono);
 }
@@ -1541,7 +1593,7 @@ tr:hover .host-cell .copy-btn,
   border-bottom: 1px solid var(--line);
   background: var(--cell);
   color: var(--danger-text);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   word-break: break-all;
 }
 
@@ -1579,13 +1631,13 @@ tr:hover .host-cell .copy-btn,
   padding: 0 24px 0 22px;
   background: var(--bg);
   color: var(--text);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 0;
   font: 12px/1 var(--font-ui);
 }
 .sftp-filter-input:focus { outline: none; border-color: var(--accent); }
-.sftp-filter-input::placeholder { color: var(--disabled); }
-.sftp-filter-input:disabled { color: var(--disabled); }
+.sftp-filter-input::placeholder { color: var(--placeholder); }
+.sftp-filter-input:disabled { color: var(--disabled-text); }
 .sftp-filter-clear {
   position: absolute;
   right: 2px;
@@ -1602,11 +1654,11 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .sftp-filter-clear:hover { background: var(--cell); color: var(--text); }
-.sftp-filter-clear:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.sftp-filter-clear:disabled { color: var(--disabled); cursor: default; }
+.sftp-filter-clear:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.sftp-filter-clear:disabled { color: var(--disabled-text); cursor: default; }
 .sftp-filter-clear:disabled:hover { background: transparent; }
 .sftp-filter-toggle { gap: 4px; white-space: nowrap; }
-.sftp-filter-toggle:disabled { color: var(--disabled); cursor: default; }
+.sftp-filter-toggle:disabled { color: var(--disabled-text); cursor: default; }
 .sftp-filter-toggle:disabled:hover { background: transparent; }
 
 /* 排序栏（Task 15）：独立 28px 行，名称/修改时间双按钮；不挤压路径
@@ -1639,7 +1691,7 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .sftp-sort-btn:hover { background: var(--cell); color: var(--text); }
-.sftp-sort-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-sort-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .sftp-sort-btn[aria-pressed="true"] { background: var(--cell); color: var(--text); }
 .sftp-sort-btn[aria-pressed="false"] .sftp-sort-arrow { visibility: hidden; }
 .sftp-sort-arrow { font: 12px/1 var(--font-mono); color: var(--accent); }
@@ -1683,9 +1735,9 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .sftp-select-btn:hover { background: var(--cell); color: var(--text); }
-.sftp-select-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-select-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .sftp-select-btn[aria-pressed="true"] { background: var(--cell); color: var(--text); }
-.sftp-select-btn:disabled { color: var(--disabled); cursor: default; }
+.sftp-select-btn:disabled { color: var(--disabled-text); cursor: default; }
 .sftp-select-btn:disabled:hover { background: transparent; }
 .sftp-select-btn.danger:not(:disabled) { color: var(--danger-text); }
 .sftp-selection-count {
@@ -1700,7 +1752,7 @@ tr:hover .host-cell .copy-btn,
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--cell);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   word-break: break-all;
   white-space: pre-line;
 }
@@ -1716,7 +1768,7 @@ tr:hover .host-cell .copy-btn,
   border-bottom: 1px solid var(--line);
   background: var(--cell);
   color: var(--danger);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   word-break: break-all;
 }
 
@@ -1732,7 +1784,7 @@ tr:hover .host-cell .copy-btn,
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--cell);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   word-break: break-all;
 }
 .sftp-cleanup-notice.success { color: var(--green-text); }
@@ -1747,22 +1799,22 @@ tr:hover .host-cell .copy-btn,
 }
 /* M4：对话框主按钮聚焦可见（与 ConfirmDialog 同语法）。 */
 .part-cleanup-dialog .btn:focus {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
 }
 .part-cleanup-hint { word-break: break-all; }
 .part-cleanup-warning {
   margin: 0;
   padding: 8px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   background: var(--bg);
-  color: var(--dim-strong);
-  font: 12px/1.5 var(--font-note);
+  color: var(--note-text);
+  font: 12px/1.5 var(--font-ui);
 }
 .part-cleanup-limit {
   margin: 0;
   color: var(--warn);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
 }
 .part-cleanup-body {
   flex: 1;
@@ -1781,14 +1833,14 @@ tr:hover .host-cell .copy-btn,
   min-height: 96px;
   padding: 12px;
   text-align: center;
-  color: var(--dim-strong);
-  font: 12px/1.6 var(--font-note);
+  color: var(--note-text);
+  font: 12px/1.6 var(--font-ui);
 }
 .part-cleanup-retry { min-height: 44px; padding: 0 14px; }
 .part-cleanup-error {
   margin: 0;
   color: var(--danger-text);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
   word-break: break-all;
 }
 .part-cleanup-toolbar {
@@ -1808,8 +1860,8 @@ tr:hover .host-cell .copy-btn,
   cursor: pointer;
 }
 .part-cleanup-select:hover { background: var(--cell); color: var(--text); }
-.part-cleanup-select:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.part-cleanup-select:disabled { color: var(--disabled); cursor: default; }
+.part-cleanup-select:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.part-cleanup-select:disabled { color: var(--disabled-text); cursor: default; }
 .part-cleanup-select:disabled:hover { background: transparent; }
 .part-cleanup-summary {
   margin-left: auto;
@@ -1836,15 +1888,15 @@ tr:hover .host-cell .copy-btn,
 }
 .part-cleanup-item:last-child { border-bottom: none; }
 .part-cleanup-item:hover { background: var(--sel); }
-.part-cleanup-item:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
+.part-cleanup-item:focus-within { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .part-cleanup-item input[type='checkbox'] {
   flex-shrink: 0;
   width: 14px;
   height: 14px;
   margin: 0;
-  accent-color: var(--accent-strong);
+  accent-color: var(--accent);
 }
-.part-cleanup-item input[type='checkbox']:focus-visible { outline: 1px solid var(--accent); }
+.part-cleanup-item input[type='checkbox']:focus-visible { outline: 1px solid var(--focus-ring); }
 .part-cleanup-path {
   flex: 1;
   min-width: 0;
@@ -1868,7 +1920,7 @@ tr:hover .host-cell .copy-btn,
 .part-cleanup-failure-title {
   margin: 0;
   color: var(--danger-text);
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
 }
 .part-cleanup-failure-list {
   margin: 0;
@@ -1882,7 +1934,7 @@ tr:hover .host-cell .copy-btn,
   display: flex;
   flex-wrap: wrap;
   gap: 4px 8px;
-  font: 12px/1.5 var(--font-note);
+  font: 12px/1.5 var(--font-ui);
 }
 .part-cleanup-failure-name {
   color: var(--text);
@@ -1950,7 +2002,7 @@ tr:hover .host-cell .copy-btn,
 }
 /* 焦点描边只围当前行，不包围展开后的整棵子树。 */
 .sftp-tree-node:focus-visible > .sftp-tree-row {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
 }
 .sftp-tree-toggle {
@@ -1970,8 +2022,8 @@ tr:hover .host-cell .copy-btn,
 .sftp-tree-name { overflow: hidden; text-overflow: ellipsis; }
 .sftp-tree-status {
   padding: 2px 8px;
-  color: var(--dim-strong);
-  font: 12px/1.6 var(--font-note);
+  color: var(--note-text);
+  font: 12px/1.6 var(--font-ui);
   word-break: break-all;
 }
 .sftp-tree-status.error { color: var(--danger-text); }
@@ -1980,14 +2032,14 @@ tr:hover .host-cell .copy-btn,
   min-height: 22px;
   padding: 0 6px;
   background: transparent;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 0;
   color: var(--dim-strong);
   font: 12px/1 var(--font-ui);
   cursor: pointer;
 }
 .sftp-tree-retry:hover { background: var(--cell); color: var(--text); }
-.sftp-tree-retry:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sftp-tree-retry:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 
 .sftp-list { flex: 1; min-height: 0; overflow: auto; }
 /* 虚拟滚动窗口（F5 Task 2）：只承担上下占位与总高度；宽度随容器，
@@ -2049,7 +2101,7 @@ tr:hover .host-cell .copy-btn,
   flex-shrink: 0;
   padding: 0 4px;
   background: transparent;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 2px;
   color: var(--dim-strong);
   font: 10px/1.4 var(--font-ui);
@@ -2057,7 +2109,7 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-readonly-badge:hover { color: var(--text); border-color: var(--dim-strong); }
 .sftp-readonly-badge:focus-visible {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
 .sftp-readonly-badge:disabled { cursor: default; opacity: 0.6; }
@@ -2118,8 +2170,8 @@ tr:hover .host-cell .copy-btn,
   gap: 10px;
   padding: 16px;
   text-align: center;
-  font: 12px/1.6 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.6 var(--font-ui);
+  color: var(--note-text);
 }
 .sftp-error-text { max-width: 100%; word-break: break-all; }
 .sftp-retry { min-height: 32px; padding: 0 14px; }
@@ -2148,10 +2200,10 @@ tr:hover .host-cell .copy-btn,
   width: 14px;
   height: 14px;
   margin: 0;
-  accent-color: var(--accent-strong);
+  accent-color: var(--accent);
 }
 .sftp-row-check input[type='checkbox']:focus-visible {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
 .sftp-row-check input[type='checkbox']:disabled { cursor: default; opacity: 0.5; }
@@ -2283,7 +2335,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   gap: 8px;
   align-items: baseline;
 }
-.permission-meta-row dt { font: 12px var(--font-note); color: var(--dim-strong); }
+.permission-meta-row dt { font: 12px var(--font-ui); color: var(--dim-strong); }
 .permission-meta-row dd { margin: 0; min-width: 0; font: 12px/1.5 var(--font-ui); color: var(--text); }
 .permission-path {
   font-family: var(--font-mono);
@@ -2300,7 +2352,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--dim-strong);
 }
 .permission-owner { font-family: var(--font-mono); }
-.field-hint { font: 11px/1.5 var(--font-note); color: var(--dim-strong); margin: 0; }
+.field-hint { font: 12px/1.5 var(--font-ui); color: var(--note-text); margin: 0; }
 .permission-dialog .input { width: 100%; box-sizing: border-box; }
 
 /* 删除失败对账对话框（F5 Task 4）：错误摘要 + 剩余项列表（独立滚动）。
@@ -2309,7 +2361,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .delete-reconcile-remaining { display: flex; flex-direction: column; gap: 6px; }
 .delete-reconcile-subtitle {
   margin: 0;
-  font: 12px/1.4 var(--font-note);
+  font: 12px/1.4 var(--font-ui);
   color: var(--dim-strong);
 }
 .delete-reconcile-list {
@@ -2330,8 +2382,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .delete-reconcile-status {
   margin: 0;
-  font: 12px/1.6 var(--font-note);
-  color: var(--dim-strong);
+  font: 12px/1.6 var(--font-ui);
+  color: var(--note-text);
 }
 @media (max-width: 520px) {
   .permission-dialog,
@@ -2378,7 +2430,10 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.tb-cell.grow { flex: 1; }
+/* 名称格与主机:端口格（审计 Important 6）：两格共同吸收剩余宽度，并各保
+ * 底 120px；主机:端口不再独占 593px 把名称格挤成 38px 竖排。 */
+.tb-cell.grow { flex: 1 1 160px; min-width: 120px; }
+.tb-cell.host { flex: 1 1 0; min-width: 120px; }
 /* 指纹格可操作态（S5）：值行渲染为按钮——复位按钮默认外观，保留 .tb-value
  * 的等宽/省略语法；悬停提亮、聚焦 1px accent 描边（与 row-btn 同语言）。 */
 .tb-value-action {
@@ -2397,7 +2452,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   text-overflow: ellipsis;
 }
 .tb-value-action:hover { color: var(--text); }
-.tb-value-action:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.tb-value-action:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: 2px; }
 /* 窄窗图签压缩优先级（Round 10 F）：备注最先（1 行 ellipsis）→ 上次会话
  * 可收缩单行 ellipsis → 状态格永不截断（flex-shrink 0 + nowrap）。 */
 .tb-cell.status { flex-shrink: 0; }
@@ -2509,7 +2564,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .vault-annot {
   display: flex;
   justify-content: space-between;
-  font: 11px/1.4 var(--font-mono);
+  font: 12px/1.4 var(--font-mono);
   letter-spacing: 0.06em;
   color: var(--dim-strong);
   padding-bottom: 10px;
@@ -2569,30 +2624,24 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 
 .radio-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; min-height: 44px; }
 .radio-item { display: inline-flex; align-items: center; gap: 6px; font: 13px/1 var(--font-ui); color: var(--text); cursor: pointer; }
-.radio-item input[type='radio'] { accent-color: var(--accent-strong); width: 14px; height: 14px; margin: 0; }
-.radio-item input[type='radio']:focus-visible { outline: 1px solid var(--accent); }
+.radio-item input[type='radio'] { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
+.radio-item input[type='radio']:focus-visible { outline: 1px solid var(--focus-ring); }
 
 /* ===== 凭证绑定态与材料说明（S1） ===== */
 
 .cred-bound { display: flex; flex-direction: column; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .cred-bound-line { font: 13px/1.5 var(--font-ui); color: var(--text); }
 .inline-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.form-warning { font: 12px/1.5 var(--font-note); color: var(--warn); }
-.form-note { font: 12px/1.5 var(--font-note); color: var(--dim-strong); }
-.form-error { font: 12px/1.5 var(--font-note); color: var(--danger); padding: 6px 0; }
+.form-warning { font: 12px/1.5 var(--font-ui); color: var(--warn); }
+.form-note { font: 12px/1.5 var(--font-ui); color: var(--note-text); }
+.form-error { font: 12px/1.5 var(--font-ui); color: var(--danger); padding: 6px 0; }
 .checkbox-item { display: inline-flex; align-items: center; gap: 6px; font: 13px/1 var(--font-ui); color: var(--text); cursor: pointer; min-height: 32px; }
-.checkbox-item input[type='checkbox'] { accent-color: var(--accent-strong); width: 14px; height: 14px; margin: 0; }
-.checkbox-item input[type='checkbox']:focus-visible { outline: 1px solid var(--accent); }
+.checkbox-item input[type='checkbox'] { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
+.checkbox-item input[type='checkbox']:focus-visible { outline: 1px solid var(--focus-ring); }
 
 /* ===== 设置覆盖层（F5 Task 5-1b：单列参数表，变体 A） =====
  * 面板尺寸只由主窗视口决定：640×544（1024×640）至 640×640（高度上限）。
  * 标题行固定 56px，内容区单列滚动；0 圆角、1px 线、44px 控件。 */
-
-/* 设置页说明/状态专用色：暗色沿用 dim-strong；浅色取更深的绿灰 #35413A
- * （对 --cell #DFE5DE 约 8.3:1、对 --panel #E9EDE8 约 8.9:1），只在本覆盖层
- * 作用域覆盖，不改其他页面的 --dim-strong。 */
-.settings-dialog { --settings-note: var(--dim-strong); }
-[data-theme="light"] .settings-dialog { --settings-note: #35413A; }
 
 .overlay-panel.settings-dialog {
   width: min(640px, calc(100vw - 48px));
@@ -2628,7 +2677,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 /* 程序化初始焦点不触发 :focus-visible 启发式；关闭按钮 :focus 即显描边。 */
 .settings-dialog-close:focus {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
 }
 
@@ -2643,7 +2692,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   padding: 20px 24px 24px;
 }
 .settings-dialog-content:focus-visible {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
 }
 
@@ -2664,7 +2713,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-section-effect {
   font: 12px/1.5 var(--font-ui);
-  color: var(--settings-note);
+  color: var(--note-text);
 }
 .settings-section-effect.settings-effect-unsaved { color: var(--warn); }
 /* 分区内联错误（如传输并发应用失败）：与参数行留 4px，不贴分隔线。 */
@@ -2694,7 +2743,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-description {
   margin: 0;
   font: 12px/1.5 var(--font-ui);
-  color: var(--settings-note);
+  color: var(--note-text);
 }
 
 /* 二选一选项（主题 / 光标闪烁 / 完成校验）：视觉 1px 外框用内描边，内部 label
@@ -2705,7 +2754,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   height: 44px;
   box-sizing: border-box;
   border: 0;
-  outline: 1px solid var(--line);
+  outline: 1px solid var(--line-strong);
   outline-offset: -1px;
 }
 .settings-theme-group { width: 220px; }
@@ -2744,13 +2793,13 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-choice.selected:hover { background: var(--sel); }
 .settings-choice:has(.settings-radio-input:focus-visible) {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
 }
 /* 程序化/鼠标初始焦点不满足 :focus-visible 启发式；:focus 同样画可见
  * accent 描边，保证鼠标打开设置时当前主题单选有明确焦点框。 */
 .settings-choice:has(.settings-radio-input:focus) {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
 }
 .settings-radio-input {
@@ -2783,7 +2832,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   height: 44px;
   box-sizing: border-box;
   border: 0;
-  outline: 1px solid var(--line);
+  outline: 1px solid var(--line-strong);
   outline-offset: -1px;
 }
 .settings-stepper-btn {
@@ -2801,17 +2850,14 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-stepper-btn:hover { background: var(--panel); }
 .settings-stepper-btn:active { background: var(--active-step); }
 .settings-stepper-btn:focus-visible {
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
 }
+/* 禁用步进按钮与全局禁用文字同一 token（--disabled-text：浅 3.86 / 暗
+ * 4.47 对 cell），保留禁用交互（无悬停/按下反馈）。 */
 .settings-stepper-btn[aria-disabled='true'] {
-  color: var(--dim);
+  color: var(--disabled-text);
   cursor: default;
-}
-/* 深色 --dim 对 --cell 4.47:1，略低于 4.5；改用 --dim-strong（5.31:1）
- * 保持可读，同时保留禁用交互（无悬停/按下反馈）。 */
-[data-theme="dark"] .settings-stepper-btn[aria-disabled='true'] {
-  color: var(--dim-strong);
 }
 .settings-stepper-btn[aria-disabled='true']:hover { background: transparent; }
 .settings-stepper-btn[aria-disabled='true']:active { background: transparent; }
@@ -2827,7 +2873,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   font: 13px/1 var(--font-mono);
   color: var(--text);
 }
-.settings-unit { font: 12px/1 var(--font-ui); color: var(--settings-note); }
+.settings-unit { font: 12px/1 var(--font-ui); color: var(--note-text); }
 
 /* 带宽限制：120×44 等宽输入 + 单位 + 88×44 应用按钮；与并发步进器独立。 */
 .settings-bandwidth-controls {
@@ -2849,12 +2895,12 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-bandwidth-input[aria-invalid='true'] { border-color: var(--danger); }
 .settings-bandwidth-input[aria-invalid='true']:focus {
   border-color: var(--danger);
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
 .settings-bandwidth-unit {
   font: 12px/1.5 var(--font-ui);
-  color: var(--settings-note);
+  color: var(--note-text);
 }
 .settings-bandwidth-apply {
   width: 88px;
@@ -2884,13 +2930,13 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-download-input[aria-invalid='true'] { border-color: var(--danger); }
 .settings-download-input[aria-invalid='true']:focus {
   border-color: var(--danger);
-  outline: 1px solid var(--accent);
+  outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
 /* 设置页占位文字：不用接近不可见的全局 --dim，改用说明色并略降不透明度，
  * 与已填值（--text/等宽）仍可区分。 */
 .settings-dialog .input::placeholder {
-  color: var(--settings-note);
+  color: var(--note-text);
   opacity: 0.85;
 }
 
@@ -2905,16 +2951,6 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-action-primary { min-width: 88px; height: 44px; }
 .settings-action-secondary { min-width: 120px; height: 44px; }
-/* 设置页禁用按钮：不再整块 --disabled 填充，改为 --line 与 --cell 混合的
- * 浅一档中性底 + 1px --line 边 + 可读说明色、无阴影；保留 44px 与禁用交互，
- * 避免看起来像加载失败或坏控件。 */
-.settings-dialog .btn:disabled,
-.settings-dialog .btn-primary:disabled {
-  background: color-mix(in srgb, var(--line) 26%, var(--cell));
-  border-color: var(--line);
-  color: var(--settings-note);
-  box-shadow: none;
-}
 /* 主/次按钮聚焦描边落在面板底上（offset 2px，避免 accent 压在 accent 面）。 */
 .settings-dialog .settings-action-primary:focus-visible,
 .settings-dialog .settings-action-secondary:focus-visible {
@@ -2937,7 +2973,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-status-line {
   margin: 0;
   font: 12px/1.5 var(--font-ui);
-  color: var(--settings-note);
+  color: var(--note-text);
   overflow-wrap: anywhere;
 }
 /* 动作行与状态行、状态行与不可逆提示：8px（表单 gap 10px 抵消 2px）。 */
@@ -2963,7 +2999,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-history-label {
   font: 12px/1.5 var(--font-ui);
-  color: var(--settings-note);
+  color: var(--note-text);
 }
 .settings-history-input-row {
   display: inline-flex;
@@ -2977,7 +3013,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-history-suffix {
   font: 12px/1.5 var(--font-ui);
-  color: var(--settings-note);
+  color: var(--note-text);
 }
 
 /* 关于：四行只读字段，前三行 44px，摘要行可换行增高。 */
@@ -2999,7 +3035,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-about-row:last-child { border-bottom: none; }
 .settings-about-row dt {
   font: 13px/1.4 var(--font-ui);
-  color: var(--settings-note);
+  color: var(--note-text);
 }
 .settings-about-row dd {
   margin: 0;
@@ -3011,5 +3047,5 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-about-row-summary { align-items: start; padding: 10px 0; }
 .settings-about-summary {
   font: 12px/1.6 var(--font-ui);
-  color: var(--settings-note);
+  color: var(--note-text);
 }

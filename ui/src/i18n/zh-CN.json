@@ -203,6 +203,7 @@
     "colLast": "上次连接",
     "colStatus": "状态",
     "empty": "键入以筛选，或新建主机（Ctrl+N）",
+    "emptyFiltered": "没有匹配的主机；按 Esc 清除筛选",
     "rowConnect": "连接",
     "rowMore": "更多操作",
     "menuRow": "主机操作",

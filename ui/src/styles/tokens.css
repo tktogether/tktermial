@@ -42,6 +42,22 @@
   --dim-strong: #97A29A;
   --disabled: #4C574F;
 
+  /* —— 全局浅色审计新增（2026-11-25，两主题同步 key）——
+   * 拆分"交互边界 / 禁用文字 / 禁用面 / 焦点 / 占位 / 说明"语义。
+   * 暗色复核（对 bg/panel/cell/sel）：
+   * - line-strong #6F7B6F 3.90/3.50/3.17/3.05（非文字边界 ≥3:1）；
+   * - disabled-text #8A948B 5.51/4.93/4.47/4.30（禁用态豁免 4.5，仍可读）；
+   * - disabled-surface #2B352F 对 disabled-text 4.05；
+   * - focus-ring = accent 4.09/3.66/3.32/3.19（非文字焦点 ≥3:1）；
+   * - placeholder 改用 dim-strong 6.55/5.87/5.31/5.11（占位是文字，按 4.5 收紧）；
+   * - note-text = dim-strong 6.55/5.87/5.31/5.11。 */
+  --line-strong: #6F7B6F;
+  --disabled-text: #8A948B;
+  --disabled-surface: #2B352F;
+  --focus-ring: var(--accent);
+  --placeholder: var(--dim-strong);
+  --note-text: var(--dim-strong);
+
   /* —— §6 交互态派生档位 —— */
   /* 次级按钮悬停/按下：底色加深一档（cell）→ 再深一档 */
   --hover-step: var(--cell);
@@ -93,6 +109,19 @@
   --dim: #55604F;
   --dim-strong: #46513F;
   --disabled: #9AA69B;
+
+  /* —— 全局浅色审计新增（2026-11-25）——
+   * 值按审计 §6.1 计算：line-strong 4.01/3.74/3.46/3.23（bg/panel/cell/sel），
+   * disabled-text 4.47/4.18/3.86/3.61，focus-ring 5.56/5.19/4.80/4.49，
+   * placeholder 5.98/5.59/5.17/4.83，note-text 9.64/9.01/8.33/7.78；
+   * disabled-text 对 disabled-surface（#D4DBD3）3.50，满足 ≥3.5 可读下限。
+   * --disabled 不再作文字色，仅保留旧语义兼容。 */
+  --line-strong: #6F7B6F;
+  --disabled-text: #697366;
+  --disabled-surface: color-mix(in srgb, var(--line) 26%, var(--cell));
+  --focus-ring: #9C4A22;
+  --placeholder: #55604F;
+  --note-text: #35413A;
 
   /* —— §6 交互态派生档位（浅色：悬停/按下仍"加深一档"，三态文字对比均
    * 保持 ≥4.5:1：5.40 / 5.11 / 4.79） —— */

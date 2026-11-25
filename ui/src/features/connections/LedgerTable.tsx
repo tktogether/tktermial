@@ -306,7 +306,14 @@ export default function LedgerTable(props: LedgerTableProps) {
         onContextMenu={openBlankMenu}
       >
         {rows.length === 0 ? (
-          <div className="ledger-empty">{t('ledger.empty')}</div>
+          <div className="ledger-empty">
+            {filter.trim() !== '' ||
+            (props.groupFilterIds !== undefined && props.groupFilterIds !== null) ||
+            props.favoritesOnly === true ||
+            props.ungroupedOnly === true
+              ? t('ledger.emptyFiltered')
+              : t('ledger.empty')}
+          </div>
         ) : (
           <table className="ledger-table">
             <thead>
@@ -438,7 +445,7 @@ export default function LedgerTable(props: LedgerTableProps) {
                             size={14}
                             strokeWidth={1.5}
                             fill={b.favorite ? 'var(--accent)' : 'none'}
-                            color={b.favorite ? 'var(--accent)' : 'var(--line)'}
+                            color={b.favorite ? 'var(--accent)' : 'var(--dim-strong)'}
                           />
                         </button>
                         <button

@@ -15,15 +15,15 @@
 //! toggle）——选中态同分组行（.context）。
 //!
 //! 交互：点击分组行 = 上下文分组/过滤 toggle；组内悬停 = 编辑/组内新建主机/
-//! 删除；主机行悬停 = 编辑/删除。选中主机行 = --sel 底 + 左缘 3px accent
-//! 竖条 + 编号 accent 色。删除经 ConfirmDialog 确认，数据操作归上层（App）。
+//! 删除；主机行悬停 = 编辑/删除。选中主机行 = --sel 底 + 缩进起点左侧 3px
+//! accent 竖条（--row-indent）。删除经 ConfirmDialog 确认，数据操作归上层（App）。
 //! 分组折叠由 App 持久化（tk-workspace-state）。
 //!
 //! 右键菜单（H1）：目录空白 / 主机行 / 分组行统一走共享 ContextMenu（键盘、
 //! 外部点击、窗沿翻转、关闭回焦）；主机行菜单 = 连接/编辑/收藏切换/删除，
 //! 空白菜单 = 新建主机/新建分组/显示全部主机（归属按当前真实分组预置）。
 
-import { useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   ChevronRight,
@@ -242,7 +242,11 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
         key={bookmark.id}
         data-testid={`bookmark-${bookmark.id}`}
         className={`tree-row tree-bookmark${selectedId === bookmark.id ? ' selected' : ''}`}
-        style={{ paddingLeft: ROW_BASE_PADDING + depth * INDENT_STEP }}
+        style={{
+          paddingLeft: ROW_BASE_PADDING + depth * INDENT_STEP,
+          // 选中竖条定位到层级缩进起点左侧（components.css .tree-row.selected::before）。
+          '--row-indent': `${ROW_BASE_PADDING + depth * INDENT_STEP}px`,
+        } as CSSProperties}
         // tabIndex=-1：可被右键菜单关闭后回焦，不增加 Tab 停靠点。
         tabIndex={-1}
         onClick={() => props.onSelectBookmark(bookmark)}

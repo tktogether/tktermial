@@ -471,11 +471,11 @@ describe('远端模式与键盘/aria', () => {
     expect(styles).toMatch(/\.part-cleanup-failure-reason\s*\{[^}]*var\(--danger-text\)/)
     // M4：对话框主按钮聚焦可见（与 ConfirmDialog 同语法）。
     expect(styles).toMatch(
-      /\.part-cleanup-dialog \.btn:focus\s*\{[^}]*outline:\s*1px solid var\(--accent\)/,
+      /\.part-cleanup-dialog \.btn:focus\s*\{[^}]*outline:\s*1px solid var\(--focus-ring\)/,
     )
     // M6：禁用图标按钮不保留悬停底色。
     expect(styles).toMatch(
-      /\.row-btn:disabled\s*\{[^}]*color:\s*var\(--disabled\)[^}]*cursor:\s*default/,
+      /\.row-btn:disabled\s*\{[^}]*color:\s*var\(--disabled-text\)[^}]*cursor:\s*default/,
     )
     expect(styles).toMatch(
       /\.row-btn:disabled:hover\s*\{[^}]*background:\s*transparent/,
