@@ -221,6 +221,53 @@ describe('SftpPopout：标题栏与共享内容', () => {
     expect(document.querySelector('.vault-overlay')).toBeNull()
   })
 
+  it('HTML5 拖放兜底：dragover/drop 阻止默认导航（R1 Minor 13）', () => {
+    renderPopout()
+
+    const dragover = new Event('dragover', { bubbles: true, cancelable: true })
+    expect(window.dispatchEvent(dragover)).toBe(false)
+    expect(dragover.defaultPrevented).toBe(true)
+
+    const drop = new Event('drop', { bubbles: true, cancelable: true })
+    expect(window.dispatchEvent(drop)).toBe(false)
+    expect(drop.defaultPrevented).toBe(true)
+  })
+
+  it('popout 远端 reveal 禁用：有本地副本也只提示回主窗口（R1 I3）', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'remote_list') {
+        return [{ name: 'a.txt', path: '/a.txt', is_dir: false, size: 1 }]
+      }
+      if (command === 'local_list_dir' || command === 'transfer_list') return []
+      return undefined
+    })
+    useTransferHistoryStore.setState({
+      records: [
+        {
+          historyKey: 'hk-popout',
+          id: 1,
+          sessionId: CONTEXT.sessionId,
+          hostId: CONTEXT.hostId,
+          direction: 'download',
+          localPath: 'C:\\tmp\\a.txt',
+          remotePath: '/a.txt',
+          size: 1,
+          result: 'done',
+          finishedAt: 1,
+        },
+      ],
+    })
+    renderPopout()
+    await screen.findByTestId('remote-entry-a.txt')
+
+    fireEvent.contextMenu(screen.getByTestId('remote-entry-a.txt'))
+    fireEvent.click(screen.getByRole('button', { name: '在资源管理器中显示' }))
+
+    const notice = await screen.findByTestId('remote-reveal-notice')
+    expect(notice.textContent).toContain('弹出窗口不支持定位本地副本，请在主窗口操作')
+    expect(invokeMock).not.toHaveBeenCalledWith('local_reveal_path', expect.anything())
+  })
+
   it('窗口控制调用当前窗口（最小化/最大化/关闭），不触碰主窗口 API', async () => {
     renderPopout()
 

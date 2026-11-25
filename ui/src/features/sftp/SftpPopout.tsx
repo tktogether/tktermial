@@ -42,6 +42,22 @@ import {
 import { useRestoreRepaint } from '../../platform/terminalRestore'
 import type { SessionFailure } from '../terminal/session'
 
+/** 弹出窗口不接收 Tauri 拖放事件：HTML5 dragover/drop 兜底阻止默认导航
+ * （拖文件到窗口时不得把 WebView 导航到 file://；F5 Task 3 R1，Task 6 验证）。 */
+function usePopoutDropGuard(): void {
+  useEffect(() => {
+    const prevent = (event: DragEvent): void => {
+      event.preventDefault()
+    }
+    window.addEventListener('dragover', prevent)
+    window.addEventListener('drop', prevent)
+    return () => {
+      window.removeEventListener('dragover', prevent)
+      window.removeEventListener('drop', prevent)
+    }
+  }, [])
+}
+
 export interface SftpPopoutProps {
   /** App 顶层解析出的合法启动上下文。 */
   context: SftpPopoutContext
@@ -104,6 +120,8 @@ function PopoutHeader({ label }: { label?: string }) {
 export default function SftpPopout({ context }: SftpPopoutProps) {
   const { t } = useTranslation()
   const { sessionId, hostId, label } = context
+  // 系统拖放兜底：popout 不接收 Tauri 拖放事件，HTML5 默认导航必须阻止。
+  usePopoutDropGuard()
   // 弹出窗口独立视图上下文：不继承主窗口；同一窗口的会话号决定 key。
   const contextKey = `popout:${sessionId}`
   // 真实窗口关闭会销毁本 WebView 的 store；在子组件（DualPane/浏览器）
@@ -189,6 +207,7 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
           closeLabel={t('sftp.popoutCloseAction')}
           onClosePane={() => void closeWindow()}
           readOnlyHistory
+          disableRemoteReveal
         />
       </div>
     </div>
@@ -201,6 +220,8 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
  */
 export function SftpPopoutInvalid() {
   const { t } = useTranslation()
+  // 非法参数窗口同样阻止 HTML5 文件拖放的默认导航。
+  usePopoutDropGuard()
   return (
     <div className="popout-root" data-testid="sftp-popout-invalid">
       <PopoutHeader />

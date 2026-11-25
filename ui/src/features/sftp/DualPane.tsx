@@ -10,8 +10,9 @@
 //! - 系统拖入（F5 Task 3）：窗口配置 `dragDropEnabled: true` 时订阅
 //!   `getCurrentWebview().onDragDropEvent`，物理坐标按 devicePixelRatio 转
 //!   CSS 像素后用 `elementFromPoint` 判定落点。只在落点为远端栏时把路径交给
-//!   RemoteBrowser 登记的上传处理器；落点在本地栏/栏外/路径为空/会话不可用
-//!   一律显示明确 notice，不自动传输。popout 仍使用
+//!   RemoteBrowser 登记的上传处理器；目标固定为**当前远端路径**（R1 I1），
+//!   不按目录行改目标；落点在本地栏/栏外/路径为空/会话不可用一律显示明确
+//!   notice，不自动传输。popout 仍使用
 //!   `disable_drag_drop_handler()`：本窗口不支持系统拖入（内部 Pointer 拖拽
 //!   在 popout 仍可用），该限制记录在 F5 Task 3 报告与计划中；
 //! - 冲突回调由上层注入（T10 接 ConflictDialog）；缺省时浏览器提示且
@@ -27,9 +28,10 @@ import { useTranslation } from 'react-i18next'
 import LocalBrowser from './LocalBrowser'
 import RemoteBrowser from './RemoteBrowser'
 import { DEFAULT_CONTEXT_KEY } from './sftpViewContext'
-import { dropTargetDirectory, type DropNotice } from './dragDrop'
+import type { DropNotice } from './dragDrop'
 import { cancelInternalDrag, subscribeInternalDragHover } from './pointerDrag'
 import {
+  decideSystemDrop,
   resolveSystemDropTarget,
   sanitizeSystemPaths,
   subscribeSystemDragDrop,
@@ -37,7 +39,7 @@ import {
 } from './systemDrag'
 import type { ConflictHandler } from './transferApi'
 
-/** 系统拖入上传处理器（RemoteBrowser 提供；目标目录已按落点解析）。 */
+/** 系统拖入上传处理器（RemoteBrowser 提供；目标目录已按当前远端路径确定）。 */
 export type SystemUploadHandler = (paths: string[], targetDir: string) => void
 
 export interface DualPaneProps {
@@ -49,6 +51,8 @@ export interface DualPaneProps {
   sessionId: number
   /** 冲突处理回调（T10 接线；缺省时拖拽冲突只提示不入队）。 */
   onConflict?: ConflictHandler
+  /** popout 不加载主窗历史：禁用远端 reveal 并提示回主窗操作（F5 R1）。 */
+  disableRemoteReveal?: boolean
 }
 
 export default function DualPane({
@@ -56,6 +60,7 @@ export default function DualPane({
   hostId,
   sessionId,
   onConflict,
+  disableRemoteReveal = false,
 }: DualPaneProps) {
   const { t } = useTranslation()
   const [dragOver, setDragOver] = useState({ local: false, remote: false })
@@ -150,42 +155,22 @@ export default function DualPane({
       onDrop: (paths, position) => {
         if (disposed) return
         setRemoteDragOver(false)
-        const filtered = sanitizeSystemPaths(paths)
-        if (filtered.length === 0) {
-          setSystemNotice({ message: t('sftp.systemDropEmptyPaths') })
-          return
-        }
         const target = positionOf(position)
-        if (target.side === 'local') {
-          // 外部文件拖到本地栏：明确提示，不自动传输（本应用不做“从资源管理器
-          // 拖入后反向下载”的隐式语义）。
-          setSystemNotice({ message: t('sftp.systemDropLocalTarget') })
+        const decision = decideSystemDrop({
+          paths,
+          side: target.side,
+          remotePath: stateRef.current.remotePath,
+          sessionId: stateRef.current.sessionId,
+          hasUploadHandler: systemUploadRef.current !== null,
+        })
+        if (decision.kind === 'notice') {
+          setSystemNotice({ message: t(decision.key) })
           return
         }
-        if (target.side !== 'remote') {
-          setSystemNotice({ message: t('sftp.systemDropOutside') })
-          return
-        }
-        const currentRemotePath = stateRef.current.remotePath
-        if (
-          !Number.isSafeInteger(stateRef.current.sessionId) ||
-          stateRef.current.sessionId <= 0
-        ) {
-          setSystemNotice({ message: t('sftp.systemDropInvalidSession') })
-          return
-        }
-        if (currentRemotePath === null) {
-          setSystemNotice({ message: t('sftp.systemDropTargetUnavailable') })
-          return
-        }
-        const upload = systemUploadRef.current
-        if (upload === null) {
-          setSystemNotice({ message: t('sftp.systemDropUnavailable') })
-          return
-        }
-        const targetDir = dropTargetDirectory(target.element, currentRemotePath)
+        // 系统拖入固定上传到当前远端路径（F5 R1 I1）：不按目录行改目标；
+        // 内部 Pointer 拖拽仍保留 Task 9 的目录行目标语义。
         setSystemNotice(null)
-        upload(filtered, targetDir)
+        systemUploadRef.current?.(decision.paths, decision.targetDir)
       },
     }).then((stop) => {
       if (disposed) stop?.()
@@ -246,6 +231,7 @@ export default function DualPane({
             refreshSignal={remoteRefreshSignal}
             onBatchDownloaded={handleBatchDownloaded}
             onSystemUploadReady={handleSystemUploadReady}
+            disableRemoteReveal={disableRemoteReveal}
           />
         </section>
       </div>

@@ -68,13 +68,19 @@ let dropElement: Element | null = null
 const elementFromPoint = vi.fn((_x: number, _y: number): Element | null => dropElement)
 let nextId = 100
 let addResponses: Array<Array<Record<string, unknown>> | Error> = []
+/** transfer_add 闸门（batchBusy 用例：首个入队挂起时触发第二次拖入）。 */
+let transferGate: Promise<void> | null = null
+/** remote_stat_exists 已存在的远端目录（目录已存在用例）。 */
+let existingPaths = new Set<string>()
+/** local_list_dir 需要抛错的路径（递归失败详情用例）。 */
+let listFailures = new Set<string>()
 
 function probeFile(name: string, path: string, size = 5): LocalProbeEntry {
-  return { name, path, is_dir: false, size, is_symlink: false }
+  return { name, path, is_dir: false, is_file: true, size, is_symlink: false }
 }
 
 function probeDir(name: string, path: string): LocalProbeEntry {
-  return { name, path, is_dir: true, size: 0, is_symlink: false }
+  return { name, path, is_dir: true, is_file: false, size: 0, is_symlink: false }
 }
 
 function localEntry(
@@ -83,8 +89,9 @@ function localEntry(
   isDir: boolean,
   size = 0,
   isSymlink = false,
+  isFile = !isDir,
 ): LocalEntry {
-  return { name, path, is_dir: isDir, size, is_symlink: isSymlink }
+  return { name, path, is_dir: isDir, is_file: isFile, size, is_symlink: isSymlink }
 }
 
 beforeEach(() => {
@@ -100,6 +107,9 @@ beforeEach(() => {
   dropElement = null
   nextId = 100
   addResponses = []
+  transferGate = null
+  existingPaths = new Set()
+  listFailures = new Set()
   Object.defineProperty(document, 'elementFromPoint', {
     configurable: true,
     value: elementFromPoint,
@@ -114,7 +124,9 @@ beforeEach(() => {
       const params = (args ?? {}) as Record<string, unknown>
       if (command === 'remote_list') return remoteEntries
       if (command === 'local_list_dir') {
-        return listings.get(String(params.path)) ?? []
+        const path = String(params.path)
+        if (listFailures.has(path)) throw new Error('permission denied')
+        return listings.get(path) ?? []
       }
       if (command === 'local_probe_entry') {
         const value = probes.get(String(params.path))
@@ -122,10 +134,13 @@ beforeEach(() => {
         if (value === undefined) throw new Error('not-found')
         return value
       }
-      if (command === 'remote_stat_exists') return false
+      if (command === 'remote_stat_exists') {
+        return existingPaths.has(String(params.remotePath))
+      }
       if (command === 'remote_mkdir') return undefined
       if (command === 'transfer_list') return []
       if (command === 'transfer_add') {
+        if (transferGate !== null) await transferGate
         const next = addResponses.shift()
         if (next instanceof Error) throw next
         return next ?? [{ id: nextId++ }]
@@ -226,14 +241,14 @@ describe('远端落点 = 上传', () => {
     expect(screen.getByTestId('dual-pane-remote').getAttribute('data-drag-over')).toBe('0')
   })
 
-  it('拖到目录行：目标目录为该行路径', async () => {
+  it('拖到目录行：系统拖入仍使用当前远端路径（R1 I1，不按目录行）', async () => {
     probes.set(DROP_FILE, probeFile('a.txt', DROP_FILE))
     await renderPane()
     dropElement = screen.getByTestId('remote-entry-archive')
 
     emit({ type: 'drop', paths: [DROP_FILE], position: { x: 10, y: 10 } })
     await waitFor(() => expect(transferCalls()).toHaveLength(1))
-    expect(transferCalls()[0].jobs[0].remote_path).toBe('/archive/a.txt')
+    expect(transferCalls()[0].jobs[0].remote_path).toBe('/a.txt')
   })
 
   it('物理坐标按 devicePixelRatio 转 CSS 后命中落点', async () => {
@@ -326,13 +341,14 @@ describe('目录递归与安全', () => {
 
     await waitFor(() => expect(transferCalls()).toHaveLength(2))
     await waitFor(() => expect(mkdirCalls()).toHaveLength(2))
-    expect(mkdirCalls()).toEqual(['/archive/folder', '/archive/folder/sub'])
+    // R1 I1：即使落点是目录行，系统拖入仍以当前远端路径 `/` 为目标。
+    expect(mkdirCalls()).toEqual(['/folder', '/folder/sub'])
     const remotePaths = transferCalls()
       .map((call) => call.jobs[0].remote_path)
       .sort()
     expect(remotePaths).toEqual([
-      '/archive/folder/sub/y.txt',
-      '/archive/folder/x.txt',
+      '/folder/sub/y.txt',
+      '/folder/x.txt',
     ])
     // 链接类条目（is_symlink=true）不跟随、不传输。
     expect(remotePaths.some((path) => path.includes('/link'))).toBe(false)
@@ -359,6 +375,7 @@ describe('目录递归与安全', () => {
       name: 'folder',
       path: DROP_DIR,
       is_dir: true,
+      is_file: false,
       size: 0,
       is_symlink: true,
     })
@@ -411,6 +428,140 @@ describe('冲突与 applyAll', () => {
     expect(transferCalls()[1].jobs[0].conflict).toBe('rename')
     expect(transferCalls()[3].jobs[0].conflict).toBe('rename')
     expect(useTransferStore.getState().items).toHaveLength(2)
+  })
+})
+
+describe('系统拖入边界（R1 I3/I4/I5）', () => {
+  it('批量进行中再次拖入：提示忙，第二次不入队', async () => {
+    const second = '/tmp/dropped/b.txt'
+    probes.set(DROP_FILE, probeFile('a.txt', DROP_FILE))
+    probes.set(second, probeFile('b.txt', second))
+    let release!: () => void
+    transferGate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await renderPane()
+    dropElement = screen.getByTestId('remote-list')
+
+    emit({ type: 'drop', paths: [DROP_FILE], position: { x: 1, y: 1 } })
+    await waitFor(() =>
+      expect(invokeMock.mock.calls.some(([command]) => command === 'transfer_add')).toBe(
+        true,
+      ),
+    )
+    // 首个入队挂起（batchBusy=true）：第二次拖入必须提示且不探测/不入队。
+    emit({ type: 'drop', paths: [second], position: { x: 1, y: 1 } })
+    const notice = await screen.findByTestId('remote-drop-notice')
+    expect(notice.textContent).toContain('批量操作进行中')
+
+    release()
+    await waitFor(() => expect(transferCalls()).toHaveLength(1))
+  })
+
+  it('首次拖入完成后再次拖入可继续（finally 复位 batchBusy）', async () => {
+    const second = '/tmp/dropped/b.txt'
+    probes.set(DROP_FILE, probeFile('a.txt', DROP_FILE))
+    probes.set(second, probeFile('b.txt', second))
+    await renderPane()
+    dropElement = screen.getByTestId('remote-list')
+
+    emit({ type: 'drop', paths: [DROP_FILE], position: { x: 1, y: 1 } })
+    await waitFor(() => expect(transferCalls()).toHaveLength(1))
+    await screen.findByTestId('remote-batch-notice')
+
+    emit({ type: 'drop', paths: [second], position: { x: 1, y: 1 } })
+    await waitFor(() => expect(transferCalls()).toHaveLength(2))
+  })
+
+  it('探测名称不安全：跳过且不入队', async () => {
+    probes.set(DROP_FILE, {
+      name: 'bad/name.txt',
+      path: DROP_FILE,
+      is_dir: false,
+      is_file: true,
+      size: 1,
+      is_symlink: false,
+    })
+    await renderPane()
+    dropElement = screen.getByTestId('remote-list')
+    emit({ type: 'drop', paths: [DROP_FILE], position: { x: 1, y: 1 } })
+
+    const notice = await screen.findByTestId('remote-batch-notice')
+    expect(notice.getAttribute('title')).toContain('名称不安全')
+    expect(transferCalls()).toHaveLength(0)
+  })
+
+  it('特殊文件（unsupported-file-type）：跳过并计入特殊文件', async () => {
+    probes.set(DROP_FILE, new Error('unsupported-file-type'))
+    await renderPane()
+    dropElement = screen.getByTestId('remote-list')
+    emit({ type: 'drop', paths: [DROP_FILE], position: { x: 1, y: 1 } })
+
+    const notice = await screen.findByTestId('remote-batch-notice')
+    const detail = notice.getAttribute('title') ?? ''
+    expect(detail).toContain('不支持的文件类型')
+    expect(detail).toContain('跳过特殊文件 1')
+    expect(transferCalls()).toHaveLength(0)
+  })
+
+  it('探测返回非目录且非普通文件（防御）：跳过', async () => {
+    probes.set(DROP_FILE, {
+      name: 'device',
+      path: DROP_FILE,
+      is_dir: false,
+      is_file: false,
+      size: 0,
+      is_symlink: false,
+    })
+    await renderPane()
+    dropElement = screen.getByTestId('remote-list')
+    emit({ type: 'drop', paths: [DROP_FILE], position: { x: 1, y: 1 } })
+
+    const notice = await screen.findByTestId('remote-batch-notice')
+    expect(notice.getAttribute('title')).toContain('跳过特殊文件 1')
+    expect(transferCalls()).toHaveLength(0)
+  })
+
+  it('目录遍历中的特殊文件（is_file=false）：跳过并计数，普通文件入队', async () => {
+    probes.set(DROP_DIR, probeDir('folder', DROP_DIR))
+    listings.set(DROP_DIR, [
+      localEntry('fifo', `${DROP_DIR}/fifo`, false, 0, false, false),
+      localEntry('ok.txt', `${DROP_DIR}/ok.txt`, false, 1),
+    ])
+    await renderPane()
+    dropElement = screen.getByTestId('remote-list')
+    emit({ type: 'drop', paths: [DROP_DIR], position: { x: 1, y: 1 } })
+
+    await waitFor(() => expect(transferCalls()).toHaveLength(1))
+    expect(transferCalls()[0].jobs[0].remote_path).toBe('/folder/ok.txt')
+    const notice = await screen.findByTestId('remote-batch-notice')
+    expect(notice.getAttribute('title')).toContain('跳过特殊文件 1')
+  })
+
+  it('远端目录已存在：不重复 mkdir，文件仍入队', async () => {
+    probes.set(DROP_DIR, probeDir('folder', DROP_DIR))
+    listings.set(DROP_DIR, [localEntry('ok.txt', `${DROP_DIR}/ok.txt`, false, 1)])
+    existingPaths = new Set(['/folder'])
+    await renderPane()
+    dropElement = screen.getByTestId('remote-list')
+    emit({ type: 'drop', paths: [DROP_DIR], position: { x: 1, y: 1 } })
+
+    await waitFor(() => expect(transferCalls()).toHaveLength(1))
+    expect(mkdirCalls()).toHaveLength(0)
+  })
+
+  it('递归失败详情使用相对路径，不写本地绝对前缀', async () => {
+    probes.set(DROP_DIR, probeDir('folder', DROP_DIR))
+    listings.set(DROP_DIR, [localEntry('sub', `${DROP_DIR}/sub`, true)])
+    listFailures = new Set([`${DROP_DIR}/sub`])
+    await renderPane()
+    dropElement = screen.getByTestId('remote-list')
+    emit({ type: 'drop', paths: [DROP_DIR], position: { x: 1, y: 1 } })
+
+    const notice = await screen.findByTestId('remote-batch-notice')
+    const detail = notice.getAttribute('title') ?? ''
+    expect(detail).toContain('sub: permission denied')
+    expect(detail).not.toContain(DROP_DIR)
   })
 })
 

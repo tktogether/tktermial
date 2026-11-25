@@ -688,7 +688,7 @@ describe('拖拽源（F5 Task 3 Pointer Events）', () => {
       clientX: 0,
       clientY: 0,
     })
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: 20, clientY: 20 })
+    fireEvent.pointerMove(window, { buttons: 1, pointerId: 1, clientX: 20, clientY: 20 })
     fireEvent.pointerUp(window, { pointerId: 1, clientX: 20, clientY: 20 })
     expect(screen.getByTestId('local-drop-notice').textContent).toContain(
       '目录拖拽暂不支持，请勾选目录后使用批量上传/下载',
@@ -701,7 +701,7 @@ describe('拖拽源（F5 Task 3 Pointer Events）', () => {
       clientX: 0,
       clientY: 0,
     })
-    fireEvent.pointerMove(window, { pointerId: 2, clientX: 20, clientY: 20 })
+    fireEvent.pointerMove(window, { buttons: 1, pointerId: 2, clientX: 20, clientY: 20 })
     fireEvent.pointerUp(window, { pointerId: 2, clientX: 20, clientY: 20 })
     expect(screen.queryByTestId('local-drop-notice')).toBeNull()
   })

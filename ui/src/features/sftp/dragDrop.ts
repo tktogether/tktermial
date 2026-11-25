@@ -5,16 +5,11 @@
 //!   Tauri 系统拖入处理器会替换 WebView2 的 IDropTarget，页内 dragover/drop
 //!   不再派发。载荷由 `pointerDrag.ts` 在拖拽源直接构造并传给对侧处理器，
 //!   结构与本模块的 `LocalDragPayload` / `RemoteDragPayload` 一致；
+//!   原 `application/x-tk-*` MIME 常量已删除（无引用）；
 //! - drop 目标目录：目录行取其 `data-path`，文件行/列表空白/工具栏取
 //!   当前路径（由调用方传入）；
 //! - 名称安全：拖拽载荷的 `name` 必须是单层文件名（拒绝空、`.`、`..`、
 //!   含 `/` 或 `\`），防止远端可控名称在下载时写出本地目标目录。
-
-/** 历史拖拽源 MIME（保留常量供旧文档/诊断引用；内部拖拽已不用 dataTransfer）。 */
-export const LOCAL_DRAG_MIME = 'application/x-tk-local'
-
-/** 历史拖拽源 MIME（同上）。 */
-export const REMOTE_DRAG_MIME = 'application/x-tk-remote'
 
 /** 拖拽动作提示条：message 为 i18n 文案，detail 为原始错误（title）。 */
 export interface DropNotice {

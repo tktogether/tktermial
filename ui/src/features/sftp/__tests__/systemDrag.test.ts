@@ -9,10 +9,14 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import {
+  basenameOfSystemPath,
+  classifyProbeError,
   classifyRevealError,
+  decideSystemDrop,
   dropSideOf,
   isAbsoluteSystemPath,
   isPartPath,
+  relativeSystemPath,
   resolveSystemDropTarget,
   revealFailureKey,
   sanitizeSystemPaths,
@@ -75,6 +79,33 @@ describe('绝对路径过滤（安全边界）', () => {
   it('空数组与全部非法返回空数组（调用方据此提示，不入队）', () => {
     expect(sanitizeSystemPaths([])).toEqual([])
     expect(sanitizeSystemPaths(['', 'x', {}])).toEqual([])
+  })
+
+  it('Windows 盘符/UNC 去重大小写不敏感；POSIX 保持敏感（R1 Minor 9）', () => {
+    expect(
+      sanitizeSystemPaths(['C:\\Data\\A.txt', 'c:\\data\\a.txt']),
+    ).toEqual(['C:\\Data\\A.txt'])
+    expect(
+      sanitizeSystemPaths([
+        '\\\\Server\\Share\\A.txt',
+        '\\\\server\\share\\a.txt',
+      ]),
+    ).toEqual(['\\\\Server\\Share\\A.txt'])
+    // POSIX 区分大小写：两个不同文件都必须保留。
+    expect(sanitizeSystemPaths(['/Data/A.txt', '/data/a.txt'])).toEqual([
+      '/Data/A.txt',
+      '/data/a.txt',
+    ])
+  })
+
+  it('展示标签：末段名与相对路径（不泄露本地绝对前缀）', () => {
+    expect(basenameOfSystemPath('C:\\Users\\me\\a.txt')).toBe('a.txt')
+    expect(basenameOfSystemPath('/home/me/a.txt')).toBe('a.txt')
+    expect(basenameOfSystemPath('/home/me/dir/')).toBe('dir')
+    expect(relativeSystemPath('/root/dir', '/root/dir/sub/a.txt')).toBe('sub/a.txt')
+    expect(relativeSystemPath('C:\\root', 'C:\\root\\Sub\\a.txt')).toBe('Sub\\a.txt')
+    // 根前缀不匹配时退回末段名，绝不返回完整绝对路径。
+    expect(relativeSystemPath('/root', 'D:\\other\\a.txt')).toBe('a.txt')
   })
 })
 
@@ -150,5 +181,64 @@ describe('reveal 错误分类', () => {
     expect(isPartPath('C:\\tmp\\A.PART')).toBe(true)
     expect(isPartPath('/tmp/part.txt')).toBe(false)
     expect(isPartPath('')).toBe(false)
+  })
+
+  it('错误码精确/前缀匹配：任意子串不误分类（R1 Minor 12）', () => {
+    expect(classifyRevealError('not-found')).toBe('missing')
+    expect(classifyRevealError('message contains not-found inside')).toBe('failed')
+    expect(classifyRevealError('reveal-failed: not-found')).toBe('failed')
+    expect(classifyRevealError('unsupported-platform')).toBe('unsupported')
+    expect(classifyRevealError('unsupported-platform: extra')).toBe('unsupported')
+  })
+
+  it('probe 错误分类：特殊文件单独识别', () => {
+    expect(classifyProbeError('unsupported-file-type')).toBe('unsupported')
+    expect(classifyProbeError('unsupported-file-type: fifo')).toBe('unsupported')
+    expect(classifyProbeError('not-found')).toBe('missing')
+    expect(classifyProbeError('invalid-path')).toBe('invalid')
+    expect(classifyProbeError('probe-failed: unsupported-file-type')).toBe('failed')
+  })
+})
+
+describe('系统拖入决策（R1 I1/I5）', () => {
+  const base = {
+    paths: ['/tmp/a.txt'],
+    side: 'remote' as const,
+    remotePath: '/current',
+    sessionId: 7,
+    hasUploadHandler: true,
+  }
+
+  it('远端栏：目标固定为当前远端路径（不看目录行）', () => {
+    expect(decideSystemDrop(base)).toEqual({
+      kind: 'upload',
+      paths: ['/tmp/a.txt'],
+      targetDir: '/current',
+    })
+  })
+
+  it.each([
+    [{ paths: [] }, 'sftp.systemDropEmptyPaths'],
+    [{ paths: ['relative.txt'] }, 'sftp.systemDropEmptyPaths'],
+    [{ side: 'local' }, 'sftp.systemDropLocalTarget'],
+    [{ side: null }, 'sftp.systemDropOutside'],
+    [{ sessionId: 0 }, 'sftp.systemDropInvalidSession'],
+    [{ sessionId: Number.NaN }, 'sftp.systemDropInvalidSession'],
+    [{ remotePath: null }, 'sftp.systemDropTargetUnavailable'],
+    [{ hasUploadHandler: false }, 'sftp.systemDropUnavailable'],
+  ] as Array<[Record<string, unknown>, string]>)(
+    '异常输入 %o → notice %s',
+    (patch, key) => {
+      expect(decideSystemDrop({ ...base, ...patch } as typeof base)).toEqual({
+        kind: 'notice',
+        key,
+      })
+    },
+  )
+
+  it('路径过滤先于落点：全部非法时不进入本地/栏外提示', () => {
+    expect(
+      decideSystemDrop({ ...base, paths: ['', 'x'], side: 'local' }),
+    ).toEqual({ kind: 'notice', key: 'sftp.systemDropEmptyPaths' })
   })
 })

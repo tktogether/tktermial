@@ -92,6 +92,9 @@ export interface LocalEntry {
   name: string
   path: string
   is_dir: boolean
+  /** 是否为普通文件（F5 Task 3 R1）：特殊文件（FIFO/设备）为 false；
+   * 旧载荷/测试夹具可缺省，按普通文件处理（远端 DTO 无此字段）。 */
+  is_file?: boolean
   size: number
   /** 修改时间（Unix 秒）；无法读取或早于 Unix 纪元时缺省。 */
   mtime_secs?: number
@@ -119,6 +122,9 @@ export interface LocalProbeEntry {
   path: string
   /** 是否为目录（链接类条目恒为 false：不跟随）。 */
   is_dir: boolean
+  /** 是否为普通文件（F5 Task 3 R1）：特殊文件由命令以
+   * `unsupported-file-type` 拒绝，不会以正常条目返回。 */
+  is_file: boolean
   /** 文件大小（字节）；目录为 0。 */
   size: number
   /** 链接类条目（符号链接/junction/reparse point）：跳过、不传输。 */

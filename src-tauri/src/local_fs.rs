@@ -18,6 +18,10 @@ pub struct LocalEntryDto {
     pub path: String,
     /// 是否为目录（符号链接目录按链接目标判定，保持浏览行为）。
     pub is_dir: bool,
+    /// 是否为普通文件（F5 Task 3 R1）：非目录、非链接类条目必须由
+    /// `file_type().is_file()` 确认；FIFO/字符/块设备等特殊文件为 false，
+    /// 递归上传/系统拖入一律跳过。
+    pub is_file: bool,
     /// 文件大小（字节）；目录为平台元数据值（通常 0 或目录项大小）。
     pub size: u64,
     /// 修改时间（自 Unix 纪元起的秒数）；文件与目录均取元数据值，
@@ -146,6 +150,7 @@ fn roots_from_mask(mask: u32) -> Vec<LocalRootDto> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EntryAttributes {
     is_dir: bool,
+    is_file: bool,
     size: u64,
     mtime_secs: Option<u64>,
     is_symlink: bool,
@@ -165,6 +170,7 @@ fn attributes_from_metadata(path: &Path, link_metadata: std::fs::Metadata) -> En
     };
     EntryAttributes {
         is_dir: metadata.is_dir(),
+        is_file: metadata.is_file(),
         size: metadata.len(),
         mtime_secs: modified_secs(&metadata),
         is_symlink,
@@ -209,6 +215,7 @@ where
                             let is_dir = file_type.is_dir();
                             EntryAttributes {
                                 is_dir,
+                                is_file: file_type.is_file(),
                                 size: 0,
                                 mtime_secs: None,
                                 // 无法排除 reparse point：目录按链接类处理，
@@ -225,6 +232,7 @@ where
                             );
                             EntryAttributes {
                                 is_dir: false,
+                                is_file: false,
                                 size: 0,
                                 mtime_secs: None,
                                 is_symlink: true,
@@ -277,6 +285,7 @@ pub fn list_dir(path: impl AsRef<Path>) -> std::io::Result<Vec<LocalEntryDto>> {
             name,
             path: entry_path.to_string_lossy().into_owned(),
             is_dir: attributes.is_dir,
+            is_file: attributes.is_file,
             size: attributes.size,
             mtime_secs: attributes.mtime_secs,
             is_symlink: attributes.is_symlink,
@@ -367,6 +376,9 @@ pub struct LocalProbeDto {
     pub path: String,
     /// 是否为目录（链接类条目恒为 false：不跟随）。
     pub is_dir: bool,
+    /// 是否为普通文件（非目录/非链接必须由 `file_type().is_file()` 确认；
+    /// FIFO/字符/块设备等特殊文件不会以 Ok 返回，见 [`probe_entry`]）。
+    pub is_file: bool,
     /// 文件大小（字节）；目录为 0。
     pub size: u64,
     /// 是否为链接类条目（符号链接/junction/reparse point）。
@@ -444,7 +456,10 @@ pub fn validate_absolute_path(path: &str) -> std::io::Result<PathBuf> {
 /// 读取系统拖入条目的元数据（不跟随链接；不存在/不可读原样返回 IO 错误）。
 ///
 /// 名称来自路径末段，供远端目标拼接前的单层名校验；路径不做规范化，
-/// 避免改变用户实际拖入的对象。
+/// 避免改变用户实际拖入的对象。非目录、非链接类条目必须是普通文件
+/// （`file_type().is_file()`）；FIFO/字符/块设备等特殊文件返回
+/// `ErrorKind::Unsupported`，由命令层映射为稳定错误码 `unsupported-file-type`，
+/// 前端跳过且不入队。
 pub fn probe_entry(path: &str) -> std::io::Result<LocalProbeDto> {
     let candidate = validate_absolute_path(path)?;
     let metadata = std::fs::symlink_metadata(&candidate)?;
@@ -453,11 +468,25 @@ pub fn probe_entry(path: &str) -> std::io::Result<LocalProbeDto> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let is_symlink = is_link_like(&metadata);
-    let is_dir = !is_symlink && metadata.is_dir();
+    let file_type = metadata.file_type();
+    let (is_dir, is_file) = if is_symlink {
+        // 链接类条目由调用方跳过；不读取目标、不跟随。
+        (false, false)
+    } else if file_type.is_dir() {
+        (true, false)
+    } else if file_type.is_file() {
+        (false, true)
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported file type",
+        ));
+    };
     Ok(LocalProbeDto {
         name,
         path: candidate.to_string_lossy().into_owned(),
         is_dir,
+        is_file,
         size: if is_dir { 0 } else { metadata.len() },
         is_symlink,
     })
@@ -589,6 +618,19 @@ mod tests {
             assert!(mtime <= now, "mtime {mtime} not in the future");
             assert!(now - mtime < 300, "mtime {mtime} recent");
         }
+        // F5 Task 3 R1：普通文件/目录的 is_file 标记（特殊文件由 probe 拒绝）。
+        let file = entries
+            .iter()
+            .find(|entry| entry.name == "a.txt")
+            .expect("file present");
+        assert!(file.is_file, "regular file marked is_file");
+        assert!(!file.is_dir);
+        let directory = entries
+            .iter()
+            .find(|entry| entry.name == "docs")
+            .expect("directory present");
+        assert!(!directory.is_file, "directory is not is_file");
+        assert!(directory.is_dir);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -612,6 +654,7 @@ mod tests {
             name: String::from("a.txt"),
             path: String::from("/a.txt"),
             is_dir: false,
+            is_file: true,
             size: 3,
             mtime_secs: Some(1_700_000_000),
             is_symlink: false,
@@ -620,6 +663,7 @@ mod tests {
         let value = serde_json::to_value(dto).expect("serialize dto");
         assert_eq!(value["mtime_secs"], 1_700_000_000_u64);
         assert_eq!(value["is_symlink"], false);
+        assert_eq!(value["is_file"], true);
     }
 
     // —— F5 Task 1：隐藏标记（点文件 / Windows 属性） ——
@@ -723,6 +767,7 @@ mod tests {
             name: String::from(".env"),
             path: String::from("/.env"),
             is_dir: false,
+            is_file: true,
             size: 1,
             mtime_secs: None,
             is_symlink: false,
@@ -954,6 +999,7 @@ mod tests {
             || file_type(&file),
         );
         assert!(!file_attributes.is_dir);
+        assert!(file_attributes.is_file, "regular file type kept");
         assert!(!file_attributes.is_symlink);
         assert_eq!(file_attributes.size, 0);
         assert_eq!(file_attributes.mtime_secs, None);
@@ -965,6 +1011,7 @@ mod tests {
             || file_type(&sub),
         );
         assert!(dir_attributes.is_dir);
+        assert!(!dir_attributes.is_file, "directory is not is_file");
         // 无法读取属性时目录按链接类保守处理，递归上传不得穿透未知链接。
         assert!(dir_attributes.is_symlink);
         assert_eq!(dir_attributes.size, 0);
@@ -1033,6 +1080,7 @@ mod tests {
         let file_probe = probe_entry(&file.to_string_lossy()).expect("probe file");
         assert_eq!(file_probe.name, "a.txt");
         assert!(!file_probe.is_dir);
+        assert!(file_probe.is_file, "regular file marked is_file");
         assert!(!file_probe.is_symlink);
         assert_eq!(file_probe.size, 5);
         assert_eq!(file_probe.path, file.to_string_lossy());
@@ -1040,9 +1088,30 @@ mod tests {
         let dir_probe = probe_entry(&sub.to_string_lossy()).expect("probe dir");
         assert_eq!(dir_probe.name, "sub");
         assert!(dir_probe.is_dir);
+        assert!(!dir_probe.is_file, "directory is not is_file");
         assert!(!dir_probe.is_symlink);
         assert_eq!(dir_probe.size, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_entry_rejects_special_file_types() {
+        let dir = temp_dir("probe-fifo");
+        let fifo = dir.join("pipe");
+        let created = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !created {
+            eprintln!("skip fifo test: mkfifo unavailable");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let error = probe_entry(&fifo.to_string_lossy()).expect_err("fifo rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1068,6 +1137,7 @@ mod tests {
         let probe = probe_entry(&link.to_string_lossy()).expect("probe link");
         assert!(probe.is_symlink, "symlink flagged");
         assert!(!probe.is_dir, "link not treated as directory");
+        assert!(!probe.is_file, "link not treated as regular file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

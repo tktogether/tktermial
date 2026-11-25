@@ -51,12 +51,12 @@ const invokeMock = vi.mocked(invoke)
 const HOME = '/home/user'
 const SESSION_ID = 7
 
-const localEntries = [
+let localEntries = [
   { name: 'inbox', path: `${HOME}/inbox`, is_dir: true, size: 0 },
   { name: 'local.txt', path: `${HOME}/local.txt`, is_dir: false, size: 12 },
 ]
 
-const remoteEntries = [
+let remoteEntries = [
   { name: 'archive', path: '/archive', is_dir: true, size: 0 },
   { name: 'remote.txt', path: '/remote.txt', is_dir: false, size: 34 },
 ]
@@ -74,6 +74,14 @@ const elementFromPoint = vi.fn((_x: number, _y: number): Element | null => dropT
 beforeEach(() => {
   vi.clearAllMocks()
   useSftpViewContextStore.getState().reset()
+  localEntries = [
+    { name: 'inbox', path: `${HOME}/inbox`, is_dir: true, size: 0 },
+    { name: 'local.txt', path: `${HOME}/local.txt`, is_dir: false, size: 12 },
+  ]
+  remoteEntries = [
+    { name: 'archive', path: '/archive', is_dir: true, size: 0 },
+    { name: 'remote.txt', path: '/remote.txt', is_dir: false, size: 34 },
+  ]
   transferResponses = []
   dropTarget = null
   Object.defineProperty(document, 'elementFromPoint', {
@@ -129,8 +137,7 @@ function dragRow(
     clientX: 10,
     clientY: 10,
   })
-  fireEvent.pointerMove(window, {
-    pointerId: 1,
+  fireEvent.pointerMove(window, { buttons: 1, pointerId: 1,
     clientX: 40,
     clientY: 40,
   })
@@ -267,7 +274,7 @@ describe('拖拽高亮（data-drag-over）', () => {
 
     // 释放后归零。
     dropTarget = screen.getByTestId('remote-list')
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: 40, clientY: 40 })
+    fireEvent.pointerMove(window, { buttons: 1, pointerId: 1, clientX: 40, clientY: 40 })
     expect(remoteSide.getAttribute('data-drag-over')).toBe('1')
     fireEvent.pointerUp(window, { pointerId: 1, clientX: 40, clientY: 40 })
     expect(remoteSide.getAttribute('data-drag-over')).toBe('0')
@@ -296,7 +303,7 @@ describe('拖拽高亮（data-drag-over）', () => {
       clientX: 10,
       clientY: 10,
     })
-    fireEvent.pointerMove(window, { pointerId: 3, clientX: 40, clientY: 40 })
+    fireEvent.pointerMove(window, { buttons: 1, pointerId: 3, clientX: 40, clientY: 40 })
     fireEvent.pointerUp(window, { pointerId: 3, clientX: 40, clientY: 40 })
 
     // pointerup 后同一任务内紧随的 click 被捕获阶段 preventDefault。
@@ -410,7 +417,7 @@ describe('冲突流程（onConflict 契约）', () => {
       clientX: 10,
       clientY: 10,
     })
-    fireEvent.pointerMove(window, { pointerId: 2, clientX: 40, clientY: 40 })
+    fireEvent.pointerMove(window, { buttons: 1, pointerId: 2, clientX: 40, clientY: 40 })
     fireEvent.pointerUp(window, { pointerId: 2, clientX: 40, clientY: 40 })
     await waitFor(() => expect(addCalls()).toHaveLength(2))
     await waitFor(() => expect(screen.queryByTestId('remote-drop-notice')).toBeNull())
@@ -514,7 +521,7 @@ describe('评审 M4：补充覆盖', () => {
       clientX: 10,
       clientY: 10,
     })
-    fireEvent.pointerMove(window, { pointerId: 2, clientX: 40, clientY: 40 })
+    fireEvent.pointerMove(window, { buttons: 1, pointerId: 2, clientX: 40, clientY: 40 })
     fireEvent.pointerUp(window, { pointerId: 2, clientX: 40, clientY: 40 })
     await waitFor(() => expect(addCalls()).toHaveLength(3))
     await waitFor(() => expect(screen.queryByTestId('remote-drop-notice')).toBeNull())
@@ -533,5 +540,265 @@ describe('评审 M5：空/缺 id 入队结果按失败处理', () => {
     const notice = await screen.findByTestId('remote-drop-notice')
     expect(notice.textContent).toContain('入队结果异常，未加入传输队列')
     expect(addCalls()).toHaveLength(1)
+  })
+})
+describe('内部 Pointer 指针安全（R1 C1）', () => {
+  /** 从源行按下并越过阈值；默认保持按住（由用例决定释放/取消）。 */
+  function startDrag(
+    row: HTMLElement,
+    target: Element | null,
+    pointerId = 1,
+  ): void {
+    dropTarget = target
+    fireEvent.pointerDown(row, {
+      button: 0,
+      pointerId,
+      clientX: 10,
+      clientY: 10,
+    })
+    fireEvent.pointerMove(window, {
+      buttons: 1,
+      pointerId,
+      clientX: 40,
+      clientY: 40,
+    })
+  }
+
+  function remoteSide(): HTMLElement {
+    return screen.getByTestId('dual-pane-remote')
+  }
+
+  it('对拖拽源 setPointerCapture，结束时 releasePointerCapture', async () => {
+    await renderPane()
+    const row = localRow('local.txt')
+    const setCapture = vi.fn()
+    const releaseCapture = vi.fn()
+    const hasCapture = vi.fn(() => true)
+    Object.defineProperties(row, {
+      setPointerCapture: { configurable: true, value: setCapture },
+      releasePointerCapture: { configurable: true, value: releaseCapture },
+      hasPointerCapture: { configurable: true, value: hasCapture },
+    })
+
+    startDrag(row, screen.getByTestId('remote-list'))
+    expect(setCapture).toHaveBeenCalledWith(1)
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    expect(releaseCapture).toHaveBeenCalledWith(1)
+    await waitFor(() => expect(addCalls()).toHaveLength(1))
+  })
+
+  it('pointercancel：高亮归零且释放后不落点', async () => {
+    await renderPane()
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'))
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('1')
+
+    fireEvent.pointerCancel(window, { pointerId: 1 })
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('lostpointercapture：取消并清理，不保留陈旧载荷', async () => {
+    await renderPane()
+    const row = localRow('local.txt')
+    const releaseCapture = vi.fn()
+    Object.defineProperties(row, {
+      setPointerCapture: { configurable: true, value: vi.fn() },
+      releasePointerCapture: { configurable: true, value: releaseCapture },
+      hasPointerCapture: { configurable: true, value: vi.fn(() => true) },
+    })
+    startDrag(row, screen.getByTestId('remote-list'))
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('1')
+
+    fireEvent.lostPointerCapture(row, { pointerId: 1 })
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('窗口失焦（blur）：取消且不落点', async () => {
+    await renderPane()
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'))
+    fireEvent.blur(window)
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('指针离开窗口（pointerout relatedTarget=null / documentElement pointerleave）：取消', async () => {
+    await renderPane()
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'))
+    fireEvent.pointerOut(document.body, { pointerId: 1, relatedTarget: null })
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'))
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('1')
+    fireEvent.pointerLeave(document.documentElement, { pointerId: 1 })
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('移动超出窗口边界：取消且不落点', async () => {
+    await renderPane()
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'))
+    fireEvent.pointerMove(window, {
+      buttons: 1,
+      pointerId: 1,
+      clientX: window.innerWidth + 50,
+      clientY: 40,
+    })
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('buttons===0 的移动：取消，后续释放不得落点', async () => {
+    await renderPane()
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'))
+    fireEvent.pointerMove(window, {
+      buttons: 0,
+      pointerId: 1,
+      clientX: 40,
+      clientY: 40,
+    })
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('右键释放不得触发 drop；同一 pointerId 也只认主键', async () => {
+    await renderPane()
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'))
+    fireEvent.pointerUp(window, { button: 2, pointerId: 1, clientX: 40, clientY: 40 })
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('pointerId 不匹配的 pointerup 忽略；第二指针按下取消旧拖拽', async () => {
+    await renderPane()
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'))
+
+    // 第二指针按下：旧拖拽取消，旧 pointerId 的释放不得落点。
+    fireEvent.pointerDown(document.body, {
+      button: 0,
+      pointerId: 2,
+      clientX: 20,
+      clientY: 20,
+    })
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+
+    // 新拖拽使用指针 2；指针 1 的释放同样不得落点。
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'), 2)
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+    fireEvent.pointerUp(window, { button: 0, pointerId: 2, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(1))
+  })
+
+  it('阈值 <4px：不进入拖拽、不落点、不吞 click', async () => {
+    await renderPane()
+    dropTarget = screen.getByTestId('remote-list')
+    fireEvent.pointerDown(localRow('local.txt'), {
+      button: 0,
+      pointerId: 1,
+      clientX: 10,
+      clientY: 10,
+    })
+    fireEvent.pointerMove(window, {
+      buttons: 1,
+      pointerId: 1,
+      clientX: 12,
+      clientY: 12,
+    })
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 12, clientY: 12 })
+
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true })
+    expect(window.dispatchEvent(click)).toBe(true)
+  })
+
+  it('取消后释放在空白/工具栏/目录行：均不落点（陈旧载荷不生效）', async () => {
+    await renderPane()
+    const targets = [
+      screen.getByTestId('remote-list'),
+      screen.getByTestId('remote-browser'),
+      screen.getByTestId('remote-entry-archive'),
+    ]
+    for (const target of targets) {
+      startDrag(localRow('local.txt'), target)
+      fireEvent.pointerCancel(window, { pointerId: 1 })
+      fireEvent.pointerUp(window, {
+        button: 0,
+        pointerId: 1,
+        clientX: 40,
+        clientY: 40,
+      })
+    }
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('同侧释放：不落点、不传输', async () => {
+    await renderPane()
+    dragRow(localRow('local.txt'), screen.getByTestId('local-list'))
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('目录 rejected 拖拽同样吞掉同一任务内的 click（Minor 11）', async () => {
+    await renderPane()
+    dragRow(localRow('inbox'), screen.getByTestId('remote-list'))
+    expect(screen.getByTestId('local-drop-notice').textContent).toContain(
+      '目录拖拽暂不支持',
+    )
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true })
+    expect(window.dispatchEvent(click)).toBe(false)
+  })
+})
+
+describe('恶意/非法名称（R1 I5 恢复）', () => {
+  it('本地源名称含分隔符：远端拒绝且不入队', async () => {
+    localEntries = [
+      ...localEntries,
+      {
+        name: 'evil\\name.txt',
+        path: `${HOME}/evil\\name.txt`,
+        is_dir: false,
+        size: 1,
+      },
+    ]
+    await renderPane()
+    dragRow(
+      screen.getByTestId('local-entry-evil\\name.txt'),
+      screen.getByTestId('remote-list'),
+    )
+
+    const notice = await screen.findByTestId('remote-drop-notice')
+    expect(notice.textContent).toContain('拖拽内容无效')
+    expect(addCalls()).toHaveLength(0)
+  })
+
+  it('远端源名称含分隔符/..：本地拒绝且不入队', async () => {
+    remoteEntries = [
+      ...remoteEntries,
+      {
+        name: '..\\evil.txt',
+        path: '/..\\evil.txt',
+        is_dir: false,
+        size: 1,
+      },
+    ]
+    await renderPane()
+    dragRow(
+      screen.getByTestId('remote-entry-..\\evil.txt'),
+      screen.getByTestId('local-list'),
+    )
+
+    const notice = await screen.findByTestId('local-drop-notice')
+    expect(notice.textContent).toContain('拖拽内容无效')
+    expect(addCalls()).toHaveLength(0)
   })
 })

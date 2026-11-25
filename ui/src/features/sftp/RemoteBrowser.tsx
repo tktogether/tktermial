@@ -120,8 +120,11 @@ import {
 } from './dragDrop'
 import { beginInternalDrag, registerInternalDropHandler } from './pointerDrag'
 import {
+  basenameOfSystemPath,
+  classifyProbeError,
   classifyRevealError,
   isPartPath,
+  relativeSystemPath,
   revealFailureKey,
 } from './systemDrag'
 import {
@@ -174,6 +177,8 @@ export interface RemoteBrowserProps {
   onSystemUploadReady?: (
     handler: ((paths: string[], targetDir: string) => void) | null,
   ) => void
+  /** popout 不加载主窗历史：禁用远端 reveal 并提示回主窗（F5 R1 I3）。 */
+  disableRemoteReveal?: boolean
 }
 
 /** 批量操作结果提示：成功/部分失败（含原始错误 title）。 */
@@ -279,6 +284,7 @@ function RemoteBrowserView({
   refreshSignal,
   onBatchDownloaded,
   onSystemUploadReady,
+  disableRemoteReveal = false,
 }: RemoteBrowserViewProps) {
   const { t } = useTranslation()
   // 当前 contextKey 的初始视图：有保存路径直接加载，否则远端根 `/`。
@@ -1142,8 +1148,8 @@ function RemoteBrowserView({
 
   /**
    * 系统资源管理器拖入（F5 Task 3）：逐项复核元数据，文件入队、目录递归
-   * （父目录先建、空目录建、链接类跳过），冲突/applyAll 复用 F4 批量语义。
-   * 目标目录由 DualPane 按落点行解析后传入。
+   * （父目录先建、空目录建、链接类/特殊文件跳过），冲突/applyAll 复用 F4
+   * 批量语义。目标目录由 DualPane 固定为当前远端路径（R1 I1；不按目录行）。
    */
   const handleSystemUpload = async (
     rawPaths: string[],
@@ -1175,6 +1181,7 @@ function RemoteBrowserView({
     let files = 0
     let skipped = 0
     let symlinks = 0
+    let special = 0
     let limited = 0
     let unhandled = 0
     let unsafe = 0
@@ -1228,146 +1235,176 @@ function RemoteBrowserView({
       }
     }
 
-    for (const rawPath of rawPaths) {
-      let probe: LocalProbeEntry
-      try {
-        probe = await probeLocalEntry(rawPath)
-      } catch (reason) {
-        // 路径不写入提示详情：只说明有一项不可读取及后端原因。
-        failed += 1
-        noteFailure(t('sftp.systemDropOneItem'), errorText(reason))
-        continue
-      }
-      if (probe.is_symlink) {
-        symlinks += 1
-        continue
-      }
-      if (!isSafeEntryName(probe.name)) {
-        unsafe += 1
-        noteFailure(probe.name, t('sftp.unsafeEntryName'))
-        continue
-      }
-      if (!probe.is_dir) {
-        files += 1
-        await enqueueFile(probe, targetDir)
-        continue
-      }
-
-      let tree
-      try {
-        tree = await collectDirectoryTree(
-          { path: probe.path, name: probe.name },
-          listLocalDirectory,
-        )
-      } catch (reason) {
-        if (reason instanceof RecursionLimitError) {
-          limited += 1
-          noteFailure(
-            probe.name,
-            t(
-              reason.kind === 'depth'
-                ? 'sftp.recursionDepthExceeded'
-                : 'sftp.recursionNodesExceeded',
-              {
-                max:
-                  reason.kind === 'depth'
-                    ? MAX_RECURSION_DEPTH
-                    : MAX_RECURSION_NODES,
-              },
-            ),
-          )
-        } else {
-          failed += 1
-          noteFailure(probe.name, errorText(reason))
-        }
-        continue
-      }
-      directories += tree.directories.length
-      files += tree.files.length
-      symlinks += tree.symlinks
-      unsafe += tree.unsafe
-      for (const failure of tree.failures) {
-        failed += 1
-        noteFailure(
-          failure.path,
-          failure.error === RECURSIVE_INVALID_LISTING
-            ? t('sftp.invalidResponse')
-            : failure.error,
-        )
-      }
-
-      const rootTarget = joinRemotePath(targetDir, probe.name)
-      const failedRelative = new Set<string>()
-      const hasFailedAncestor = (relative: string): boolean => {
-        if (failedRelative.has('')) return true
-        const parts = relative.split('/')
-        for (let index = 1; index <= parts.length; index += 1) {
-          if (failedRelative.has(parts.slice(0, index).join('/'))) return true
-        }
-        return false
-      }
-      for (const directory of tree.directories) {
-        if (hasFailedAncestor(directory.relative)) {
-          failedRelative.add(directory.relative)
-          continue
-        }
-        const target = resolveRemoteTarget(rootTarget, directory.relative)
+    try {
+      for (const rawPath of rawPaths) {
+        let probe: LocalProbeEntry
         try {
-          const exists = await remotePathExists(sessionId, target)
-          if (!exists) await mkdirRemote(sessionId, target)
+          probe = await probeLocalEntry(rawPath)
         } catch (reason) {
-          failedRelative.add(directory.relative)
-          failed += 1
-          noteFailure(target, errorText(reason))
-        }
-      }
-      for (const file of tree.files) {
-        if (hasFailedAncestor(file.relative)) {
-          failed += 1
+          // 路径不写入提示详情：只展示条目名/相对名与后端原因。
+          if (classifyProbeError(reason) === 'unsupported') {
+            special += 1
+            noteFailure(
+              basenameOfSystemPath(rawPath),
+              t('sftp.unsupportedFileType'),
+            )
+          } else {
+            failed += 1
+            noteFailure(t('sftp.systemDropOneItem'), errorText(reason))
+          }
           continue
         }
-        const parent = resolveRemoteTarget(rootTarget, file.relative)
-        await enqueueFile(
-          {
-            name: file.name,
-            path: file.sourcePath,
-            is_dir: false,
-            size: file.size,
-            is_symlink: false,
-          },
-          parent,
-        )
-      }
-    }
+        if (probe.is_symlink) {
+          symlinks += 1
+          continue
+        }
+// 防御：旧后端/异常载荷返回非目录且显式 is_file=false 时跳过（R1 I4）；
+      // 缺省/undefined 按普通文件处理，兼容旧载荷。
+      if (!probe.is_dir && probe.is_file === false) {
+          special += 1
+          noteFailure(probe.name, t('sftp.unsupportedFileType'))
+          continue
+        }
+        if (!isSafeEntryName(probe.name)) {
+          unsafe += 1
+          noteFailure(probe.name, t('sftp.unsafeEntryName'))
+          continue
+        }
+        if (!probe.is_dir) {
+          files += 1
+          await enqueueFile(probe, targetDir)
+          continue
+        }
 
-    if (requests.length > 0) {
-      await useTransferStore.getState().trackEnqueued(requests, results)
-    }
-    const queued = requests.length
-    setBatchBusy(false)
-    if (pathRef.current === startPath) {
-      const problems = failed + unhandled + unsafe + invalid + limited
-      setBatchNotice({
-        kind: problems > 0 ? 'partial' : 'success',
-        message: t('sftp.batchUploadSummary', {
-          queued,
-          directories,
-          files,
-          problems,
-        }),
-        detail: [
-          t('sftp.batchTransferDetail', {
-            skipped,
-            symlinks,
-            limited,
-            unhandled,
-            unsafe,
-            invalid,
-            failed,
+        let tree
+        try {
+          tree = await collectDirectoryTree(
+            { path: probe.path, name: probe.name },
+            listLocalDirectory,
+          )
+        } catch (reason) {
+          if (reason instanceof RecursionLimitError) {
+            limited += 1
+            noteFailure(
+              probe.name,
+              t(
+                reason.kind === 'depth'
+                  ? 'sftp.recursionDepthExceeded'
+                  : 'sftp.recursionNodesExceeded',
+                {
+                  max:
+                    reason.kind === 'depth'
+                      ? MAX_RECURSION_DEPTH
+                      : MAX_RECURSION_NODES,
+                },
+              ),
+            )
+          } else {
+            failed += 1
+            noteFailure(probe.name, errorText(reason))
+          }
+          continue
+        }
+        directories += tree.directories.length
+        files += tree.files.length
+        symlinks += tree.symlinks
+        special += tree.special
+        unsafe += tree.unsafe
+        for (const failure of tree.failures) {
+          failed += 1
+          noteFailure(
+            relativeSystemPath(probe.path, failure.path),
+            failure.error === RECURSIVE_INVALID_LISTING
+              ? t('sftp.invalidResponse')
+              : failure.error,
+          )
+        }
+
+        const rootTarget = joinRemotePath(targetDir, probe.name)
+        const failedRelative = new Set<string>()
+        const hasFailedAncestor = (relative: string): boolean => {
+          if (failedRelative.has('')) return true
+          const parts = relative.split('/')
+          for (let index = 1; index <= parts.length; index += 1) {
+            if (failedRelative.has(parts.slice(0, index).join('/'))) return true
+          }
+          return false
+        }
+        for (const directory of tree.directories) {
+          if (hasFailedAncestor(directory.relative)) {
+            failedRelative.add(directory.relative)
+            continue
+          }
+          const target = resolveRemoteTarget(rootTarget, directory.relative)
+          try {
+            const exists = await remotePathExists(sessionId, target)
+            if (!exists) await mkdirRemote(sessionId, target)
+          } catch (reason) {
+            failedRelative.add(directory.relative)
+            failed += 1
+            noteFailure(target, errorText(reason))
+          }
+        }
+        for (const file of tree.files) {
+          if (hasFailedAncestor(file.relative)) {
+            failed += 1
+            continue
+          }
+          const parent = resolveRemoteTarget(rootTarget, file.relative)
+          await enqueueFile(
+            {
+              name: file.name,
+              path: file.sourcePath,
+              is_dir: false,
+              is_file: true,
+              size: file.size,
+              is_symlink: false,
+            },
+            parent,
+          )
+        }
+      }
+
+      if (requests.length > 0) {
+        await useTransferStore.getState().trackEnqueued(requests, results)
+      }
+      const queued = requests.length
+      if (pathRef.current === startPath) {
+        const problems = failed + unhandled + unsafe + invalid + limited
+        setBatchNotice({
+          kind: problems > 0 ? 'partial' : 'success',
+          message: t('sftp.batchUploadSummary', {
+            queued,
+            directories,
+            files,
+            problems,
           }),
-          ...details,
-        ].join('\n'),
+          detail: [
+            t('sftp.batchTransferDetail', {
+              skipped,
+              symlinks,
+              limited,
+              unhandled,
+              unsafe,
+              invalid,
+              failed,
+            }),
+            ...(special > 0
+              ? [t('sftp.systemDropSkippedSpecial', { count: special })]
+              : []),
+            ...details,
+          ].join('\n'),
+        })
+      }
+    } catch (reason) {
+      // 未预期错误：复位 busy（finally）并给出可重试提示；不写本地路径。
+      setBatchNotice({
+        kind: 'partial',
+        message: t('sftp.systemDropFailed'),
+        detail: errorText(reason),
       })
+    } finally {
+      setBatchBusy(false)
     }
     reload()
   }
@@ -1387,7 +1424,8 @@ function RemoteBrowserView({
 
   /**
    * 远端文件的本地副本（下载历史最近一条 done 的 local_path）。
-   * 目录不提供该入口；没有完成记录即视为“尚无本地副本”。
+   * 必须匹配当前主机作用域（`hostId` 相同；null 同样限定），避免跨主机
+   * 同路径 reveal；目录不提供该入口；没有完成记录即视为“尚无本地副本”。
    */
   const localCopyFor = (entry: RemoteEntry): string | null => {
     if (entry.is_dir) return null
@@ -1396,13 +1434,19 @@ function RemoteBrowserView({
       (candidate) =>
         candidate.direction === 'download' &&
         candidate.remotePath === entry.path &&
-        candidate.result === 'done',
+        candidate.result === 'done' &&
+        candidate.hostId === hostId,
     )
     return record?.localPath ?? null
   }
 
   /** 在资源管理器中显示本地副本：无副本/`.part`/平台不支持均行内提示。 */
   const revealRemoteEntry = (entry: RemoteEntry): void => {
+    // popout 不加载主窗历史：明确提示回主窗操作，避免假阴性/跨窗口误判。
+    if (disableRemoteReveal) {
+      setRevealNotice({ message: t('sftp.revealPopoutDisabled') })
+      return
+    }
     if (entry.is_dir) {
       setRevealNotice({ message: t('sftp.revealRemoteDir') })
       return

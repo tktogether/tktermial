@@ -41,6 +41,8 @@ export interface SftpContentProps {
   onClosePane?: () => void
   /** F2 Task 2：popout 内历史只读（隐藏删除/清空/设置，不写历史键）。 */
   readOnlyHistory?: boolean
+  /** popout 不加载主窗历史：禁用远端 reveal（F5 Task 3 R1）。 */
+  disableRemoteReveal?: boolean
   /** 测试/集成诊断缝：冲突处理器就绪时回调（生产不传）。 */
   onConflictHandlerReady?: (handler: ConflictHandler) => void
 }
@@ -55,6 +57,7 @@ export default function SftpContent({
   closeLabel,
   onClosePane,
   readOnlyHistory = false,
+  disableRemoteReveal = false,
   onConflictHandlerReady,
 }: SftpContentProps) {
   const { t } = useTranslation()
@@ -147,6 +150,7 @@ export default function SftpContent({
               hostId={hostId}
               sessionId={sessionId}
               onConflict={handleConflict}
+              disableRemoteReveal={disableRemoteReveal}
             />
           </div>
         ) : (

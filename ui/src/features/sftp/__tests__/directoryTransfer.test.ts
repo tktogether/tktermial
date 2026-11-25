@@ -137,6 +137,28 @@ describe('collectDirectoryTree', () => {
     expect(list).toHaveBeenCalledTimes(1)
   })
 
+  it('特殊文件（is_file=false 非目录）跳过并计数；远端无 is_file 仍按文件', async () => {
+    const list = vi.fn(async (path: string) => {
+      if (path === '/root') {
+        return [
+          entry('fifo', '/root/fifo', false, { is_file: false }),
+          entry('char', '/root/char', false, { is_file: false }),
+          entry('local.txt', '/root/local.txt', false, { is_file: true }),
+          // 远端 DTO 没有 is_file 字段：undefined 必须按普通文件处理。
+          { name: 'remote.txt', path: '/root/remote.txt', is_dir: false, size: 3 },
+        ]
+      }
+      throw new Error(`unexpected list: ${path}`)
+    })
+
+    const tree = await collectDirectoryTree(ROOT, list)
+
+    expect(tree.files.map((file) => file.name)).toEqual(['local.txt', 'remote.txt'])
+    expect(tree.special).toBe(2)
+    expect(tree.symlinks).toBe(0)
+    expect(tree.failures).toEqual([])
+  })
+
   it('列表读取失败/格式异常记录失败并继续其他目录', async () => {
     const list = vi.fn(async (path: string) => {
       if (path === '/root') {
@@ -197,6 +219,7 @@ describe('collectDirectoryTree', () => {
       directories: [],
       files: [],
       symlinks: 0,
+      special: 0,
       unsafe: 1,
       failures: [],
     })

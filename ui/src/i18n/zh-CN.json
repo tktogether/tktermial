@@ -462,7 +462,12 @@
     "revealRemoteDir": "远端目录没有可定位的本地副本",
     "revealPartFile": "临时文件或未完成传输不能显示",
     "revealInvalidPath": "路径无效，无法在资源管理器中显示",
-    "revealFailed": "无法在资源管理器中显示：{{reason}}"
+    "revealFailed": "无法在资源管理器中显示：{{reason}}",
+    "unsupportedFileType": "不支持的文件类型，已跳过",
+    "systemDropSkippedSpecial": "跳过特殊文件 {{count}}",
+    "systemDropFailed": "系统拖入处理失败，请重试",
+    "revealLocalMissing": "文件不存在或已被移动",
+    "revealPopoutDisabled": "弹出窗口不支持定位本地副本，请在主窗口操作"
   },
   "tabs": {
     "label": "会话页签"

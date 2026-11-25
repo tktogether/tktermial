@@ -7,10 +7,15 @@
 //!
 //! - 拖拽源：行上 `pointerdown` 登记候选；移动超过阈值（4px）才进入拖拽，
 //!   普通点击/勾选不受影响；
+//! - 指针安全（R1）：记录 pointerId 并对拖拽源 `setPointerCapture`；仅接受
+//!   主键释放与同一 pointerId；`buttons===0`、`pointercancel`、
+//!   `lostpointercapture`、窗口 `blur`/指针离开窗口、第二指针按下均取消，
+//!   不保留陈旧载荷；
 //! - 落点：`document.elementFromPoint` + 最近 `[data-side]` 祖先判定栏位，
 //!   只允许落到对侧栏；落点元素交给浏览器复用 `dropTargetDirectory`；
 //! - 高亮：进入/离开/取消时向订阅者广播当前悬停侧；
 //! - 拖拽结束后的 click 被一次性吞掉，避免“拖到对侧”后触发源行导航；
+//!   目录等 rejected 拖拽越过阈值时同样吞掉本次 click；
 //! - 目录等不可拖拽项由调用方传 `rejected`：越过阈值时回调提示并取消；
 //! - Escape / pointercancel / 组件卸载统一取消，不残留监听或高亮。
 
@@ -30,6 +35,7 @@ export interface InternalDragSource<T> {
 /** pointerdown 所需字段（React.PointerEvent 兼容；避免依赖 React 类型）。 */
 export interface PointerPress {
   button: number
+  pointerId: number
   clientX: number
   clientY: number
   target: EventTarget | null
@@ -53,6 +59,9 @@ const dropHandlers: Record<InternalDragSide, InternalDropHandler<unknown> | null
 const hoverListeners = new Set<HoverListener>()
 
 interface ActiveDrag<T = unknown> extends InternalDragSource<T> {
+  pointerId: number
+  /** 接收 pointer capture 的元素（拖拽源行）；DOM 移除时 lostpointercapture 取消。 */
+  capture: Element | null
   startX: number
   startY: number
   active: boolean
@@ -103,24 +112,60 @@ function suppressNextClick(): void {
 }
 
 function cleanup(): void {
+  const current = drag
   window.removeEventListener('pointermove', onPointerMove, true)
   window.removeEventListener('pointerup', onPointerUp, true)
   window.removeEventListener('pointercancel', onPointerCancel, true)
   window.removeEventListener('keydown', onKeyDown, true)
-  window.removeEventListener('blur', onPointerCancel)
+  window.removeEventListener('pointerdown', onForeignPointerDown, true)
+  window.removeEventListener('pointerout', onWindowPointerOut, true)
+  window.removeEventListener('blur', onAbort)
+  document.documentElement.removeEventListener('pointerleave', onAbort)
+  if (current !== null && current.capture !== null) {
+    current.capture.removeEventListener('lostpointercapture', onLostPointerCapture)
+    try {
+      if (
+        typeof current.capture.hasPointerCapture === 'function' &&
+        current.capture.hasPointerCapture(current.pointerId)
+      ) {
+        current.capture.releasePointerCapture(current.pointerId)
+      }
+    } catch {
+      // 元素已从 DOM 移除/指针已失效：无需释放。
+    }
+  }
   document.body.classList.remove('tk-pointer-drag')
   drag = null
   emitHover(null)
 }
 
 function onPointerMove(event: PointerEvent): void {
-  if (drag === null) return
+  if (drag === null || event.pointerId !== drag.pointerId) return
+  // 指针已无按键（在窗口外释放/系统取消）：立即丢弃载荷，不做落点判断。
+  if (event.buttons === 0) {
+    cleanup()
+    return
+  }
+  // 移出窗口边界：取消，避免保留陈旧载荷后在重新进入时误落点。
+  if (
+    window.innerWidth > 0 &&
+    window.innerHeight > 0 &&
+    (event.clientX < 0 ||
+      event.clientY < 0 ||
+      event.clientX > window.innerWidth ||
+      event.clientY > window.innerHeight)
+  ) {
+    cleanup()
+    return
+  }
   if (!drag.active) {
     const dx = event.clientX - drag.startX
     const dy = event.clientY - drag.startY
     if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
     if (drag.rejected === true) {
       const notify = drag.onRejected
+      // 目录等不可拖拽项：本次手势不产生落点，但同样不得触发源行 click。
+      suppressNextClick()
       cleanup()
       notify?.()
       return
@@ -135,7 +180,12 @@ function onPointerMove(event: PointerEvent): void {
 }
 
 function onPointerUp(event: PointerEvent): void {
-  if (drag === null) return
+  if (drag === null || event.pointerId !== drag.pointerId) return
+  // 只接受主键释放；右键/中键释放一律取消，不得触发 drop。
+  if (event.button !== 0) {
+    cleanup()
+    return
+  }
   const current = drag
   const active = current.active
   cleanup()
@@ -148,7 +198,33 @@ function onPointerUp(event: PointerEvent): void {
   handler(current.payload, element)
 }
 
-function onPointerCancel(): void {
+function onPointerCancel(event: PointerEvent): void {
+  if (drag === null || event.pointerId !== drag.pointerId) return
+  cleanup()
+}
+
+/** 失焦/指针离开窗口/DOM 捕获丢失：无条件取消（不依赖 pointerId）。 */
+function onAbort(): void {
+  if (drag === null) return
+  cleanup()
+}
+
+function onLostPointerCapture(): void {
+  // 仅当仍处于本拖拽才取消；cleanup 会先移除监听，避免自身释放触发递归。
+  onAbort()
+}
+
+/** 第二指针按下（或拖拽期间的任何新按下）取消当前拖拽。 */
+function onForeignPointerDown(event: PointerEvent): void {
+  if (drag === null) return
+  if (event.pointerId === drag.pointerId) return
+  cleanup()
+}
+
+/** 指针离开窗口（relatedTarget=null）：取消；普通元素间移动不触发。 */
+function onWindowPointerOut(event: PointerEvent): void {
+  if (drag === null || event.pointerId !== drag.pointerId) return
+  if (event.relatedTarget !== null) return
   cleanup()
 }
 
@@ -157,6 +233,12 @@ function onKeyDown(event: KeyboardEvent): void {
   event.preventDefault()
   event.stopPropagation()
   cleanup()
+}
+
+/** 拖拽源元素：优先行自身（子元素可能随虚拟滚动卸载）。 */
+function captureElementFor(target: EventTarget | null): Element | null {
+  if (!(target instanceof Element)) return null
+  return target.closest('.sftp-row') ?? target
 }
 
 /**
@@ -176,18 +258,35 @@ export function beginInternalDrag<T>(
   }
   // 已有拖拽（异常未清理）：先取消，保证单一活动拖拽。
   if (drag !== null) cleanup()
+  const capture = captureElementFor(press.target)
   drag = {
     ...source,
+    pointerId: press.pointerId,
+    capture,
     startX: press.clientX,
     startY: press.clientY,
     active: false,
   }
+  if (capture !== null && typeof capture.setPointerCapture === 'function') {
+    try {
+      capture.setPointerCapture(press.pointerId)
+    } catch {
+      // 合成事件/指针已失效：仍用窗口监听完成拖拽，释放时不强行 capture。
+    }
+  }
+  capture?.addEventListener('lostpointercapture', onLostPointerCapture)
   window.addEventListener('pointermove', onPointerMove, true)
   window.addEventListener('pointerup', onPointerUp, true)
   window.addEventListener('pointercancel', onPointerCancel, true)
   window.addEventListener('keydown', onKeyDown, true)
+  // 第二指针/拖拽期间新按下：取消旧拖拽，避免旧载荷继续参与落点。
+  window.addEventListener('pointerdown', onForeignPointerDown, true)
+  // 指针离开窗口：pointerout（relatedTarget=null）+ documentElement
+  // pointerleave 双保险；普通子元素间移动不会命中。
+  window.addEventListener('pointerout', onWindowPointerOut, true)
+  document.documentElement.addEventListener('pointerleave', onAbort)
   // 窗口失焦（拖出应用/Alt+Tab）统一取消，避免高亮与光标残留。
-  window.addEventListener('blur', onPointerCancel)
+  window.addEventListener('blur', onAbort)
 }
 
 /** 登记某侧的落点处理器（浏览器挂载时注册；返回注销函数）。 */

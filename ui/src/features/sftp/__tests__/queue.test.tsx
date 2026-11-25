@@ -173,7 +173,7 @@ function dragAndDrop(source: HTMLElement, target: HTMLElement): void {
     clientX: 0,
     clientY: 0,
   })
-  fireEvent.pointerMove(window, { pointerId: 1, clientX: 20, clientY: 20 })
+  fireEvent.pointerMove(window, { buttons: 1, pointerId: 1, clientX: 20, clientY: 20 })
   fireEvent.pointerUp(window, { pointerId: 1, clientX: 20, clientY: 20 })
 }
 

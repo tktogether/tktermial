@@ -57,17 +57,93 @@ export function isAbsoluteSystemPath(path: string): boolean {
 /**
  * 过滤系统拖入路径：只保留绝对路径、去重、保持原顺序。
  * 不做规范化（不改变用户实际拖入的对象）；存在性与类型由后端复核。
+ * Windows 盘符/UNC 路径按大小写不敏感去重（Windows 文件系统语义），
+ * POSIX 路径保持大小写敏感。
  */
 export function sanitizeSystemPaths(paths: readonly unknown[]): string[] {
   const result: string[] = []
   const seen = new Set<string>()
   for (const value of paths) {
     if (typeof value !== 'string' || !isAbsoluteSystemPath(value)) continue
-    if (seen.has(value)) continue
-    seen.add(value)
+    const key = systemPathKey(value)
+    if (seen.has(key)) continue
+    seen.add(key)
     result.push(value)
   }
   return result
+}
+
+/** 去重键：Windows 盘符/反斜杠 UNC 小写化；POSIX 保持原样。 */
+export function systemPathKey(path: string): string {
+  if (/^[A-Za-z]:[\\/]/.test(path) || /^\\\\/.test(path)) {
+    return path.toLowerCase()
+  }
+  return path
+}
+
+/** 路径末段（用于提示详情，避免写本地绝对路径）。 */
+export function basenameOfSystemPath(path: string): string {
+  const normalized = path.replace(/[\\/]+$/, '')
+  const index = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'))
+  return index < 0 ? normalized : normalized.slice(index + 1)
+}
+
+/**
+ * 失败项展示标签：能按拖入根目录前缀归一为相对路径时用相对路径，
+ * 否则退回条目名（不把本地绝对路径写入提示详情）。
+ */
+export function relativeSystemPath(root: string, path: string): string {
+  const rootSeparator = root.includes('\\') ? '\\' : '/'
+  const prefix = root.endsWith('/') || root.endsWith('\\') ? root : `${root}${rootSeparator}`
+  const caseInsensitive = /^[A-Za-z]:[\\/]/.test(root) || root.startsWith('\\\\')
+  const normalizedPath = caseInsensitive ? path.toLowerCase() : path
+  const normalizedPrefix = caseInsensitive ? prefix.toLowerCase() : prefix
+  if (normalizedPath.startsWith(normalizedPrefix)) {
+    return path.slice(prefix.length)
+  }
+  return basenameOfSystemPath(path)
+}
+
+/** 系统拖入决策：notice 返回 i18n key；upload 固定使用当前远端路径。 */
+export type SystemDropDecision =
+  | { kind: 'notice'; key: string }
+  | { kind: 'upload'; paths: string[]; targetDir: string }
+
+/**
+ * 系统拖入落点决策（纯函数，DualPane 消费）：
+ * - 路径为空/全部非法 → 空路径提示；
+ * - 本地栏/栏外 → 明确提示，不自动传输；
+ * - 会话无效/远端目标未就绪/上传处理器未登记 → 对应提示；
+ * - 远端栏 → 上传到**当前远端路径**（不看目录行；内部 Pointer 拖拽仍按
+ *   Task 9 的目录行目标语义）。
+ */
+export function decideSystemDrop(input: {
+  paths: readonly unknown[]
+  side: 'local' | 'remote' | null
+  remotePath: string | null
+  sessionId: number
+  hasUploadHandler: boolean
+}): SystemDropDecision {
+  const paths = sanitizeSystemPaths(input.paths)
+  if (paths.length === 0) {
+    return { kind: 'notice', key: 'sftp.systemDropEmptyPaths' }
+  }
+  if (input.side === 'local') {
+    return { kind: 'notice', key: 'sftp.systemDropLocalTarget' }
+  }
+  if (input.side !== 'remote') {
+    return { kind: 'notice', key: 'sftp.systemDropOutside' }
+  }
+  if (!Number.isSafeInteger(input.sessionId) || input.sessionId <= 0) {
+    return { kind: 'notice', key: 'sftp.systemDropInvalidSession' }
+  }
+  if (input.remotePath === null) {
+    return { kind: 'notice', key: 'sftp.systemDropTargetUnavailable' }
+  }
+  if (!input.hasUploadHandler) {
+    return { kind: 'notice', key: 'sftp.systemDropUnavailable' }
+  }
+  return { kind: 'upload', paths, targetDir: input.remotePath }
 }
 
 /** 元素所属栏（最近 `[data-side]` 祖先）；栏外/无效返回 null。 */
@@ -128,15 +204,36 @@ export function isPartPath(path: string): boolean {
   return path.toLowerCase().endsWith('.part')
 }
 
-/** 后端 reveal 错误 → 提示类别（稳定错误码前缀匹配）。 */
+/** 后端错误文本（Tauri 拒绝值为字符串；Error 取 message）。 */
+function errorCodeText(reason: unknown): string {
+  return (reason instanceof Error ? reason.message : String(reason)).trim()
+}
+
+/** 稳定错误码匹配：精确等于，或 `code: ...` 前缀；不做任意子串匹配。 */
+function matchesCode(text: string, code: string): boolean {
+  return text === code || text.startsWith(`${code}:`)
+}
+
+/** 后端 reveal 错误 → 提示类别（稳定错误码精确/前缀匹配）。 */
 export type RevealFailureKind = 'unsupported' | 'missing' | 'part' | 'invalid' | 'failed'
 
 export function classifyRevealError(reason: unknown): RevealFailureKind {
-  const text = reason instanceof Error ? reason.message : String(reason)
-  if (text.includes('unsupported-platform')) return 'unsupported'
-  if (text.includes('not-found')) return 'missing'
-  if (text.includes('part-file')) return 'part'
-  if (text.includes('invalid-path')) return 'invalid'
+  const text = errorCodeText(reason)
+  if (matchesCode(text, 'unsupported-platform')) return 'unsupported'
+  if (matchesCode(text, 'not-found')) return 'missing'
+  if (matchesCode(text, 'part-file')) return 'part'
+  if (matchesCode(text, 'invalid-path')) return 'invalid'
+  return 'failed'
+}
+
+/** 后端 probe 错误 → 处理类别（特殊文件单独计数并跳过）。 */
+export type ProbeFailureKind = 'unsupported' | 'missing' | 'invalid' | 'failed'
+
+export function classifyProbeError(reason: unknown): ProbeFailureKind {
+  const text = errorCodeText(reason)
+  if (matchesCode(text, 'unsupported-file-type')) return 'unsupported'
+  if (matchesCode(text, 'not-found')) return 'missing'
+  if (matchesCode(text, 'invalid-path')) return 'invalid'
   return 'failed'
 }
 

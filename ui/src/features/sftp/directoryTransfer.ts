@@ -28,6 +28,9 @@ export interface DirectoryWalkEntry {
   path: string
   is_dir: boolean
   size: number
+  /** 本地普通文件标记（F5 Task 3 R1）：`false` 表示 FIFO/设备等特殊文件，
+   * 遍历跳过并计入 `special`；远端 DTO 无此字段（undefined 按普通文件）。 */
+  is_file?: boolean
   /** 本地链接类标记（符号链接；Windows 含 junction/reparse point）。 */
   is_symlink?: boolean
 }
@@ -59,6 +62,9 @@ export interface CollectedDirectoryTree {
   files: PlannedFile[]
   /** 因符号链接/Windows junction 等链接类条目被跳过的数量（文件与目录都计入）。 */
   symlinks: number
+  /** 因特殊文件类型（FIFO/字符/块设备等，`is_file=false` 且非目录/链接）
+   * 被跳过的数量（F5 Task 3 R1）。 */
+  special: number
   /** 因名称不安全被跳过的条目数（含根目录）。 */
   unsafe: number
   /** 目录读取失败/格式异常（不中断其他分支）。 */
@@ -136,6 +142,7 @@ export async function collectDirectoryTree(
     directories: [],
     files: [],
     symlinks: 0,
+    special: 0,
     unsafe: 0,
     failures: [],
   }
@@ -183,6 +190,12 @@ export async function collectDirectoryTree(
       // 不跟随符号链接（文件与目录都跳过；远端没有该字段时按普通条目）。
       if (entry.is_symlink === true) {
         tree.symlinks += 1
+        continue
+      }
+      // 特殊文件（FIFO/字符/块设备等）：本地 DTO 显式 is_file=false；
+      // 远端 DTO 无 is_file（undefined）时按普通文件处理。
+      if (!entry.is_dir && entry.is_file === false) {
+        tree.special += 1
         continue
       }
       const relative = childRelative(current.relative, entry.name)

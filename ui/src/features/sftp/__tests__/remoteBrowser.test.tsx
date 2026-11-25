@@ -708,7 +708,7 @@ describe('拖拽源（F5 Task 3 Pointer Events）', () => {
       clientX: 0,
       clientY: 0,
     })
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: 20, clientY: 20 })
+    fireEvent.pointerMove(window, { buttons: 1, pointerId: 1, clientX: 20, clientY: 20 })
     fireEvent.pointerUp(window, { pointerId: 1, clientX: 20, clientY: 20 })
     expect(screen.queryByTestId('remote-drop-notice')).toBeNull()
 
@@ -722,7 +722,7 @@ describe('拖拽源（F5 Task 3 Pointer Events）', () => {
       clientX: 0,
       clientY: 0,
     })
-    fireEvent.pointerMove(window, { pointerId: 2, clientX: 20, clientY: 20 })
+    fireEvent.pointerMove(window, { buttons: 1, pointerId: 2, clientX: 20, clientY: 20 })
     fireEvent.pointerUp(window, { pointerId: 2, clientX: 20, clientY: 20 })
     expect(screen.queryByTestId('remote-drop-notice')).toBeNull()
   })

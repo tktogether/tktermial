@@ -38,12 +38,16 @@ function remoteEntry(name: string, isDir = false): RemoteEntry {
   return { name, path: `/${name}`, is_dir: isDir, size: 1 }
 }
 
-function historyRecord(remotePath: string, localPath: string): TransferHistoryRecord {
+function historyRecord(
+  remotePath: string,
+  localPath: string,
+  hostId: string | null = 'bm-1',
+): TransferHistoryRecord {
   return {
-    historyKey: `hk-${remotePath}`,
+    historyKey: `hk-${hostId ?? 'null'}-${remotePath}`,
     id: 1,
     sessionId: SESSION_ID,
-    hostId: 'bm-1',
+    hostId,
     direction: 'download',
     localPath,
     remotePath,
@@ -87,8 +91,17 @@ function revealCalls(): Array<Record<string, unknown>> {
     .map(([, args]) => args as Record<string, unknown>)
 }
 
-async function renderPane(): Promise<void> {
-  render(<DualPane hostId="bm-1" sessionId={SESSION_ID} />)
+async function renderPane(options: {
+  hostId?: string | null
+  disableRemoteReveal?: boolean
+} = {}): Promise<void> {
+  render(
+    <DualPane
+      hostId={options.hostId === undefined ? 'bm-1' : options.hostId}
+      sessionId={SESSION_ID}
+      disableRemoteReveal={options.disableRemoteReveal}
+    />,
+  )
   // 两侧各自列表落位（不同用例使用不同条目集，不能等待固定行）。
   await waitFor(() => {
     expect(screen.getByTestId('local-browser').getAttribute('aria-busy')).toBe('false')
@@ -147,6 +160,17 @@ describe('本地条目 reveal', () => {
     const notice = await screen.findByTestId('local-reveal-notice')
     expect(notice.textContent).toContain('无法在资源管理器中显示：reveal-failed: access denied')
     expect(notice.getAttribute('title')).toBe('reveal-failed: access denied')
+  })
+
+  it('本地条目不存在：使用本地专用文案（R1 Minor 7）', async () => {
+    revealError = 'not-found'
+    await renderPane()
+    fireEvent.contextMenu(screen.getByTestId('local-entry-local.txt'))
+    fireEvent.click(screen.getByTestId('local-reveal-item'))
+
+    const notice = await screen.findByTestId('local-reveal-notice')
+    expect(notice.textContent).toContain('文件不存在或已被移动')
+    expect(notice.textContent).not.toContain('尚未下载到本地副本')
   })
 })
 
@@ -208,5 +232,42 @@ describe('远端条目 reveal（需先有本地副本）', () => {
     const notice = await screen.findByTestId('remote-reveal-notice')
     expect(notice.textContent).toContain('当前平台不支持在资源管理器中显示')
     expect(revealCalls()).toHaveLength(1)
+  })
+
+  it('跨主机同路径：不 reveal（R1 I2 主机作用域）', async () => {
+    useTransferHistoryStore.setState({
+      records: [
+        historyRecord('/remote.txt', `${HOME}/other-host.txt`, 'bm-other'),
+      ],
+    })
+    await renderPane({ hostId: 'bm-1' })
+    await clickRemoteReveal('remote.txt')
+
+    const notice = await screen.findByTestId('remote-reveal-notice')
+    expect(notice.textContent).toContain('尚未下载到本地副本')
+    expect(revealCalls()).toHaveLength(0)
+  })
+
+  it('hostId=null 同样限定作用域：仅匹配 null 记录', async () => {
+    useTransferHistoryStore.setState({
+      records: [historyRecord('/remote.txt', `${HOME}/null-host.txt`, null)],
+    })
+    await renderPane({ hostId: null })
+    await clickRemoteReveal('remote.txt')
+
+    await waitFor(() => expect(revealCalls()).toHaveLength(1))
+    expect(revealCalls()[0]).toEqual({ path: `${HOME}/null-host.txt` })
+  })
+
+  it('popout 禁用 reveal：有本地副本也只提示回主窗（R1 I3）', async () => {
+    useTransferHistoryStore.setState({
+      records: [historyRecord('/remote.txt', `${HOME}/remote.txt`)],
+    })
+    await renderPane({ disableRemoteReveal: true })
+    await clickRemoteReveal('remote.txt')
+
+    const notice = await screen.findByTestId('remote-reveal-notice')
+    expect(notice.textContent).toContain('弹出窗口不支持定位本地副本，请在主窗口操作')
+    expect(revealCalls()).toHaveLength(0)
   })
 })

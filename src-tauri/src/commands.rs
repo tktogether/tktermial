@@ -2271,10 +2271,21 @@ pub async fn local_create_dir(path: String) -> Result<(), AppError> {
 /// 读取系统拖入条目的元数据（F5 Task 3）：真实绝对路径、不跟随链接。
 ///
 /// 路径只作为本地源；空/相对/含 `..` 或设备命名空间/不存在均拒绝，并以
-/// 稳定错误码拒绝（`invalid-path` / `not-found` / `probe-failed: {原因}`），
-/// 前端据此显示 i18n 提示且不发起任何入队。读取放在阻塞线程池并带
-/// [`LOCAL_LIST_TIMEOUT`]：离线 UNC/断开映射盘不得阻塞命令线程；错误信息
-/// 不含路径，避免把用户目录写入日志或提示详情。
+/// 稳定错误码拒绝（`invalid-path` / `not-found` / `unsupported-file-type` /
+/// `probe-failed: {原因}`），前端据此显示 i18n 提示且不发起任何入队。
+/// FIFO/字符/块设备等特殊文件返回 `unsupported-file-type`，前端计数后跳过。
+/// 读取放在阻塞线程池并带 [`LOCAL_LIST_TIMEOUT`]：离线 UNC/断开映射盘不得
+/// 阻塞命令线程；错误信息不含路径，避免把用户目录写入日志或提示详情。
+/// probe IO 错误 → 前端稳定错误码（F5 Task 3 R1：特殊文件单独成码）。
+fn local_probe_error_code(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::InvalidInput => String::from("invalid-path"),
+        std::io::ErrorKind::NotFound => String::from("not-found"),
+        std::io::ErrorKind::Unsupported => String::from("unsupported-file-type"),
+        _ => format!("probe-failed: {error}"),
+    }
+}
+
 #[tauri::command]
 pub async fn local_probe_entry(path: String) -> Result<LocalProbeDto, String> {
     match tokio::time::timeout(
@@ -2286,11 +2297,7 @@ pub async fn local_probe_entry(path: String) -> Result<LocalProbeDto, String> {
         Err(_) => Err(String::from("probe-failed: timed out")),
         Ok(Err(_)) => Err(String::from("probe-failed: task failed")),
         Ok(Ok(Ok(entry))) => Ok(entry),
-        Ok(Ok(Err(error))) => Err(match error.kind() {
-            std::io::ErrorKind::InvalidInput => String::from("invalid-path"),
-            std::io::ErrorKind::NotFound => String::from("not-found"),
-            _ => format!("probe-failed: {error}"),
-        }),
+        Ok(Ok(Err(error))) => Err(local_probe_error_code(&error)),
     }
 }
 
@@ -2311,6 +2318,29 @@ pub async fn local_reveal_path(path: String) -> Result<(), String> {
         Err(_) => Err(String::from("reveal-failed: timed out")),
         Ok(Err(_)) => Err(String::from("reveal-failed: task failed")),
         Ok(Ok(result)) => result,
+    }
+}
+
+#[cfg(test)]
+mod local_probe_tests {
+    use super::local_probe_error_code;
+
+    #[test]
+    fn probe_error_codes_are_stable_and_do_not_leak_paths() {
+        let cases = [
+            (
+                std::io::ErrorKind::InvalidInput,
+                "invalid-path",
+            ),
+            (std::io::ErrorKind::NotFound, "not-found"),
+            (std::io::ErrorKind::Unsupported, "unsupported-file-type"),
+        ];
+        for (kind, expected) in cases {
+            let error = std::io::Error::new(kind, "secret path must not leak");
+            assert_eq!(local_probe_error_code(&error), expected);
+        }
+        let other = std::io::Error::other("permission denied");
+        assert!(local_probe_error_code(&other).starts_with("probe-failed: "));
     }
 }
 
@@ -4817,6 +4847,7 @@ mod local_list_dir_async_tests {
                 name: String::from("a.txt"),
                 path: String::from("C:\\a.txt"),
                 is_dir: false,
+                is_file: true,
                 size: 1,
                 mtime_secs: None,
                 is_symlink: false,

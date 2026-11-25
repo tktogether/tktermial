@@ -1394,8 +1394,13 @@ function LocalBrowserView({
       () => setRevealNotice(null),
       (reason: unknown) => {
         const detail = errorText(reason)
+        const kind = classifyRevealError(reason)
         setRevealNotice({
-          message: t(revealFailureKey(classifyRevealError(reason)), { reason: detail }),
+          // 本地条目不存在与“尚未下载副本”区分文案（F5 R1 Minor 7）。
+          message: t(
+            kind === 'missing' ? 'sftp.revealLocalMissing' : revealFailureKey(kind),
+            { reason: detail },
+          ),
           detail,
         })
       },
