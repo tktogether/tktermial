@@ -2158,9 +2158,32 @@ tr:hover .host-cell .copy-btn,
   flex-direction: column;
 }
 .dual-pane { flex: 1; min-width: 0; min-height: 0; display: flex; }
-.dual-pane-side { flex: 1 1 50%; min-width: 0; min-height: 0; display: flex; }
+.dual-pane-side {
+  flex: 1 1 50%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  /* F5 Task 5a：每侧作为容器查询上下文（行网格按每侧实际宽度降级）。 */
+  container-type: inline-size;
+  container-name: file-pane;
+}
 .dual-pane-side + .dual-pane-side { border-left: 1px solid var(--line); }
 .dual-pane-side[data-drag-over="1"] { box-shadow: inset 0 0 0 1px var(--accent); }
+
+/* 窄栏行（F5 Task 5a）：每侧 ≤260px（280px 面板每侧约 140px）时元数据列
+ * 放不下——行网格降为图标 + 名称（选择模式加复选框），大小/时间/权限与
+ * 骨架多余列隐藏；名称列获得剩余宽度并以省略号截断，不出现水平溢出。
+ * 260px 边界：520px 面板每侧 260px 隐藏元数据，640px 面板每侧 320px 恢复。 */
+@container file-pane (max-width: 260px) {
+  .sftp-row { grid-template-columns: 16px minmax(0, 1fr); }
+  .sftp-row.selecting { grid-template-columns: 16px 16px minmax(0, 1fr); }
+  .local-browser .sftp-row { grid-template-columns: 16px minmax(0, 1fr); }
+  .local-browser .sftp-row.selecting { grid-template-columns: 16px 16px minmax(0, 1fr); }
+  .sftp-size,
+  .sftp-mtime,
+  .sftp-perms { display: none; }
+  .sftp-row.skeleton .sftp-skel-meta { display: none; }
+}
 
 /* 内部跨栏拖拽（F5 Task 3 Pointer Events）：拖拽期间禁止文本选择并显示抓取
  * 光标；行内交互控件（按钮/复选框）保持各自光标。 */

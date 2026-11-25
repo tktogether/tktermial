@@ -10,8 +10,9 @@
 //!   本地终端用系统文件管理器）；
 //! - Ctrl+Shift+F 全局开关（输入框聚焦时仍生效，与既有页签快捷键一致）；
 //!   默认收起，折叠态只留右侧窄条按钮；
-//! - 宽度拖拽 280-520px（pointer events + clamp），`tk-sftppanel-width`
-//!   持久化，默认 320；
+//! - 宽度拖拽 280-640px（pointer events + clamp），按父容器可用宽度为终端
+//!   预留 480px 后夹取渲染宽度（窗口变宽后恢复期望宽度），
+//!   `tk-sftppanel-width` 持久化用户期望宽度，默认 320；
 //! - 内容区（Task 8/F1 Task 2）：共享 SftpContent 挂 DualPane（左本地/右
 //!   远端固定 50/50）、冲突队列与传输队列；本机会话保持禁用提示；
 //! - 弹出大窗口入口（F1 Task 2）：仅远端已建立会话可用，命令失败以应用内
@@ -21,43 +22,39 @@
 //!   传给内容区按页签+pane 隔离路径/排序/滚动；切换页签或活动 pane 由
 //!   DualPane 重挂载并恢复各自上下文。
 
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { invoke } from '@tauri-apps/api/core'
 import { ExternalLink, PanelRight } from 'lucide-react'
 import { useWorkspace } from '../../stores/workspace'
 import SftpContent, { type SftpContentPhase } from './SftpContent'
 import type { ConflictHandler } from './transferApi'
-
-/** 文件栏宽度边界与默认值（brief 固定：280-520px，默认 320）。 */
-const WIDTH_MIN = 280
-const WIDTH_MAX = 520
-const WIDTH_DEFAULT = 320
+import {
+  PANEL_WIDTH_DEFAULT,
+  PANEL_WIDTH_MIN,
+  clampPanelWidth,
+  maxPanelWidth,
+  resolvePanelWidth,
+} from './panelWidth'
 
 /** 宽度持久化键（brief 固定）。 */
 const WIDTH_STORAGE_KEY = 'tk-sftppanel-width'
-
-/** 宽度夹取：非有限值回默认，越界夹到 280-520（取整像素）。 */
-function clampWidth(width: number): number {
-  if (!Number.isFinite(width)) return WIDTH_DEFAULT
-  return Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, Math.round(width)))
-}
 
 /** 读取持久化宽度（无存档/非法值 → 默认；读写异常静默）。 */
 function loadWidth(storage: Storage): number {
   try {
     const raw = storage.getItem(WIDTH_STORAGE_KEY)
-    if (raw === null || raw.trim() === '') return WIDTH_DEFAULT
-    return clampWidth(Number(raw))
+    if (raw === null || raw.trim() === '') return PANEL_WIDTH_DEFAULT
+    return clampPanelWidth(Number(raw))
   } catch {
-    return WIDTH_DEFAULT
+    return PANEL_WIDTH_DEFAULT
   }
 }
 
 /** 持久化宽度（写失败静默，会话内仍生效）。 */
 function saveWidth(storage: Storage, width: number): void {
   try {
-    storage.setItem(WIDTH_STORAGE_KEY, String(clampWidth(width)))
+    storage.setItem(WIDTH_STORAGE_KEY, String(clampPanelWidth(width)))
   } catch {
     // 隐私模式等写入失败：本会话内仍然生效。
   }
@@ -97,6 +94,11 @@ export default function SftpPanel({
 
   const [open, setOpen] = useState(false)
   const [width, setWidth] = useState(() => loadWidth(window.localStorage))
+  // 父容器（`.split-shell`）可用宽度：首帧/未测量为 0（上限保持 640）。
+  // 渲染宽度 = 期望宽度按可用宽度夹取；持久化仍存用户期望宽度。
+  const [availableWidth, setAvailableWidth] = useState(0)
+  const asideRef = useRef<HTMLElement>(null)
+  const paneReady = pane !== null
   // 不可用原因的可访问说明（M3：aria-label + aria-describedby，不只靠 title）。
   const popoutHintId = useId()
   // 弹出窗口命令失败（应用内 action-error；不使用原生弹窗）。
@@ -109,6 +111,20 @@ export default function SftpPanel({
   useEffect(() => {
     saveWidth(window.localStorage, width)
   }, [width])
+
+  // 父容器可用宽度跟随：首次布局测量 + ResizeObserver 跟随侧栏拖宽/收起
+  // 与窗口 resize；卸载断开。父容器不可测（0）时保持 640 上限。
+  useLayoutEffect(() => {
+    if (!paneReady) return
+    const parent = asideRef.current?.parentElement ?? null
+    if (parent === null) return
+    const measure = (): void => setAvailableWidth(parent.clientWidth)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(parent)
+    return () => observer.disconnect()
+  }, [paneReady])
 
   // 切换活动 pane → 上一上下文的弹窗失败错误真正清空（切回也不复现）。
   useEffect(() => {
@@ -130,13 +146,14 @@ export default function SftpPanel({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  /** 分隔条拖拽：向右变窄、向左变宽；以按下时的宽度为基准夹取。 */
+  /** 分隔条拖拽：向右变窄、向左变宽；以按下时的宽度为基准，按当前可用
+   * 上限夹取（小窗内不会把终端挤到低于 480px）。 */
   const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
     e.preventDefault()
     const startX = e.clientX
     const startWidth = width
     const move = (ev: PointerEvent): void => {
-      setWidth(clampWidth(startWidth + (startX - ev.clientX)))
+      setWidth(resolvePanelWidth(startWidth + (startX - ev.clientX), availableWidth))
     }
     const stop = (): void => {
       window.removeEventListener('pointermove', move)
@@ -170,6 +187,9 @@ export default function SftpPanel({
         : 'pending'
   // 弹出大窗口仅远端已建立会话可用（断开/协商中/本机/无效会话禁用）。
   const popoutAvailable = !local && !disconnected && pane.status === 'established' && sessionId !== null
+  // 渲染宽度：按父容器可用宽度动态夹取；持久化保存的仍是用户期望宽度。
+  const renderedWidth = resolvePanelWidth(width, availableWidth)
+  const renderedMaxWidth = maxPanelWidth(availableWidth)
 
   /** 弹出当前会话大窗口：Rust 负责单实例（同会话聚焦/不同会话重建）。 */
   const requestPopout = (): void => {
@@ -190,6 +210,7 @@ export default function SftpPanel({
 
   return (
     <aside
+      ref={asideRef}
       className={`sftp-panel${open ? '' : ' collapsed'}`}
       data-testid="sftp-panel"
       data-open={open ? '1' : '0'}
@@ -197,7 +218,7 @@ export default function SftpPanel({
       data-session-id={sessionId === null ? '' : String(sessionId)}
       data-host-id={hostId ?? ''}
       aria-label={title}
-      style={open ? { width: `${width}px` } : undefined}
+      style={open ? { width: `${renderedWidth}px` } : undefined}
     >
       {open ? (
         <>
@@ -208,6 +229,9 @@ export default function SftpPanel({
             role="separator"
             aria-orientation="vertical"
             aria-label={t('sftp.panelResize')}
+            aria-valuemin={PANEL_WIDTH_MIN}
+            aria-valuenow={renderedWidth}
+            aria-valuemax={renderedMaxWidth}
             onPointerDown={startResize}
           />
           <div className="sftp-panel-inner">

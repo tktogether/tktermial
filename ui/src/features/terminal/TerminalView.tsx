@@ -10,8 +10,8 @@
 //! - 输出：`session://output/{id}` → `term.write(Uint8Array)` 字节透传；
 //! - 输入：`term.onData`（键击 + ConPTY DSR `\x1b[6n` 自动应答）→
 //!   `session_write` 回传；
-//! - 尺寸：容器 ResizeObserver → fit addon → `term.onResize` →
-//!   `session_resize`；
+//! - 尺寸：容器 ResizeObserver / window resize →（80ms trailing debounce +
+//!   20×5 最小尺寸守卫）fit addon → `term.onResize` → `session_resize`；
 //! - 关闭：`session://closed/{id}` → 终端上方断线横幅（图签状态格语法，
 //!   Review Focus 1），同时 `onClose(reason)` 上抛供上层记状态。
 //!
@@ -51,6 +51,11 @@ import {
 } from './clipboard'
 import { terminalTheme, useTheme } from '../../theme/theme-utils'
 import { registerTerminalRepaint } from '../../platform/terminalRestore'
+import {
+  MIN_TERMINAL_COLS,
+  MIN_TERMINAL_ROWS,
+  createTerminalFitController,
+} from './terminalFit'
 
 // 终端主题（T13 接管，Round 3 扩展）：xterm theme 不支持 var()，运行时经
 // getComputedStyle 读取 tokens.css 变量并合入两主题 ANSI 16×2 调色板与选区
@@ -159,6 +164,10 @@ export default function TerminalView({
     const fitAddon = new FitAddon()
     term.loadAddon(fitAddon)
     term.open(host)
+    // fit 稳定性（F5 Task 5a）：所有 fit 走单一控制器——宿主 0 尺寸或
+    // propose 退化尺寸（<20 列 / <5 行）一律不发给 PTY；resize 连续事件按
+    // 80ms trailing debounce 只按最终尺寸 fit 一次。
+    const fitController = createTerminalFitController({ target: host, addon: fitAddon })
 
     // 复制粘贴键路由（Round 4 续，权威粘贴路径）：Ctrl+V 由我们处理——
     // e.preventDefault() 阻断浏览器原生 paste，readClipboard + pasteToSession
@@ -211,8 +220,9 @@ export default function TerminalView({
     host.addEventListener('auxclick', onAuxClick)
     // 复审 R5-closing 1：OS 窗口级 resize 后强制一次 fit（ResizeObserver 对
     // 容器级变化可靠，但窗口尺寸变化与组合器提交存在时序差——补一次显式
-    // fit 消除 canvas 与容器的余隙黑条）。
-    const onWindowResize = (): void => fit()
+    // fit 消除 canvas 与容器的余隙黑条）。F5 Task 5a：改走控制器 debounce，
+    // 窗口最大化/还原动画的 0 宽中间帧不会被采样。
+    const onWindowResize = (): void => fitController.schedule()
     window.addEventListener('resize', onWindowResize)
     // （终端重绘登记见上方 unregisterRepaint）
 
@@ -234,17 +244,11 @@ export default function TerminalView({
     let disposed = false
     let binding: TerminalSessionBinding | null = null
     let resizeObserver: ResizeObserver | null = null
-    const fit = () => {
-      try {
-        fitAddon.fit()
-      } catch {
-        // 容器尚不可量测（0 尺寸）时跳过本轮 fit。
-      }
-    }
-    // 窗口恢复重绘（Round 6）：最小化→还原首帧滞留防御——登记 fit 重算 +
-    // term.refresh 整屏重绘；卸载注销。
+    // 窗口恢复重绘（Round 6）：最小化→还原首帧滞留防御——立即 fit 重算 +
+    // term.refresh 整屏重绘（恢复时尺寸已稳定，不走 debounce；尺寸为 0 时
+    // 控制器自然跳过）；卸载注销。
     const unregisterRepaint = registerTerminalRepaint(() => {
-      fit()
+      fitController.fitNow()
       try {
         term.refresh(0, term.rows - 1)
       } catch {
@@ -272,13 +276,15 @@ export default function TerminalView({
       bound.attachInput(term)
       // 写入通路暴露给键盘路由/右键粘贴（Round 4）。
       writeToSessionRef.current = (data) => bound.write(data)
-      // 尺寸通路：容器变化 → fit → onResize → session_resize。
+      // 尺寸通路：容器变化 → 80ms trailing debounce fit → onResize →
+      // session_resize；退化尺寸在 term.onResize 处二次拒绝。
       term.onResize(({ cols, rows }) => {
+        if (cols < MIN_TERMINAL_COLS || rows < MIN_TERMINAL_ROWS) return
         bound.resize(cols, rows)
       })
-      resizeObserver = new ResizeObserver(fit)
+      resizeObserver = new ResizeObserver(() => fitController.schedule())
       resizeObserver.observe(host)
-      fit()
+      fitController.fitNow()
       // 本绑定确认存活后才放行输出闸门：ConPTY 启动探测（DSR \x1b[6n）在
       // session_open 返回后数毫秒即到达，attach 前由后端缓冲、此刻按序冲刷；
       // StrictMode 双挂载下由最终存活的绑定放行（详见 session.ts）。
@@ -287,6 +293,8 @@ export default function TerminalView({
 
     return () => {
       disposed = true
+      // 卸载清定时器：debounce 中的 fit 不得在 xterm dispose 之后触发。
+      fitController.dispose()
       resizeObserver?.disconnect()
       resizeObserver = null
       binding?.dispose()

@@ -6,8 +6,9 @@
 //! - 会话断开（pane.status）→ 远端文件 UI 不渲染，显示断开态与可执行关闭
 //!   入口；重连落位新 sessionId 后重新拉取文件列表；
 //! - Ctrl+Shift+F 全局开关：默认收起仅右侧窄条按钮，输入框聚焦时仍生效；
-//! - 宽度 280-520px 夹取（拖拽超界）、localStorage `tk-sftppanel-width`
-//!   记忆（默认 320）与重挂载 roundtrip。
+//! - 宽度 280-640px 夹取（拖拽超界）、localStorage `tk-sftppanel-width`
+//!   记忆（默认 320）与重挂载 roundtrip；父容器可用宽度不足时临时压缩渲染
+//!   宽度但保留用户期望宽度（F5 Task 5a）。
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -54,6 +55,25 @@ const listenMock = vi.mocked(listen)
 const WIDTH_KEY = 'tk-sftppanel-width'
 const SSH_KIND: PaneInit['kind'] = { Ssh: { bookmark_id: 'bm-1' } }
 const LOCAL_KIND: PaneInit['kind'] = { Local: { shell: 'powershell' } }
+
+/** 可控 ResizeObserver：记录实例，供宽度用例手动触发父容器重测。 */
+const resizeObservers: ControllableResizeObserver[] = []
+class ControllableResizeObserver {
+  private readonly callback: ResizeObserverCallback
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback
+    resizeObservers.push(this)
+  }
+
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+
+  trigger(): void {
+    this.callback([], this as unknown as ResizeObserver)
+  }
+}
 
 /** 经统一入口建一个已落位（established）的页签。 */
 function openEstablishedTab(
@@ -140,22 +160,15 @@ function panelEl(): HTMLElement {
 }
 
 beforeAll(() => {
-  // jsdom 未实现 ResizeObserver：测试不关心 fit，登记空实现即可。
-  if (typeof globalThis.ResizeObserver === 'undefined') {
-    vi.stubGlobal(
-      'ResizeObserver',
-      class {
-        observe(): void {}
-        unobserve(): void {}
-        disconnect(): void {}
-      },
-    )
-  }
+  // jsdom 未实现 ResizeObserver：固定为可控桩（默认不自动触发，行为等同
+  // 空实现；宽度用例可手动 trigger 父容器重测）。
+  vi.stubGlobal('ResizeObserver', ControllableResizeObserver)
   // jsdom 的 canvas getContext 未实现；固定返回 null 使渲染器回退 DOM。
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
 })
 
 beforeEach(() => {
+  resizeObservers.length = 0
   window.localStorage.clear()
   // 复位模块级 zustand 状态（测试间互不污染）。
   useWorkspace.setState({ tabs: [], activeTabId: null })
@@ -384,8 +397,8 @@ describe('SftpPanel 传输队列：按活动 pane 主机过滤', () => {
   })
 })
 
-describe('SftpPanel 宽度拖拽（280-520px 夹取 + tk-sftppanel-width）', () => {
-  it('默认 320px；越界拖拽夹取；宽度持久化并在重挂载后回读', () => {
+describe('SftpPanel 宽度拖拽（280-640px 夹取 + tk-sftppanel-width）', () => {
+  it('默认 320px；拖到 580 保持 580；越界夹取 640/280；宽度持久化并在重挂载后回读', () => {
     const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
 
     // 无存档 → 默认 320。
@@ -401,16 +414,23 @@ describe('SftpPanel 宽度拖拽（280-520px 夹取 + tk-sftppanel-width）', ()
     pressPanelShortcut()
     expect(panelEl().style.width).toBe('480px')
 
-    // 向右拖（面板变窄）：480 + 100 = 580 → 上限 520。
+    // 向右拖（面板变窄）：480 + 100 = 580 → 仍在 280-640 内。
     const resizer = screen.getByTestId('sftp-panel-resizer')
     fireEvent.pointerDown(resizer, { clientX: 800 })
     act(() => {
       window.dispatchEvent(new MouseEvent('pointermove', { clientX: 700, bubbles: true }))
     })
-    expect(panelEl().style.width).toBe('520px')
-    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('520')
+    expect(panelEl().style.width).toBe('580px')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('580')
 
-    // 向左拖：480 + (800 - 1200) = 80 → 下限 280。
+    // 继续向左拖超界：480 + (800 - 100) = 1180 → 上限 640。
+    act(() => {
+      window.dispatchEvent(new MouseEvent('pointermove', { clientX: 100, bubbles: true }))
+    })
+    expect(panelEl().style.width).toBe('640px')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('640')
+
+    // 向左拖超界：480 + (800 - 1200) = 80 → 下限 280。
     act(() => {
       window.dispatchEvent(new MouseEvent('pointermove', { clientX: 1200, bubbles: true }))
     })
@@ -429,6 +449,56 @@ describe('SftpPanel 宽度拖拽（280-520px 夹取 + tk-sftppanel-width）', ()
     renderPanel(tabId, paneId)
     pressPanelShortcut()
     expect(panelEl().style.width).toBe('280px')
+  })
+
+  it('父容器可用宽度 820px → 渲染 340px 但持久化保留期望 640；窗口变宽后恢复 640', () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
+    window.localStorage.setItem(WIDTH_KEY, '640')
+
+    // 可测父容器（jsdom 默认 clientWidth=0；实例属性覆盖该容器的测量值）。
+    let wrapperWidth = 820
+    const wrapper = document.createElement('div')
+    Object.defineProperty(wrapper, 'clientWidth', {
+      configurable: true,
+      get: () => wrapperWidth,
+    })
+    // RTL 自定义 container 不会自动挂到 body；screen 查询需要它在文档中。
+    document.body.appendChild(wrapper)
+    render(<SftpPanel tabId={tabId} activePaneId={paneId} />, { container: wrapper })
+    pressPanelShortcut()
+
+    // 820 - 480 = 340：临时压缩渲染宽度，用户期望宽度仍为 640。
+    expect(panelEl().style.width).toBe('340px')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('640')
+    const resizer = screen.getByTestId('sftp-panel-resizer')
+    expect(resizer.getAttribute('aria-valuemin')).toBe('280')
+    expect(resizer.getAttribute('aria-valuenow')).toBe('340')
+    expect(resizer.getAttribute('aria-valuemax')).toBe('340')
+
+    // 窗口变宽（父容器 1162px）→ 恢复期望宽度 640，上限同步 640。
+    wrapperWidth = 1162
+    act(() => {
+      for (const observer of resizeObservers) observer.trigger()
+    })
+    expect(panelEl().style.width).toBe('640px')
+    expect(screen.getByTestId('sftp-panel-resizer').getAttribute('aria-valuemax')).toBe('640')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('640')
+
+    // 回到窄窗（820px）→ 再次临时压缩为 340。
+    wrapperWidth = 820
+    act(() => {
+      for (const observer of resizeObservers) observer.trigger()
+    })
+    expect(panelEl().style.width).toBe('340px')
+
+    // 小窗内主动拖拽：按当前可用上限夹取，并按拖拽结果保存。
+    fireEvent.pointerDown(resizer, { clientX: 800 })
+    act(() => {
+      window.dispatchEvent(new MouseEvent('pointermove', { clientX: 700, bubbles: true }))
+    })
+    expect(panelEl().style.width).toBe('340px')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('340')
+    wrapper.remove()
   })
 })
 

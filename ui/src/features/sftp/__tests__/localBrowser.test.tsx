@@ -778,6 +778,38 @@ describe('DualPane（左本地右远端，固定 50/50 v1）', () => {
     // 盘符按钮仍限制宽度，不挤出路径栏。
     expect(styles).toMatch(/\.sftp-root-btn\s*\{[^}]*max-width:\s*104px/)
   })
+
+  it('F5 Task 5a 容器查询：每侧 ≤260px 时行网格降为图标+名称并隐藏元数据', () => {
+    const styles = css()
+    // 每侧为容器：280px 面板每侧 140px，640px 面板每侧 320px。
+    expect(styles).toMatch(
+      /\.dual-pane-side\s*\{[^}]*container-type:\s*inline-size/,
+    )
+    expect(styles).toMatch(/\.dual-pane-side\s*\{[^}]*container-name:\s*file-pane/)
+    // 窄容器内：浏览态 图标+名称，选择态 图标+复选框+名称。
+    expect(styles).toMatch(
+      /@container\s+file-pane\s*\(max-width:\s*260px\)\s*\{/,
+    )
+    expect(styles).toMatch(
+      /@container\s+file-pane\s*\(max-width:\s*260px\)\s*\{[\s\S]*?\.sftp-row\s*\{[^}]*grid-template-columns:\s*16px minmax\(0, 1fr\)/,
+    )
+    expect(styles).toMatch(
+      /@container\s+file-pane\s*\(max-width:\s*260px\)\s*\{[\s\S]*?\.sftp-row\.selecting\s*\{[^}]*grid-template-columns:\s*16px 16px minmax\(0, 1fr\)/,
+    )
+    expect(styles).toMatch(
+      /@container\s+file-pane\s*\(max-width:\s*260px\)\s*\{[\s\S]*?\.local-browser\s+\.sftp-row\s*\{[^}]*grid-template-columns:\s*16px minmax\(0, 1fr\)/,
+    )
+    expect(styles).toMatch(
+      /@container\s+file-pane\s*\(max-width:\s*260px\)\s*\{[\s\S]*?\.local-browser\s+\.sftp-row\.selecting\s*\{[^}]*grid-template-columns:\s*16px 16px minmax\(0, 1fr\)/,
+    )
+    // 元数据列与骨架多余列隐藏；只读徽标属于状态入口，不隐藏。
+    expect(styles).toMatch(
+      /@container\s+file-pane\s*\(max-width:\s*260px\)\s*\{[\s\S]*?\.sftp-size,\s*\.sftp-mtime,\s*\.sftp-perms\s*\{[^}]*display:\s*none/,
+    )
+    expect(styles).toMatch(
+      /@container\s+file-pane\s*\(max-width:\s*260px\)\s*\{[\s\S]*?\.sftp-row\.skeleton\s+\.sftp-skel-meta\s*\{[^}]*display:\s*none/,
+    )
+  })
 })
 
 describe('临时文件清理入口（F2b Task 2）', () => {
