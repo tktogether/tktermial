@@ -2290,16 +2290,35 @@ describe('CSS 规格', () => {
     }
   })
 
-  it('操作行按钮右对齐、状态留左，占位文字使用 note 色', () => {
+  it('操作行按钮右对齐、状态留左，占位文字使用 --placeholder', () => {
     expect(cssRule('.settings-action-row')).toContain(
       'justify-content: flex-end',
     )
     expect(cssRule('.settings-action-status')).toContain('margin-right: auto')
     expect(cssRule('.settings-action-primary')).toContain('height: 44px')
     expect(cssRule('.settings-action-secondary')).toContain('height: 44px')
+    // 与全局 .input::placeholder 统一，不再用 note-text + 透明度模拟弱化。
     const placeholder = cssRule('.settings-dialog .input::placeholder')
-    expect(placeholder).toContain('color: var(--note-text)')
-    expect(placeholder).toContain('opacity: 0.85')
+    expect(placeholder).toContain('color: var(--placeholder)')
+    expect(placeholder).not.toContain('opacity')
+  })
+
+  it('输入框聚焦保留 focus-ring 边框并加 1px 外描边；错误态覆盖不冲突', () => {
+    const focus = cssRule('.input:focus')
+    expect(focus).toContain('outline: 1px solid var(--focus-ring)')
+    expect(focus).toContain('outline-offset: 1px')
+    expect(focus).toContain('border-color: var(--focus-ring)')
+    expect(focus).not.toContain('outline: none')
+    // 错误输入聚焦：边框保持危险色，外描边仍为 focus-ring，偏移一致。
+    for (const selector of [
+      ".settings-bandwidth-input[aria-invalid='true']:focus",
+      ".settings-download-input[aria-invalid='true']:focus",
+    ]) {
+      const invalid = cssRule(selector)
+      expect(invalid, selector).toContain('border-color: var(--danger)')
+      expect(invalid, selector).toContain('outline: 1px solid var(--focus-ring)')
+      expect(invalid, selector).toContain('outline-offset: 1px')
+    }
   })
 
   it('说明色对 cell/panel 的对比度 ≥4.5:1（浅色 ≥8:1）', () => {

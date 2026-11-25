@@ -1,6 +1,6 @@
 /*
  * 组件样式（Task 11 建骨架，Task 13 收编收尾）：design-spec §6 控件语法统一
- * 落点——全部直角 0 圆角 + 1px 描边、悬停加深一档、聚焦 accent 描边；全部
+ * 落点——全部直角 0 圆角 + 1px 描边、悬停加深一档、聚焦 focus-ring 描边；全部
  * 色值走 tokens.css 变量（无内联色值），随 [data-theme="light"] 整体切换。
  * 布局骨架（§3）：文件头 52px / 编号目录 200px / 会话页签 32px / 图签 88px。
  */
@@ -130,9 +130,16 @@
   border-color: var(--line);
   color: var(--disabled-text);
 }
+/* 实心主/危险按钮的焦点环：--focus-ring 与 accent/danger 实心面同色系，
+ * 浅色实测仅 1.15–2.22:1，沿用 .btn 的 -1px 会把 1px 环压在实心面上不可辨。
+ * 外移 2px 让环落在面板底色上（浅色 focus-ring 对 panel 5.19:1）。 */
+.btn-primary:focus-visible,
+.btn-danger:focus-visible {
+  outline-offset: 2px;
+}
 
 /* 图标按钮（polish #5：文件头凭证库/主题/设置）：44px 触控目标、幽灵底
- * （沿用 .row-btn 无描边语言），悬停 cell 一档、聚焦 accent 描边。 */
+ * （沿用 .row-btn 无描边语言），悬停 cell 一档、聚焦 focus-ring 描边。 */
 .icon-btn {
   display: inline-flex;
   align-items: center;
@@ -203,7 +210,13 @@
   border-radius: 0;
   font: 13px var(--font-ui);
 }
-.input:focus { outline: none; border-color: var(--accent); }
+/* 输入框聚焦：边框色切到 focus-ring，并在框外 1px 处补 1px 焦点环
+ * （offset 1，两层指示均落在输入框周围的底面上）。 */
+.input:focus {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--focus-ring);
+}
 .input::placeholder { color: var(--placeholder); }
 /* 原生 select 统一自绘箭头（审计 §4.5）：去掉系统下拉钮，用两层 45°/
  * 135° 线性渐变拼 V 形，颜色随 --dim-strong 切主题。 */
@@ -271,9 +284,10 @@ select.input {
  * cell 底），挂载动效沿用 overlay-in 160ms（§8 ③）。 */
 .confirm-dialog { min-width: 360px; max-width: 440px; }
 /* 焦点可见（复审 R2-2）：初始焦点经 .focus() 落在取消按钮，程序化焦点
- * 不触发 :focus-visible 启发式——对话框内按钮一律 :focus 即显 1px accent
- * 描边（spec §6 聚焦描边；复审像素扫描 accent=0 的问题修正）。 */
-.confirm-dialog .btn:focus { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+ * 不触发 :focus-visible 启发式——对话框内按钮一律 :focus 即显 1px focus-ring
+ * 描边（spec §6 聚焦描边；复审像素扫描 accent=0 的问题修正）。实心主/危险
+ * 按钮的环外移 2px，落在面板底色而非实心面上。 */
+.confirm-dialog .btn:focus { outline: 1px solid var(--focus-ring); outline-offset: 2px; }
 
 /* ===== 应用骨架（§3 布局） ===== */
 
@@ -1005,7 +1019,7 @@ tr:hover .host-cell .copy-btn,
   padding: 0 4px;
   background: var(--cell);
   color: var(--dim-strong);
-  font: 10px/16px var(--font-mono);
+  font: 11px/16px var(--font-mono);
   text-align: center;
 }
 .transfer-view-tab[aria-selected="true"] .transfer-tab-count {
@@ -1019,7 +1033,7 @@ tr:hover .host-cell .copy-btn,
   gap: 3px;
   flex-shrink: 0;
   color: var(--danger-text);
-  font: 10px/16px var(--font-mono);
+  font: 11px/16px var(--font-mono);
 }
 .transfer-tab-danger-dot {
   width: 4px;
@@ -1317,7 +1331,7 @@ tr:hover .host-cell .copy-btn,
 }
 .transfer-overview-close { width: 32px; height: 32px; }
 /* 初始焦点经程序化 .focus() 落关闭按钮；focus-visible 启发式可能不触发，
- * 显式给出 1px accent 描边（与 ConfirmDialog 同一处理）。 */
+ * 显式给出 1px focus-ring 描边（与 ConfirmDialog 同一处理）。 */
 .transfer-overview-close:focus { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .transfer-overview-filter {
   display: flex;
@@ -1797,10 +1811,11 @@ tr:hover .host-cell .copy-btn,
   box-sizing: border-box;
   overflow: hidden;
 }
-/* M4：对话框主按钮聚焦可见（与 ConfirmDialog 同语法）。 */
+/* M4：对话框主按钮聚焦可见（与 ConfirmDialog 同语法）。实心主/危险按钮
+ * 的焦点环外移 2px，落在面板底色上。 */
 .part-cleanup-dialog .btn:focus {
   outline: 1px solid var(--focus-ring);
-  outline-offset: -1px;
+  outline-offset: 2px;
 }
 .part-cleanup-hint { word-break: break-all; }
 .part-cleanup-warning {
@@ -2083,7 +2098,7 @@ tr:hover .host-cell .copy-btn,
   border: 1px solid var(--line);
   border-radius: 2px;
   color: var(--dim-strong);
-  font: 10px/1.4 var(--font-ui);
+  font: 11px/14px var(--font-ui);
 }
 /* 远端权限（F5 Task 4）：行内只展示 rwx 串，八进制/属主在 title 与权限
  * 对话框中展示；窄栏由名称格省略号与 hover 隐藏兜底，不撑破 280px 行。 */
@@ -2093,7 +2108,7 @@ tr:hover .host-cell .copy-btn,
   border: 1px solid var(--line);
   border-radius: 2px;
   color: var(--dim);
-  font: 10px/1.4 var(--font-mono);
+  font: 11px/14px var(--font-mono);
   vertical-align: 1px;
 }
 /* 本地只读徽标（F5 Task 4）：可点击取消只读；无只读属性时不渲染。 */
@@ -2104,7 +2119,7 @@ tr:hover .host-cell .copy-btn,
   border: 1px solid var(--line-strong);
   border-radius: 2px;
   color: var(--dim-strong);
-  font: 10px/1.4 var(--font-ui);
+  font: 11px/14px var(--font-ui);
   cursor: pointer;
 }
 .sftp-readonly-badge:hover { color: var(--text); border-color: var(--dim-strong); }
@@ -2316,7 +2331,7 @@ body.tk-pointer-drag { cursor: grabbing; user-select: none; }
 body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 
 /* 输入对话框（TextPromptDialog）：沿用 confirm-dialog 同族窄面板语法；
- * 输入框占满整行，聚焦 accent 描边由 .input:focus 承载。 */
+ * 输入框占满整行，聚焦 focus-ring 描边由 .input:focus 承载。 */
 .prompt-dialog { min-width: 360px; max-width: 440px; }
 .prompt-dialog .input { width: 100%; box-sizing: border-box; }
 
@@ -2435,7 +2450,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .tb-cell.grow { flex: 1 1 160px; min-width: 120px; }
 .tb-cell.host { flex: 1 1 0; min-width: 120px; }
 /* 指纹格可操作态（S5）：值行渲染为按钮——复位按钮默认外观，保留 .tb-value
- * 的等宽/省略语法；悬停提亮、聚焦 1px accent 描边（与 row-btn 同语言）。 */
+ * 的等宽/省略语法；悬停提亮、聚焦 1px focus-ring 描边（与 row-btn 同语言）。 */
 .tb-value-action {
   display: block;
   width: 100%;
@@ -2797,7 +2812,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   outline-offset: -1px;
 }
 /* 程序化/鼠标初始焦点不满足 :focus-visible 启发式；:focus 同样画可见
- * accent 描边，保证鼠标打开设置时当前主题单选有明确焦点框。 */
+ * focus-ring 描边，保证鼠标打开设置时当前主题单选有明确焦点框。 */
 .settings-choice:has(.settings-radio-input:focus) {
   outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
@@ -2933,11 +2948,10 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
-/* 设置页占位文字：不用接近不可见的全局 --dim，改用说明色并略降不透明度，
- * 与已填值（--text/等宽）仍可区分。 */
+/* 设置页占位文字：与全局 .input::placeholder 统一走 --placeholder（浅色
+ * 5.17:1 对 cell，不再用 note-text 加透明度模拟弱化）。 */
 .settings-dialog .input::placeholder {
-  color: var(--note-text);
-  opacity: 0.85;
+  color: var(--placeholder);
 }
 
 /* 操作行右对齐：状态文字留左（margin-right:auto），按钮贴右；窄宽按 flex

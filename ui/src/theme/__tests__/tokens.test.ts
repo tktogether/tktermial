@@ -105,6 +105,25 @@ function expectContrastAtLeast(fg: string, bg: string, min: number, label: strin
   expect(ratio, `${label} ${fg} 对 ${bg}`).toBeGreaterThanOrEqual(min)
 }
 
+/** 两 #RRGGBB 按 sRGB 通道加权混合（与 CSS color-mix(in srgb) 同口径）：
+ * base 占 weight，另一色占 1 - weight；供禁用面等混合 token 现场计算。 */
+function mixHex(base: string, other: string, weight: number): string {
+  const parse = (hex: string): number[] => {
+    const h = hex.replace('#', '')
+    return [0, 2, 4].map((start) => parseInt(h.slice(start, start + 2), 16))
+  }
+  const a = parse(base)
+  const b = parse(other)
+  const hex = [0, 1, 2]
+    .map((i) =>
+      Math.round(a[i] * weight + b[i] * (1 - weight))
+        .toString(16)
+        .padStart(2, '0'),
+    )
+    .join('')
+  return `#${hex.toUpperCase()}`
+}
+
 // —— 终端主题跟随的测试基建 ——
 
 const { terminalInstances } = vi.hoisted(() => ({
@@ -262,9 +281,11 @@ describe('tokens.css（design-spec §4）', () => {
     }
     expectContrastAtLeast(lightVars['--note-text'], lightVars['--cell'], 8, 'note-text/cell(light ≥8)')
     // 浅色禁用面为 --line 与 --cell 的 26% 混合（与设置页已验收值一致），
-    // 计算值约 #D4DBD3；禁用文字对禁用面 ≥3.5:1。
+    // 测试内按同一权重现场计算混合面（不写死结果字面量），再断言禁用文字
+    // 对实际混合面 ≥3.5:1。
     expect(lightVars['--disabled-surface']).toContain('color-mix(in srgb, var(--line) 26%, var(--cell))')
-    expectContrastAtLeast(lightVars['--disabled-text'], '#D4DBD3', 3.5, 'disabled-text/disabled-surface(light)')
+    const disabledSurface = mixHex(lightVars['--line'], lightVars['--cell'], 0.26)
+    expectContrastAtLeast(lightVars['--disabled-text'], disabledSurface, 3.5, 'disabled-text/disabled-surface(light)')
   })
 
   it('审计新增 token：暗色映射可读且不降低既有观感', () => {

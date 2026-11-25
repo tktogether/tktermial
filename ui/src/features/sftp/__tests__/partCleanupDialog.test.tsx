@@ -469,10 +469,26 @@ describe('远端模式与键盘/aria', () => {
     expect(styles).toMatch(/\.part-cleanup-item\s*\{[^}]*min-height:\s*44px/)
     expect(styles).toMatch(/\.part-cleanup-select\s*\{[^}]*min-height:\s*44px/)
     expect(styles).toMatch(/\.part-cleanup-failure-reason\s*\{[^}]*var\(--danger-text\)/)
-    // M4：对话框主按钮聚焦可见（与 ConfirmDialog 同语法）。
+    // M4：对话框主按钮聚焦可见（与 ConfirmDialog 同语法）；实心主/危险
+    // 按钮焦点环外移 2px，落在面板底色上。
     expect(styles).toMatch(
-      /\.part-cleanup-dialog \.btn:focus\s*\{[^}]*outline:\s*1px solid var\(--focus-ring\)/,
+      /\.part-cleanup-dialog \.btn:focus\s*\{[^}]*outline:\s*1px solid var\(--focus-ring\)[^}]*outline-offset:\s*2px/,
     )
+    // R2：原生 checkbox/radio 勾选色统一 --accent（浅色图形对底色 ≥3:1），
+    // 不得回退到 --accent-strong 等文字面 token。
+    expect(styles).not.toMatch(/accent-color:\s*var\(--accent-strong/)
+    for (const selector of [
+      ".conflict-apply-all input[type='checkbox']",
+      ".part-cleanup-item input[type='checkbox']",
+      ".radio-item input[type='radio']",
+      ".checkbox-item input[type='checkbox']",
+      ".sftp-row-check input[type='checkbox']",
+    ]) {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      expect(styles, selector).toMatch(
+        new RegExp(`${escaped}\\s*\\{[^}]*accent-color:\\s*var\\(--accent\\)`),
+      )
+    }
     // M6：禁用图标按钮不保留悬停底色。
     expect(styles).toMatch(
       /\.row-btn:disabled\s*\{[^}]*color:\s*var\(--disabled-text\)[^}]*cursor:\s*default/,

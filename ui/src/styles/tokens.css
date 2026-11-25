@@ -40,6 +40,8 @@
   --text: #CBD3CB;
   --dim: #8A948B;
   --dim-strong: #97A29A;
+  /* 旧禁用面色：全局禁用语言已改用 disabled-text/disabled-surface，
+   * 本 token 仅为兼容保留，组件不再引用。 */
   --disabled: #4C574F;
 
   /* —— 全局浅色审计新增（2026-11-25，两主题同步 key）——
@@ -108,6 +110,8 @@
   --text: #1F2924;
   --dim: #55604F;
   --dim-strong: #46513F;
+  /* 兼容保留（浅色旧禁用面），组件不再引用；禁用态见 disabled-text /
+   * disabled-surface。 */
   --disabled: #9AA69B;
 
   /* —— 全局浅色审计新增（2026-11-25）——

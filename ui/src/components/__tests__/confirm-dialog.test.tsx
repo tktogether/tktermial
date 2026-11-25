@@ -66,11 +66,36 @@ describe('ConfirmDialog 确认对话框', () => {
     expect(screen.getByRole('button', { name: '删除' }).className).toContain('btn-danger')
   })
 
-  it('CSS：对话框按钮 :focus 显 1px 焦点环描边（复审 R2-2——程序化初始焦点不触发 :focus-visible，改用 :focus 保证聚焦可见）', () => {
+  it('CSS：对话框按钮 :focus 显 1px focus-ring 描边，实心主/危险按钮焦点环外移 2px 落面板底（复审 R2-2/R2）', () => {
     const css = readFileSync(
       join(import.meta.dirname, '..', '..', 'styles', 'components.css'),
       'utf-8',
+    ).replace(/\/\*[\s\S]*?\*\//g, '')
+    const ruleBody = (selector: string): string => {
+      for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        const selectors = match[1].split(',').map((entry) => entry.trim())
+        if (selectors.includes(selector)) return match[2]
+      }
+      throw new Error(`CSS rule not found: ${selector}`)
+    }
+
+    expect(ruleBody('.btn:focus-visible')).toContain(
+      'outline: 1px solid var(--focus-ring)',
     )
-    expect(css).toMatch(/\.confirm-dialog \.btn:focus\s*\{[^}]*outline:\s*1px solid var\(--focus-ring\)/)
+    // accent/danger 实心面上的 focus-ring 仅 1.15–2.22:1：主/危险按钮必须
+    // 外移 2px，让 1px 环落在面板底色上。
+    for (const selector of [
+      '.btn-primary:focus-visible',
+      '.btn-danger:focus-visible',
+    ]) {
+      const rule = ruleBody(selector)
+      expect(rule, selector).toContain('outline-offset: 2px')
+      expect(rule, selector).not.toContain('outline-offset: -1px')
+    }
+    // 程序化初始焦点不触发 :focus-visible，对话框按钮 :focus 即显描边；
+    // 实心按钮同样外移 2px。
+    const dialogRule = ruleBody('.confirm-dialog .btn:focus')
+    expect(dialogRule).toContain('outline: 1px solid var(--focus-ring)')
+    expect(dialogRule).toContain('outline-offset: 2px')
   })
 })
