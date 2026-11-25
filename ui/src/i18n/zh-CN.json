@@ -14,6 +14,7 @@
     "windowRestore": "还原",
     "windowClose": "关闭窗口",
     "ownedCleanupFailed": "主机「{{name}}」已删除，但随主机保存的凭证清理失败：{{reason}}",
+    "ownedCleanupPartialFailed": "主机已保存，但旧的本机凭证清理失败：{{reason}}",
     "ownedCleanupRetry": "重试清理",
     "ownedCleanupRetryFailed": "清理随主机保存的凭证仍失败：{{reason}}"
   },

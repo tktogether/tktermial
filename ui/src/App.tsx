@@ -40,7 +40,7 @@ import BookmarkTree from './features/connections/BookmarkTree'
 import ConnectionForm, { type BookmarkFormInput } from './features/connections/ConnectionForm'
 import CredentialForm from './features/connections/CredentialForm'
 import type { CredentialFormInput } from './features/connections/ConnectionForm'
-import { persistBookmark } from './features/connections/save'
+import { persistBookmark, OwnedCleanupError } from './features/connections/save'
 import LedgerTable, { type LedgerStatus } from './features/connections/LedgerTable'
 import { formatLastConnected } from './features/connections/time-format'
 import ConfirmDialog from './components/ConfirmDialog'
@@ -1536,11 +1536,21 @@ function AppShell() {
           cleanupFailedMessage: (reason) => t('form.cleanupFailed', { reason }),
         })
       } catch (error) {
-        // 失败可能发生在书签已写入之后（旧 owned 清理失败）：刷新快照，
-        // 避免用户取消后列表仍显示旧绑定；原始错误优先上抛。
+        // 失败可能发生在书签已写入之后（旧 owned 清理失败）：保留 App 级
+        // 可重试入口并刷新快照，避免表单关闭后旧秘密失去恢复路径。
+        if (error instanceof OwnedCleanupError) {
+          setOwnedCleanupError({
+            bookmarkId: error.bookmarkId,
+            message: t('app.ownedCleanupPartialFailed', { reason: error.reason }),
+          })
+        }
         await refresh().catch(() => {})
         throw error
       }
+      // 重试保存成功（含清理成功）：清除同一主机的旧清理错误条。
+      setOwnedCleanupError((prev) =>
+        prev !== null && prev.bookmarkId === input.id ? null : prev,
+      )
       setOverlay(null)
       const fresh = await refresh()
       // I1：本次编辑的主机若正处于凭证类失败态且已恢复可接通，清除失败态
@@ -1593,20 +1603,22 @@ function AppShell() {
     [refresh, t],
   )
 
-  /** 重试清理已删除主机遗留的 host-owned 凭证（幂等；无绑定返回 false）。 */
+  /** 重试清理已删除主机或已保存主机遗留的 host-owned 凭证（幂等）。 */
   const retryOwnedCleanup = useCallback(async (): Promise<void> => {
     const target = ownedCleanupError
     if (target === null) return
     try {
       await deleteOwnedCredentialForBookmark(target.bookmarkId)
       setOwnedCleanupError(null)
+      // 清理成功：刷新让旧的 host-owned summary 从数据层消失。
+      await refresh().catch(() => {})
     } catch (error) {
       setOwnedCleanupError({
         ...target,
         message: t('app.ownedCleanupRetryFailed', { reason: describeError(error) }),
       })
     }
-  }, [ownedCleanupError, t])
+  }, [ownedCleanupError, refresh, t])
 
   const removeGroup = useCallback(
     async (group: Group): Promise<void> => {

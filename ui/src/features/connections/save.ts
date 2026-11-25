@@ -8,9 +8,11 @@
 //!   表达为空串/缺省，`kind` 缺省即保留原秘密）；不新增凭证。目标既可以是
 //!   本主机的 host-owned 凭证，也可以是用户显式确认后的共享凭证。
 //! - `auth=existing` 只更新书签绑定（仅共享凭证）；`auth=none` 解绑。
-//! - upsert 成功后若新绑定不再是 host-owned（none / existing），调用
-//!   `deleteOwnedCredentialForBookmark` 清理本机旧 secret；清理失败上抛
-//!   可重试错误，不静默留下无引用的 host-owned 秘密。
+//! - upsert 成功后若最终绑定不是本主机的 host-owned，而全量 summary 中仍存在
+//!   `scope=host && owner_bookmark_id=本机` 的条目，调用
+//!   `deleteOwnedCredentialForBookmark` 清理本机旧 secret（幂等，不依赖书签
+//!   当前指向，首次清理失败后再次保存仍可重试）；清理失败上抛
+//!   [`OwnedCleanupError`]（含 bookmarkId），App 可保留可重试入口。
 //! - 书签错误语义依赖 core `BookmarkStore::upsert` 的写盘失败内存回滚：
 //!   `upsertBookmark` 抛错即“书签未被应用”，因此无需再补偿/回写旧快照。
 //!
@@ -43,6 +45,23 @@ export interface BookmarkSaveDeps {
 
 function describeError(error: unknown): string {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * 书签已保存、但旧 host-owned 凭证清理失败：携带 bookmarkId 供 App 在表单
+ * 关闭后继续提供“重试清理”入口（错误条复用 ownedCleanupError）。
+ */
+export class OwnedCleanupError extends Error {
+  readonly bookmarkId: string
+  /** 后端原始失败原因（用于本地化重试文案）。 */
+  readonly reason: string
+
+  constructor(bookmarkId: string, reason: string, message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause })
+    this.name = 'OwnedCleanupError'
+    this.bookmarkId = bookmarkId
+    this.reason = reason
+  }
 }
 
 /** host-owned 自动名称：主机名为空时退回地址（界面不展示、也不来自输入）。 */
@@ -112,14 +131,8 @@ export async function persistBookmark(
   input: BookmarkFormInput,
   deps: BookmarkSaveDeps,
 ): Promise<void> {
-  // 旧绑定快照决定保存成功后是否需要清理本机 secret。
+  // 旧绑定快照只用于保留星标/连接时间；host-owned 清理判定不依赖它。
   const previous = deps.bookmarks.find((b) => b.id === input.id)
-  const previousCredentialId = previous?.credential_id ?? null
-  const previousWasHostOwned =
-    previousCredentialId !== null &&
-    deps.credentials.some(
-      (credential) => credential.id === previousCredentialId && credential.scope === 'host',
-    )
 
   let credentialId: string | null = null
   let created: { id: string; name: string } | null = null
@@ -178,14 +191,31 @@ export async function persistBookmark(
     throw error
   }
 
-  // 旧绑定是 host-owned 且新绑定已换走（暂不配置 / 共享凭证）：清理本机旧
-  // secret。共享/悬空/未知旧绑定不清理；后端对无绑定幂等返回 false。
-  if (previousWasHostOwned && credentialId !== previousCredentialId) {
+  // 最终绑定是本主机的 host-owned（新建 owned / 更新本机 owned）时不清理；
+  // 否则只要 summary 仍存在 owner=本机的 host-owned（含首次清理失败后书签
+  // 已指向共享/未配置的场景），就再次尝试幂等清理。共享/悬空且无本机 owned
+  // 条目时不调用，避免误删共享凭证。
+  const finalIsHostOwned =
+    created !== null ||
+    (credentialId !== null &&
+      deps.credentials.some(
+        (credential) => credential.id === credentialId && credential.scope === 'host',
+      ))
+  const hasOwnedForBookmark = deps.credentials.some(
+    (credential) => credential.scope === 'host' && credential.owner_bookmark_id === input.id,
+  )
+  if (!finalIsHostOwned && hasOwnedForBookmark) {
     try {
       await deps.deleteOwnedCredentialForBookmark(input.id)
     } catch (error) {
-      // 书签已保存、旧秘密仍在：明确可重试，不静默。
-      throw new Error(deps.cleanupFailedMessage(describeError(error)), { cause: error })
+      // 书签已保存、旧秘密仍在：携带 bookmarkId 上抛，表单与 App 均可重试。
+      const reason = describeError(error)
+      throw new OwnedCleanupError(
+        input.id,
+        reason,
+        deps.cleanupFailedMessage(reason),
+        error,
+      )
     }
   }
 }

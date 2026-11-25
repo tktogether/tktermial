@@ -11,7 +11,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { invoke } from '@tauri-apps/api/core'
 import ConnectionForm from '../ConnectionForm'
 import CredentialForm from '../CredentialForm'
-import { persistBookmark } from '../save'
+import { persistBookmark, OwnedCleanupError } from '../save'
 import type { BookmarkFormInput, CredentialFormInput } from '../ConnectionForm'
 import type { Bookmark, CredentialUpdateInput } from '../store'
 import { updateCredential } from '../store'
@@ -1061,9 +1061,51 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
         auth: { type: 'none' },
       },
       deps,
-    )).rejects.toThrow('旧的本机凭证清理失败：vault write failed')
+    )).rejects.toBeInstanceOf(OwnedCleanupError)
     // 绑定已改为未配置；重试保存可再次尝试清理。
     expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({ credential_id: null }))
+  })
+
+  it('清理失败后再次保存：书签已指向共享/未配置时仍按 owner 重试清理', async () => {
+    const cleanup = vi
+      .fn(async () => false)
+      .mockRejectedValueOnce(new Error('vault write failed'))
+      .mockResolvedValueOnce(true)
+    const deps = baseDeps({
+      bookmarks: [HOST_BOOKMARK],
+      credentials: [
+        HOST_SUMMARY,
+        { id: 'c1', name: '跳板机口令', kind: 'password' },
+      ],
+      deleteOwnedCredentialForBookmark: cleanup,
+    })
+    const retryInput: BookmarkFormInput = {
+      id: 'b1',
+      name: 'db-01',
+      host: '10.0.0.9',
+      port: 22,
+      username: 'root',
+      groupId: null,
+      auth: { type: 'existing', credentialId: 'c1' },
+    }
+
+    await expect(persistBookmark(retryInput, deps)).rejects.toBeInstanceOf(
+      OwnedCleanupError,
+    )
+    expect(cleanup).toHaveBeenCalledTimes(1)
+
+    // 模拟 App catch 中的 refresh：书签已绑定共享凭证，旧 owned summary 仍在。
+    deps.bookmarks = [{ ...HOST_BOOKMARK, credential_id: 'c1' }]
+    await persistBookmark(retryInput, deps)
+
+    expect(cleanup).toHaveBeenCalledTimes(2)
+    expect(cleanup).toHaveBeenNthCalledWith(1, 'b1')
+    expect(cleanup).toHaveBeenNthCalledWith(2, 'b1')
+
+    // 清理成功后继续重试：summary 不再含本机 owned，不再调用清理（幂等）。
+    deps.credentials = [{ id: 'c1', name: '跳板机口令', kind: 'password' }]
+    await persistBookmark(retryInput, deps)
+    expect(cleanup).toHaveBeenCalledTimes(2)
   })
 
   it('更新材料成功但书签 upsert 失败：不回滚已更新凭证，错误上抛可重试', async () => {

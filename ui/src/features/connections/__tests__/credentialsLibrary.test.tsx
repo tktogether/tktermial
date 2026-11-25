@@ -397,6 +397,46 @@ describe('H2b 整理单主机凭证', () => {
   })
 })
 
+describe('H2b 保存后旧 host-owned 清理失败恢复', () => {
+  it('表单关闭后仍保留 App 级可重试错误条，重试成功清除', async () => {
+    state.cleanupFail = true
+    render(<App />)
+    const row = await screen.findByTestId('ledger-b4')
+    fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
+
+    const form = await screen.findByRole('form', { name: '编辑主机' })
+    fireEvent.click(within(form).getByRole('radio', { name: '选择已有凭证' }))
+    fireEvent.click(within(form).getByRole('button', { name: '保存' }))
+
+    // 书签已改为共享绑定；清理失败同时显示在表单内与 App 错误条。
+    await waitFor(() =>
+      expect(
+        screen.getByText(/保存未完成：主机绑定已更新，但旧的本机凭证清理失败/),
+      ).toBeTruthy(),
+    )
+    expect(state.upsertCalls.at(-1)?.credential_id).toBe('shared-two')
+    expect(state.cleanupCalls).toEqual([{ bookmarkId: 'b4' }])
+
+    // 用户关闭表单：错误条仍在，提供重试入口（不把主机恢复为已存在）。
+    fireEvent.click(within(form).getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(screen.queryByRole('form')).toBeNull())
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('主机已保存，但旧的本机凭证清理失败')
+    expect(alert.textContent).toContain('vault write failed')
+
+    state.cleanupFail = false
+    fireEvent.click(within(alert).getByRole('button', { name: '重试清理' }))
+    await waitFor(() =>
+      expect(state.cleanupCalls).toEqual([
+        { bookmarkId: 'b4' },
+        { bookmarkId: 'b4' },
+      ]),
+    )
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(state.credentials.some((credential) => credential.id === 'owned-1')).toBe(false)
+  })
+})
+
 describe('H2b 删除主机后清理 host-owned 凭证', () => {
   async function deleteLedgerBookmark(id: string): Promise<void> {
     const row = await screen.findByTestId(`ledger-${id}`)
