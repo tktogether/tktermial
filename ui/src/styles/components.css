@@ -2110,12 +2110,24 @@ tr:hover .host-cell .copy-btn,
 
 /* ===== 双栏布局（左本地、右远端，固定 50/50 v1，M2a Task 8） =====
  * 页签级文件栏内左右等分（flex 1 1 50%）；两栏间 1px --line。
- * data-drag-over 为 Task 9 跨栏拖拽入栏高亮的预留钩子（本任务不实现）。 */
+ * data-drag-over 为跨栏拖拽（内部 Pointer Events / 系统拖入）入栏高亮钩子。 */
 
+.dual-pane-wrap {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .dual-pane { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .dual-pane-side { flex: 1 1 50%; min-width: 0; min-height: 0; display: flex; }
 .dual-pane-side + .dual-pane-side { border-left: 1px solid var(--line); }
 .dual-pane-side[data-drag-over="1"] { box-shadow: inset 0 0 0 1px var(--accent); }
+
+/* 内部跨栏拖拽（F5 Task 3 Pointer Events）：拖拽期间禁止文本选择并显示抓取
+ * 光标；行内交互控件（按钮/复选框）保持各自光标。 */
+body.tk-pointer-drag { cursor: grabbing; user-select: none; }
+body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 
 /* 输入对话框（TextPromptDialog）：沿用 confirm-dialog 同族窄面板语法；
  * 输入框占满整行，聚焦 accent 描边由 .input:focus 承载。 */

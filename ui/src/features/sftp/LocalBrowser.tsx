@@ -10,12 +10,16 @@
 //!   保留、卸载重置；mtime 缺失固定末尾，同值以名称升序作次级键；
 //! - 导航：点击目录进入；工具栏 `..` 返回上级（根路径禁用）；面包屑根与
 //!   路径段逐级可点（Windows 盘符根 `C:\` 单列，POSIX 根 `/`）；
-//! - 拖拽源：文件行 draggable，dataTransfer 的 `application/x-tk-local`
-//!   携带 JSON `{path,name,isDir,size}`；目录行 v1 不支持拖拽，dragstart
-//!   直接阻止并以提示条说明原因；
-//! - drop 目标（Task 9）：接受远端源的 `application/x-tk-remote`，按
-//!   Download 入队；目标目录为 drop 所在目录行路径，文件行/空白区取
-//!   当前本地路径；入栏高亮经 `data-drag-over` 由 DualPane 呈现。
+//! - 拖拽源（F5 Task 3 起 Pointer Events）：文件行按下并移动超过阈值后
+//!   可拖到远端栏；载荷为 `{path,name,isDir:false,size}`。目录行拖拽越过
+//!   阈值时提示“目录拖拽暂不支持”并取消。HTML5 draggable/dataTransfer 已
+//!   移除（Windows 上 Tauri 系统拖入处理器使其不可用）。
+//! - drop 目标（Pointer Events）：接收远端源文件，按 Download 入队；目标
+//!   目录为落点目录行路径，文件行/空白区取当前本地路径；入栏高亮由
+//!   DualPane 按 `data-drag-over` 呈现。
+//! - 在资源管理器中显示（F5 Task 3）：行右键菜单调用 `local_reveal_path`
+//!   （Windows `explorer /select,`）；`.part` 临时文件禁用，非 Windows 由
+//!   后端返回 unsupported-platform 并以行内提示说明。
 //! - 临时文件清理（F2b Task 2）：工具栏“清理临时文件”按钮扫描当前目录
 //!   中由本应用生成的 `.part`，候选默认全选；确认后只删除勾选项并刷新
 //!   列表（保护项由传输 store 快照 + 后端复核排除）。
@@ -59,8 +63,9 @@ import {
   useMemo,
   useRef,
   useState,
-  type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -94,19 +99,20 @@ import {
 } from './sftpViewContext'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
-  LOCAL_DRAG_MIME,
-  REMOTE_DRAG_MIME,
   dropTargetDirectory,
-  hasDragMime,
   isSafeEntryName,
   joinLocalPath,
   joinRemotePath,
-  readDragPayload,
-  useDragOverSignal,
   type DropNotice,
   type LocalDragPayload,
   type RemoteDragPayload,
 } from './dragDrop'
+import { beginInternalDrag, registerInternalDropHandler } from './pointerDrag'
+import {
+  classifyRevealError,
+  isPartPath,
+  revealFailureKey,
+} from './systemDrag'
 import {
   createBatchConflictHandler,
   enqueueTransferWithConflict,
@@ -114,6 +120,7 @@ import {
   listLocalRoots,
   mkdirRemote,
   remotePathExists,
+  revealLocalPath,
   type ConflictHandler,
   type LocalEntry,
   type LocalRoot,
@@ -130,9 +137,6 @@ import {
 } from './directoryTransfer'
 import { SFTP_ROW_HEIGHT, useVirtualList } from './virtualList'
 
-/** 拖拽源 MIME（Task 9 契约；定义在 dragDrop，保留此导出供既有引用）。 */
-export { LOCAL_DRAG_MIME } from './dragDrop'
-
 export interface LocalBrowserProps {
   /** 视图上下文键（缺省 default；用于路径/排序/滚动隔离）。 */
   contextKey?: string
@@ -142,8 +146,6 @@ export interface LocalBrowserProps {
   sessionId: number
   /** 冲突处理回调（T10 以 ConflictDialog 注入；缺省时提示且不入队）。 */
   onConflict?: ConflictHandler
-  /** 跨栏拖拽入栏状态（DualPane 消费）。 */
-  onDragOverChange?: (over: boolean) => void
   /** 对侧（远端）当前路径；缺省表示不可用（批量上传禁用）。 */
   peerPath?: string
   /** 当前路径回传（DualPane 汇总后作为远端栏的 peerPath）。 */
@@ -384,7 +386,6 @@ function LocalBrowserView({
   hostId = null,
   sessionId,
   onConflict,
-  onDragOverChange,
   peerPath,
   onPathChange,
   refreshSignal,
@@ -403,6 +404,9 @@ function LocalBrowserView({
   const [error, setError] = useState<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
+  // 右键菜单与“在资源管理器中显示”失败提示（F5 Task 3）。
+  const [menu, setMenu] = useState<{ x: number; y: number; entry: LocalEntry } | null>(null)
+  const [revealNotice, setRevealNotice] = useState<DropNotice | null>(null)
   const [sort, setSort] = useState<SortState>(initialView.localSort)
   // 名称过滤与隐藏开关（F5 Task 1）：按 contextKey 恢复/写回，默认显示
   // 隐藏文件以保持既有可见性。
@@ -468,7 +472,6 @@ function LocalBrowserView({
       state.contexts[contextKey]?.localSelectedPaths ??
       initialView.localSelectedPaths,
   )
-  const dragOver = useDragOverSignal(onDragOverChange)
   // 当前路径回传（ref 避免 DualPane 内联回调导致 effect 反复执行）。
   const onPathChangeRef = useRef(onPathChange)
   useEffect(() => {
@@ -526,6 +529,23 @@ function LocalBrowserView({
       window.removeEventListener('keydown', onKeyDown)
     }
   }, [rootsOpen])
+  // 右键菜单打开期间：点击任意处 / Esc / 窗口尺寸变化关闭（同远端的行菜单）。
+  useEffect(() => {
+    if (menu === null) return
+    const close = (): void => setMenu(null)
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') close()
+    }
+    window.addEventListener('click', close)
+    window.addEventListener('resize', close)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('resize', close)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [menu])
+
   // 菜单关闭后按目标回焦（提交卸载完成后再聚焦）。
   useEffect(() => {
     if (rootsOpen) return
@@ -1265,32 +1285,10 @@ function LocalBrowserView({
   }
 
   // —— 本地侧 drop 目标（远端 → 本地 = Download）——
-  // 只接受远端源 MIME；enter/leave 计数驱动 DualPane 入栏高亮。
+  // F5 Task 3 起内部拖拽走 Pointer Events：落点元素由 pointerDrag 传入，
+  // 与既有目录行/空白区目标解析共用 dropTargetDirectory。
 
-  const handleDragEnter = (event: DragEvent<HTMLDivElement>): void => {
-    dragOver.enter(hasDragMime(event.dataTransfer, REMOTE_DRAG_MIME))
-  }
-
-  const handleDragOver = (event: DragEvent<HTMLDivElement>): void => {
-    if (!hasDragMime(event.dataTransfer, REMOTE_DRAG_MIME)) return
-    event.preventDefault()
-    if (event.dataTransfer !== null) event.dataTransfer.dropEffect = 'copy'
-    dragOver.over(true)
-  }
-
-  // leave 无条件递减：enter 已按 MIME 过滤，不兼容拖拽的深度恒为 0；避免
-  // 个别浏览器在 dragleave 阶段不再暴露 types 时高亮卡住。
-  const handleDragLeave = (): void => {
-    dragOver.leave(true)
-  }
-
-  const handleDrop = (event: DragEvent<HTMLDivElement>): void => {
-    const dataTransfer = event.dataTransfer
-    if (!hasDragMime(dataTransfer, REMOTE_DRAG_MIME)) return
-    event.preventDefault()
-    dragOver.reset()
-
-    const payload = readDragPayload<unknown>(dataTransfer, REMOTE_DRAG_MIME)
+  const handleInternalDrop = (payload: unknown, element: Element | null): void => {
     if (!isRemoteDragPayload(payload)) {
       setDropNotice({ message: t('sftp.invalidDragPayload') })
       return
@@ -1305,7 +1303,7 @@ function LocalBrowserView({
       return
     }
 
-    const targetDir = dropTargetDirectory(event.target, path)
+    const targetDir = dropTargetDirectory(element, path)
     setDropNotice(null)
     const job: TransferJob = {
       session_id: sessionId,
@@ -1345,26 +1343,63 @@ function LocalBrowserView({
     )
   }
 
-  /** 行拖拽源：文件行写本地载荷；目录行 v1 阻止并提示。 */
-  const startDrag = (entry: LocalEntry) => (event: DragEvent<HTMLDivElement>): void => {
+  // 落点处理器随渲染刷新：闭包读取当前 path/sessionId 与最新回调。
+  useEffect(() => registerInternalDropHandler('local', handleInternalDrop))
+
+  /** 行按下：文件行登记为内部拖拽源；目录行越过阈值时提示并取消。 */
+  const startInternalDrag = (
+    entry: LocalEntry,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ): void => {
     setDropNotice(null)
-    if (entry.is_dir) {
-      event.preventDefault()
-      setDropNotice({ message: t('sftp.directoryDragUnsupported') })
-      return
-    }
+    setRevealNotice(null)
     const payload: LocalDragPayload = {
       path: entry.path,
       name: entry.name,
-      isDir: false,
+      isDir: entry.is_dir,
       size: entry.size,
     }
-    const dataTransfer = event.dataTransfer
-    if (dataTransfer !== null) {
-      // 拖拽源声明 copy；drop 端只决定 dropEffect。
-      dataTransfer.effectAllowed = 'copy'
-      dataTransfer.setData(LOCAL_DRAG_MIME, JSON.stringify(payload))
+    beginInternalDrag(
+      {
+        side: 'local',
+        payload,
+        rejected: entry.is_dir,
+        onRejected: () =>
+          setDropNotice({ message: t('sftp.directoryDragUnsupported') }),
+      },
+      event,
+    )
+  }
+
+  /** 右键菜单：文件/目录均提供“在资源管理器中显示”（.part 禁用）。 */
+  const rowMenu = (entry: LocalEntry, event: ReactMouseEvent): void => {
+    event.preventDefault()
+    event.stopPropagation()
+    // 菜单宽约 160px、高约 80px：窄栏/靠右靠下时夹到窗口内，避免溢出。
+    setMenu({
+      x: Math.min(event.clientX, Math.max(0, window.innerWidth - 160)),
+      y: Math.min(event.clientY, Math.max(0, window.innerHeight - 96)),
+      entry,
+    })
+  }
+
+  /** 在资源管理器中显示：后端校验存在性/平台；.part 与受保护临时文件拒绝。 */
+  const revealEntry = (entry: LocalEntry): void => {
+    if (isPartPath(entry.name)) {
+      setRevealNotice({ message: t('sftp.revealPartFile') })
+      return
     }
+    setRevealNotice(null)
+    void revealLocalPath(entry.path).then(
+      () => setRevealNotice(null),
+      (reason: unknown) => {
+        const detail = errorText(reason)
+        setRevealNotice({
+          message: t(revealFailureKey(classifyRevealError(reason)), { reason: detail }),
+          detail,
+        })
+      },
+    )
   }
 
   const renderRow = (entry: LocalEntry, index: number): ReactNode => {
@@ -1390,8 +1425,10 @@ function LocalBrowserView({
         data-is-dir={isDir ? '1' : '0'}
         data-is-symlink={entry.is_symlink === true ? '1' : '0'}
         data-selected={selected ? '1' : '0'}
-        // 文件行为拖拽源；目录行保持可尝试但 dragstart 被阻止并提示。
-        draggable
+        // 内部拖拽源（Pointer Events）：文件行可拖到远端；目录行越过阈值
+        // 提示不支持并取消。交互控件（复选框等）上的按下由 pointerDrag 忽略。
+        onPointerDown={(event) => startInternalDrag(entry, event)}
+        onContextMenu={(event) => rowMenu(entry, event)}
         // 批量进行中冻结选择（复选框/全选/清空/选择模式/行勾选），避免收尾覆盖
         // 用户中途改选；导航仍可经面包屑/上级进行，导航保护同 Task 1。
         onClick={
@@ -1403,7 +1440,6 @@ function LocalBrowserView({
               ? () => navigate(entry.path)
               : undefined
         }
-        onDragStart={startDrag(entry)}
       >
         {selecting && (
           <span className="sftp-row-check">
@@ -1485,10 +1521,6 @@ function LocalBrowserView({
       data-name-filter={nameFilter}
       data-show-hidden={showHidden ? '1' : '0'}
       aria-busy={loading}
-      onDragEnter={handleDragEnter}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
     >
       <div className="sftp-toolbar">
         <nav className="sftp-breadcrumb" aria-label={t('sftp.localPath')}>
@@ -2016,6 +2048,44 @@ function LocalBrowserView({
           onClose={() => setCleanup(null)}
           onDeleted={handlePartsDeleted}
         />
+      )}
+
+      {revealNotice !== null && (
+        <div
+          className="sftp-action-error"
+          data-testid="local-reveal-notice"
+          title={revealNotice.detail ?? revealNotice.message}
+        >
+          {revealNotice.message}
+        </div>
+      )}
+
+      {menu !== null && (
+        <div
+          className="ctx-menu"
+          style={{ left: menu.x, top: menu.y }}
+          onClick={(event) => event.stopPropagation()}
+          onContextMenu={(event) => event.preventDefault()}
+        >
+          <button
+            type="button"
+            className="ctx-item"
+            data-testid="local-reveal-item"
+            disabled={isPartPath(menu.entry.name)}
+            title={
+              isPartPath(menu.entry.name)
+                ? t('sftp.revealPartFile')
+                : t('sftp.revealInExplorer')
+            }
+            onClick={() => {
+              const entry = menu.entry
+              setMenu(null)
+              revealEntry(entry)
+            }}
+          >
+            {t('sftp.revealInExplorer')}
+          </button>
+        </div>
       )}
     </div>
   )

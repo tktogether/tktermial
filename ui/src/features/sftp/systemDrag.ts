@@ -1,0 +1,157 @@
+//! 系统资源管理器拖入（F5 Task 3）：Tauri 窗口拖放事件 → CSS 坐标 → 落点
+//! 路由与路径安全过滤。
+//!
+//! 平台前提（spike 结论）：Windows 上 Tauri 的原生拖放处理器（窗口配置
+//! `dragDropEnabled: true`）替换 WebView2 的 IDropTarget，只有它能提供
+//! 被拖入文件的真实绝对路径；同时它会使页内 HTML5 拖拽在 dragstart 后不再
+//! 派发 dragover/drop。因此内部跨栏拖拽已改为 Pointer Events 自实现
+//! （见 `pointerDrag.ts`），系统拖入与内部拖拽不再争用 HTML5 DnD。
+//!
+//! 安全边界：
+//! - 只接受真实绝对路径（盘符/UNC/POSIX 根起）；空串、NUL、相对路径丢弃，
+//!   路径去重后交给后端 `local_probe_entry` 复核存在性与类型；
+//! - 本模块只做路由与过滤，不拼接远端目标、不入队、不写日志；
+//! - 拖出在 Tauri 核心无文件拖出 API（`window.startDragging()` 只是窗口
+//!   拖动），因此不伪造拖拽源；改为“在资源管理器中显示”（`local_reveal_path`）。
+
+/** 物理像素点（Tauri DragDropEvent.position）。 */
+export interface DragPoint {
+  x: number
+  y: number
+}
+
+/** 落点侧：两端栏或栏外空白。 */
+export type SystemDropSide = 'local' | 'remote' | null
+
+/** 系统拖入事件处理器（测试可注入同一形状的假事件源）。 */
+export interface SystemDragHandlers {
+  onEnter: (paths: string[], position: DragPoint) => void
+  onOver: (position: DragPoint) => void
+  onDrop: (paths: string[], position: DragPoint) => void
+  onLeave: () => void
+}
+
+/**
+ * 物理像素 → CSS 像素。`devicePixelRatio` 非有限/非正时按 1 处理；
+ * 高 DPI 缩放下 `elementFromPoint` 只接受 CSS 像素。
+ */
+export function toCssPoint(position: DragPoint, devicePixelRatio: number): DragPoint {
+  const ratio =
+    Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1
+  return { x: position.x / ratio, y: position.y / ratio }
+}
+
+/**
+ * 是否为可交给后端的本地绝对路径（语法判断，不访问文件系统）：
+ * POSIX `/...`、Windows 盘符 `C:\...` / `C:/...`、UNC `\\server\share...`。
+ * 拒绝空串、NUL、相对路径与 Windows 设备命名空间（`\\?\` / `\\.\`）。
+ */
+export function isAbsoluteSystemPath(path: string): boolean {
+  if (path === '' || path.includes('\0')) return false
+  if (path.startsWith('/')) return true
+  if (/^[A-Za-z]:[\\/]/.test(path)) return true
+  if (/^\\\\[?.][\\/]/.test(path)) return false
+  return /^\\\\[^\\/]+[\\/][^\\/]+/.test(path)
+}
+
+/**
+ * 过滤系统拖入路径：只保留绝对路径、去重、保持原顺序。
+ * 不做规范化（不改变用户实际拖入的对象）；存在性与类型由后端复核。
+ */
+export function sanitizeSystemPaths(paths: readonly unknown[]): string[] {
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const value of paths) {
+    if (typeof value !== 'string' || !isAbsoluteSystemPath(value)) continue
+    if (seen.has(value)) continue
+    seen.add(value)
+    result.push(value)
+  }
+  return result
+}
+
+/** 元素所属栏（最近 `[data-side]` 祖先）；栏外/无效返回 null。 */
+export function dropSideOf(element: Element | null): 'local' | 'remote' | null {
+  if (element === null) return null
+  const section = element.closest('[data-side="local"], [data-side="remote"]')
+  const side = section?.getAttribute('data-side')
+  return side === 'local' || side === 'remote' ? side : null
+}
+
+/**
+ * 系统拖放落点解析：物理坐标 → CSS 坐标 → `elementFromPoint` → 所属栏。
+ * 返回元素供调用方复用既有 `dropTargetDirectory`（目录行/文件行/空白）。
+ */
+export function resolveSystemDropTarget(
+  position: DragPoint,
+  devicePixelRatio: number,
+  doc: Document = document,
+): { side: 'local' | 'remote' | null; element: Element | null; point: DragPoint } {
+  const point = toCssPoint(position, devicePixelRatio)
+  let element: Element | null = null
+  if (typeof doc.elementFromPoint === 'function') {
+    element = doc.elementFromPoint(point.x, point.y)
+  }
+  return { side: dropSideOf(element), element, point }
+}
+
+/**
+ * 绑定当前 webview 的系统拖放事件。非 Tauri 运行时（纯浏览器/测试未注入
+ * internals）返回 null，不抛出；调用方无需区分环境。
+ */
+export async function subscribeSystemDragDrop(
+  handlers: SystemDragHandlers,
+): Promise<(() => void) | null> {
+  try {
+    const { getCurrentWebview } = await import('@tauri-apps/api/webview')
+    const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+      const payload = event.payload
+      if (payload.type === 'enter') {
+        handlers.onEnter(payload.paths, payload.position)
+      } else if (payload.type === 'over') {
+        handlers.onOver(payload.position)
+      } else if (payload.type === 'drop') {
+        handlers.onDrop(payload.paths, payload.position)
+      } else {
+        handlers.onLeave()
+      }
+    })
+    return unlisten
+  } catch {
+    // 非 Tauri 环境或事件注册失败：系统拖入不可用，不影响内部拖拽。
+    return null
+  }
+}
+
+/** 是否为应用传输临时文件（`.part`，大小写不敏感）：禁止 reveal。 */
+export function isPartPath(path: string): boolean {
+  return path.toLowerCase().endsWith('.part')
+}
+
+/** 后端 reveal 错误 → 提示类别（稳定错误码前缀匹配）。 */
+export type RevealFailureKind = 'unsupported' | 'missing' | 'part' | 'invalid' | 'failed'
+
+export function classifyRevealError(reason: unknown): RevealFailureKind {
+  const text = reason instanceof Error ? reason.message : String(reason)
+  if (text.includes('unsupported-platform')) return 'unsupported'
+  if (text.includes('not-found')) return 'missing'
+  if (text.includes('part-file')) return 'part'
+  if (text.includes('invalid-path')) return 'invalid'
+  return 'failed'
+}
+
+/** reveal 失败类别 → i18n key（`failed` 需要 `{reason}` 插值）。 */
+export function revealFailureKey(kind: RevealFailureKind): string {
+  switch (kind) {
+    case 'unsupported':
+      return 'sftp.revealUnsupported'
+    case 'missing':
+      return 'sftp.revealMissing'
+    case 'part':
+      return 'sftp.revealPartFile'
+    case 'invalid':
+      return 'sftp.revealInvalidPath'
+    default:
+      return 'sftp.revealFailed'
+  }
+}

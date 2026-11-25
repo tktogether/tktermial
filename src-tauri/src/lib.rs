@@ -83,6 +83,9 @@ pub fn run() {
       commands::local_list_dir,
       // 本地根/盘符枚举（F5 Task 0：盘符切换与“此电脑”入口）
       commands::local_list_roots,
+      // 系统拖入探测与“在资源管理器中显示”（F5 Task 3）
+      commands::local_probe_entry,
+      commands::local_reveal_path,
       // 本地目录创建（F4 Task 2：递归下载建目录）
       commands::local_create_dir,
       // 临时文件（.part）扫描与受保护删除（F2b Task 1）

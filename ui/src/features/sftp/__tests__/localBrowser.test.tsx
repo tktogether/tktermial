@@ -9,10 +9,10 @@
 //! - 导航：点击目录进入、`..` 返回上级、根路径上级按钮禁用；
 //! - 状态：loading 骨架、empty（此目录为空）、error（分类 i18n 原因 +
 //!   原始错误 title + 重试）；`homeDir()` 失败显示可重试错误且不静默空列表；
-//! - 拖拽源（Task 9）：文件行以 `application/x-tk-local` 携带
-//!   JSON `{path,name,isDir,size}`；目录行 dragstart 阻止并提示；
+//! - 拖拽源（Task 9 / F5 Task 3）：行不再使用 HTML5 draggable，内部拖拽为
+//!   Pointer Events；目录拖动越过阈值提示不支持；
 //! - DualPane：左本地右远端固定 50/50 结构，两侧 `data-drag-over` 钩子
-//!   由 Task 9 跨栏拖拽状态驱动。
+//!   由内部拖拽/系统拖入状态驱动。
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -20,7 +20,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { homeDir } from '@tauri-apps/api/path'
 import DualPane from '../DualPane'
-import LocalBrowser, { LOCAL_DRAG_MIME } from '../LocalBrowser'
+import LocalBrowser from '../LocalBrowser'
 import {
   listLocalDirectory,
   listLocalRoots,
@@ -670,48 +670,40 @@ describe('晚到响应丢弃（评审 M2）', () => {
   })
 })
 
-describe('拖拽源（Task 9）', () => {
-  it('文件行写入 application/x-tk-local 载荷；目录行 dragstart 被阻止并提示', async () => {
+describe('拖拽源（F5 Task 3 Pointer Events）', () => {
+  it('行不再声明 HTML5 draggable；目录拖动越过阈值提示不支持', async () => {
     localListMock.mockResolvedValueOnce([dirEntry('docs'), fileEntry('zeta.txt', 1536)])
     renderLocal()
     await screen.findByTestId('local-entry-docs')
 
     const dirRow = rowOf('docs')
     const fileRow = rowOf('zeta.txt')
-    expect(dirRow.getAttribute('draggable')).toBe('true')
-    expect(fileRow.getAttribute('draggable')).toBe('true')
+    expect(dirRow.getAttribute('draggable')).toBeNull()
+    expect(fileRow.getAttribute('draggable')).toBeNull()
 
-    // 目录拖拽 v1 不支持：dragstart 阻止且不写入载荷，提示条说明原因。
-    const dirDataTransfer = {
-      setData: vi.fn(),
-      effectAllowed: 'none',
-    }
-    expect(
-      fireEvent.dragStart(dirRow, {
-        dataTransfer: dirDataTransfer as unknown as DataTransfer,
-      }),
-    ).toBe(false)
-    expect(dirDataTransfer.setData).not.toHaveBeenCalled()
+    // 目录拖拽 v1 不支持：越过 4px 阈值即提示并取消（不产生落点动作）。
+    fireEvent.pointerDown(dirRow, {
+      button: 0,
+      pointerId: 1,
+      clientX: 0,
+      clientY: 0,
+    })
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 20, clientY: 20 })
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 20, clientY: 20 })
     expect(screen.getByTestId('local-drop-notice').textContent).toContain(
       '目录拖拽暂不支持，请勾选目录后使用批量上传/下载',
     )
 
-    const fileDataTransfer = {
-      setData: vi.fn(),
-      effectAllowed: 'none',
-    }
-    fireEvent.dragStart(fileRow, {
-      dataTransfer: fileDataTransfer as unknown as DataTransfer,
+    // 文件拖拽但无落点（jsdom 无 elementFromPoint）：静默取消，无新提示。
+    fireEvent.pointerDown(fileRow, {
+      button: 0,
+      pointerId: 2,
+      clientX: 0,
+      clientY: 0,
     })
-    const [fileType, filePayload] = fileDataTransfer.setData.mock.calls[0] as [string, string]
-    expect(fileType).toBe(LOCAL_DRAG_MIME)
-    expect(fileDataTransfer.effectAllowed).toBe('copy')
-    expect(JSON.parse(filePayload)).toEqual({
-      path: `${HOME}/zeta.txt`,
-      name: 'zeta.txt',
-      isDir: false,
-      size: 1536,
-    })
+    fireEvent.pointerMove(window, { pointerId: 2, clientX: 20, clientY: 20 })
+    fireEvent.pointerUp(window, { pointerId: 2, clientX: 20, clientY: 20 })
+    expect(screen.queryByTestId('local-drop-notice')).toBeNull()
   })
 })
 

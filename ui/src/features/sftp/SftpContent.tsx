@@ -10,12 +10,14 @@
 //!   `${contextKey}:${sessionId}` 作为 DualPane 的 key，页签/pane 或会话
 //!   变化都重挂载双栏，浏览器从各自上下文恢复路径/排序/滚动。
 
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import ConflictDialog from './ConflictDialog'
 import DualPane from './DualPane'
 import TransferQueue from './TransferQueue'
 import { useSftpConflictQueue } from './useSftpConflictQueue'
 import { DEFAULT_CONTEXT_KEY } from './sftpViewContext'
+import { sanitizeSystemPaths, subscribeSystemDragDrop } from './systemDrag'
 import type { ConflictHandler } from './transferApi'
 
 /** 内容区阶段（由面板/弹窗按 pane 状态与 sessionId 推导）。 */
@@ -58,10 +60,65 @@ export default function SftpContent({
   const { t } = useTranslation()
   const { conflictCurrent, handleConflict, settleConflict } =
     useSftpConflictQueue(onConflictHandlerReady)
+  // 系统拖入提示（F5 Task 3）：文件栏未就绪（本机/断开/协商中）时，窗口
+  // 拖放事件没有 DualPane 路由，此处明确提示“未处理”，不自动传输。
+  // 提示带阶段标记：阶段变化后旧提示不再渲染，无需在 effect 内同步清理。
+  const [systemNotice, setSystemNotice] = useState<{
+    phase: SftpContentPhase
+    message: string
+  } | null>(null)
+
+  useEffect(() => {
+    if (phase === 'ready') return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    const unavailable =
+      phase === 'local'
+        ? t('sftp.systemDropLocalSession')
+        : t('sftp.systemDropInvalidSession')
+    void subscribeSystemDragDrop({
+      onEnter: () => {
+        if (!disposed) setSystemNotice(null)
+      },
+      onOver: () => {},
+      onDrop: (paths) => {
+        if (disposed) return
+        setSystemNotice({
+          phase,
+          message:
+            sanitizeSystemPaths(paths).length === 0
+              ? t('sftp.systemDropEmptyPaths')
+              : unavailable,
+        })
+      },
+      onLeave: () => {},
+    }).then((stop) => {
+      if (disposed) stop?.()
+      else unlisten = stop ?? null
+    })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [phase, t])
+
+  const visibleSystemNotice =
+    systemNotice !== null && systemNotice.phase === phase
+      ? systemNotice.message
+      : null
 
   return (
     <>
       <div className="sftp-panel-body">
+        {visibleSystemNotice !== null && (
+          <div
+            className="sftp-action-error"
+            data-testid="system-drop-notice"
+            role="alert"
+          >
+            {visibleSystemNotice}
+          </div>
+        )}
         {phase === 'local' ? (
           <div className="sftp-panel-note" data-testid="sftp-panel-disabled">
             {t('sftp.panelLocalDisabled')}

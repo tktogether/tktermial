@@ -693,31 +693,38 @@ describe('管理动作（应用内对话框，禁止原生 prompt/confirm）', (
   })
 })
 
-describe('拖拽源（Task 9 交接）', () => {
-  it('文件行 draggable，dataTransfer 携带 {path,name,is_dir}；目录行不可拖拽并提示', async () => {
+describe('拖拽源（F5 Task 3 Pointer Events）', () => {
+  it('行不再声明 HTML5 draggable；文件行登记内部拖拽，目录行不可拖拽', async () => {
     listMock.mockResolvedValue([dirEntry('docs', '/docs'), fileEntry('a.txt', 10)])
     renderBrowser()
     await screen.findByTestId('remote-entry-a.txt')
 
     const fileRow = rowOf('a.txt')
-    expect(fileRow.getAttribute('draggable')).toBe('true')
-    const setData = vi.fn()
-    fireEvent.dragStart(fileRow, {
-      dataTransfer: { setData } as unknown as DataTransfer,
+    expect(fileRow.getAttribute('draggable')).toBeNull()
+    // 文件行按下 + 移动不抛错；无落点（jsdom 无 elementFromPoint）时静默取消。
+    fireEvent.pointerDown(fileRow, {
+      button: 0,
+      pointerId: 1,
+      clientX: 0,
+      clientY: 0,
     })
-    expect(setData).toHaveBeenCalledTimes(1)
-    const [type, payload] = setData.mock.calls[0] as [string, string]
-    expect(type).toBe('application/x-tk-remote')
-    expect(JSON.parse(payload)).toEqual({
-      path: '/a.txt',
-      name: 'a.txt',
-      is_dir: false,
-      size: 10,
-    })
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 20, clientY: 20 })
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 20, clientY: 20 })
+    expect(screen.queryByTestId('remote-drop-notice')).toBeNull()
 
     const dirRow = rowOf('docs')
-    expect(dirRow.getAttribute('draggable')).toBe('false')
+    expect(dirRow.getAttribute('draggable')).toBeNull()
     expect(dirRow.getAttribute('title')).toBe('目录请使用复选框选择后批量传输')
+    // 目录行不登记拖拽源：按下移动不产生提示或动作。
+    fireEvent.pointerDown(dirRow, {
+      button: 0,
+      pointerId: 2,
+      clientX: 0,
+      clientY: 0,
+    })
+    fireEvent.pointerMove(window, { pointerId: 2, clientX: 20, clientY: 20 })
+    fireEvent.pointerUp(window, { pointerId: 2, clientX: 20, clientY: 20 })
+    expect(screen.queryByTestId('remote-drop-notice')).toBeNull()
   })
 })
 

@@ -446,7 +446,23 @@
     "treeLimit": "目录树已达展开上限，部分目录未显示",
     "treeUnavailable": "会话已断开，无法打开目录树",
     "treeExpand": "展开 {{name}}",
-    "treeCollapse": "收起 {{name}}"
+    "treeCollapse": "收起 {{name}}",
+    "systemDropEmptyPaths": "未检测到可上传的文件路径，未执行上传",
+    "systemDropLocalTarget": "外部文件拖到本地栏不会自动传输；请拖到远端栏以上传",
+    "systemDropOutside": "未拖到远端文件栏，未上传",
+    "systemDropUnavailable": "文件栏尚未就绪，未处理拖入的文件",
+    "systemDropInvalidSession": "会话不可用，未处理拖入的文件",
+    "systemDropLocalSession": "本机会话不提供文件栏，未处理拖入的文件",
+    "systemDropTargetUnavailable": "远端目标路径尚未就绪，未上传",
+    "systemDropBusy": "批量操作进行中，本次拖入未处理",
+    "systemDropOneItem": "有一项路径无法读取",
+    "revealInExplorer": "在资源管理器中显示",
+    "revealUnsupported": "当前平台不支持在资源管理器中显示",
+    "revealMissing": "尚未下载到本地副本，请先下载该文件",
+    "revealRemoteDir": "远端目录没有可定位的本地副本",
+    "revealPartFile": "临时文件或未完成传输不能显示",
+    "revealInvalidPath": "路径无效，无法在资源管理器中显示",
+    "revealFailed": "无法在资源管理器中显示：{{reason}}"
   },
   "tabs": {
     "label": "会话页签"

@@ -4,7 +4,7 @@
 //! 只做文件系统枚举与排序，不触碰传输队列；不存在/无权限等错误原样以
 //! `std::io::Error` 上抛，由命令层映射为 `AppError::Io`。
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -353,6 +353,166 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// 系统拖入的本地条目（F5 Task 3）：只描述落下的真实路径，不跟随链接。
+///
+/// `is_symlink=true` 的条目（符号链接；Windows 另含 junction / reparse
+/// point）由调用方跳过，不进入递归、不入队，避免越界读取与环路。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalProbeDto {
+    /// 条目名（不含父目录）。
+    pub name: String,
+    /// 条目完整路径（命令入参原样回传，不做路径拼接）。
+    pub path: String,
+    /// 是否为目录（链接类条目恒为 false：不跟随）。
+    pub is_dir: bool,
+    /// 文件大小（字节）；目录为 0。
+    pub size: u64,
+    /// 是否为链接类条目（符号链接/junction/reparse point）。
+    pub is_symlink: bool,
+}
+
+/// 校验系统传入的本地绝对路径（拖入探测与资源管理器显示共用）。
+///
+/// 拒绝：空串、NUL、相对路径、`.`/`..` 分量、Windows 设备命名空间
+/// （`\\?\` / `\\.\`）以及没有文件名的根路径。只做语法校验，不访问
+/// 文件系统；存在性与类型由 [`probe_entry`] / [`validate_reveal_target`]
+/// 读取元数据决定。
+pub fn validate_absolute_path(path: &str) -> std::io::Result<PathBuf> {
+    if path.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is empty",
+        ));
+    }
+    if path.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ));
+    }
+    let candidate = PathBuf::from(path);
+    if !candidate.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be absolute",
+        ));
+    }
+    for component in candidate.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path contains relative components",
+                ));
+            }
+            Component::Prefix(prefix) => {
+                #[cfg(windows)]
+                {
+                    use std::path::Prefix;
+                    if matches!(
+                        prefix.kind(),
+                        Prefix::Verbatim(_)
+                            | Prefix::VerbatimUNC(_, _)
+                            | Prefix::VerbatimDisk(_)
+                            | Prefix::DeviceNS(_)
+                    ) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "device paths are not supported",
+                        ));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = prefix;
+                }
+            }
+            Component::RootDir | Component::Normal(_) => {}
+        }
+    }
+    if candidate.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no file name",
+        ));
+    }
+    Ok(candidate)
+}
+
+/// 读取系统拖入条目的元数据（不跟随链接；不存在/不可读原样返回 IO 错误）。
+///
+/// 名称来自路径末段，供远端目标拼接前的单层名校验；路径不做规范化，
+/// 避免改变用户实际拖入的对象。
+pub fn probe_entry(path: &str) -> std::io::Result<LocalProbeDto> {
+    let candidate = validate_absolute_path(path)?;
+    let metadata = std::fs::symlink_metadata(&candidate)?;
+    let name = candidate
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let is_symlink = is_link_like(&metadata);
+    let is_dir = !is_symlink && metadata.is_dir();
+    Ok(LocalProbeDto {
+        name,
+        path: candidate.to_string_lossy().into_owned(),
+        is_dir,
+        size: if is_dir { 0 } else { metadata.len() },
+        is_symlink,
+    })
+}
+
+/// 校验“在资源管理器中显示”的目标：绝对路径、存在、且不是 `.part` 临时
+/// 文件（大小写不敏感，覆盖 Windows 文件名大小写不敏感语义）。
+///
+/// 返回稳定错误码（不含路径）：`invalid-path` / `not-found` / `part-file`；
+/// 其他 IO 失败为 `reveal-failed: {原因}`。
+pub fn validate_reveal_target(path: &str) -> Result<PathBuf, String> {
+    let target = validate_absolute_path(path).map_err(|_| String::from("invalid-path"))?;
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.to_ascii_lowercase().ends_with(".part") {
+        return Err(String::from("part-file"));
+    }
+    std::fs::symlink_metadata(&target).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => String::from("not-found"),
+        _ => format!("reveal-failed: {error}"),
+    })?;
+    Ok(target)
+}
+
+/// Windows `explorer.exe /select,` 参数：统一反斜杠，路径整体作为单个参数
+/// 传递（不经 shell）。含逗号的路径受 Explorer 自身解析限制，属已知边界。
+#[cfg(windows)]
+fn select_argument(path: &Path) -> String {
+    format!("/select,{}", path.to_string_lossy().replace('/', "\\"))
+}
+
+/// 在系统资源管理器中选中该本地路径（F5 Task 3 的拖出替代入口）。
+///
+/// Windows 调用 `explorer.exe /select,<path>`；非 Windows 明确返回
+/// `unsupported-platform`，不伪造其他平台行为。调用方必须先通过
+/// [`validate_reveal_target`]（存在性、`.part` 拒绝）；本函数不读取文件
+/// 内容、不修改目标。
+pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
+    let target = validate_reveal_target(path)?;
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("explorer.exe");
+        command.arg(select_argument(&target));
+        command
+            .spawn()
+            .map_err(|error| format!("reveal-failed: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Err(String::from("unsupported-platform"))
+    }
 }
 
 #[cfg(test)]
@@ -824,5 +984,137 @@ mod tests {
         assert!(attributes.is_symlink);
         assert_eq!(attributes.size, 0);
         assert_eq!(attributes.mtime_secs, None);
+    }
+
+    // —— F5 Task 3：系统拖入探测与“在资源管理器中显示”校验 ——
+
+    #[test]
+    fn validate_absolute_path_rejects_empty_relative_and_traversal() {
+        for invalid in ["", "relative.txt", "../escape.txt", "./local.txt"] {
+            let error = validate_absolute_path(invalid).expect_err("invalid path rejected");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        let nul = format!("/tmp/a{}b", '\0');
+        let error = validate_absolute_path(&nul).expect_err("NUL rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn validate_absolute_path_rejects_roots_without_file_name() {
+        #[cfg(windows)]
+        let roots = ["C:\\", "C:/", "\\\\server\\share"];
+        #[cfg(not(windows))]
+        let roots = ["/"];
+        for root in roots {
+            let error = validate_absolute_path(root).expect_err("root rejected");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_absolute_path_rejects_windows_device_paths_and_drive_relative() {
+        for invalid in [r"\\?\C:\temp\a.txt", r"\\.\PhysicalDrive0", "C:a.txt"] {
+            let error = validate_absolute_path(invalid).expect_err("device/drive-relative rejected");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        let accepted = validate_absolute_path(r"C:\temp\a.txt").expect("drive path accepted");
+        assert!(accepted.is_absolute());
+    }
+
+    #[test]
+    fn probe_entry_reports_file_and_directory_without_following_links() {
+        let dir = temp_dir("probe");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"hello").expect("write file");
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).expect("create subdir");
+
+        let file_probe = probe_entry(&file.to_string_lossy()).expect("probe file");
+        assert_eq!(file_probe.name, "a.txt");
+        assert!(!file_probe.is_dir);
+        assert!(!file_probe.is_symlink);
+        assert_eq!(file_probe.size, 5);
+        assert_eq!(file_probe.path, file.to_string_lossy());
+
+        let dir_probe = probe_entry(&sub.to_string_lossy()).expect("probe dir");
+        assert_eq!(dir_probe.name, "sub");
+        assert!(dir_probe.is_dir);
+        assert!(!dir_probe.is_symlink);
+        assert_eq!(dir_probe.size, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_entry_reports_missing_path_as_not_found() {
+        let dir = temp_dir("probe-missing");
+        let missing = dir.join("missing.txt");
+        let error = probe_entry(&missing.to_string_lossy()).expect_err("missing rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_entry_flags_links_as_symlink() {
+        let dir = temp_dir("probe-link");
+        let target = dir.join("a.txt");
+        std::fs::write(&target, b"x").expect("write file");
+        let link = dir.join("link.txt");
+        if !try_symlink(&target, &link, false) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let probe = probe_entry(&link.to_string_lossy()).expect("probe link");
+        assert!(probe.is_symlink, "symlink flagged");
+        assert!(!probe.is_dir, "link not treated as directory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_reveal_target_rejects_part_files_and_missing_targets() {
+        let dir = temp_dir("reveal");
+        let part = dir.join("a.7.part");
+        std::fs::write(&part, b"x").expect("write part");
+        assert_eq!(
+            validate_reveal_target(&part.to_string_lossy()).expect_err("part rejected"),
+            "part-file"
+        );
+        let upper = dir.join("A.PART");
+        std::fs::write(&upper, b"x").expect("write upper part");
+        assert_eq!(
+            validate_reveal_target(&upper.to_string_lossy()).expect_err("part rejected"),
+            "part-file"
+        );
+
+        let missing = dir.join("missing.txt");
+        assert_eq!(
+            validate_reveal_target(&missing.to_string_lossy()).expect_err("missing rejected"),
+            "not-found"
+        );
+        assert_eq!(
+            validate_reveal_target("relative.txt").expect_err("relative rejected"),
+            "invalid-path"
+        );
+        assert_eq!(
+            validate_reveal_target("").expect_err("empty rejected"),
+            "invalid-path"
+        );
+
+        let file = dir.join("ok.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        assert_eq!(
+            validate_reveal_target(&file.to_string_lossy()).expect("valid target"),
+            file
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn select_argument_uses_backslashes_and_single_argument() {
+        let argument = select_argument(Path::new("C:/Users/a b/file.txt"));
+        assert_eq!(argument, r"/select,C:\Users\a b\file.txt");
     }
 }

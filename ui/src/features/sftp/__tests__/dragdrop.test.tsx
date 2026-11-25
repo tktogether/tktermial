@@ -1,21 +1,20 @@
-//! 跨栏拖拽互传测试（M2a Task 9，TDD）：
+//! 跨栏拖拽互传测试（M2a Task 9；F5 Task 3 改为 Pointer Events，TDD）：
 //!
-//! - 本地→远端 = Upload：远端侧消费 `application/x-tk-local`；目标目录
-//!   取 drop 所在目录行路径，文件行/列表空白取当前远端路径；job 的
-//!   `remote_path` 由目标目录 + 名称拼接；
-//! - 远端→本地 = Download：本地侧消费 `application/x-tk-remote`；目标目录
-//!   规则同上（本地路径形态），job 的 `local_path` 由目标目录 + 名称拼接；
-//! - 目录拖拽 v1 不支持：目录行 dragstart 直接阻止并提示；drop 端收到
-//!   isDir 载荷同样拒绝且不入队；
+//! - 本地→远端 = Upload：远端栏接收本地文件载荷；目标目录取落点目录行
+//!   路径，文件行/列表空白取当前远端路径；job 的 `remote_path` 由目标目录 +
+//!   名称拼接；
+//! - 远端→本地 = Download：本地栏接收远端文件载荷；目标规则同上（本地路径
+//!   形态），job 的 `local_path` 由目标目录 + 名称拼接；
+//! - 目录拖拽 v1 不支持：本地目录行越过阈值即提示并取消，不入队；远端目录
+//!   行不可拖拽；
 //! - 冲突流程：先 `transfer_add`；`conflict=true` 时调用 `onConflict`
 //!   获取策略；skip 不入队，overwrite/rename 带 conflict 字段重入队；
 //!   未注入回调或回调拒绝时显示提示且不入队；
-//! - 拖拽高亮：仅对应侧的兼容 MIME 触发 `data-drag-over="1"`，enter/leave
-//!   计数避免子元素抖动，drop/leave 归零；不兼容或未知 MIME 完全忽略；
-//!   拖拽取消（document dragend）同样归零；
-//! - 评审轮次 1（I1/I2/M1/M3/M4/M5）：WebView2 原生拖放配置断言、恶意
-//!   文件名拒绝、目标未就绪/载荷损坏提示、取消重置、下载冲突与本地高亮、
-//!   Windows 路径拼接、重入队失败、空/缺 id 入队结果。
+//! - 高亮：仅悬停对侧栏触发 `data-drag-over="1"`；同侧悬停、Escape/stdout
+//!   取消归零；拖拽结束的一次 click 被吞掉（不触发源行导航）；
+//! - 落点未就绪（homeDir 未返回）提示且不入队；
+//! - 评审 I1：窗口 `dragDropEnabled=true`（系统拖入需要真实路径；Windows 上
+//!   HTML5 DnD 因此不可用，内部拖拽已改为 Pointer Events）。
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -33,6 +32,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { homeDir } from '@tauri-apps/api/path'
 import DualPane from '../DualPane'
 import { joinLocalPath } from '../dragDrop'
+import { cancelInternalDrag } from '../pointerDrag'
 import { useSftpViewContextStore } from '../sftpViewContext'
 import type {
   ConflictHandler,
@@ -50,8 +50,6 @@ const invokeMock = vi.mocked(invoke)
 
 const HOME = '/home/user'
 const SESSION_ID = 7
-const LOCAL_MIME = 'application/x-tk-local'
-const REMOTE_MIME = 'application/x-tk-remote'
 
 const localEntries = [
   { name: 'inbox', path: `${HOME}/inbox`, is_dir: true, size: 0 },
@@ -69,11 +67,19 @@ type TransferResponse = TransferAddResult[] | Error
 /** 下一次起 `transfer_add` 依次返回的响应（队列为空时返回成功入队）。 */
 let transferResponses: TransferResponse[] = []
 
+/** 当前 `elementFromPoint` 返回值（jsdom 无布局：由用例显式指定落点）。 */
+let dropTarget: Element | null = null
+const elementFromPoint = vi.fn((_x: number, _y: number): Element | null => dropTarget)
+
 beforeEach(() => {
   vi.clearAllMocks()
-  // 视图上下文为模块级内存状态：测试间复位，避免默认 contextKey 串用。
   useSftpViewContextStore.getState().reset()
   transferResponses = []
+  dropTarget = null
+  Object.defineProperty(document, 'elementFromPoint', {
+    configurable: true,
+    value: elementFromPoint,
+  })
   homeMock.mockResolvedValue(HOME)
   invokeMock.mockImplementation(async (command: string) => {
     if (command === 'local_list_dir') return localEntries
@@ -88,7 +94,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  cancelInternalDrag()
   cleanup()
+  delete (document as { elementFromPoint?: unknown }).elementFromPoint
 })
 
 /** `transfer_add` 调用参数（断言 job 线格式用）。 */
@@ -100,32 +108,6 @@ function addCalls(): AddCallArgs[] {
     .map(([, args]) => args as AddCallArgs)
 }
 
-/** 可控 DataTransfer 假件：setData 写回 store，types 同步追加。 */
-function makeDataTransfer(types: string[] = []): DataTransfer {
-  const store = new Map<string, string>()
-  const dataTransfer = {
-    types,
-    getData: (type: string) => store.get(type) ?? '',
-    setData: vi.fn((type: string, value: string) => {
-      store.set(type, value)
-      if (!types.includes(type)) types.push(type)
-    }),
-    clearData: () => {
-      store.clear()
-      types.length = 0
-    },
-    dropEffect: 'none',
-    effectAllowed: 'all',
-  }
-  return dataTransfer as unknown as DataTransfer
-}
-
-function dataTransferWith(mime: string, payload: unknown): DataTransfer {
-  const dataTransfer = makeDataTransfer([mime])
-  dataTransfer.setData(mime, JSON.stringify(payload))
-  return dataTransfer
-}
-
 function localRow(name: string): HTMLElement {
   return screen.getByTestId(`local-entry-${name}`)
 }
@@ -134,16 +116,27 @@ function remoteRow(name: string): HTMLElement {
   return screen.getByTestId(`remote-entry-${name}`)
 }
 
-function localRowDataTransfer(name: string): DataTransfer {
-  const dataTransfer = makeDataTransfer()
-  fireEvent.dragStart(localRow(name), { dataTransfer })
-  return dataTransfer
-}
-
-function remoteRowDataTransfer(name: string): DataTransfer {
-  const dataTransfer = makeDataTransfer()
-  fireEvent.dragStart(remoteRow(name), { dataTransfer })
-  return dataTransfer
+/** 在源行按下并拖到指定落点（默认越过 4px 阈值后释放）。 */
+function dragRow(
+  row: HTMLElement,
+  target: Element | null,
+  options: { release?: boolean } = {},
+): void {
+  dropTarget = target
+  fireEvent.pointerDown(row, {
+    button: 0,
+    pointerId: 1,
+    clientX: 10,
+    clientY: 10,
+  })
+  fireEvent.pointerMove(window, {
+    pointerId: 1,
+    clientX: 40,
+    clientY: 40,
+  })
+  if (options.release !== false) {
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 40, clientY: 40 })
+  }
 }
 
 async function renderPane(onConflict?: ConflictHandler) {
@@ -155,10 +148,9 @@ async function renderPane(onConflict?: ConflictHandler) {
 describe('本地→远端（Upload）', () => {
   it('拖到列表空白/文件行：目标为当前远端路径，job 字段与路径拼接正确', async () => {
     await renderPane()
-    const dataTransfer = localRowDataTransfer('local.txt')
 
     // 列表空白（remote-list）→ 目标目录 = 当前远端路径 `/`。
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
+    dragRow(localRow('local.txt'), screen.getByTestId('remote-list'))
     await waitFor(() => expect(addCalls()).toHaveLength(1))
     expect(addCalls()[0]).toEqual({
       jobs: [
@@ -172,8 +164,7 @@ describe('本地→远端（Upload）', () => {
     })
 
     // 文件行（remote.txt）→ 同样落在当前远端路径。
-    const second = localRowDataTransfer('local.txt')
-    fireEvent.drop(remoteRow('remote.txt'), { dataTransfer: second })
+    dragRow(localRow('local.txt'), remoteRow('remote.txt'))
     await waitFor(() => expect(addCalls()).toHaveLength(2))
     expect(addCalls()[1]).toEqual({
       jobs: [
@@ -189,8 +180,7 @@ describe('本地→远端（Upload）', () => {
 
   it('拖到目录行：目标目录为该行路径，remote_path = 目录 + 名称', async () => {
     await renderPane()
-    const dataTransfer = localRowDataTransfer('local.txt')
-    fireEvent.drop(remoteRow('archive'), { dataTransfer })
+    dragRow(localRow('local.txt'), remoteRow('archive'))
 
     await waitFor(() => expect(addCalls()).toHaveLength(1))
     expect(addCalls()[0]).toEqual({
@@ -209,9 +199,8 @@ describe('本地→远端（Upload）', () => {
 describe('远端→本地（Download）', () => {
   it('拖到列表空白/文件行：目标为当前本地路径；拖到目录行为该目录', async () => {
     await renderPane()
-    const dataTransfer = remoteRowDataTransfer('remote.txt')
 
-    fireEvent.drop(screen.getByTestId('local-list'), { dataTransfer })
+    dragRow(remoteRow('remote.txt'), screen.getByTestId('local-list'))
     await waitFor(() => expect(addCalls()).toHaveLength(1))
     expect(addCalls()[0]).toEqual({
       jobs: [
@@ -224,8 +213,7 @@ describe('远端→本地（Download）', () => {
       ],
     })
 
-    const second = remoteRowDataTransfer('remote.txt')
-    fireEvent.drop(localRow('inbox'), { dataTransfer: second })
+    dragRow(remoteRow('remote.txt'), localRow('inbox'))
     await waitFor(() => expect(addCalls()).toHaveLength(2))
     expect(addCalls()[1]).toEqual({
       jobs: [
@@ -241,82 +229,101 @@ describe('远端→本地（Download）', () => {
 })
 
 describe('目录拖拽 v1 不支持', () => {
-  it('本地目录行 dragstart 被阻止且提示；不写入拖拽载荷', async () => {
+  it('本地目录行越过阈值：提示且不入队', async () => {
     await renderPane()
-    const dataTransfer = makeDataTransfer()
-    const notPrevented = fireEvent.dragStart(localRow('inbox'), { dataTransfer })
+    dragRow(localRow('inbox'), screen.getByTestId('remote-list'))
 
-    expect(notPrevented).toBe(false)
-    expect(dataTransfer.setData as unknown as ReturnType<typeof vi.fn>).not.toHaveBeenCalled()
     expect(screen.getByTestId('local-drop-notice').textContent).toContain(
       '目录拖拽暂不支持，请勾选目录后使用批量上传/下载',
     )
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
   })
 
-  it('drop 端收到 isDir 载荷：拒绝并提示，不入队', async () => {
+  it('远端目录行不登记拖拽源：拖到本地栏不入队', async () => {
     await renderPane()
-    const dataTransfer = dataTransferWith(LOCAL_MIME, {
-      path: `${HOME}/inbox`,
-      name: 'inbox',
-      isDir: true,
-      size: 0,
-    })
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
-
-    await screen.findByTestId('remote-drop-notice')
-    expect(screen.getByTestId('remote-drop-notice').textContent).toContain(
-      '目录拖拽暂不支持，请勾选目录后使用批量上传/下载',
-    )
+    dragRow(remoteRow('archive'), screen.getByTestId('local-list'))
     await waitFor(() => expect(addCalls()).toHaveLength(0))
   })
 })
 
 describe('拖拽高亮（data-drag-over）', () => {
-  it('兼容 MIME 在对应侧置 1；enter/leave 计数不抖动；drop 与 leave 归零', async () => {
+  it('悬停对侧栏置 1；同侧悬停不亮；释放归零', async () => {
     await renderPane()
     const localSide = screen.getByTestId('dual-pane-local')
     const remoteSide = screen.getByTestId('dual-pane-remote')
-    const remoteBrowser = within(remoteSide).getByTestId('remote-browser')
 
-    const dataTransfer = makeDataTransfer([LOCAL_MIME])
-    fireEvent.dragEnter(remoteBrowser, { dataTransfer })
+    dragRow(localRow('local.txt'), screen.getByTestId('remote-list'), {
+      release: false,
+    })
     expect(remoteSide.getAttribute('data-drag-over')).toBe('1')
     expect(localSide.getAttribute('data-drag-over')).toBe('0')
 
-    // 进入子元素（列表）再离开父容器：计数仍 > 0，高亮保持。
-    fireEvent.dragEnter(screen.getByTestId('remote-list'), { dataTransfer })
-    fireEvent.dragLeave(remoteBrowser, { dataTransfer })
-    expect(remoteSide.getAttribute('data-drag-over')).toBe('1')
-
-    fireEvent.dragOver(screen.getByTestId('remote-list'), { dataTransfer })
-    expect(remoteSide.getAttribute('data-drag-over')).toBe('1')
-
-    fireEvent.dragLeave(screen.getByTestId('remote-list'), { dataTransfer })
+    // 同侧悬停：高亮归零（不能落到源栏）。
+    dragRow(localRow('local.txt'), screen.getByTestId('local-list'), {
+      release: false,
+    })
+    expect(localSide.getAttribute('data-drag-over')).toBe('0')
     expect(remoteSide.getAttribute('data-drag-over')).toBe('0')
 
-    // drop 同样清零。
-    fireEvent.dragEnter(remoteBrowser, { dataTransfer })
+    // 释放后归零。
+    dropTarget = screen.getByTestId('remote-list')
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 40, clientY: 40 })
     expect(remoteSide.getAttribute('data-drag-over')).toBe('1')
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
-    expect(remoteSide.getAttribute('data-drag-over')).toBe('0')
-
-    // 不兼容 MIME：远端侧不接受远端源 MIME。
-    const remoteTransfer = makeDataTransfer([REMOTE_MIME])
-    fireEvent.dragEnter(remoteBrowser, { dataTransfer: remoteTransfer })
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 40, clientY: 40 })
     expect(remoteSide.getAttribute('data-drag-over')).toBe('0')
   })
 
-  it('未知 MIME 忽略：不高亮、不入队', async () => {
+  it('Escape 取消：高亮归零且不落点入队', async () => {
     await renderPane()
-    const remoteBrowser = screen.getByTestId('remote-browser')
-    const dataTransfer = makeDataTransfer(['text/plain'])
+    const remoteSide = screen.getByTestId('dual-pane-remote')
+    dragRow(localRow('local.txt'), screen.getByTestId('remote-list'), {
+      release: false,
+    })
+    expect(remoteSide.getAttribute('data-drag-over')).toBe('1')
 
-    fireEvent.dragEnter(remoteBrowser, { dataTransfer })
-    expect(screen.getByTestId('dual-pane-remote').getAttribute('data-drag-over')).toBe('0')
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
-
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(remoteSide.getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 40, clientY: 40 })
     await waitFor(() => expect(addCalls()).toHaveLength(0))
-    expect(screen.queryByTestId('remote-drop-notice')).toBeNull()
+  })
+
+  it('拖拽结束吞掉同一任务内紧随的 click（源行不响应点击）', async () => {
+    await renderPane()
+    dropTarget = screen.getByTestId('remote-list')
+    fireEvent.pointerDown(localRow('local.txt'), {
+      button: 0,
+      pointerId: 3,
+      clientX: 10,
+      clientY: 10,
+    })
+    fireEvent.pointerMove(window, { pointerId: 3, clientX: 40, clientY: 40 })
+    fireEvent.pointerUp(window, { pointerId: 3, clientX: 40, clientY: 40 })
+
+    // pointerup 后同一任务内紧随的 click 被捕获阶段 preventDefault。
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true })
+    expect(window.dispatchEvent(click)).toBe(false)
+    expect(click.defaultPrevented).toBe(true)
+
+    // 下一次 pointerdown 立即兜底移除捕获器；后续 click 恢复正常。
+    fireEvent.pointerDown(document.body, {
+      button: 0,
+      pointerId: 4,
+      clientX: 0,
+      clientY: 0,
+    })
+    const next = new MouseEvent('click', { bubbles: true, cancelable: true })
+    expect(window.dispatchEvent(next)).toBe(true)
+    await waitFor(() => expect(addCalls()).toHaveLength(1))
+  })
+
+  it('复选框上的按下不启动拖拽（选择模式勾选可用）', async () => {
+    await renderPane()
+    fireEvent.click(
+      within(screen.getByTestId('local-browser')).getByText('选择'),
+    )
+    const checkbox = screen.getAllByRole('checkbox')[0]
+    dragRow(checkbox, screen.getByTestId('remote-list'))
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
   })
 })
 
@@ -330,8 +337,7 @@ describe('冲突流程（onConflict 契约）', () => {
     transferResponses = [[conflictResult]]
     const onConflict = vi.fn<ConflictHandler>(async () => 'skip' as ConflictStrategy)
     await renderPane(onConflict)
-    const dataTransfer = localRowDataTransfer('local.txt')
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
+    dragRow(localRow('local.txt'), screen.getByTestId('remote-list'))
 
     await waitFor(() => expect(onConflict).toHaveBeenCalledTimes(1))
     expect(onConflict).toHaveBeenCalledWith(
@@ -352,8 +358,7 @@ describe('冲突流程（onConflict 契约）', () => {
       transferResponses = [[conflictResult], [{ id: 9 }]]
       const onConflict = vi.fn<ConflictHandler>(async () => strategy)
       await renderPane(onConflict)
-      const dataTransfer = localRowDataTransfer('local.txt')
-      fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
+      dragRow(localRow('local.txt'), screen.getByTestId('remote-list'))
 
       await waitFor(() => expect(addCalls()).toHaveLength(2))
       expect(addCalls()[0].jobs[0].conflict).toBeUndefined()
@@ -375,12 +380,12 @@ describe('冲突流程（onConflict 契约）', () => {
   it('未注入回调：显示提示且仅一次入队请求（不静默覆盖/跳过）', async () => {
     transferResponses = [[conflictResult]]
     await renderPane()
-
-    const dataTransfer = localRowDataTransfer('local.txt')
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
+    dragRow(localRow('local.txt'), screen.getByTestId('remote-list'))
 
     const notice = await screen.findByTestId('remote-drop-notice')
-    expect(notice.textContent).toContain('目标已存在，未提供冲突处理入口，本次拖拽未加入传输队列')
+    expect(notice.textContent).toContain(
+      '目标已存在，未提供冲突处理入口，本次拖拽未加入传输队列',
+    )
     expect(addCalls()).toHaveLength(1)
   })
 
@@ -390,9 +395,7 @@ describe('冲突流程（onConflict 契约）', () => {
       throw new Error('conflict dialog cancelled')
     })
     await renderPane(onConflict)
-
-    const dataTransfer = localRowDataTransfer('local.txt')
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
+    dragRow(localRow('local.txt'), screen.getByTestId('remote-list'))
 
     const notice = await screen.findByTestId('remote-drop-notice')
     expect(notice.textContent).toContain('加入传输队列失败：conflict dialog cancelled')
@@ -400,16 +403,22 @@ describe('冲突流程（onConflict 契约）', () => {
     expect(addCalls()).toHaveLength(1)
 
     // 下一次拖拽可继续（错误条在动作起点清空，不阻塞后续操作）。
-    fireEvent.drop(screen.getByTestId('remote-list'), {
-      dataTransfer: localRowDataTransfer('local.txt'),
+    dropTarget = screen.getByTestId('remote-list')
+    fireEvent.pointerDown(localRow('local.txt'), {
+      button: 0,
+      pointerId: 2,
+      clientX: 10,
+      clientY: 10,
     })
+    fireEvent.pointerMove(window, { pointerId: 2, clientX: 40, clientY: 40 })
+    fireEvent.pointerUp(window, { pointerId: 2, clientX: 40, clientY: 40 })
     await waitFor(() => expect(addCalls()).toHaveLength(2))
     await waitFor(() => expect(screen.queryByTestId('remote-drop-notice')).toBeNull())
   })
 })
 
-describe('评审 I1：WebView2 原生拖放配置', () => {
-  it('窗口 dragDropEnabled=false，保留前端 HTML5 dragstart/drop', () => {
+describe('评审 I1：窗口原生拖放配置', () => {
+  it('dragDropEnabled=true（系统拖入需要真实路径）；内部拖拽走 Pointer Events', () => {
     interface TauriConfig {
       app?: { windows?: Array<Record<string, unknown>> }
     }
@@ -421,56 +430,12 @@ describe('评审 I1：WebView2 原生拖放配置', () => {
     const windows = config.app?.windows ?? []
     expect(windows.length).toBeGreaterThan(0)
     for (const window of windows) {
-      expect(window.dragDropEnabled).toBe(false)
+      expect(window.dragDropEnabled).toBe(true)
     }
   })
 })
 
-describe('评审 I2：恶意/非法名称拒绝', () => {
-  const maliciousNames = ['../../evil.txt', 'a/b', 'a\\b', '.', '..', ''] as const
-
-  it.each(maliciousNames)('下载名称 %j：拒绝、提示且可恢复', async (name) => {
-    await renderPane()
-    const dataTransfer = dataTransferWith(REMOTE_MIME, {
-      path: '/remote.txt',
-      name,
-      is_dir: false,
-    })
-    fireEvent.drop(screen.getByTestId('local-list'), { dataTransfer })
-
-    const notice = await screen.findByTestId('local-drop-notice')
-    expect(notice.textContent).toContain('拖拽内容无效，未加入传输队列')
-    expect(addCalls()).toHaveLength(0)
-
-    // 可恢复：下一次合法拖拽正常入队并清空提示。
-    fireEvent.drop(screen.getByTestId('local-list'), {
-      dataTransfer: dataTransferWith(REMOTE_MIME, {
-        path: '/remote.txt',
-        name: 'remote.txt',
-        is_dir: false,
-      }),
-    })
-    await waitFor(() => expect(addCalls()).toHaveLength(1))
-    await waitFor(() => expect(screen.queryByTestId('local-drop-notice')).toBeNull())
-  })
-
-  it('上传名称同样防御：拒绝且不入队', async () => {
-    await renderPane()
-    const dataTransfer = dataTransferWith(LOCAL_MIME, {
-      path: `${HOME}/evil.txt`,
-      name: '../../evil.txt',
-      isDir: false,
-      size: 1,
-    })
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
-
-    const notice = await screen.findByTestId('remote-drop-notice')
-    expect(notice.textContent).toContain('拖拽内容无效，未加入传输队列')
-    expect(addCalls()).toHaveLength(0)
-  })
-})
-
-describe('评审 M1：目标未就绪与载荷损坏提示', () => {
+describe('评审 M1：目标未就绪与落点恢复', () => {
   it('本地路径未就绪：提示目标不可用，就绪后下一次拖拽成功', async () => {
     let resolveHome!: (value: string) => void
     homeMock.mockReturnValueOnce(
@@ -482,8 +447,7 @@ describe('评审 M1：目标未就绪与载荷损坏提示', () => {
     await screen.findByTestId('remote-entry-remote.txt')
 
     // homeDir 未返回：本地当前路径为 null，drop 必须提示而非静默丢弃。
-    const dataTransfer = remoteRowDataTransfer('remote.txt')
-    fireEvent.drop(screen.getByTestId('local-browser'), { dataTransfer })
+    dragRow(remoteRow('remote.txt'), screen.getByTestId('local-browser'))
 
     const notice = await screen.findByTestId('local-drop-notice')
     expect(notice.textContent).toContain('目标路径尚未就绪，未加入传输队列')
@@ -495,54 +459,19 @@ describe('评审 M1：目标未就绪与载荷损坏提示', () => {
     })
     await screen.findByTestId('local-entry-local.txt')
 
-    fireEvent.drop(screen.getByTestId('local-list'), {
-      dataTransfer: remoteRowDataTransfer('remote.txt'),
-    })
+    dragRow(remoteRow('remote.txt'), screen.getByTestId('local-list'))
     await waitFor(() => expect(addCalls()).toHaveLength(1))
     await waitFor(() => expect(screen.queryByTestId('local-drop-notice')).toBeNull())
-  })
-
-  it('载荷损坏：提示拖拽内容无效且不入队，可恢复', async () => {
-    await renderPane()
-    const dataTransfer = makeDataTransfer([REMOTE_MIME])
-    dataTransfer.setData(REMOTE_MIME, '{not-json')
-    fireEvent.drop(screen.getByTestId('local-list'), { dataTransfer })
-
-    const notice = await screen.findByTestId('local-drop-notice')
-    expect(notice.textContent).toContain('拖拽内容无效，未加入传输队列')
-    expect(addCalls()).toHaveLength(0)
-
-    fireEvent.drop(screen.getByTestId('local-list'), {
-      dataTransfer: remoteRowDataTransfer('remote.txt'),
-    })
-    await waitFor(() => expect(addCalls()).toHaveLength(1))
-    await waitFor(() => expect(screen.queryByTestId('local-drop-notice')).toBeNull())
-  })
-})
-
-describe('评审 M3：拖拽取消重置高亮', () => {
-  it('document 级 dragend：远端高亮归零', async () => {
-    await renderPane()
-    const remoteSide = screen.getByTestId('dual-pane-remote')
-    const dataTransfer = makeDataTransfer([LOCAL_MIME])
-    fireEvent.dragEnter(screen.getByTestId('remote-browser'), { dataTransfer })
-    expect(remoteSide.getAttribute('data-drag-over')).toBe('1')
-
-    fireEvent.dragEnd(document, { dataTransfer })
-    expect(remoteSide.getAttribute('data-drag-over')).toBe('0')
   })
 })
 
 describe('评审 M4：补充覆盖', () => {
   it('下载方向冲突：回调收到 download job，skip 仅一次入队请求', async () => {
-    transferResponses = [
-      [{ conflict: true, rename_candidate: 'remote (1).txt' }],
-    ]
+    transferResponses = [[{ conflict: true, rename_candidate: 'remote (1).txt' }]]
     const onConflict = vi.fn<ConflictHandler>(async () => 'skip' as ConflictStrategy)
     await renderPane(onConflict)
 
-    const dataTransfer = remoteRowDataTransfer('remote.txt')
-    fireEvent.drop(screen.getByTestId('local-list'), { dataTransfer })
+    dragRow(remoteRow('remote.txt'), screen.getByTestId('local-list'))
 
     await waitFor(() => expect(onConflict).toHaveBeenCalledTimes(1))
     expect(onConflict).toHaveBeenCalledWith(
@@ -555,34 +484,6 @@ describe('评审 M4：补充覆盖', () => {
       'remote (1).txt',
     )
     expect(addCalls()).toHaveLength(1)
-  })
-
-  it('远端 is_dir 载荷落到本地侧：拒绝并提示', async () => {
-    await renderPane()
-    const dataTransfer = dataTransferWith(REMOTE_MIME, {
-      path: '/archive',
-      name: 'archive',
-      is_dir: true,
-    })
-    fireEvent.drop(screen.getByTestId('local-list'), { dataTransfer })
-
-    const notice = await screen.findByTestId('local-drop-notice')
-    expect(notice.textContent).toContain('目录拖拽暂不支持，请勾选目录后使用批量上传/下载')
-    expect(addCalls()).toHaveLength(0)
-  })
-
-  it('本地侧接受 REMOTE MIME 入栏高亮；leave 归零', async () => {
-    await renderPane()
-    const localSide = screen.getByTestId('dual-pane-local')
-    const remoteSide = screen.getByTestId('dual-pane-remote')
-    const dataTransfer = makeDataTransfer([REMOTE_MIME])
-
-    fireEvent.dragEnter(screen.getByTestId('local-browser'), { dataTransfer })
-    expect(localSide.getAttribute('data-drag-over')).toBe('1')
-    expect(remoteSide.getAttribute('data-drag-over')).toBe('0')
-
-    fireEvent.dragLeave(screen.getByTestId('local-list'), { dataTransfer })
-    expect(localSide.getAttribute('data-drag-over')).toBe('0')
   })
 
   it('Windows 反斜杠与 POSIX 路径拼接', () => {
@@ -599,18 +500,22 @@ describe('评审 M4：补充覆盖', () => {
     ]
     const onConflict = vi.fn<ConflictHandler>(async () => 'overwrite' as ConflictStrategy)
     await renderPane(onConflict)
-
-    const dataTransfer = localRowDataTransfer('local.txt')
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
+    dragRow(localRow('local.txt'), screen.getByTestId('remote-list'))
 
     const notice = await screen.findByTestId('remote-drop-notice')
     expect(notice.textContent).toContain('加入传输队列失败：requeue failed')
     expect(notice.getAttribute('title')).toBe('requeue failed')
     expect(addCalls()).toHaveLength(2)
 
-    fireEvent.drop(screen.getByTestId('remote-list'), {
-      dataTransfer: localRowDataTransfer('local.txt'),
+    dropTarget = screen.getByTestId('remote-list')
+    fireEvent.pointerDown(localRow('local.txt'), {
+      button: 0,
+      pointerId: 2,
+      clientX: 10,
+      clientY: 10,
     })
+    fireEvent.pointerMove(window, { pointerId: 2, clientX: 40, clientY: 40 })
+    fireEvent.pointerUp(window, { pointerId: 2, clientX: 40, clientY: 40 })
     await waitFor(() => expect(addCalls()).toHaveLength(3))
     await waitFor(() => expect(screen.queryByTestId('remote-drop-notice')).toBeNull())
   })
@@ -623,8 +528,7 @@ describe('评审 M5：空/缺 id 入队结果按失败处理', () => {
   ])('%s：提示入队结果异常且不入队', async (_label, response) => {
     transferResponses = [response]
     await renderPane()
-    const dataTransfer = localRowDataTransfer('local.txt')
-    fireEvent.drop(screen.getByTestId('remote-list'), { dataTransfer })
+    dragRow(localRow('local.txt'), screen.getByTestId('remote-list'))
 
     const notice = await screen.findByTestId('remote-drop-notice')
     expect(notice.textContent).toContain('入队结果异常，未加入传输队列')

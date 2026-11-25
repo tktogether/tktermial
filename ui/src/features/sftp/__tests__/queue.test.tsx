@@ -160,39 +160,29 @@ function rowEl(id: number): HTMLElement {
   return screen.getByTestId(`transfer-row-${id}`)
 }
 
-/** 可控 DataTransfer 假件（与 T9 测试同一缝）。 */
-function makeDataTransfer(types: string[] = []): DataTransfer {
-  const store = new Map<string, string>()
-  const dataTransfer = {
-    types,
-    getData: (type: string) => store.get(type) ?? '',
-    setData: vi.fn((type: string, value: string) => {
-      store.set(type, value)
-      if (!types.includes(type)) types.push(type)
-    }),
-    clearData: () => {
-      store.clear()
-      types.length = 0
-    },
-    dropEffect: 'none',
-    effectAllowed: 'all',
-  }
-  return dataTransfer as unknown as DataTransfer
-}
+/** 落点（jsdom 无布局：`elementFromPoint` 由用例显式指定目标元素）。 */
+let dropTarget: Element | null = null
+const elementFromPoint = vi.fn((): Element | null => dropTarget)
 
-function dragLocalFile(name: string): DataTransfer {
-  const dataTransfer = makeDataTransfer()
-  fireEvent.dragStart(screen.getByTestId(`local-entry-${name}`), { dataTransfer })
-  return dataTransfer
-}
-
-function dragRemoteFile(name: string): DataTransfer {
-  const dataTransfer = makeDataTransfer()
-  fireEvent.dragStart(screen.getByTestId(`remote-entry-${name}`), { dataTransfer })
-  return dataTransfer
+/** 内部跨栏拖拽（F5 Task 3 Pointer Events）：源行 → 目标栏元素。 */
+function dragAndDrop(source: HTMLElement, target: HTMLElement): void {
+  dropTarget = target
+  fireEvent.pointerDown(source, {
+    button: 0,
+    pointerId: 1,
+    clientX: 0,
+    clientY: 0,
+  })
+  fireEvent.pointerMove(window, { pointerId: 1, clientX: 20, clientY: 20 })
+  fireEvent.pointerUp(window, { pointerId: 1, clientX: 20, clientY: 20 })
 }
 
 beforeEach(() => {
+  dropTarget = null
+  Object.defineProperty(document, 'elementFromPoint', {
+    configurable: true,
+    value: elementFromPoint,
+  })
   invokeMock.mockReset()
   invokeMock.mockImplementation((command: string) => {
     if (command === 'transfer_list') return Promise.resolve([])
@@ -1650,9 +1640,7 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记
     expect(screen.getByTestId('transfer-queue')).toBeTruthy()
     await waitForEntries()
 
-    fireEvent.drop(screen.getByTestId('remote-list'), {
-      dataTransfer: dragLocalFile('a.txt'),
-    })
+    dragAndDrop(screen.getByTestId('local-entry-a.txt'), screen.getByTestId('remote-list'))
     await waitFor(() => expect(useTransferStore.getState().items).toHaveLength(1))
     const item = useTransferStore.getState().items[0]
     expect(item.id).toBe(5)
@@ -1695,9 +1683,7 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记
     await waitForEntries()
     await screen.findByTestId('remote-entry-r.txt')
 
-    fireEvent.drop(screen.getByTestId('local-list'), {
-      dataTransfer: dragRemoteFile('r.txt'),
-    })
+    dragAndDrop(screen.getByTestId('remote-entry-r.txt'), screen.getByTestId('local-list'))
     await waitFor(() => expect(useTransferStore.getState().items).toHaveLength(1))
     const item = useTransferStore.getState().items[0]
     expect(item.id).toBe(6)
@@ -1716,9 +1702,7 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记
     openPanel()
     await waitForEntries()
 
-    fireEvent.drop(screen.getByTestId('remote-list'), {
-      dataTransfer: dragLocalFile('a.txt'),
-    })
+    dragAndDrop(screen.getByTestId('local-entry-a.txt'), screen.getByTestId('remote-list'))
     const notice = await screen.findByTestId('remote-drop-notice')
     expect(notice.textContent).toContain('加入传输队列失败：upload failed')
     expect(useTransferStore.getState().items).toHaveLength(0)
@@ -1735,9 +1719,7 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记
     openPanel()
     await waitForEntries()
 
-    fireEvent.drop(screen.getByTestId('remote-list'), {
-      dataTransfer: dragLocalFile('a.txt'),
-    })
+    dragAndDrop(screen.getByTestId('local-entry-a.txt'), screen.getByTestId('remote-list'))
     await screen.findByTestId('conflict-dialog')
     await armConflictDialog()
     fireEvent.click(
@@ -1765,17 +1747,13 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记
     await waitForEntries()
 
     // 第一个冲突：对话框显示目标 /a.txt 与候选名。
-    fireEvent.drop(screen.getByTestId('remote-list'), {
-      dataTransfer: dragLocalFile('a.txt'),
-    })
+    dragAndDrop(screen.getByTestId('local-entry-a.txt'), screen.getByTestId('remote-list'))
     await screen.findByTestId('conflict-dialog')
     expect(screen.getByTestId('conflict-target').textContent).toBe('/a.txt')
     expect(screen.getByTestId('conflict-candidate').textContent).toContain('a (1).txt')
 
     // 对话框未处理时第二个冲突到达：请求入队，仍只显示第一个。
-    fireEvent.drop(screen.getByTestId('remote-list'), {
-      dataTransfer: dragLocalFile('b.txt'),
-    })
+    dragAndDrop(screen.getByTestId('local-entry-b.txt'), screen.getByTestId('remote-list'))
     await waitFor(() => expect(addCalls()).toHaveLength(2))
     expect(screen.getAllByTestId('conflict-dialog')).toHaveLength(1)
     expect(screen.getByTestId('conflict-target').textContent).toBe('/a.txt')
@@ -1812,13 +1790,9 @@ describe('SftpPanel 真实接线：onConflict → ConflictDialog 与入队登记
     openPanel()
     await waitForEntries()
 
-    fireEvent.drop(screen.getByTestId('remote-list'), {
-      dataTransfer: dragLocalFile('a.txt'),
-    })
+    dragAndDrop(screen.getByTestId('local-entry-a.txt'), screen.getByTestId('remote-list'))
     await screen.findByTestId('conflict-dialog')
-    fireEvent.drop(screen.getByTestId('remote-list'), {
-      dataTransfer: dragLocalFile('b.txt'),
-    })
+    dragAndDrop(screen.getByTestId('local-entry-b.txt'), screen.getByTestId('remote-list'))
     await waitFor(() => expect(addCalls()).toHaveLength(2))
     await armConflictDialog()
 

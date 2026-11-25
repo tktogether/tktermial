@@ -111,6 +111,20 @@ export interface LocalRoot {
   path: string
 }
 
+/** 系统拖入条目（`local_probe_entry` 行）：后端复核后的真实本地路径。 */
+export interface LocalProbeEntry {
+  /** 条目名（单层文件名，用于远端目标拼接与显示）。 */
+  name: string
+  /** 条目完整路径（入参原样回传）。 */
+  path: string
+  /** 是否为目录（链接类条目恒为 false：不跟随）。 */
+  is_dir: boolean
+  /** 文件大小（字节）；目录为 0。 */
+  size: number
+  /** 链接类条目（符号链接/junction/reparse point）：跳过、不传输。 */
+  is_symlink: boolean
+}
+
 /** `transfer://progress/{id}` 载荷。 */
 export interface TransferProgressPayload {
   bytes_done: number
@@ -357,6 +371,24 @@ export async function listLocalRoots(): Promise<LocalRoot[]> {
 /** 创建本地目录（递归创建父目录；已存在视为成功）。 */
 export async function createLocalDirectory(path: string): Promise<void> {
   await invoke('local_create_dir', { path })
+}
+
+/**
+ * 读取系统拖入的本地条目元数据（F5 Task 3）：后端校验绝对路径、存在性与
+ * 链接类型，不跟随链接。错误为稳定错误码字符串（`invalid-path` /
+ * `not-found` / `probe-failed: …`），调用方据此显示 i18n 提示且不发起入队。
+ */
+export async function probeLocalEntry(path: string): Promise<LocalProbeEntry> {
+  return invoke<LocalProbeEntry>('local_probe_entry', { path })
+}
+
+/**
+ * 在系统资源管理器中选中本地路径（拖出替代入口）。Windows 为
+ * `explorer.exe /select,`；非 Windows 以后端错误码 `unsupported-platform`
+ * 拒绝。`.part` 临时文件、不存在与非法路径均拒绝。
+ */
+export async function revealLocalPath(path: string): Promise<void> {
+  await invoke('local_reveal_path', { path })
 }
 
 // —— 事件 ——

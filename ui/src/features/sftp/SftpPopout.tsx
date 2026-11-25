@@ -3,6 +3,10 @@
 //! - 由 Rust 命令 `sftp_popout_open` 创建（无边框 1200×800、最小 720×480、
 //!   dragDrop 关闭）；启动上下文经 initialization_script 注入，App 顶层
 //!   路由到本组件，不加载主工作区/Vault 覆盖层；
+//! - 系统资源管理器拖入（F5 Task 3）：本窗口构建调用
+//!   `disable_drag_drop_handler()`，不接收 Tauri 拖放事件，因此 popout
+//!   不支持 OS 拖入（内部跨栏拖拽为 Pointer Events，仍可用）；主窗口
+//!   `dragDropEnabled: true`。该限制记录在 F5 Task 3 报告与计划中。
 //! - 独立标题栏：`data-tauri-drag-region` 拖拽区 + 文件标识 + 主机/会话名
 //!   + 最小化/最大化/关闭（复用 windowControls，不显示凭证）；
 //! - 内容复用 SftpContent（双栏 + 冲突队列 + 按当前主机过滤的传输队列）；

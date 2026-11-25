@@ -19,12 +19,20 @@
 //! - 状态：loading 骨架、empty（此目录为空）、error（按权限/SFTP 不可用/
 //!   其他分类的 i18n 原因 + 原始错误 title + 重试）；工具栏显式刷新用于
 //!   动作结果不确定后的对账，刷新不复位动作错误条；
-//! - 拖拽源：文件行 draggable，dataTransfer 的 `application/x-tk-remote`
-//!   携带 JSON `{path, name, is_dir, size}`；目录行 v1 不可拖拽
-//!   （draggable=false，title 提示）；
-//! - drop 目标（Task 9）：接受本地源的 `application/x-tk-local`，按 Upload
-//!   入队；目标目录为 drop 所在目录行路径，文件行/空白区取当前远端路径；
-//!   入栏高亮经 `data-drag-over` 由 DualPane 呈现。
+//! - 拖拽源（F5 Task 3 起 Pointer Events）：文件行按下并移动超过阈值后可
+//!   拖到本地栏；载荷为 `{path,name,is_dir,size}`。目录行不可拖拽；HTML5
+//!   draggable/dataTransfer 已移除（Windows 上 Tauri 系统拖入处理器使其不可用）。
+//! - drop 目标（Pointer Events）：接收本地源文件，按 Upload 入队；目标目录
+//!   为落点目录行路径，文件行/空白区取当前远端路径；入栏高亮由 DualPane 按
+//!   `data-drag-over` 呈现。
+//! - 系统资源管理器拖入（F5 Task 3）：DualPane 的窗口级拖放路由把落点在
+//!   本栏的 OS 路径交给 `onSystemUploadReady` 登记的处理器；逐项
+//!   `local_probe_entry` 复核（不存在/链接类跳过），目录递归复用
+//!   collectDirectoryTree，冲突与 applyAll 复用 F4 批量上传语义，空目录建
+//!   目录，结果以批次提示条呈现并刷新当前列表。
+//! - 在资源管理器中显示（F5 Task 3）：行右键菜单只对“已有本地副本”的远端
+//!   文件提供入口（下载历史中最近一条 done 的 localPath）；无副本、`.part`、
+//!   非 Windows 均以行内提示说明，不伪造拖出。
 //! - 临时文件清理（F2b Task 2）：工具栏“清理临时文件”按钮扫描当前远端
 //!   目录中由本应用生成的 `.part`，候选默认全选；确认后只删除勾选项并
 //!   刷新列表；会话号无效（未建立/断开）时按钮禁用并以 title 说明原因。
@@ -61,8 +69,8 @@ import {
   useMemo,
   useRef,
   useState,
-  type DragEvent,
   type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -100,29 +108,36 @@ import {
   useSftpViewContextStore,
 } from './sftpViewContext'
 import { useTransferStore, type EnqueueRequest } from './transferStore'
+import { useTransferHistoryStore } from './transferHistory'
 import {
-  LOCAL_DRAG_MIME,
-  REMOTE_DRAG_MIME,
   dropTargetDirectory,
-  hasDragMime,
   isSafeEntryName,
   joinLocalPath,
   joinRemotePath,
-  readDragPayload,
-  useDragOverSignal,
   type DropNotice,
   type LocalDragPayload,
+  type RemoteDragPayload,
 } from './dragDrop'
+import { beginInternalDrag, registerInternalDropHandler } from './pointerDrag'
+import {
+  classifyRevealError,
+  isPartPath,
+  revealFailureKey,
+} from './systemDrag'
 import {
   createBatchConflictHandler,
   createLocalDirectory,
   enqueueTransferWithConflict,
+  listLocalDirectory,
   listRemoteDirectory,
   mkdirRemote,
+  probeLocalEntry,
   remotePathExists,
   removeRemote,
   renameRemote,
+  revealLocalPath,
   type ConflictHandler,
+  type LocalProbeEntry,
   type RemoteEntry,
   type TransferAddResult,
   type TransferJob,
@@ -134,11 +149,9 @@ import {
   RecursionLimitError,
   collectDirectoryTree,
   resolveLocalTarget,
+  resolveRemoteTarget,
 } from './directoryTransfer'
 import { SFTP_ROW_HEIGHT, useVirtualList } from './virtualList'
-
-/** 拖拽源 MIME（Task 9 契约；定义在 dragDrop，保留此导出供既有引用）。 */
-export { REMOTE_DRAG_MIME } from './dragDrop'
 
 export interface RemoteBrowserProps {
   /** 视图上下文键（缺省 default；用于路径/排序/滚动隔离）。 */
@@ -149,8 +162,6 @@ export interface RemoteBrowserProps {
   sessionId: number
   /** 冲突处理回调（T10 以 ConflictDialog 注入；缺省时提示且不入队）。 */
   onConflict?: ConflictHandler
-  /** 跨栏拖拽入栏状态（DualPane 消费）。 */
-  onDragOverChange?: (over: boolean) => void
   /** 对侧（本地）当前路径；缺省表示不可用（批量下载禁用）。 */
   peerPath?: string
   /** 当前路径回传（DualPane 汇总后作为本地栏的 peerPath）。 */
@@ -159,6 +170,10 @@ export interface RemoteBrowserProps {
   refreshSignal?: number
   /** 批量下载完成（DualPane 据此刷新本地栏）。 */
   onBatchDownloaded?: () => void
+  /** 系统拖入上传处理器注册（DualPane 窗口级路由调用；卸载时传 null）。 */
+  onSystemUploadReady?: (
+    handler: ((paths: string[], targetDir: string) => void) | null,
+  ) => void
 }
 
 /** 批量操作结果提示：成功/部分失败（含原始错误 title）。 */
@@ -259,11 +274,11 @@ function RemoteBrowserView({
   hostId,
   sessionId,
   onConflict,
-  onDragOverChange,
   peerPath,
   onPathChange,
   refreshSignal,
   onBatchDownloaded,
+  onSystemUploadReady,
 }: RemoteBrowserViewProps) {
   const { t } = useTranslation()
   // 当前 contextKey 的初始视图：有保存路径直接加载，否则远端根 `/`。
@@ -289,8 +304,9 @@ function RemoteBrowserView({
   const scrollRestoreRef = useRef<number | null>(
     initialView.remoteScrollTop > 0 ? initialView.remoteScrollTop : null,
   )
-  const dragOver = useDragOverSignal(onDragOverChange)
   const [prompt, setPrompt] = useState<PromptState | null>(null)
+  // “在资源管理器中显示”失败/无本地副本提示（F5 Task 3，行内展示）。
+  const [revealNotice, setRevealNotice] = useState<DropNotice | null>(null)
   // 目录树弹出层（F4 Task 3）：不占栏宽，Esc/点外/关闭按钮关闭后焦点回入口。
   const [treeOpen, setTreeOpen] = useState(false)
   const treeButtonRef = useRef<HTMLButtonElement | null>(null)
@@ -1055,33 +1071,10 @@ function RemoteBrowserView({
       .catch(fail)
   }
 
-  // —— 远端侧 drop 目标（本地 → 远端 = Upload）——
-  // 只接受本地源 MIME；enter/leave 计数驱动 DualPane 入栏高亮。
+  // —— 远端侧 drop 目标（本地 → 远端 = Upload，Pointer Events）——
+  // 落点元素由 pointerDrag 传入；目录行/空白区目标解析与批量上传一致。
 
-  const handleDragEnter = (event: DragEvent<HTMLDivElement>): void => {
-    dragOver.enter(hasDragMime(event.dataTransfer, LOCAL_DRAG_MIME))
-  }
-
-  const handleDragOver = (event: DragEvent<HTMLDivElement>): void => {
-    if (!hasDragMime(event.dataTransfer, LOCAL_DRAG_MIME)) return
-    event.preventDefault()
-    if (event.dataTransfer !== null) event.dataTransfer.dropEffect = 'copy'
-    dragOver.over(true)
-  }
-
-  // leave 无条件递减：enter 已按 MIME 过滤，不兼容拖拽的深度恒为 0；避免
-  // 个别浏览器在 dragleave 阶段不再暴露 types 时高亮卡住。
-  const handleDragLeave = (): void => {
-    dragOver.leave(true)
-  }
-
-  const handleDrop = (event: DragEvent<HTMLDivElement>): void => {
-    const dataTransfer = event.dataTransfer
-    if (!hasDragMime(dataTransfer, LOCAL_DRAG_MIME)) return
-    event.preventDefault()
-    dragOver.reset()
-
-    const payload = readDragPayload<unknown>(dataTransfer, LOCAL_DRAG_MIME)
+  const handleInternalDrop = (payload: unknown, element: Element | null): void => {
     if (!isLocalDragPayload(payload)) {
       setDropNotice({ message: t('sftp.invalidDragPayload') })
       return
@@ -1091,7 +1084,7 @@ function RemoteBrowserView({
       return
     }
 
-    const targetDir = dropTargetDirectory(event.target, path)
+    const targetDir = dropTargetDirectory(element, path)
     setDropNotice(null)
     const job: TransferJob = {
       session_id: sessionId,
@@ -1127,23 +1120,312 @@ function RemoteBrowserView({
     )
   }
 
-  /** 文件行拖拽源：dataTransfer 携带远端路径/名称/大小/类型（下载侧消费）。 */
-  const startDrag = (entry: RemoteEntry) => (event: DragEvent<HTMLDivElement>): void => {
+  // 落点处理器随渲染刷新（闭包读取当前 path/sessionId）。
+  useEffect(() => registerInternalDropHandler('remote', handleInternalDrop))
+
+  /** 文件行按下登记为内部拖拽源（目录行不可拖拽，不登记）。 */
+  const startInternalDrag = (
+    entry: RemoteEntry,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ): void => {
+    if (entry.is_dir) return
     setDropNotice(null)
-    // 目录行 v1 不可拖拽（draggable=false）；此处防御性阻止外部误触发。
-    if (entry.is_dir) {
-      event.preventDefault()
-      setDropNotice({ message: t('sftp.directoryDragUnsupported') })
+    setRevealNotice(null)
+    const payload: RemoteDragPayload = {
+      path: entry.path,
+      name: entry.name,
+      is_dir: false,
+      size: entry.size,
+    }
+    beginInternalDrag({ side: 'remote', payload }, event)
+  }
+
+  /**
+   * 系统资源管理器拖入（F5 Task 3）：逐项复核元数据，文件入队、目录递归
+   * （父目录先建、空目录建、链接类跳过），冲突/applyAll 复用 F4 批量语义。
+   * 目标目录由 DualPane 按落点行解析后传入。
+   */
+  const handleSystemUpload = async (
+    rawPaths: string[],
+    targetDir: string,
+  ): Promise<void> => {
+    if (rawPaths.length === 0) {
+      setDropNotice({ message: t('sftp.systemDropEmptyPaths') })
       return
     }
-    event.dataTransfer?.setData(
-      REMOTE_DRAG_MIME,
-      JSON.stringify({
-        path: entry.path,
-        name: entry.name,
-        is_dir: false,
-        size: entry.size,
-      }),
+    if (!sessionValid) {
+      setDropNotice({ message: t('sftp.systemDropInvalidSession') })
+      return
+    }
+    if (batchBusy) {
+      setDropNotice({ message: t('sftp.systemDropBusy') })
+      return
+    }
+    // 记录起始目录：批量期间导航后不覆盖新目录的结果条。
+    const startPath = pathRef.current
+    setBatchBusy(true)
+    setBatchNotice(null)
+    setDropNotice(null)
+    setActionError(null)
+    setRevealNotice(null)
+    const requests: EnqueueRequest[] = []
+    const results: TransferAddResult[] = []
+    const details: string[] = []
+    let directories = 0
+    let files = 0
+    let skipped = 0
+    let symlinks = 0
+    let limited = 0
+    let unhandled = 0
+    let unsafe = 0
+    let invalid = 0
+    let failed = 0
+    const noteFailure = (label: string, error: string): void => {
+      if (details.length < 20) details.push(`${label}: ${error}`)
+    }
+    const batchOnConflict =
+      onConflict === undefined ? undefined : createBatchConflictHandler(onConflict)
+
+    /** 单个文件入队（冲突解析与 F4 批量上传一致）。 */
+    const enqueueFile = async (
+      probe: LocalProbeEntry,
+      remoteDir: string,
+    ): Promise<boolean> => {
+      const job: TransferJob = {
+        session_id: sessionId,
+        direction: 'upload',
+        local_path: probe.path,
+        remote_path: joinRemotePath(remoteDir, probe.name),
+      }
+      try {
+        const resolution = await enqueueTransferWithConflict(job, batchOnConflict)
+        if (resolution.outcome === 'queued' && resolution.results !== undefined) {
+          requests.push({
+            hostId,
+            sessionId,
+            direction: 'upload',
+            localPath: job.local_path,
+            remotePath: job.remote_path,
+            size: Number.isFinite(probe.size) && probe.size > 0 ? probe.size : 0,
+          })
+          results.push(...resolution.results)
+          return true
+        }
+        if (resolution.outcome === 'skipped') {
+          skipped += 1
+          return true
+        }
+        if (resolution.outcome === 'conflict-unhandled') {
+          unhandled += 1
+          return false
+        }
+        invalid += 1
+        return false
+      } catch (reason) {
+        failed += 1
+        noteFailure(probe.name, errorText(reason))
+        return false
+      }
+    }
+
+    for (const rawPath of rawPaths) {
+      let probe: LocalProbeEntry
+      try {
+        probe = await probeLocalEntry(rawPath)
+      } catch (reason) {
+        // 路径不写入提示详情：只说明有一项不可读取及后端原因。
+        failed += 1
+        noteFailure(t('sftp.systemDropOneItem'), errorText(reason))
+        continue
+      }
+      if (probe.is_symlink) {
+        symlinks += 1
+        continue
+      }
+      if (!isSafeEntryName(probe.name)) {
+        unsafe += 1
+        noteFailure(probe.name, t('sftp.unsafeEntryName'))
+        continue
+      }
+      if (!probe.is_dir) {
+        files += 1
+        await enqueueFile(probe, targetDir)
+        continue
+      }
+
+      let tree
+      try {
+        tree = await collectDirectoryTree(
+          { path: probe.path, name: probe.name },
+          listLocalDirectory,
+        )
+      } catch (reason) {
+        if (reason instanceof RecursionLimitError) {
+          limited += 1
+          noteFailure(
+            probe.name,
+            t(
+              reason.kind === 'depth'
+                ? 'sftp.recursionDepthExceeded'
+                : 'sftp.recursionNodesExceeded',
+              {
+                max:
+                  reason.kind === 'depth'
+                    ? MAX_RECURSION_DEPTH
+                    : MAX_RECURSION_NODES,
+              },
+            ),
+          )
+        } else {
+          failed += 1
+          noteFailure(probe.name, errorText(reason))
+        }
+        continue
+      }
+      directories += tree.directories.length
+      files += tree.files.length
+      symlinks += tree.symlinks
+      unsafe += tree.unsafe
+      for (const failure of tree.failures) {
+        failed += 1
+        noteFailure(
+          failure.path,
+          failure.error === RECURSIVE_INVALID_LISTING
+            ? t('sftp.invalidResponse')
+            : failure.error,
+        )
+      }
+
+      const rootTarget = joinRemotePath(targetDir, probe.name)
+      const failedRelative = new Set<string>()
+      const hasFailedAncestor = (relative: string): boolean => {
+        if (failedRelative.has('')) return true
+        const parts = relative.split('/')
+        for (let index = 1; index <= parts.length; index += 1) {
+          if (failedRelative.has(parts.slice(0, index).join('/'))) return true
+        }
+        return false
+      }
+      for (const directory of tree.directories) {
+        if (hasFailedAncestor(directory.relative)) {
+          failedRelative.add(directory.relative)
+          continue
+        }
+        const target = resolveRemoteTarget(rootTarget, directory.relative)
+        try {
+          const exists = await remotePathExists(sessionId, target)
+          if (!exists) await mkdirRemote(sessionId, target)
+        } catch (reason) {
+          failedRelative.add(directory.relative)
+          failed += 1
+          noteFailure(target, errorText(reason))
+        }
+      }
+      for (const file of tree.files) {
+        if (hasFailedAncestor(file.relative)) {
+          failed += 1
+          continue
+        }
+        const parent = resolveRemoteTarget(rootTarget, file.relative)
+        await enqueueFile(
+          {
+            name: file.name,
+            path: file.sourcePath,
+            is_dir: false,
+            size: file.size,
+            is_symlink: false,
+          },
+          parent,
+        )
+      }
+    }
+
+    if (requests.length > 0) {
+      await useTransferStore.getState().trackEnqueued(requests, results)
+    }
+    const queued = requests.length
+    setBatchBusy(false)
+    if (pathRef.current === startPath) {
+      const problems = failed + unhandled + unsafe + invalid + limited
+      setBatchNotice({
+        kind: problems > 0 ? 'partial' : 'success',
+        message: t('sftp.batchUploadSummary', {
+          queued,
+          directories,
+          files,
+          problems,
+        }),
+        detail: [
+          t('sftp.batchTransferDetail', {
+            skipped,
+            symlinks,
+            limited,
+            unhandled,
+            unsafe,
+            invalid,
+            failed,
+          }),
+          ...details,
+        ].join('\n'),
+      })
+    }
+    reload()
+  }
+
+  // 系统拖入处理器：DualPane 注册；闭包每次渲染更新，注册只建立稳定转发。
+  const systemUploadRef = useRef(handleSystemUpload)
+  useEffect(() => {
+    systemUploadRef.current = handleSystemUpload
+  })
+  useEffect(() => {
+    if (onSystemUploadReady === undefined) return
+    onSystemUploadReady((paths, targetDir) => {
+      void systemUploadRef.current(paths, targetDir)
+    })
+    return () => onSystemUploadReady(null)
+  }, [onSystemUploadReady])
+
+  /**
+   * 远端文件的本地副本（下载历史最近一条 done 的 local_path）。
+   * 目录不提供该入口；没有完成记录即视为“尚无本地副本”。
+   */
+  const localCopyFor = (entry: RemoteEntry): string | null => {
+    if (entry.is_dir) return null
+    const records = useTransferHistoryStore.getState().records
+    const record = records.find(
+      (candidate) =>
+        candidate.direction === 'download' &&
+        candidate.remotePath === entry.path &&
+        candidate.result === 'done',
+    )
+    return record?.localPath ?? null
+  }
+
+  /** 在资源管理器中显示本地副本：无副本/`.part`/平台不支持均行内提示。 */
+  const revealRemoteEntry = (entry: RemoteEntry): void => {
+    if (entry.is_dir) {
+      setRevealNotice({ message: t('sftp.revealRemoteDir') })
+      return
+    }
+    if (isPartPath(entry.name)) {
+      setRevealNotice({ message: t('sftp.revealPartFile') })
+      return
+    }
+    const localPath = localCopyFor(entry)
+    if (localPath === null || isPartPath(localPath)) {
+      setRevealNotice({ message: t(localPath === null ? 'sftp.revealMissing' : 'sftp.revealPartFile') })
+      return
+    }
+    setRevealNotice(null)
+    void revealLocalPath(localPath).then(
+      () => setRevealNotice(null),
+      (reason: unknown) => {
+        const detail = errorText(reason)
+        setRevealNotice({
+          message: t(revealFailureKey(classifyRevealError(reason)), { reason: detail }),
+          detail,
+        })
+      },
     )
   }
 
@@ -1151,10 +1433,15 @@ function RemoteBrowserView({
   const rowMenu = (entry: RemoteEntry, event: MouseEvent): void => {
     event.preventDefault()
     event.stopPropagation()
+    // 菜单宽约 160px、高约 120px：窄栏/靠右靠下时夹到窗口内，避免溢出。
     setMenu({
-      x: event.clientX,
-      y: event.clientY,
+      x: Math.min(event.clientX, Math.max(0, window.innerWidth - 160)),
+      y: Math.min(event.clientY, Math.max(0, window.innerHeight - 120)),
       entries: [
+        {
+          label: t('sftp.revealInExplorer'),
+          action: () => revealRemoteEntry(entry),
+        },
         { label: t('sftp.rename'), action: () => openRename(entry) },
         { label: t('sftp.delete'), danger: true, action: () => requestDelete(entry) },
       ],
@@ -1165,8 +1452,8 @@ function RemoteBrowserView({
   const blankMenu = (event: MouseEvent): void => {
     event.preventDefault()
     setMenu({
-      x: event.clientX,
-      y: event.clientY,
+      x: Math.min(event.clientX, Math.max(0, window.innerWidth - 160)),
+      y: Math.min(event.clientY, Math.max(0, window.innerHeight - 72)),
       entries: [{ label: t('sftp.newFolder'), action: openMkdir }],
     })
   }
@@ -1193,14 +1480,19 @@ function RemoteBrowserView({
         data-index={index}
         data-is-dir={isDir ? '1' : '0'}
         data-selected={selected ? '1' : '0'}
-        // 目录行 v1 不可拖拽（目录传输经选择后批量执行）；title 提示原因。
-        draggable={!isDir}
+        // 目录行不可拖拽（目录传输经选择后批量执行）；title 提示原因。
         title={
           isLink
             ? linkHint
             : isDir
               ? t('sftp.dragDirHint')
               : undefined
+        }
+        // 内部拖拽源（Pointer Events）：仅文件行；目录行不登记。
+        onPointerDown={
+          isDir
+            ? undefined
+            : (event) => startInternalDrag(entry, event)
         }
         // 批量进行中冻结选择（复选框/全选/清空/选择模式/行勾选），避免收尾覆盖
         // 用户中途改选；导航仍可经面包屑/上级进行，导航保护同 Task 1。
@@ -1214,7 +1506,6 @@ function RemoteBrowserView({
               : undefined
         }
         onContextMenu={(event) => rowMenu(entry, event)}
-        onDragStart={isDir ? undefined : startDrag(entry)}
       >
         {selecting && (
           <span className="sftp-row-check">
@@ -1306,10 +1597,6 @@ function RemoteBrowserView({
       data-name-filter={nameFilter}
       data-show-hidden={showHidden ? '1' : '0'}
       aria-busy={loading}
-      onDragEnter={handleDragEnter}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
     >
       <div className="sftp-toolbar">
         <nav className="sftp-breadcrumb" aria-label={t('sftp.path')}>
@@ -1616,6 +1903,16 @@ function RemoteBrowserView({
       {actionError !== null && (
         <div className="sftp-action-error" data-testid="remote-action-error" title={actionError}>
           {t('sftp.actionFailed', { reason: actionError })}
+        </div>
+      )}
+
+      {revealNotice !== null && (
+        <div
+          className="sftp-action-error"
+          data-testid="remote-reveal-notice"
+          title={revealNotice.detail ?? revealNotice.message}
+        >
+          {revealNotice.message}
         </div>
       )}
 

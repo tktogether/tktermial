@@ -48,7 +48,7 @@ use tk_core::store::{BookmarkStore, GroupStore};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::local_fs::{LocalEntryDto, LocalRootDto};
+use crate::local_fs::{LocalEntryDto, LocalProbeDto, LocalRootDto};
 use crate::session::{
     AppError, ConnectProgressMark, HostKeyInfo, HostKeyPromptKind, HostKeyReporter, SessionEvent,
     SessionId, SessionKind, SessionService,
@@ -2268,6 +2268,52 @@ pub async fn local_create_dir(path: String) -> Result<(), AppError> {
     .await
 }
 
+/// 读取系统拖入条目的元数据（F5 Task 3）：真实绝对路径、不跟随链接。
+///
+/// 路径只作为本地源；空/相对/含 `..` 或设备命名空间/不存在均拒绝，并以
+/// 稳定错误码拒绝（`invalid-path` / `not-found` / `probe-failed: {原因}`），
+/// 前端据此显示 i18n 提示且不发起任何入队。读取放在阻塞线程池并带
+/// [`LOCAL_LIST_TIMEOUT`]：离线 UNC/断开映射盘不得阻塞命令线程；错误信息
+/// 不含路径，避免把用户目录写入日志或提示详情。
+#[tauri::command]
+pub async fn local_probe_entry(path: String) -> Result<LocalProbeDto, String> {
+    match tokio::time::timeout(
+        LOCAL_LIST_TIMEOUT,
+        tokio::task::spawn_blocking(move || crate::local_fs::probe_entry(&path)),
+    )
+    .await
+    {
+        Err(_) => Err(String::from("probe-failed: timed out")),
+        Ok(Err(_)) => Err(String::from("probe-failed: task failed")),
+        Ok(Ok(Ok(entry))) => Ok(entry),
+        Ok(Ok(Err(error))) => Err(match error.kind() {
+            std::io::ErrorKind::InvalidInput => String::from("invalid-path"),
+            std::io::ErrorKind::NotFound => String::from("not-found"),
+            _ => format!("probe-failed: {error}"),
+        }),
+    }
+}
+
+/// 在系统资源管理器中选中本地路径（F5 Task 3 拖出替代入口）。
+///
+/// Windows 使用 `explorer.exe /select,`；非 Windows 返回
+/// `unsupported-platform`。空/相对/不存在/`.part` 临时文件都以稳定错误码
+/// 拒绝（`invalid-path` / `not-found` / `part-file`），不伪造平台能力，也不
+/// 把路径写入错误文案。
+#[tauri::command]
+pub async fn local_reveal_path(path: String) -> Result<(), String> {
+    match tokio::time::timeout(
+        LOCAL_LIST_TIMEOUT,
+        tokio::task::spawn_blocking(move || crate::local_fs::reveal_in_file_manager(&path)),
+    )
+    .await
+    {
+        Err(_) => Err(String::from("reveal-failed: timed out")),
+        Ok(Err(_)) => Err(String::from("reveal-failed: task failed")),
+        Ok(Ok(result)) => result,
+    }
+}
+
 // —— 临时文件（.part）扫描与受保护删除（F2b Task 1） ——
 //
 // 传输临时文件命名为 `{目标路径}.{transferId}.part`（见 [`part_path_for`]）。
@@ -2952,6 +2998,9 @@ async fn wait_for_popout_release(app: &AppHandle) -> Result<(), String> {
 
 /// 打开/聚焦当前会话弹出窗口：
 /// - `session_id` 必须为正；
+/// - 系统资源管理器拖入不在本窗口支持：构建调用
+///   `disable_drag_drop_handler()`，不接收 Tauri 拖放事件（主窗口
+///   `dragDropEnabled: true`；内部跨栏拖拽为 Pointer Events，popout 仍可用）；
 /// - 同会话重复点击 → 聚焦既有窗口（窗口可能被最小化，先还原）；
 /// - 不同会话 → 销毁旧窗口后按固定标签重建（单实例、不累积窗口）；
 /// - 失败返回可展示错误（前端以 action-error 显示，不用原生弹窗）。
