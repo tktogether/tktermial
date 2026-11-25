@@ -1361,13 +1361,15 @@ async fn verify_sha256_flag_applies_to_retry_attempts() {
             == 2
     })
     .await;
-    let jobs = fake.jobs.lock().expect("jobs lock");
-    let attempts: Vec<&TransferJob> = jobs.iter().filter(|job| job.id == id).collect();
+    let retry_verify_sha256 = {
+        let jobs = fake.jobs.lock().expect("jobs lock");
+        let attempts: Vec<&TransferJob> = jobs.iter().filter(|job| job.id == id).collect();
+        attempts[1].verify_sha256
+    };
     assert!(
-        attempts[1].verify_sha256,
+        retry_verify_sha256,
         "retry attempt snapshots the enabled setting"
     );
-    drop(jobs);
 
     eventually(|| find(&service, id).state == TransferState::Done).await;
 }

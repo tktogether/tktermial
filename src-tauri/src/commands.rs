@@ -537,12 +537,12 @@ impl AppState {
                 )));
             }
             // H2：host-owned 凭证只允许其 owner 主机引用（禁止复制到其他主机）。
-            if let Some(owner) = store.owner_of(credential_id) {
-                if owner != bookmark.id {
-                    return Err(AppError::Store(format!(
-                        "credential {credential_id} is host-owned by another bookmark"
-                    )));
-                }
+            if let Some(owner) = store.owner_of(credential_id)
+                && owner != bookmark.id
+            {
+                return Err(AppError::Store(format!(
+                    "credential {credential_id} is host-owned by another bookmark"
+                )));
             }
         }
         self.bookmarks.upsert(bookmark).map_err(store_error)
