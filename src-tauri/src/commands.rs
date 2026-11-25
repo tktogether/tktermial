@@ -335,9 +335,12 @@ impl AppState {
     /// - 凭证索引直接取 store 内存集合（`CredentialStore::all`），不重读盘。
     ///
     /// H2 崩溃恢复：解锁成功后清理孤儿 host-owned 绑定（owner 书签不存在，
-    /// 或 owner 存在但已不引用该凭证），见
+    /// 或 owner 存在但已不引用该凭证，且无其他书签引用），见
     /// [`Self::cleanup_orphan_host_bindings`]。清理持域锁写锁，保存失败会
     /// 回滚内存并让本次解锁报错（槽位保持 Locked，重试解锁即可再次清理）。
+    /// `bookmarks.json` 缺失时跳过清理（书签列表为空不代表主机真的全部删除，
+    /// 直接清理会把全部 host-owned 永久删除）；文件存在但列表为空仍按既有
+    /// 语义清理。
     pub fn vault_unlock(&self, password: &str) -> Result<(), AppError> {
         // 固定锁序 gate → vault：清理阶段需要域锁，若先持槽位锁再取域锁，
         // 会与“gate → vault”的删除路径构成死锁。已解锁时也仅多取一次域锁。
@@ -370,7 +373,18 @@ impl AppState {
         };
         // 凭证索引：直接复用 store 内存集合（不重读盘/重解密——第二次 KDF 消除）。
         let mut index = store.all();
-        Self::cleanup_orphan_host_bindings(&store, &mut index, &self.bookmarks)?;
+        // 数据安全：书签文件缺失时（用户数据丢失、另一实例尚未落盘等）内存
+        // 列表为空，此时清理会把所有 host-owned 当作孤儿永久删除。书签文件
+        // 存在才执行破坏性清理；文件存在但列表为空表示主机确实已全部删除。
+        let bookmarks_path = self.data_dir.join("bookmarks.json");
+        if bookmarks_path.exists() {
+            Self::cleanup_orphan_host_bindings(&store, &mut index, &self.bookmarks)?;
+        } else {
+            log::warn!(
+                "vault_unlock orphan_host_cleanup_skipped reason=bookmarks_file_missing path={}",
+                bookmarks_path.display()
+            );
+        }
         let store = Arc::new(store);
         *self
             .service
@@ -685,10 +699,11 @@ impl AppState {
 
     /// 解锁成功后的孤儿 host-owned 绑定清理（H2 崩溃恢复）。
     ///
-    /// 仅处理“带绑定”的条目（host-owned）：owner 书签不存在，或 owner 书签
-    /// 存在但 `credential_id` 已不是该凭证（主机删除/改绑中断）时，凭证与
-    /// 绑定一并删除；共享凭证（无绑定）永不触碰。绑定指向不存在凭证的残缺
-    /// 记录没有秘密可清，保持原样。
+    /// 仅处理“带绑定”的条目（host-owned）：**没有任何书签**引用该凭证时
+    ///（owner 书签不存在或已改绑，且无其他书签引用），凭证与绑定一并删除；
+    /// 任一其他书签仍旁路引用该凭证时保留并 warn——删除会让该引用悬空。
+    /// 共享凭证（无绑定）永不触碰。绑定指向不存在凭证的残缺记录没有秘密
+    /// 可清，保持原样。
     ///
     /// 调用方必须持 `credential_reference_gate` 写锁 + vault 槽位锁。先快照
     /// 凭证与绑定，删除后一次保存；保存失败按快照全量回滚内存（凭证、索引
@@ -710,10 +725,21 @@ impl AppState {
             let Some(credential) = snapshot.iter().find(|c| c.id == credential_id).cloned() else {
                 continue;
             };
-            let correctly_referenced = listed
+            // 数据安全：只要任一 bookmarks 引用该凭证就跳过清理。owner 正确
+            // 引用是正常绑定；owner 已删除/改绑但其他书签仍引用（历史旁路
+            // 引用、外部写入）时删除会让该引用指向不存在的凭证，故保留并告警。
+            let referenced_by: Vec<uuid::Uuid> = listed
                 .iter()
-                .any(|b| b.id == owner && b.credential_id == Some(credential_id));
-            if correctly_referenced {
+                .filter(|b| b.credential_id == Some(credential_id))
+                .map(|b| b.id)
+                .collect();
+            if !referenced_by.is_empty() {
+                if !referenced_by.contains(&owner) {
+                    log::warn!(
+                        "vault_unlock orphan_host_owned_kept id={credential_id} owner={owner} \
+                         referenced_by={referenced_by:?} reason=bypass_reference"
+                    );
+                }
                 continue;
             }
             store.delete(credential_id).map_err(cred_error)?;
@@ -5526,6 +5552,183 @@ mod unlock_tests {
         let reopened = AppState::init(&dir).expect("reinit");
         reopened.vault_unlock(MASTER).expect("unlock");
         assert!(reopened.vault_list().expect("list after reload").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 数据安全：owner 删除或改绑后，若第二台书签（旁路引用、历史数据）仍
+    /// 引用该 host-owned 凭证，解锁清理必须跳过——否则第二台引用指向已
+    /// 删除凭证。清除旁路引用后再次解锁才清理。
+    #[test]
+    fn unlock_keeps_host_owned_with_external_reference() {
+        let dir = temp_dir("unlock-bypass-reference");
+        let (deleted_owner, deleted_credential, repointed_owner, repointed_credential, bypasses) = {
+            let state = AppState::init(&dir).expect("init");
+            state.vault_create(MASTER).expect("create vault");
+
+            // 1) owner 书签被删除（主机删除流程中断）+ 第二台旁路引用。
+            let (deleted_owner, deleted_credential) = host_fixture(&state, "deleted-owner");
+            state.bookmarks.delete(deleted_owner).expect("delete owner bookmark");
+            let deleted_bypass = bookmark_with(Some(deleted_credential), "bypass-deleted");
+            state
+                .bookmarks
+                .upsert(deleted_bypass.clone())
+                .expect("seed bypass for deleted owner");
+
+            // 2) owner 书签存在但 credential_id 已改空（改绑中断）+ 第二台旁路引用。
+            let (repointed_owner, repointed_credential) = host_fixture(&state, "repointed-owner");
+            let mut repointed = state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == repointed_owner)
+                .expect("repointed owner present");
+            repointed.credential_id = None;
+            state.bookmarks.upsert(repointed).expect("unlink owner bookmark");
+            let repointed_bypass = bookmark_with(Some(repointed_credential), "bypass-repointed");
+            state
+                .bookmarks
+                .upsert(repointed_bypass.clone())
+                .expect("seed bypass for repointed owner");
+
+            (
+                deleted_owner,
+                deleted_credential,
+                repointed_owner,
+                repointed_credential,
+                [deleted_bypass.id, repointed_bypass.id],
+            )
+        };
+
+        let reopened = AppState::init(&dir).expect("reinit");
+        reopened
+            .vault_unlock(MASTER)
+            .expect("unlock keeps externally referenced bindings");
+        let list = reopened.vault_list().expect("list after unlock");
+        assert_eq!(
+            list.len(),
+            2,
+            "host-owned with bypass references must be kept: {list:?}"
+        );
+        let deleted = list
+            .iter()
+            .find(|c| c.id == deleted_credential)
+            .expect("deleted-owner credential kept");
+        assert_eq!(deleted.scope, "host");
+        assert_eq!(deleted.owner_bookmark_id, Some(deleted_owner));
+        let repointed = list
+            .iter()
+            .find(|c| c.id == repointed_credential)
+            .expect("repointed-owner credential kept");
+        assert_eq!(repointed.scope, "host");
+        assert_eq!(repointed.owner_bookmark_id, Some(repointed_owner));
+        for (bypass_id, credential_id) in [
+            (bypasses[0], deleted_credential),
+            (bypasses[1], repointed_credential),
+        ] {
+            assert_eq!(
+                reopened
+                    .bookmarks
+                    .list()
+                    .into_iter()
+                    .find(|b| b.id == bypass_id)
+                    .expect("bypass bookmark present")
+                    .credential_id,
+                Some(credential_id),
+                "bypass reference must not dangle after unlock"
+            );
+        }
+
+        // 落盘未改写：再次重开仍保留。
+        drop(reopened);
+        let again = AppState::init(&dir).expect("reinit again");
+        again.vault_unlock(MASTER).expect("unlock again");
+        assert_eq!(
+            again.vault_list().expect("list after second unlock").len(),
+            2,
+            "skipped cleanup must not persist any deletion"
+        );
+
+        // 清除两处旁路引用后，解锁清理成功。
+        for bypass_id in bypasses {
+            let mut bypass = again
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == bypass_id)
+                .expect("bypass bookmark present");
+            bypass.credential_id = None;
+            again.bookmarks.upsert(bypass).expect("clear bypass reference");
+        }
+        drop(again);
+
+        let cleaned = AppState::init(&dir).expect("reinit after references cleared");
+        cleaned
+            .vault_unlock(MASTER)
+            .expect("unlock cleans once unreferenced");
+        assert!(
+            cleaned.vault_list().expect("list after cleanup").is_empty(),
+            "orphans removed after bypass references cleared"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 数据安全：bookmarks.json 缺失时（书签丢失或另一实例陈旧状态）解锁
+    /// 不得清理 host-owned（空书签列表不代表主机真的全部删除）。恢复书签
+    /// 文件后保留；文件存在但列表为空（真实全部删除）仍按既有语义清理。
+    #[test]
+    fn unlock_skips_cleanup_when_bookmarks_file_missing() {
+        let dir = temp_dir("unlock-missing-bookmarks");
+        let (owner_id, credential_id) = {
+            let state = AppState::init(&dir).expect("init");
+            state.vault_create(MASTER).expect("create vault");
+            host_fixture(&state, "owned-host")
+        };
+        let bookmarks_path = dir.join("bookmarks.json");
+        let backup = std::fs::read(&bookmarks_path).expect("read bookmarks file");
+        std::fs::remove_file(&bookmarks_path).expect("simulate missing bookmarks file");
+
+        // 文件缺失 → 加载为空列表；解锁必须跳过破坏性清理。
+        let reopened = AppState::init(&dir).expect("reinit without bookmarks");
+        assert!(
+            reopened.bookmarks.list().is_empty(),
+            "missing file loads empty bookmarks"
+        );
+        reopened
+            .vault_unlock(MASTER)
+            .expect("unlock skips cleanup without bookmarks file");
+        let list = reopened.vault_list().expect("list after guarded unlock");
+        assert_eq!(
+            list.len(),
+            1,
+            "host-owned must survive missing bookmarks: {list:?}"
+        );
+        assert_eq!(list[0].id, credential_id);
+        assert_eq!(list[0].scope, "host");
+        assert_eq!(list[0].owner_bookmark_id, Some(owner_id));
+
+        // 恢复书签文件并重开：正常引用保留（同时证明上一轮未改写磁盘）。
+        drop(reopened);
+        std::fs::write(&bookmarks_path, &backup).expect("restore bookmarks file");
+        let reopened = AppState::init(&dir).expect("reinit with restored bookmarks");
+        reopened
+            .vault_unlock(MASTER)
+            .expect("unlock with restored references");
+        let list = reopened.vault_list().expect("list after restore");
+        assert_eq!(list.len(), 1, "correct owner reference keeps credential");
+        assert_eq!(list[0].owner_bookmark_id, Some(owner_id));
+
+        // 文件存在但书签列表为空（真实全部删除）：仍按既有语义清理。
+        drop(reopened);
+        std::fs::write(&bookmarks_path, br#"{"bookmarks":[],"groups":[]}"#)
+            .expect("write empty bookmarks document");
+        let cleaned = AppState::init(&dir).expect("reinit with empty bookmarks");
+        cleaned
+            .vault_unlock(MASTER)
+            .expect("unlock cleans with empty bookmarks file");
+        assert!(
+            cleaned.vault_list().expect("list after cleanup").is_empty(),
+            "empty bookmark list plus existing file still cleans orphans"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
