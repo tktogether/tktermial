@@ -7,16 +7,21 @@
 //! - [`SshSession::shell_channel`]：申请会话通道并请求 pty + shell，返回的
 //!   `russh::Channel` 供终端层直接读写。
 //! - [`SshSession::disconnect`]：发送断开报文；已断开的会话为无操作。
+//! - [`SftpSession::sha256_remote`]：校验读取（F5 Task 5-3b）——远端文件
+//!   分块 SHA256，每块消费共享带宽预算；本地等价实现为
+//!   [`sha256_local_file`]（不受网络限速）。
 //! - 状态语义对齐 design-spec §7 图签状态格（未校验/协商中/已建立/失败/断开）；
 //!   本模块只提供协议层原语，状态推进由上层会话服务（Task 8）驱动。
 
 mod auth;
 mod bandwidth;
+mod hash;
 mod hostkeys;
 mod sftp;
 
 pub use auth::{load_key, SshAuth};
 pub use bandwidth::BandwidthLimiter;
+pub use hash::{ensure_sha256_match, sha256_local_file};
 pub use hostkeys::{
     HostKeyConfirm, HostKeyDecision, HostKeyPrompt, HostKeyPromptInfo, KnownHostEntry, KnownHosts,
     ReplaceOutcome,

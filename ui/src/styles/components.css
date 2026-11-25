@@ -2674,7 +2674,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--dim-strong);
 }
 
-/* 二选一选项（主题 / 光标闪烁）：视觉 1px 外框用内描边，内部 label
+/* 二选一选项（主题 / 光标闪烁 / 完成校验）：视觉 1px 外框用内描边，内部 label
  * 实际高度 44px（不被边框吃掉命中区）；描边盖在选项底色之上。选中
  * --sel + 2px 下缘。 */
 .settings-choice-group {
@@ -2687,6 +2687,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-theme-group { width: 220px; }
 .settings-blink-group { width: 160px; }
+/* 完成校验二选一（关/开）：与光标闪烁同宽，保持参数列对齐。 */
+.settings-verify-group { width: 160px; }
 .settings-choice {
   position: relative;
   flex: 1;

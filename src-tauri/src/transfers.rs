@@ -105,6 +105,10 @@ pub struct TransferJob {
     pub part_path: String,
     pub offset: u64,
     pub size: u64,
+    /// 完成 SHA256 校验开关快照（尝试启动时的全局设置）：为 true 时执行器
+    /// 在 finalize 前比较源与目标哈希，不一致使任务失败并保留 `.part`。
+    /// 进行中的任务不补校验，之后开始/重试的尝试读取新设置。
+    pub verify_sha256: bool,
 }
 
 /// 服务发出的事件（A4 转 Tauri 事件名/载荷）。
@@ -301,6 +305,9 @@ struct ServiceInner {
     gate: Arc<ConcurrencyGate>,
     /// 全局限速器：所有任务与之后发起的任务共享同一额度（0 = 不限）。
     bandwidth: Arc<BandwidthLimiter>,
+    /// 完成后 SHA256 校验开关（默认关闭）：每次尝试启动时快照进
+    /// [`TransferJob::verify_sha256`]，只影响之后开始/重试的任务。
+    verify_sha256: AtomicBool,
     records: Mutex<HashMap<u64, Arc<Record>>>,
     /// 已关闭会话；其 bound 任务不得 resume，排队任务启动前即转 Paused。
     closed_sessions: Mutex<HashSet<u64>>,
@@ -351,6 +358,7 @@ impl TransferService {
                 hooks,
                 gate: Arc::new(ConcurrencyGate::new(DEFAULT_CONCURRENT_TRANSFERS)),
                 bandwidth,
+                verify_sha256: AtomicBool::new(false),
                 records: Mutex::new(HashMap::new()),
                 closed_sessions: Mutex::new(HashSet::new()),
                 next_id: AtomicU64::new(1),
@@ -392,6 +400,19 @@ impl TransferService {
     /// 当前带宽限额（字节/秒，0 = 不限；设置页回读/测试用）。
     pub fn bandwidth_limit_bytes_per_sec(&self) -> u64 {
         self.inner.bandwidth.limit()
+    }
+
+    /// 设置完成 SHA256 校验开关（默认关闭）。
+    ///
+    /// 只影响之后开始或重试的尝试：每次尝试启动时快照当前值，进行中的
+    /// 传输不中断、不补校验。
+    pub fn set_verify_sha256(&self, enabled: bool) {
+        self.inner.verify_sha256.store(enabled, Ordering::SeqCst);
+    }
+
+    /// 当前完成校验开关（设置回读/测试用）。
+    pub fn verify_sha256(&self) -> bool {
+        self.inner.verify_sha256.load(Ordering::SeqCst)
     }
 
     /// 入队并返回任务 id（`item.id` 被服务覆盖）。
@@ -852,6 +873,7 @@ impl ServiceInner {
                 part_path: data.item.part_path.clone(),
                 offset: part_len,
                 size: data.item.size,
+                verify_sha256: self.verify_sha256.load(Ordering::SeqCst),
             };
             (job, data.token.clone(), Arc::clone(&data.reported), Arc::clone(&data.generation))
         };

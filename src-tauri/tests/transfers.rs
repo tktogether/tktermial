@@ -54,6 +54,8 @@ struct Fake {
     max_active: AtomicUsize,
     /// 每次传输入口记录 `(id, offset)`。
     starts: Mutex<Vec<(u64, u64)>>,
+    /// 每次传输入口的完整任务快照（尝试级设置证据，如 SHA256 校验开关）。
+    jobs: Mutex<Vec<TransferJob>>,
     /// 每次传输入口记录 `(id, 入口时同时传输数)`（并发准入证据）。
     start_active: Mutex<Vec<(u64, usize)>>,
     /// `.part` 实际长度（按 part_path）；权威续传点由服务读取。
@@ -99,6 +101,10 @@ impl Fake {
             .lock()
             .expect("starts lock")
             .push((job.id, job.offset));
+        self.jobs
+            .lock()
+            .expect("jobs lock")
+            .push(job.clone());
         self.start_active
             .lock()
             .expect("start active lock")
@@ -287,6 +293,7 @@ fn make_fake(
         active: AtomicUsize::new(0),
         max_active: AtomicUsize::new(0),
         starts: Mutex::new(Vec::new()),
+        jobs: Mutex::new(Vec::new()),
         start_active: Mutex::new(Vec::new()),
         written: Mutex::new(HashMap::new()),
         fingerprint: Mutex::new(TransferFingerprint {
@@ -1270,4 +1277,108 @@ async fn bandwidth_defaults_to_unlimited() {
     let (fake, _stops, _gate) = make_fake(FakeMode::Block, 0);
     let service = make_service(&fake);
     assert_eq!(service.bandwidth_limit_bytes_per_sec(), 0);
+}
+
+/// 23. 完成 SHA256 校验开关：默认关闭；设置 true/false 生效；每次尝试启动
+/// 时快照当前值（任务创建后改设置不影响此任务，重试读取新值）。
+#[tokio::test]
+async fn verify_sha256_flag_snapshots_into_each_attempt() {
+    let (fake, _stops, gate) = make_fake(FakeMode::Block, 0);
+    let service = make_service(&fake);
+    assert!(!service.verify_sha256(), "verification defaults to off");
+
+    let off_id = service.add(item(1, "verify-default-off.part", 0));
+    eventually(|| job_of(&fake, off_id).is_some()).await;
+    assert!(
+        !job_of(&fake, off_id).expect("job recorded").verify_sha256,
+        "attempt started with the default setting"
+    );
+
+    service.set_verify_sha256(true);
+    assert!(service.verify_sha256());
+    let on_id = service.add(item(1, "verify-enabled.part", 0));
+    eventually(|| job_of(&fake, on_id).is_some()).await;
+    assert!(
+        job_of(&fake, on_id).expect("job recorded").verify_sha256,
+        "attempt snapshots the enabled setting"
+    );
+
+    // 任务启动后关闭：进行中的任务不补校验，之后开始的尝试读取新值。
+    service.set_verify_sha256(false);
+    assert!(!service.verify_sha256());
+    assert!(
+        job_of(&fake, on_id).expect("job recorded").verify_sha256,
+        "in-flight attempt keeps its snapshot"
+    );
+    let later_id = service.add(item(1, "verify-disabled.part", 0));
+    eventually(|| job_of(&fake, later_id).is_some()).await;
+    assert!(
+        !job_of(&fake, later_id).expect("job recorded").verify_sha256,
+        "later attempts use the new setting"
+    );
+
+    gate.send(true).expect("release blocked transfers");
+    eventually(|| count_state(&service, TransferState::Done) == 3).await;
+}
+
+/// 24. 重试读取当前开关：失败任务在开启校验后重试，新尝试携带 true。
+#[tokio::test]
+async fn verify_sha256_flag_applies_to_retry_attempts() {
+    let (fake, _stops, _gate) = make_fake(
+        FakeMode::Stream {
+            chunk: 1,
+            delay: Duration::from_millis(1),
+        },
+        0,
+    );
+    let service = make_service(&fake);
+    fake.finalize_error
+        .lock()
+        .expect("finalize error lock")
+        .replace(String::from("injected finalize failure"));
+    let id = service.add(item(1, "verify-retry.part", 0));
+    eventually(|| find(&service, id).state == TransferState::Failed).await;
+    assert!(
+        !job_of(&fake, id)
+            .expect("first attempt recorded")
+            .verify_sha256,
+        "first attempt ran with the default setting"
+    );
+
+    fake.finalize_error
+        .lock()
+        .expect("finalize error lock")
+        .take();
+    service.set_verify_sha256(true);
+    service.retry(id).expect("retry failed transfer");
+    eventually(|| {
+        fake.jobs
+            .lock()
+            .expect("jobs lock")
+            .iter()
+            .filter(|job| job.id == id)
+            .count()
+            == 2
+    })
+    .await;
+    let jobs = fake.jobs.lock().expect("jobs lock");
+    let attempts: Vec<&TransferJob> = jobs.iter().filter(|job| job.id == id).collect();
+    assert!(
+        attempts[1].verify_sha256,
+        "retry attempt snapshots the enabled setting"
+    );
+    drop(jobs);
+
+    eventually(|| find(&service, id).state == TransferState::Done).await;
+}
+
+/// 记录中该任务的最近一次尝试快照。
+fn job_of(fake: &Arc<Fake>, id: u64) -> Option<TransferJob> {
+    fake.jobs
+        .lock()
+        .expect("jobs lock")
+        .iter()
+        .rev()
+        .find(|job| job.id == id)
+        .cloned()
 }

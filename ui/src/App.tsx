@@ -107,6 +107,7 @@ import SettingsDialog from './features/settings/SettingsDialog'
 import {
   applyTransferBandwidth,
   applyTransferConcurrency,
+  applyTransferSha256,
   useTransferSettingsStore,
 } from './features/settings/transferSettings'
 import { readPopoutBootstrap } from './features/sftp/popoutQuery'
@@ -341,6 +342,8 @@ function AppShell() {
   const transferConcurrencyAppliedRef = useRef(false)
   // 传输带宽设置（F5 Task 5-3a）：同上，启动时只应用一次。
   const transferBandwidthAppliedRef = useRef(false)
+  // 完成 SHA256 校验设置（F5 Task 5-3b）：同上，启动时只应用一次。
+  const transferSha256AppliedRef = useRef(false)
   // 指纹缓存刷新代际（E2 顺手②）：并发刷新只采用最后一次请求结果，防止
   // 先发后到的旧快照覆盖新记录。
   const knownHostsRequestGenRef = useRef(0)
@@ -460,6 +463,15 @@ function AppShell() {
     transferBandwidthAppliedRef.current = true
     const { bandwidthKBps } = useTransferSettingsStore.getState().settings
     void applyTransferBandwidth(bandwidthKBps).catch(() => {})
+  }, [])
+
+  // 启动应用持久化的完成 SHA256 校验（F5 Task 5-3b）：同样只执行一次，
+  // 失败静默（不阻断启动，设置页修改时显示错误）。
+  useEffect(() => {
+    if (transferSha256AppliedRef.current) return
+    transferSha256AppliedRef.current = true
+    const { verifySha256 } = useTransferSettingsStore.getState().settings
+    void applyTransferSha256(verifySha256).catch(() => {})
   }, [])
 
   useEffect(() => {

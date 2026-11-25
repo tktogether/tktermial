@@ -76,6 +76,8 @@ pub fn run() {
       commands::transfer_retry,
       commands::transfer_set_concurrency,
       commands::transfer_set_bandwidth,
+      // 完成 SHA256 校验开关（F5 Task 5-3b）
+      commands::transfer_set_sha256,
       commands::remote_list,
       commands::remote_stat_exists,
       // 远端管理动作（M2a Task 7：新建目录/重命名/删除薄封装）

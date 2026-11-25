@@ -1,14 +1,15 @@
-//! 传输设置 store 测试（F5 Task 5-2 / 5-3a）。
+//! 传输设置 store 测试（F5 Task 5-2 / 5-3a / 5-3b）。
 //!
 //! 契约：
-//! - 键固定为 `tk-transfer-settings`，值 `{concurrency, bandwidthKBps}`；
-//!   默认并发 3、带宽 0（不限）；
+//! - 键固定为 `tk-transfer-settings`，值 `{concurrency, bandwidthKBps,
+//!   verifySha256}`；默认并发 3、带宽 0（不限）、完成校验关闭；
 //! - 并发仅接受 1–5 的整数；带宽仅接受 0 或 64–1_048_576 的整数 KB/s；
-//!   损坏/越界逐字段回退默认；
-//! - `setConcurrency`/`setBandwidthKBps` 对非法值无操作，相同值不重复写盘，
-//!   写盘必须保留另一字段（5-2 评审 Minor #9）；
-//! - `applyTransferConcurrency()` / `applyTransferBandwidth()` 调对应命令，
-//!   失败抛出；共用模块级 promise chain 串行化，避免启动时旧值覆盖新值。
+//!   完成校验仅接受布尔值；损坏/越界逐字段回退默认；
+//! - 各 setter 对非法值无操作，相同值不重复写盘，写盘必须保留其他字段
+//!   （5-2 评审 Minor #9）；
+//! - `applyTransferConcurrency()` / `applyTransferBandwidth()` /
+//!   `applyTransferSha256()` 调对应命令，失败抛出；共用模块级 promise
+//!   chain 串行化，避免启动时旧值覆盖新值。
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
@@ -17,8 +18,10 @@ import {
   TRANSFER_BANDWIDTH_MAX,
   TRANSFER_BANDWIDTH_MIN,
   TRANSFER_SETTINGS_STORAGE_KEY,
+  TRANSFER_VERIFY_SHA256_DEFAULT,
   applyTransferBandwidth,
   applyTransferConcurrency,
+  applyTransferSha256,
   parseTransferSettings,
   readTransferSettings,
   useTransferSettingsStore,
@@ -67,14 +70,16 @@ beforeEach(() => {
 })
 
 describe('持久化键与默认值', () => {
-  it('键名固定为 tk-transfer-settings，默认并发 3、带宽 0', () => {
+  it('键名固定为 tk-transfer-settings，默认并发 3、带宽 0、校验关闭', () => {
     expect(TRANSFER_SETTINGS_STORAGE_KEY).toBe('tk-transfer-settings')
     expect(DEFAULT_TRANSFER_SETTINGS).toEqual({
       concurrency: 3,
       bandwidthKBps: 0,
+      verifySha256: false,
     })
     expect(TRANSFER_BANDWIDTH_MIN).toBe(64)
     expect(TRANSFER_BANDWIDTH_MAX).toBe(1_048_576)
+    expect(TRANSFER_VERIFY_SHA256_DEFAULT).toBe(false)
   })
 
   it('无持久化值时 load() 得到默认值', () => {
@@ -83,6 +88,7 @@ describe('持久化键与默认值', () => {
     expect(useTransferSettingsStore.getState().settings).toEqual({
       concurrency: 3,
       bandwidthKBps: 0,
+      verifySha256: false,
     })
   })
 })
@@ -90,20 +96,26 @@ describe('持久化键与默认值', () => {
 describe('解析与损坏回退', () => {
   it('接受 1–5 的整数并发与 0/64–1048576 的整数带宽', () => {
     for (const concurrency of [1, 2, 3, 4, 5]) {
-      expect(parseTransferSettings({ concurrency, bandwidthKBps: 0 })).toEqual({
-        concurrency,
-        bandwidthKBps: 0,
-      })
+      expect(
+        parseTransferSettings({
+          concurrency,
+          bandwidthKBps: 0,
+          verifySha256: false,
+        }),
+      ).toEqual({ concurrency, bandwidthKBps: 0, verifySha256: false })
     }
     for (const bandwidthKBps of [0, 64, 512, 1_048_576]) {
-      expect(parseTransferSettings({ concurrency: 3, bandwidthKBps })).toEqual({
-        concurrency: 3,
-        bandwidthKBps,
-      })
+      expect(
+        parseTransferSettings({
+          concurrency: 3,
+          bandwidthKBps,
+          verifySha256: true,
+        }),
+      ).toEqual({ concurrency: 3, bandwidthKBps, verifySha256: true })
     }
   })
 
-  it('并发越界/非整数回退 3，带宽保持有效值', () => {
+  it('并发越界/非整数回退 3，其他字段保持有效值', () => {
     for (const concurrency of [
       0,
       6,
@@ -118,12 +130,16 @@ describe('解析与损坏回退', () => {
       undefined,
     ]) {
       expect(
-        parseTransferSettings({ concurrency, bandwidthKBps: 512 }),
-      ).toEqual({ concurrency: 3, bandwidthKBps: 512 })
+        parseTransferSettings({
+          concurrency,
+          bandwidthKBps: 512,
+          verifySha256: true,
+        }),
+      ).toEqual({ concurrency: 3, bandwidthKBps: 512, verifySha256: true })
     }
   })
 
-  it('带宽非法（63/1048577/小数/NaN/非数字）回退 0，并发保持有效值', () => {
+  it('带宽非法（63/1048577/小数/NaN/非数字）回退 0，其他字段保持有效值', () => {
     for (const bandwidthKBps of [
       1,
       63,
@@ -137,8 +153,33 @@ describe('解析与损坏回退', () => {
       undefined,
     ]) {
       expect(
-        parseTransferSettings({ concurrency: 5, bandwidthKBps }),
-      ).toEqual({ concurrency: 5, bandwidthKBps: 0 })
+        parseTransferSettings({
+          concurrency: 5,
+          bandwidthKBps,
+          verifySha256: true,
+        }),
+      ).toEqual({ concurrency: 5, bandwidthKBps: 0, verifySha256: true })
+    }
+  })
+
+  it('完成校验非布尔回退 false，其他字段保持有效值', () => {
+    for (const verifySha256 of [
+      'true',
+      'false',
+      1,
+      0,
+      null,
+      undefined,
+      {},
+      [],
+    ]) {
+      expect(
+        parseTransferSettings({
+          concurrency: 4,
+          bandwidthKBps: 1024,
+          verifySha256,
+        }),
+      ).toEqual({ concurrency: 4, bandwidthKBps: 1024, verifySha256: false })
     }
   })
 
@@ -147,17 +188,33 @@ describe('解析与损坏回退', () => {
       expect(parseTransferSettings(value)).toEqual({
         concurrency: 3,
         bandwidthKBps: 0,
+        verifySha256: false,
       })
     }
   })
 
-  it('逐字段解析：一侧损坏不影响另一侧', () => {
+  it('逐字段解析：一侧损坏不影响其他字段', () => {
     expect(
-      parseTransferSettings({ concurrency: 0, bandwidthKBps: 1024 }),
-    ).toEqual({ concurrency: 3, bandwidthKBps: 1024 })
-    expect(parseTransferSettings({ concurrency: 4, bandwidthKBps: 63 })).toEqual(
-      { concurrency: 4, bandwidthKBps: 0 },
-    )
+      parseTransferSettings({
+        concurrency: 0,
+        bandwidthKBps: 1024,
+        verifySha256: true,
+      }),
+    ).toEqual({ concurrency: 3, bandwidthKBps: 1024, verifySha256: true })
+    expect(
+      parseTransferSettings({
+        concurrency: 4,
+        bandwidthKBps: 63,
+        verifySha256: true,
+      }),
+    ).toEqual({ concurrency: 4, bandwidthKBps: 0, verifySha256: true })
+    expect(
+      parseTransferSettings({
+        concurrency: 4,
+        bandwidthKBps: 512,
+        verifySha256: 'yes',
+      }),
+    ).toEqual({ concurrency: 4, bandwidthKBps: 512, verifySha256: false })
   })
 
   it('持久化坏 JSON / 越界值 → 默认', () => {
@@ -172,39 +229,65 @@ describe('解析与损坏回退', () => {
       '{"concurrency":"4"}',
       '{"bandwidthKBps":63}',
       '{"bandwidthKBps":1048577}',
+      '{"verifySha256":"true"}',
+      '{"verifySha256":1}',
     ]) {
       seed(raw)
       useTransferSettingsStore.getState().load()
       expect(useTransferSettingsStore.getState().settings).toEqual({
         concurrency: 3,
         bandwidthKBps: 0,
+        verifySha256: false,
       })
     }
   })
 
-  it('读取合法持久化值', () => {
-    seed(JSON.stringify({ concurrency: 5, bandwidthKBps: 2048 }))
+  it('读取合法持久化值（含三字段）', () => {
+    seed(
+      JSON.stringify({
+        concurrency: 5,
+        bandwidthKBps: 2048,
+        verifySha256: true,
+      }),
+    )
     expect(readTransferSettings()).toEqual({
       concurrency: 5,
       bandwidthKBps: 2048,
+      verifySha256: true,
     })
     useTransferSettingsStore.getState().load()
     expect(useTransferSettingsStore.getState().settings).toEqual({
       concurrency: 5,
       bandwidthKBps: 2048,
+      verifySha256: true,
+    })
+  })
+
+  it('旧版两字段载荷读取后补全 verifySha256=false', () => {
+    seed(JSON.stringify({ concurrency: 2, bandwidthKBps: 128 }))
+    expect(readTransferSettings()).toEqual({
+      concurrency: 2,
+      bandwidthKBps: 128,
+      verifySha256: false,
     })
   })
 })
 
 describe('setConcurrency', () => {
-  it('合法值写入内存并持久化，且保留 bandwidthKBps', () => {
+  it('合法值写入内存并持久化，且保留 bandwidthKBps 与 verifySha256', () => {
     useTransferSettingsStore.getState().setBandwidthKBps(512)
+    useTransferSettingsStore.getState().setVerifySha256(true)
     useTransferSettingsStore.getState().setConcurrency(4)
     expect(useTransferSettingsStore.getState().settings).toEqual({
       concurrency: 4,
       bandwidthKBps: 512,
+      verifySha256: true,
     })
-    expect(stored()).toEqual({ concurrency: 4, bandwidthKBps: 512 })
+    expect(stored()).toEqual({
+      concurrency: 4,
+      bandwidthKBps: 512,
+      verifySha256: true,
+    })
   })
 
   it('非法值无操作（0/6/1.5/非整数）', () => {
@@ -214,6 +297,7 @@ describe('setConcurrency', () => {
       expect(useTransferSettingsStore.getState().settings).toEqual({
         concurrency: 3,
         bandwidthKBps: 0,
+        verifySha256: false,
       })
     }
     expect(setItem).not.toHaveBeenCalled()
@@ -240,24 +324,34 @@ describe('setConcurrency', () => {
     expect(useTransferSettingsStore.getState().settings).toEqual({
       concurrency: 2,
       bandwidthKBps: 0,
+      verifySha256: false,
     })
     setItem.mockRestore()
   })
 })
 
 describe('setBandwidthKBps', () => {
-  it('边界 0/64/1048576 写入内存并持久化，且保留 concurrency', () => {
+  it('边界 0/64/1048576 写入内存并持久化，且保留 concurrency 与 verifySha256', () => {
     for (const bandwidthKBps of [0, 64, 1_048_576]) {
       // 每轮从不同的现值开始，保证每次都实际写盘（相同值不重复写）。
       useTransferSettingsStore.setState({
-        settings: { concurrency: 5, bandwidthKBps: bandwidthKBps === 0 ? 128 : 0 },
+        settings: {
+          concurrency: 5,
+          bandwidthKBps: bandwidthKBps === 0 ? 128 : 0,
+          verifySha256: true,
+        },
       })
       useTransferSettingsStore.getState().setBandwidthKBps(bandwidthKBps)
       expect(useTransferSettingsStore.getState().settings).toEqual({
         concurrency: 5,
         bandwidthKBps,
+        verifySha256: true,
       })
-      expect(stored()).toEqual({ concurrency: 5, bandwidthKBps })
+      expect(stored()).toEqual({
+        concurrency: 5,
+        bandwidthKBps,
+        verifySha256: true,
+      })
     }
   })
 
@@ -275,6 +369,7 @@ describe('setBandwidthKBps', () => {
       expect(useTransferSettingsStore.getState().settings).toEqual({
         concurrency: 3,
         bandwidthKBps: 0,
+        verifySha256: false,
       })
     }
     expect(setItem).not.toHaveBeenCalled()
@@ -285,6 +380,76 @@ describe('setBandwidthKBps', () => {
     const setItem = vi.spyOn(Storage.prototype, 'setItem')
     useTransferSettingsStore.getState().setBandwidthKBps(0)
     expect(setItem).not.toHaveBeenCalled()
+    setItem.mockRestore()
+  })
+})
+
+describe('setVerifySha256', () => {
+  it('默认关闭；开启后写入内存并持久化，保留并发与带宽', () => {
+    useTransferSettingsStore.setState({
+      settings: { concurrency: 4, bandwidthKBps: 512, verifySha256: false },
+    })
+    useTransferSettingsStore.getState().setVerifySha256(true)
+    expect(useTransferSettingsStore.getState().settings).toEqual({
+      concurrency: 4,
+      bandwidthKBps: 512,
+      verifySha256: true,
+    })
+    expect(stored()).toEqual({
+      concurrency: 4,
+      bandwidthKBps: 512,
+      verifySha256: true,
+    })
+    expect(readTransferSettings().verifySha256).toBe(true)
+  })
+
+  it('关闭同样写盘（true → false）', () => {
+    useTransferSettingsStore.setState({
+      settings: { concurrency: 3, bandwidthKBps: 0, verifySha256: true },
+    })
+    useTransferSettingsStore.getState().setVerifySha256(false)
+    expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
+      false,
+    )
+    expect(stored()).toEqual({
+      concurrency: 3,
+      bandwidthKBps: 0,
+      verifySha256: false,
+    })
+  })
+
+  it('非布尔值无操作', () => {
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    for (const invalid of ['true', 1, 0, null, undefined, {}, []]) {
+      // 类型层禁止，运行时防御（持久化/外部调用可能传入非法值）。
+      useTransferSettingsStore
+        .getState()
+        .setVerifySha256(invalid as unknown as boolean)
+      expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
+        false,
+      )
+    }
+    expect(setItem).not.toHaveBeenCalled()
+    setItem.mockRestore()
+  })
+
+  it('相同值不重复写盘', () => {
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    useTransferSettingsStore.getState().setVerifySha256(false)
+    expect(setItem).not.toHaveBeenCalled()
+    setItem.mockRestore()
+  })
+
+  it('写盘失败静默但内存生效', () => {
+    const setItem = vi
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(() => {
+        throw new Error('quota exceeded')
+      })
+    expect(() =>
+      useTransferSettingsStore.getState().setVerifySha256(true),
+    ).not.toThrow()
+    expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(true)
     setItem.mockRestore()
   })
 })
@@ -392,6 +557,64 @@ describe('applyTransferBandwidth', () => {
     expect(invokeMock).toHaveBeenCalledTimes(2)
     expect(invokeMock).toHaveBeenNthCalledWith(2, 'transfer_set_bandwidth', {
       kbps: 0,
+    })
+  })
+})
+
+describe('applyTransferSha256', () => {
+  it('调用 transfer_set_sha256 并传 {enabled:true}', async () => {
+    await applyTransferSha256(true)
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(invokeMock).toHaveBeenCalledWith('transfer_set_sha256', {
+      enabled: true,
+    })
+  })
+
+  it('关闭也照常下发 {enabled:false}', async () => {
+    await applyTransferSha256(false)
+    expect(invokeMock).toHaveBeenCalledWith('transfer_set_sha256', {
+      enabled: false,
+    })
+  })
+
+  it('失败向上抛出（供设置页显示错误）', async () => {
+    invokeMock.mockRejectedValueOnce(new Error('backend rejected'))
+    await expect(applyTransferSha256(true)).rejects.toThrow('backend rejected')
+  })
+
+  it('与并发/带宽共用串行链：前序完成后才发出', async () => {
+    const first = deferred<undefined>()
+    invokeMock.mockReset()
+    invokeMock.mockImplementationOnce(() => first.promise)
+
+    const concurrencyCall = applyTransferConcurrency(2)
+    const bandwidthCall = applyTransferBandwidth(512)
+    const shaCall = applyTransferSha256(true)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+
+    first.resolve(undefined)
+    await concurrencyCall
+    await bandwidthCall
+    await shaCall
+    expect(invokeMock).toHaveBeenCalledTimes(3)
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'transfer_set_bandwidth', {
+      kbps: 512,
+    })
+    expect(invokeMock).toHaveBeenNthCalledWith(3, 'transfer_set_sha256', {
+      enabled: true,
+    })
+  })
+
+  it('失败不阻塞后续调用', async () => {
+    invokeMock.mockRejectedValueOnce(new Error('boom'))
+    const first = applyTransferSha256(true)
+    const second = applyTransferSha256(false)
+    await expect(first).rejects.toThrow('boom')
+    await expect(second).resolves.toBeUndefined()
+    expect(invokeMock).toHaveBeenCalledTimes(2)
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'transfer_set_sha256', {
+      enabled: false,
     })
   })
 })

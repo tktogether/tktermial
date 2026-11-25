@@ -279,8 +279,9 @@ describe('默认渲染与分区范围', () => {
       (content.getByRole('radio', { name: '浅色' }) as HTMLInputElement).checked,
     ).toBe(false)
     expect(content.getByTestId('settings-font-value').textContent).toBe('13px')
+    const terminal = within(section('terminal'))
     expect(
-      (content.getByRole('radio', { name: '开' }) as HTMLInputElement).checked,
+      (terminal.getByRole('radio', { name: '开' }) as HTMLInputElement).checked,
     ).toBe(true)
     expect(
       content.getByTestId('settings-concurrency-value').textContent,
@@ -342,10 +343,10 @@ describe('默认渲染与分区范围', () => {
     ).toBe('只读')
   })
 
-  it('不出现带宽、SHA256、同步、更新、语言、快捷键等未实现项', () => {
+  it('不出现同步、更新、语言、快捷键等未实现项', () => {
     openDialog()
     const content = within(dialog())
-    for (const absent of ['同步', '更新', '语言', '快捷键', '带宽', 'SHA256']) {
+    for (const absent of ['同步', '更新', '语言', '快捷键']) {
       expect(content.queryByText(absent)).toBeNull()
     }
   })
@@ -492,7 +493,8 @@ describe('终端分区', () => {
 
   it('光标闪烁二选一即时写入 store 并持久化', () => {
     openDialog()
-    const off = screen.getByRole('radio', { name: '关' }) as HTMLInputElement
+    const terminal = within(section('terminal'))
+    const off = terminal.getByRole('radio', { name: '关' }) as HTMLInputElement
     fireEvent.click(off)
     expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(false)
     expect(storedJson('tk-terminal-settings')).toEqual({
@@ -501,14 +503,15 @@ describe('终端分区', () => {
     })
     expect(off.checked).toBe(true)
 
-    fireEvent.click(screen.getByRole('radio', { name: '开' }))
+    fireEvent.click(terminal.getByRole('radio', { name: '开' }))
     expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(true)
   })
 
   it('光标闪烁方向键在两选项间循环并保留焦点', () => {
     openDialog()
-    const on = screen.getByRole('radio', { name: '开' }) as HTMLInputElement
-    const off = screen.getByRole('radio', { name: '关' }) as HTMLInputElement
+    const terminal = within(section('terminal'))
+    const on = terminal.getByRole('radio', { name: '开' }) as HTMLInputElement
+    const off = terminal.getByRole('radio', { name: '关' }) as HTMLInputElement
     on.focus()
     fireEvent.keyDown(on, { key: 'ArrowLeft' })
     expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(false)
@@ -525,7 +528,7 @@ describe('传输分区', () => {
   function setConcurrency(value: number): void {
     act(() => {
       useTransferSettingsStore.setState({
-        settings: { concurrency: value, bandwidthKBps: 0 },
+        settings: { ...DEFAULT_TRANSFER_SETTINGS, concurrency: value },
       })
     })
   }
@@ -618,6 +621,7 @@ describe('传输分区', () => {
     expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
       concurrency: 4,
       bandwidthKBps: 0,
+      verifySha256: false,
     })
   })
 
@@ -699,7 +703,7 @@ describe('带宽限制', () => {
   function setBandwidth(value: number, concurrency = 3): void {
     act(() => {
       useTransferSettingsStore.setState({
-        settings: { concurrency, bandwidthKBps: value },
+        settings: { ...DEFAULT_TRANSFER_SETTINGS, concurrency, bandwidthKBps: value },
       })
     })
   }
@@ -772,10 +776,12 @@ describe('带宽限制', () => {
     expect(useTransferSettingsStore.getState().settings).toEqual({
       concurrency: 3,
       bandwidthKBps: 512,
+      verifySha256: false,
     })
     expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
       concurrency: 3,
       bandwidthKBps: 512,
+      verifySha256: false,
     })
     expect(bandwidthInput().value).toBe('512')
     expect(applyButton().disabled).toBe(true)
@@ -802,6 +808,7 @@ describe('带宽限制', () => {
     expect(useTransferSettingsStore.getState().settings).toEqual({
       concurrency: 3,
       bandwidthKBps: 256,
+      verifySha256: false,
     })
     expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toBeNull()
     expect(bandwidthInput().value).toBe('512')
@@ -869,11 +876,220 @@ describe('带宽限制', () => {
     expect(useTransferSettingsStore.getState().settings).toEqual({
       concurrency: 4,
       bandwidthKBps: 512,
+      verifySha256: false,
     })
     expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
       concurrency: 4,
       bandwidthKBps: 512,
+      verifySha256: false,
     })
+  })
+
+  it('请求期间输入只读；成功回调不覆盖请求中键入的新草稿', async () => {
+    const pending = deferred<undefined>()
+    invokeMock.mockImplementation((command: string) =>
+      command === 'transfer_set_bandwidth'
+        ? pending.promise
+        : Promise.resolve(undefined),
+    )
+    openDialog()
+    fireEvent.change(bandwidthInput(), { target: { value: '512' } })
+    fireEvent.click(applyButton())
+    await waitFor(() => expect(bandwidthCalls()).toHaveLength(1))
+    expect(bandwidthInput().readOnly).toBe(true)
+
+    // 模拟请求期间草稿被替换（真实界面由 readOnly 阻止，这里验证回调
+    // 不会把成功值回写到新输入）。
+    fireEvent.change(bandwidthInput(), { target: { value: '1024' } })
+    try {
+      expect(useTransferSettingsStore.getState().settings.bandwidthKBps).toBe(0)
+    } finally {
+      await act(async () => {
+        pending.resolve(undefined)
+        await pending.promise
+      })
+    }
+    await waitFor(() =>
+      expect(useTransferSettingsStore.getState().settings.bandwidthKBps).toBe(
+        512,
+      ),
+    )
+    expect(bandwidthInput().readOnly).toBe(false)
+    expect(bandwidthInput().value).toBe('1024')
+    expect(
+      screen.getByTestId('settings-bandwidth-applied').textContent,
+    ).toBe('')
+  })
+})
+
+describe('完成校验', () => {
+  function verifyCalls(): unknown[][] {
+    return invokeMock.mock.calls.filter(
+      ([command]) => command === 'transfer_set_sha256',
+    )
+  }
+
+  function verifyOn(): HTMLInputElement {
+    return within(section('transfer')).getByTestId(
+      'settings-verify-on',
+    ) as HTMLInputElement
+  }
+
+  function verifyOff(): HTMLInputElement {
+    return within(section('transfer')).getByTestId(
+      'settings-verify-off',
+    ) as HTMLInputElement
+  }
+
+  it('默认关闭：显示关/开与影响范围说明，不调用后端', () => {
+    openDialog()
+    const transfer = section('transfer')
+    expect(within(transfer).getByText('完成校验')).toBeTruthy()
+    const hint = within(transfer).getByText(/开启后，之后开始或重试的传输/)
+    expect(hint.textContent).toContain('比较源与目标 SHA256')
+    expect(hint.textContent).toContain('保留 .part')
+    expect(hint.textContent).toContain('受带宽限制')
+    expect(hint.textContent).toContain('进行中的任务不中断')
+    expect(verifyOff().checked).toBe(true)
+    expect(verifyOn().checked).toBe(false)
+    expect(verifyCalls()).toHaveLength(0)
+  })
+
+  it('点击“开”调用 {enabled:true}，成功才写 store 并持久化（保留其他字段）', async () => {
+    act(() => {
+      useTransferSettingsStore.setState({
+        settings: {
+          concurrency: 4,
+          bandwidthKBps: 512,
+          verifySha256: false,
+        },
+      })
+    })
+    openDialog()
+    const on = verifyOn()
+    on.focus()
+    fireEvent.click(on)
+
+    await waitFor(() =>
+      expect(verifyCalls()).toEqual([
+        ['transfer_set_sha256', { enabled: true }],
+      ]),
+    )
+    await waitFor(() =>
+      expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
+        true,
+      ),
+    )
+    expect(useTransferSettingsStore.getState().settings).toEqual({
+      concurrency: 4,
+      bandwidthKBps: 512,
+      verifySha256: true,
+    })
+    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
+      concurrency: 4,
+      bandwidthKBps: 512,
+      verifySha256: true,
+    })
+    expect(verifyOn().checked).toBe(true)
+    expect(document.activeElement).toBe(verifyOn())
+  })
+
+  it('后端失败：保持关闭、错误 role=alert、详情入 title，焦点保留', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'transfer_set_sha256') {
+        throw new Error('backend rejected: not initialized')
+      }
+      return undefined
+    })
+    openDialog()
+    const on = verifyOn()
+    on.focus()
+    fireEvent.click(on)
+
+    const error = await within(section('transfer')).findByTestId(
+      'settings-verify-error',
+    )
+    expect(error.getAttribute('role')).toBe('alert')
+    expect(error.textContent).toBe('完成校验设置未生效，请重试')
+    expect(error.getAttribute('title')).toContain('not initialized')
+    expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
+      false,
+    )
+    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toBeNull()
+    expect(verifyOff().checked).toBe(true)
+    expect(document.activeElement).toBe(on)
+  })
+
+  it('请求期间 aria-disabled 防重复，完成后恢复并选中新值', async () => {
+    const pending = deferred<undefined>()
+    invokeMock.mockImplementation((command: string) =>
+      command === 'transfer_set_sha256'
+        ? pending.promise
+        : Promise.resolve(undefined),
+    )
+    openDialog()
+    const transfer = section('transfer')
+    const group = () => within(transfer).getByRole('radiogroup', { name: '完成校验' })
+    const on = verifyOn()
+    on.focus()
+    fireEvent.click(on)
+    await waitFor(() => expect(verifyCalls()).toHaveLength(1))
+    expect(group().getAttribute('aria-disabled')).toBe('true')
+
+    fireEvent.click(verifyOff())
+    expect(verifyCalls()).toHaveLength(1)
+
+    try {
+      expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
+        false,
+      )
+    } finally {
+      await act(async () => {
+        pending.resolve(undefined)
+        await pending.promise
+      })
+    }
+    await waitFor(() =>
+      expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
+        true,
+      ),
+    )
+    expect(group().getAttribute('aria-disabled')).toBeNull()
+    expect(verifyOn().checked).toBe(true)
+    expect(document.activeElement).toBe(on)
+  })
+
+  it('方向键在关/开之间切换并保留焦点', async () => {
+    openDialog()
+    const off = verifyOff()
+    const on = verifyOn()
+    off.focus()
+    fireEvent.keyDown(off, { key: 'ArrowRight' })
+    await waitFor(() =>
+      expect(verifyCalls()).toEqual([
+        ['transfer_set_sha256', { enabled: true }],
+      ]),
+    )
+    await waitFor(() =>
+      expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
+        true,
+      ),
+    )
+    expect(document.activeElement).toBe(on)
+
+    fireEvent.keyDown(on, { key: 'ArrowLeft' })
+    await waitFor(() =>
+      expect(verifyCalls()).toEqual([
+        ['transfer_set_sha256', { enabled: true }],
+        ['transfer_set_sha256', { enabled: false }],
+      ]),
+    )
+    await waitFor(() =>
+      expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
+        false,
+      ),
+    )
+    expect(document.activeElement).toBe(verifyOff())
   })
 })
 
@@ -1635,7 +1851,7 @@ describe('App 主窗设置入口', () => {
   it('启动时把已保存的并发应用一次（不随重渲染重复）', async () => {
     act(() => {
       useTransferSettingsStore.setState({
-        settings: { concurrency: 2, bandwidthKBps: 0 },
+        settings: { ...DEFAULT_TRANSFER_SETTINGS, concurrency: 2 },
       })
     })
     installAppBackend()
@@ -1661,7 +1877,11 @@ describe('App 主窗设置入口', () => {
   it('启动时把已保存的带宽应用一次（StrictMode 下不重复）', async () => {
     act(() => {
       useTransferSettingsStore.setState({
-        settings: { concurrency: 2, bandwidthKBps: 512 },
+        settings: {
+          ...DEFAULT_TRANSFER_SETTINGS,
+          concurrency: 2,
+          bandwidthKBps: 512,
+        },
       })
     })
     installAppBackend()
@@ -1693,11 +1913,47 @@ describe('App 主窗设置入口', () => {
     ).toHaveLength(1)
   })
 
-  it('启动并发与带宽应用失败时静默，不阻断界面', async () => {
+  it('启动时把已保存的完成校验应用一次（StrictMode 下不重复）', async () => {
+    act(() => {
+      useTransferSettingsStore.setState({
+        settings: {
+          ...DEFAULT_TRANSFER_SETTINGS,
+          concurrency: 2,
+          bandwidthKBps: 512,
+          verifySha256: true,
+        },
+      })
+    })
+    installAppBackend()
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    )
+
+    await waitFor(() =>
+      expect(
+        invokeMock.mock.calls.filter(
+          ([command]) => command === 'transfer_set_sha256',
+        ),
+      ).toEqual([['transfer_set_sha256', { enabled: true }]]),
+    )
+    const entry = await screen.findByRole('button', { name: '设置' })
+    fireEvent.click(entry)
+    await screen.findByRole('dialog', { name: '设置' })
+    expect(
+      invokeMock.mock.calls.filter(
+        ([command]) => command === 'transfer_set_sha256',
+      ),
+    ).toHaveLength(1)
+  })
+
+  it('启动并发/带宽/完成校验应用失败时静默，不阻断界面', async () => {
     invokeMock.mockImplementation(async (command: string) => {
       if (
         command === 'transfer_set_concurrency' ||
-        command === 'transfer_set_bandwidth'
+        command === 'transfer_set_bandwidth' ||
+        command === 'transfer_set_sha256'
       ) {
         throw new Error('transfer service is not initialized')
       }

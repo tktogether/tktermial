@@ -1605,6 +1605,75 @@ pub fn ensure_overwrite_authorized(
     Ok(())
 }
 
+/// 完成 SHA256 校验的一侧读取来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sha256CheckSource {
+    /// 本地文件（不受网络带宽限制）。
+    Local,
+    /// 远端文件（读取消费共享带宽预算）。
+    Remote,
+}
+
+/// 完成校验的读取顺序 `(source, target)`：Upload 比较本地源与远端 `.part`；
+/// Download 比较远端源与本地 `.part`。
+pub fn sha256_check_order(direction: Direction) -> (Sha256CheckSource, Sha256CheckSource) {
+    match direction {
+        Direction::Upload => (Sha256CheckSource::Local, Sha256CheckSource::Remote),
+        Direction::Download => (Sha256CheckSource::Remote, Sha256CheckSource::Local),
+    }
+}
+
+/// 读取本地文件哈希；错误只保留错误类别，不回传路径。
+async fn sha256_local(path: &str) -> Result<String, String> {
+    tk_core::ssh::sha256_local_file(Path::new(path))
+        .await
+        .map_err(|error| format!("sha256 local file read failed ({:?})", error.kind()))
+}
+
+/// 读取远端文件哈希（消费共享带宽预算）；错误不回传路径/服务器原文。
+async fn sha256_remote(
+    sftp: &SftpSession,
+    path: &str,
+    bandwidth: &BandwidthLimiter,
+) -> Result<String, String> {
+    sftp.sha256_remote(path, Some(bandwidth))
+        .await
+        .map_err(|error| match error {
+            SshError::Io(io) => {
+                format!("sha256 remote file read failed ({:?})", io.kind())
+            }
+            _ => String::from("sha256 remote file read failed"),
+        })
+}
+
+/// 完成校验（F5 Task 5-3b）：`job.verify_sha256` 为 true 时在 rename 前
+/// 比较源与目标的 SHA256。
+///
+/// - Upload：源 = 本地文件（不受限速），目标 = 远端 `.part`（受带宽限制）；
+/// - Download：源 = 远端文件（受带宽限制），目标 = 本地 `.part`。
+///
+/// 不一致返回固定错误 `sha256 mismatch: source and target differ`；哈希读取
+/// 失败同样返回错误。调用方据此使任务 Failed，`.part` 保留供重试/排查。
+/// 开关关闭时不发起任何额外读取。
+pub async fn verify_transfer_sha256(
+    job: &crate::transfers::TransferJob,
+    sftp: &SftpSession,
+    bandwidth: &BandwidthLimiter,
+) -> Result<(), String> {
+    if !job.verify_sha256 {
+        return Ok(());
+    }
+    let source = match job.direction {
+        Direction::Upload => sha256_local(&job.local_path).await?,
+        Direction::Download => sha256_remote(sftp, &job.remote_path, bandwidth).await?,
+    };
+    let target = match job.direction {
+        Direction::Upload => sha256_remote(sftp, &job.part_path, bandwidth).await?,
+        Direction::Download => sha256_local(&job.part_path).await?,
+    };
+    tk_core::ssh::ensure_sha256_match(&source, &target)
+}
+
 /// 装配生产传输钩子：事件转发、SFTP/本地字节搬运、收尾（30s 超时）、
 /// `.part` 清理与源指纹探测（上传读本地 fs，下载读命令层刷新后的缓存）。
 fn transfer_hooks(
@@ -1719,7 +1788,11 @@ fn transfer_hooks(
                         .await
                         .map_err(|e| e.to_string())?,
                 };
-                verify_transfer_complete(&job, copied)
+                verify_transfer_complete(&job, copied)?;
+                // F5 Task 5-3b：开关开启时在 finalize 前比较源与目标 SHA256
+                // （远端读取按块消费同一带宽预算）；不一致/读取失败即返回
+                // 错误，服务置 Failed 并保留 `.part`。
+                verify_transfer_sha256(&job, &sftp, bandwidth.as_ref()).await
             };
             tokio::select! {
                 biased;
@@ -2172,6 +2245,17 @@ pub fn transfer_set_concurrency(
 #[tauri::command]
 pub fn transfer_set_bandwidth(kbps: u64, state: State<'_, AppState>) -> Result<(), AppError> {
     require_transfers(&state)?.set_bandwidth_kbps(kbps)
+}
+
+/// 设置完成后 SHA256 校验开关（默认关闭）。
+///
+/// 只影响之后开始或重试的传输：每次尝试启动时快照当前值，进行中的任务
+/// 不中断、不补校验；开启后每个任务在收尾前完整读取源与目标（远端读取
+/// 共享带宽限额），不一致使任务 Failed 并保留 `.part`。
+#[tauri::command]
+pub fn transfer_set_sha256(enabled: bool, state: State<'_, AppState>) -> Result<(), AppError> {
+    require_transfers(&state)?.set_verify_sha256(enabled);
+    Ok(())
 }
 
 /// 列出远端目录（Task 1 `SftpSession::list_dir` 的 DTO 映射）。

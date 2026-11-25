@@ -20,13 +20,14 @@ russh-sftp = "3.0"
 socket2 = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# 完成校验（F5 Task 5-3b）：本地/远端分块 SHA256。
+sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
 
 [dev-dependencies]
-sha2 = "0.11"
 # 限速器单测使用 tokio 虚拟时钟（start_paused/advance），不依赖 wall clock；
 # 仅测试构建启用 test-util，不改变运行时依赖。
 tokio = { version = "1", features = ["full", "test-util"] }

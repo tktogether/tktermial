@@ -10,8 +10,9 @@
 //!   终端热更新由 5-1a 的 TerminalView 承担（不重建终端）；
 //! - 传输：并发步进 1–5，点击即调用 `transfer_set_concurrency`；带宽行以
 //!   文本输入 + “应用”按钮调用 `transfer_set_bandwidth`（0 或 64–1048576
-//!   KB/s）；两者成功后才写 store，失败保持旧值并在行内报错（详情入 title）；
-//!   请求期间按钮 aria-disabled 防重复，边界同样 aria-disabled 且保留焦点；
+//!   KB/s）；完成校验为“关/开”二选一，点击即调用 `transfer_set_sha256`。
+//!   三者成功后才写 store，失败保持旧值并在行内报错（详情入 title）；
+//!   请求期间 aria-disabled 防重复，边界同样 aria-disabled 且保留焦点；
 //! - 下载：空输入 = 系统下载目录（store 保持 null，不写入解析路径）；非空只
 //!   做前端绝对路径形态检查，再调用 `local_check_writable_dir` 探测存在/目录/
 //!   可写；错误码由前端映射为 i18n 文案，失败不写 store、输入保留；
@@ -20,7 +21,7 @@
 //! - 关闭：关闭按钮/Esc/背板（mousedown+mouseup 双确认）三条路径都先归还
 //!   入口焦点；关闭丢弃草稿，不弹确认；中文输入法组合期间 Esc 不关闭。
 //!
-//! 明确不显示：SHA256、同步、更新、语言、快捷键等未实现项。
+//! 明确不显示：同步、更新、语言、快捷键等未实现项。
 
 import {
   useEffect,
@@ -52,6 +53,7 @@ import {
   TRANSFER_CONCURRENCY_MIN,
   applyTransferBandwidth,
   applyTransferConcurrency,
+  applyTransferSha256,
   isTransferBandwidth,
   useTransferSettingsStore,
 } from './transferSettings'
@@ -334,6 +336,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   >(null)
   const [bandwidthApplied, setBandwidthApplied] = useState(false)
   const bandwidthInputRef = useRef<HTMLInputElement>(null)
+  // 最新草稿：成功回调只在草稿仍等于本次提交值时回写，避免覆盖请求期间
+  // 键入的新输入（输入同时只读，双重防护）。
+  const bandwidthDraftRef = useRef(bandwidthDraft)
   const bandwidthLabelId = `${idSeed}-bandwidth-label`
   const bandwidthHintId = `${idSeed}-bandwidth-hint`
   const bandwidthInputId = `${idSeed}-bandwidth-input`
@@ -343,6 +348,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const bandwidthApplyDisabled = !bandwidthDirty && bandwidthError === null
 
   const handleBandwidthChange = (value: string): void => {
+    bandwidthDraftRef.current = value
     setBandwidthDraft(value)
     setBandwidthApplied(false)
     setBandwidthError(null)
@@ -376,8 +382,12 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
         useTransferSettingsStore.getState().setBandwidthKBps(kbps)
         if (!aliveRef.current) return
         setBandwidthBusy(false)
-        setBandwidthDraft(String(kbps))
-        setBandwidthApplied(true)
+        // 请求期间草稿可能已被新输入替换：只在仍等于提交值时回写草稿并
+        // 显示“已应用”，避免成功回调覆盖用户新输入。
+        if (bandwidthDraftRef.current.trim() === String(kbps)) {
+          setBandwidthDraft(String(kbps))
+          setBandwidthApplied(true)
+        }
         // 应用成功后输入等于已生效值，按钮随即禁用；先把焦点移回输入，
         // 避免焦点随禁用按钮落到面板/关闭键。
         bandwidthInputRef.current?.focus()
@@ -390,6 +400,69 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
         setBandwidthErrorDetail(errorText(error))
       },
     )
+  }
+
+  // —— 完成校验（完成后比较源/目标 SHA256） ——
+
+  const verifySha256 = useTransferSettingsStore(
+    (state) => state.settings.verifySha256,
+  )
+  const [verifyBusy, setVerifyBusy] = useState(false)
+  const verifyBusyRef = useRef(false)
+  const [verifyError, setVerifyError] = useState<string | null>(null)
+  const [verifyErrorDetail, setVerifyErrorDetail] = useState<string | null>(
+    null,
+  )
+  const verifyOnRef = useRef<HTMLInputElement>(null)
+  const verifyOffRef = useRef<HTMLInputElement>(null)
+  const verifyLabelId = `${idSeed}-verify-label`
+  const verifyHintId = `${idSeed}-verify-hint`
+  const verifyErrorId = `${idSeed}-verify-error`
+  const verifyRadioName = `${idSeed}-verify`
+
+  /**
+   * 切换完成校验并立即应用：成功才写 store；失败保持旧值并显示行内错误。
+   * 请求期间用同步 ref 挡住重复点击（aria-disabled 保留焦点）。
+   */
+  const changeVerifySha256 = (next: boolean): void => {
+    if (verifyBusyRef.current) return
+    if (next === verifySha256) return
+    verifyBusyRef.current = true
+    setVerifyBusy(true)
+    setVerifyError(null)
+    setVerifyErrorDetail(null)
+    void applyTransferSha256(next).then(
+      () => {
+        verifyBusyRef.current = false
+        useTransferSettingsStore.getState().setVerifySha256(next)
+        if (!aliveRef.current) return
+        setVerifyBusy(false)
+      },
+      (error: unknown) => {
+        verifyBusyRef.current = false
+        if (!aliveRef.current) return
+        setVerifyBusy(false)
+        setVerifyError(t('settings.transferVerifyError'))
+        setVerifyErrorDetail(errorText(error))
+      },
+    )
+  }
+
+  const onVerifyKeyDown = (event: ReactKeyboardEvent): void => {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'ArrowUp' &&
+      event.key !== 'ArrowDown'
+    ) {
+      return
+    }
+    event.preventDefault()
+    if (verifyBusyRef.current) return
+    const next = !verifySha256
+    changeVerifySha256(next)
+    const target = next ? verifyOnRef : verifyOffRef
+    target.current?.focus()
   }
 
   // —— 下载 ——
@@ -1046,6 +1119,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                     type="text"
                     inputMode="numeric"
                     value={bandwidthDraft}
+                    readOnly={bandwidthBusy}
                     aria-invalid={
                       bandwidthError !== null ? true : undefined
                     }
@@ -1093,6 +1167,72 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                 title={bandwidthErrorDetail ?? undefined}
               >
                 {bandwidthError}
+              </p>
+            )}
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-label" id={verifyLabelId}>
+                  {t('settings.transferVerify')}
+                </span>
+                <p className="settings-description" id={verifyHintId}>
+                  {t('settings.transferVerifyHint')}
+                </p>
+              </div>
+              <div
+                role="radiogroup"
+                aria-labelledby={verifyLabelId}
+                aria-describedby={
+                  verifyError === null
+                    ? verifyHintId
+                    : `${verifyHintId} ${verifyErrorId}`
+                }
+                aria-disabled={verifyBusy ? true : undefined}
+                className="settings-choice-group settings-verify-group"
+                onKeyDown={onVerifyKeyDown}
+              >
+                <label
+                  className={`settings-choice${verifySha256 ? '' : ' selected'}`}
+                >
+                  <input
+                    ref={verifyOffRef}
+                    type="radio"
+                    name={verifyRadioName}
+                    value="off"
+                    className="settings-radio-input"
+                    checked={!verifySha256}
+                    tabIndex={verifySha256 ? -1 : 0}
+                    onChange={() => changeVerifySha256(false)}
+                    data-testid="settings-verify-off"
+                  />
+                  <span>{t('settings.transferVerifyOff')}</span>
+                </label>
+                <label
+                  className={`settings-choice${verifySha256 ? ' selected' : ''}`}
+                >
+                  <input
+                    ref={verifyOnRef}
+                    type="radio"
+                    name={verifyRadioName}
+                    value="on"
+                    className="settings-radio-input"
+                    checked={verifySha256}
+                    tabIndex={verifySha256 ? 0 : -1}
+                    onChange={() => changeVerifySha256(true)}
+                    data-testid="settings-verify-on"
+                  />
+                  <span>{t('settings.transferVerifyOn')}</span>
+                </label>
+              </div>
+            </div>
+            {verifyError !== null && (
+              <p
+                className="settings-field-error"
+                id={verifyErrorId}
+                role="alert"
+                data-testid="settings-verify-error"
+                title={verifyErrorDetail ?? undefined}
+              >
+                {verifyError}
               </p>
             )}
           </SettingsSection>

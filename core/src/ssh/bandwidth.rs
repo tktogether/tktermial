@@ -96,7 +96,6 @@ impl BandwidthLimiter {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
 
     /// 0 表示不限：不预留、不等待。
     #[tokio::test(start_paused = true)]
@@ -189,33 +188,34 @@ mod tests {
         );
     }
 
-    /// 多个任务从不同线程并发预留：所有 start 互不重叠且按锁内顺序排列。
+    /// 多个任务从不同线程并发预留：收集返回的 start，按时间排序后每块恰好
+    /// 占用 1 秒槽位、互不重叠且严格递增（不依赖 wall clock 的当前时刻）。
     #[test]
     fn reserve_is_atomic_across_threads() {
+        const THREADS: usize = 8;
         let limiter = Arc::new(BandwidthLimiter::new(1000));
-        let starts = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..THREADS {
             let limiter = Arc::clone(&limiter);
-            let starts = Arc::clone(&starts);
             handles.push(std::thread::spawn(move || {
-                assert!(limiter.reserve(1000).is_some());
-                starts.fetch_add(1, Ordering::SeqCst);
+                limiter
+                    .reserve(1000)
+                    .expect("finite limit must reserve a start time")
             }));
         }
-        for handle in handles {
-            handle.join().expect("reserve thread");
+        let mut starts: Vec<Instant> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("reserve thread"))
+            .collect();
+        assert_eq!(starts.len(), THREADS);
+        starts.sort();
+        for pair in starts.windows(2) {
+            assert!(pair[1] > pair[0], "starts must be strictly increasing");
+            assert_eq!(
+                pair[1] - pair[0],
+                Duration::from_secs(1),
+                "each reservation owns a non-overlapping 1s slot"
+            );
         }
-        assert_eq!(starts.load(Ordering::SeqCst), 8);
-        // 8 × 1000 字节 / 1000 B/s：共享 next 累计到 >= 7 秒（不受线程数
-        // 之外的额外预算影响）。
-        let next = *limiter
-            .next
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        assert!(
-            next >= Instant::now() + Duration::from_secs(7),
-            "shared next must accumulate all reservations"
-        );
     }
 }

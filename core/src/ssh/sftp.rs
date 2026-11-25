@@ -16,6 +16,8 @@
 //!   POSIX 权限位、属主 id 与链接类型（链接不跟随）；
 //! - [`SftpSession::chmod`]：仅权限位（0..=0o7777）的 `SETSTAT`，不写
 //!   size/mtime/uid/gid，越界值在请求前拒绝；
+//! - [`SftpSession::sha256_remote`]：远端文件分块 SHA256（完成校验用），
+//!   每块读取后消费共享带宽预算；
 //! - 错误统一归入 [`SshError`]：远端 `NoSuchFile` / `PermissionDenied` 映射为
 //!   [`SshError::Io`]（保留 `NotFound` / `PermissionDenied` 错误类别，调用方可
 //!   区分），其余远端状态与传输/协议异常归入 [`SshError::Connect`]；
@@ -434,6 +436,20 @@ impl SftpSession {
         }
         file.flush().await?;
         Ok(total)
+    }
+
+    /// 计算远端文件 SHA256（小写 hex），按 [`CHUNK_SIZE`] 分块读取。
+    ///
+    /// `throttle` 为共享带宽限速器：每块读取后消费该块预算（`None` 不限速），
+    /// 使校验读取与数据传输共享同一额度、不绕过带宽限制。错误沿用 SFTP
+    /// 错误映射（远端不存在 → `Io(NotFound)` 等）。
+    pub async fn sha256_remote(
+        &self,
+        path: &str,
+        throttle: Option<&BandwidthLimiter>,
+    ) -> Result<String, SshError> {
+        let mut file = self.inner.open(path).await?;
+        Ok(super::hash::sha256_stream(&mut file, throttle).await?)
     }
 
     /// 列出远端目录内容。

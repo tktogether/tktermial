@@ -14,8 +14,8 @@ use tk_core::ssh::TransferFingerprint;
 use tktermial_lib::commands::{
     ensure_overwrite_authorized, finalize_local, item_to_dto, job_to_item,
     part_path_belongs_to_target, part_path_for, remote_rename_mode, resolve_conflict,
-    validate_resume_request, verify_transfer_complete, ConflictDecision, ConflictStrategy,
-    ExistsFuture, RemoteRenameMode, TargetProbe, TransferJob,
+    sha256_check_order, validate_resume_request, verify_transfer_complete, ConflictDecision,
+    ConflictStrategy, ExistsFuture, RemoteRenameMode, Sha256CheckSource, TargetProbe, TransferJob,
 };
 use tktermial_lib::local_fs::list_dir;
 use tktermial_lib::transfers::{
@@ -439,6 +439,7 @@ fn verify_transfer_complete_requires_exact_size() {
         part_path: String::from("/remote/dst.bin.1.part"),
         offset: 0,
         size: 100,
+        verify_sha256: false,
     };
     assert!(verify_transfer_complete(&job, 100).is_ok(), "exact size accepted");
     for copied in [0u64, 40, 99, 101] {
@@ -451,6 +452,21 @@ fn verify_transfer_complete_requires_exact_size() {
     let resumed = ServiceTransferJob { offset: 60, ..job };
     assert!(verify_transfer_complete(&resumed, 40).is_ok(), "resume completes remaining bytes");
     assert!(verify_transfer_complete(&resumed, 39).is_err(), "short resume rejected");
+}
+
+/// 完成校验读取顺序：Upload 本地源→远端 part；Download 远端源→本地 part。
+#[test]
+fn sha256_check_order_maps_direction_to_source_and_target() {
+    assert_eq!(
+        sha256_check_order(Direction::Upload),
+        (Sha256CheckSource::Local, Sha256CheckSource::Remote),
+        "upload compares local source with the remote .part"
+    );
+    assert_eq!(
+        sha256_check_order(Direction::Download),
+        (Sha256CheckSource::Remote, Sha256CheckSource::Local),
+        "download compares the remote source with the local .part"
+    );
 }
 
 /// 收尾覆盖授权：未授权且目标已存在 → 拒绝、原目标与 `.part` 均保留；
