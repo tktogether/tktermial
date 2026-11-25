@@ -278,13 +278,20 @@ export default function TerminalView({
       writeToSessionRef.current = (data) => bound.write(data)
       // 尺寸通路：容器变化 → 80ms trailing debounce fit → onResize →
       // session_resize；退化尺寸在 term.onResize 处二次拒绝。
+      let resizeSent = false
       term.onResize(({ cols, rows }) => {
         if (cols < MIN_TERMINAL_COLS || rows < MIN_TERMINAL_ROWS) return
+        resizeSent = true
         bound.resize(cols, rows)
       })
       resizeObserver = new ResizeObserver(() => fitController.schedule())
       resizeObserver.observe(host)
       fitController.fitNow()
+      // M5 初始尺寸竞态：首帧 fit 未改变 xterm 尺寸时不会触发 onResize，
+      // 但首次 PTY 必须与 xterm 当前列行一致——补发一次初始 session_resize。
+      if (!resizeSent && term.cols >= MIN_TERMINAL_COLS && term.rows >= MIN_TERMINAL_ROWS) {
+        bound.resize(term.cols, term.rows)
+      }
       // 本绑定确认存活后才放行输出闸门：ConPTY 启动探测（DSR \x1b[6n）在
       // session_open 返回后数毫秒即到达，attach 前由后端缓冲、此刻按序冲刷；
       // StrictMode 双挂载下由最终存活的绑定放行（详见 session.ts）。

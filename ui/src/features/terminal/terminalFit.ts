@@ -11,7 +11,8 @@
 //!   调用 `addon.fit()`，异常吞掉返回 false（容器尚不可量测不是错误）。
 //! - `schedule()`：trailing debounce（默认 80ms），窗口动画中的连续尺寸
 //!   变化只按最终尺寸 fit 一次。
-//! - `dispose()`：清除未决定时器，卸载后不再触发。
+//! - `dispose()`：清除未决定时器，并使后续 `fitNow()`/`schedule()` 全部失效
+//!   （卸载后不得再触碰已 dispose 的 xterm）。
 //!
 //! 兼容无 `proposeDimensions` 的测试/替代 addon：以宿主像素阈值（宽高均
 //! ≥32px）兜底，避免 0 宽 fit；真实 `FitAddon` 0.11.0 走 propose 路径。
@@ -74,6 +75,7 @@ export function createTerminalFitController({
   let disposed = false
 
   const fitNow = (): boolean => {
+    if (disposed) return false
     const width = target.clientWidth
     const height = target.clientHeight
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {

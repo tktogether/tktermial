@@ -177,7 +177,12 @@ describe('远端列表渲染（默认名称升序，目录与文件混排）', (
     const styles = css()
     expect(styles).toMatch(/\.sftp-row\s*\{[^}]*height:\s*36px/)
     expect(styles).toMatch(/\.sftp-row:hover\s*\{[^}]*background:\s*var\(--sel\)/)
-    expect(styles).toMatch(/\.sftp-name\s*\{[^}]*text-overflow:\s*ellipsis/)
+    // F5 Task 5a R1：名称格为单行 flex（标记不撑破行），省略号由文本格承担。
+    expect(styles).toMatch(/\.sftp-name\s*\{[^}]*display:\s*flex/)
+    expect(styles).toMatch(/\.sftp-name\s*\{[^}]*min-width:\s*0/)
+    expect(styles).toMatch(/\.sftp-name\s*\{[^}]*overflow:\s*hidden/)
+    expect(styles).toMatch(/\.sftp-name-text\s*\{[^}]*text-overflow:\s*ellipsis/)
+    expect(styles).toMatch(/\.sftp-name-text\s*\{[^}]*white-space:\s*nowrap/)
   })
 })
 

@@ -2005,7 +2005,21 @@ tr:hover .host-cell .copy-btn,
 .sftp-row.dir { cursor: pointer; }
 .sftp-row:hover { background: var(--sel); }
 .sftp-icon { color: var(--dim-strong); }
-.sftp-name { overflow: hidden; text-overflow: ellipsis; }
+/* 名称格：单行 flex（名称文本 + 链接/权限/只读标记）；窄栏由文本格省略号
+ * 截断，标记不撑破行（flex-shrink: 0）。 */
+.sftp-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.sftp-name-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* 链接类条目（符号链接/Windows junction）：名称内联可见标识；名称仍可
  * 省略号截断，标识固定可见，title 说明不参与递归传输。 */
 .sftp-name.linked { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -2183,6 +2197,10 @@ tr:hover .host-cell .copy-btn,
   .sftp-mtime,
   .sftp-perms { display: none; }
   .sftp-row.skeleton .sftp-skel-meta { display: none; }
+  /* 窄栏没有元数据列可让位：接受悬停/聚焦动作区覆盖名称尾部一小段，
+   * 不再为 84px 动作区预留 padding（否则名称可用宽度进一步缩水）。 */
+  .remote-browser .sftp-row:hover .sftp-name,
+  .remote-browser .sftp-row:focus-within .sftp-name { padding-right: 0; }
 }
 
 /* 内部跨栏拖拽（F5 Task 3 Pointer Events）：拖拽期间禁止文本选择并显示抓取

@@ -500,6 +500,50 @@ describe('SftpPanel 宽度拖拽（280-640px 夹取 + tk-sftppanel-width）', ()
     expect(window.localStorage.getItem(WIDTH_KEY)).toBe('340')
     wrapper.remove()
   })
+
+  it('P1 拖拽基准：父宽 820、期望 640 时以渲染 340 为基准（右 80 → 280，左 300 → 340）', () => {
+    const { tabId, paneId } = openEstablishedTab('web-01', '101', 'bm-1')
+    window.localStorage.setItem(WIDTH_KEY, '640')
+
+    let wrapperWidth = 820
+    const wrapper = document.createElement('div')
+    Object.defineProperty(wrapper, 'clientWidth', {
+      configurable: true,
+      get: () => wrapperWidth,
+    })
+    document.body.appendChild(wrapper)
+    render(<SftpPanel tabId={tabId} activePaneId={paneId} />, { container: wrapper })
+    pressPanelShortcut()
+    expect(panelEl().style.width).toBe('340px')
+
+    // 以渲染宽度 340 为基准：340 + (800 - 880) = 260 → 下限 280。
+    const resizer = screen.getByTestId('sftp-panel-resizer')
+    fireEvent.pointerDown(resizer, { clientX: 800 })
+    act(() => {
+      window.dispatchEvent(new MouseEvent('pointermove', { clientX: 880, bubbles: true }))
+    })
+    expect(panelEl().style.width).toBe('280px')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('280')
+
+    // 同一手势向左 300：340 + (800 - 500) = 640 → 当前可用上限 340。
+    act(() => {
+      window.dispatchEvent(new MouseEvent('pointermove', { clientX: 500, bubbles: true }))
+    })
+    expect(panelEl().style.width).toBe('340px')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('340')
+
+    // 窗口变宽后保持用户拖拽结果 340（不再回到 640）。
+    act(() => {
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }))
+    })
+    wrapperWidth = 1162
+    act(() => {
+      for (const observer of resizeObservers) observer.trigger()
+    })
+    expect(panelEl().style.width).toBe('340px')
+    expect(window.localStorage.getItem(WIDTH_KEY)).toBe('340')
+    wrapper.remove()
+  })
 })
 
 describe('SftpPanel 弹出大窗口入口', () => {

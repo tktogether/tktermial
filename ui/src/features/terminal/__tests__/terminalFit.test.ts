@@ -165,6 +165,16 @@ describe('createTerminalFitController.schedule trailing debounce', () => {
     vi.advanceTimersByTime(200)
     expect(fitAddon.fit).not.toHaveBeenCalled()
   })
+
+  it('dispose 后 fitNow 直接返回 false，不再调用 propose/fit', () => {
+    const fitAddon = addon(80, 24)
+    const controller = createTerminalFitController({ target: NORMAL_HOST, addon: fitAddon })
+    expect(controller.fitNow()).toBe(true)
+    controller.dispose()
+    expect(controller.fitNow()).toBe(false)
+    expect(fitAddon.proposeDimensions).toHaveBeenCalledTimes(1)
+    expect(fitAddon.fit).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('createTerminalFitController 无 proposeDimensions 的兼容分支', () => {

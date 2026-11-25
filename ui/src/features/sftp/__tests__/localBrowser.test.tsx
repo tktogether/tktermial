@@ -764,6 +764,10 @@ describe('DualPane（左本地右远端，固定 50/50 v1）', () => {
     )
     // 行高沿用远端 36px 紧凑语法（用例标题的直接断言）。
     expect(styles).toMatch(/\.sftp-row\s*\{[^}]*height:\s*36px/)
+    // F5 Task 5a R1：名称格 flex + 文本格 ellipsis（只读/链接标记不被裁剪）。
+    expect(styles).toMatch(/\.sftp-name\s*\{[^}]*display:\s*flex/)
+    expect(styles).toMatch(/\.sftp-name\s*\{[^}]*min-width:\s*0/)
+    expect(styles).toMatch(/\.sftp-name-text\s*\{[^}]*text-overflow:\s*ellipsis/)
     // 排序栏独立一行，路径工具行不被挤压。
     expect(styles).toMatch(/\.sftp-sortbar\s*\{[^}]*display:\s*flex/)
   })
@@ -808,6 +812,10 @@ describe('DualPane（左本地右远端，固定 50/50 v1）', () => {
     )
     expect(styles).toMatch(
       /@container\s+file-pane\s*\(max-width:\s*260px\)\s*\{[\s\S]*?\.sftp-row\.skeleton\s+\.sftp-skel-meta\s*\{[^}]*display:\s*none/,
+    )
+    // M1：窄栏不再为 84px 动作区预留 padding（接受动作区覆盖名称尾部）。
+    expect(styles).toMatch(
+      /@container\s+file-pane\s*\(max-width:\s*260px\)\s*\{[\s\S]*?\.remote-browser\s+\.sftp-row:hover\s+\.sftp-name[^{]*\{[^}]*padding-right:\s*0/,
     )
   })
 })

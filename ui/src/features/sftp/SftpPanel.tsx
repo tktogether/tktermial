@@ -146,23 +146,6 @@ export default function SftpPanel({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  /** 分隔条拖拽：向右变窄、向左变宽；以按下时的宽度为基准，按当前可用
-   * 上限夹取（小窗内不会把终端挤到低于 480px）。 */
-  const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
-    e.preventDefault()
-    const startX = e.clientX
-    const startWidth = width
-    const move = (ev: PointerEvent): void => {
-      setWidth(resolvePanelWidth(startWidth + (startX - ev.clientX), availableWidth))
-    }
-    const stop = (): void => {
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', stop)
-    }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', stop)
-  }
-
   // pane 尚不存在（页签关闭的瞬时态）：不渲染（hook 顺序保持不变）。
   if (pane === null) return null
 
@@ -190,6 +173,23 @@ export default function SftpPanel({
   // 渲染宽度：按父容器可用宽度动态夹取；持久化保存的仍是用户期望宽度。
   const renderedWidth = resolvePanelWidth(width, availableWidth)
   const renderedMaxWidth = maxPanelWidth(availableWidth)
+
+  /** 分隔条拖拽：向右变窄、向左变宽；以当前渲染宽度为基准（不是持久化
+   * 期望宽度——小窗被压缩时两者不同），按当前可用上限夹取。 */
+  const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startWidth = renderedWidth
+    const move = (ev: PointerEvent): void => {
+      setWidth(resolvePanelWidth(startWidth + (startX - ev.clientX), availableWidth))
+    }
+    const stop = (): void => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', stop)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', stop)
+  }
 
   /** 弹出当前会话大窗口：Rust 负责单实例（同会话聚焦/不同会话重建）。 */
   const requestPopout = (): void => {
