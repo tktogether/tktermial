@@ -73,10 +73,10 @@ export function sanitizeSystemPaths(paths: readonly unknown[]): string[] {
   return result
 }
 
-/** 去重键：Windows 盘符/反斜杠 UNC 小写化；POSIX 保持原样。 */
+/** 去重键：Windows 盘符/反斜杠 UNC 统一 `/`→`\` 后小写；POSIX 保持原样。 */
 export function systemPathKey(path: string): string {
   if (/^[A-Za-z]:[\\/]/.test(path) || /^\\\\/.test(path)) {
-    return path.toLowerCase()
+    return path.replace(/\//g, '\\').toLowerCase()
   }
   return path
 }
@@ -156,7 +156,8 @@ export function dropSideOf(element: Element | null): 'local' | 'remote' | null {
 
 /**
  * 系统拖放落点解析：物理坐标 → CSS 坐标 → `elementFromPoint` → 所属栏。
- * 返回元素供调用方复用既有 `dropTargetDirectory`（目录行/文件行/空白）。
+ * 元素只用于判定落点侧；R1 I1 起系统拖入固定上传到当前远端路径，
+ * 不再复用 `dropTargetDirectory` 按目录行改目标（内部 Pointer 拖拽仍用）。
  */
 export function resolveSystemDropTarget(
   position: DragPoint,

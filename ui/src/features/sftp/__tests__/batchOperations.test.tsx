@@ -92,7 +92,7 @@ const SESSION_ID = 7
 let nextTransferId = 1
 
 function dirEntry(name: string, path = `${HOME}/${name}`): LocalEntry {
-  return { name, path, is_dir: true, size: 0 }
+  return { name, path, is_dir: true, is_file: false, size: 0 }
 }
 
 function fileEntry(
@@ -100,7 +100,7 @@ function fileEntry(
   size = 1,
   path = `${HOME}/${name}`,
 ): LocalEntry {
-  return { name, path, is_dir: false, size }
+  return { name, path, is_dir: false, is_file: true, size }
 }
 
 function remoteDir(name: string, path = `/${name}`): RemoteEntry {
@@ -431,6 +431,42 @@ describe('批量上传（本地选中文件 → 远端 current path）', () => {
       ),
     )
     expect(screen.queryByTestId('local-batch-notice')).toBeNull()
+  })
+
+  it('直选特殊文件：跳过并计数，不调用入队（R2 I4）', async () => {
+    localListMock.mockResolvedValue([
+      fileEntry('ok.txt', 5),
+      { name: 'fifo', path: `${HOME}/fifo`, is_dir: false, is_file: false, size: 0 },
+      {
+        name: 'link.txt',
+        path: `${HOME}/link.txt`,
+        is_dir: false,
+        is_file: true,
+        is_symlink: true,
+        size: 1,
+      },
+    ])
+    renderLocal({ peerPath: '/target' })
+    await screen.findByTestId('local-entry-ok.txt')
+    enterSelectionMode()
+    selectFile('ok.txt')
+    selectFile('fifo')
+    selectFile('link.txt')
+    fireEvent.click(screen.getByRole('button', { name: '上传选中' }))
+
+    await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(1))
+    const job = enqueueMock.mock.calls[0][0] as TransferJob
+    expect(job.local_path).toBe(`${HOME}/ok.txt`)
+    const notice = await screen.findByTestId('local-batch-notice')
+    await waitFor(() =>
+      expect(notice.textContent).toContain('批量上传：已入队 1'),
+    )
+    const detail = notice.getAttribute('title') ?? ''
+    expect(detail).toContain('跳过特殊文件 1')
+    expect(detail).toContain('符号链接 1')
+    // 特殊文件与链接作为已处理项移出选择；不进入失败色。
+    expect(notice.getAttribute('role')).toBe('status')
+    expect(selectedPaths()).toEqual([])
   })
 
   it('冲突跳过/冲突未处理/结果异常逐项汇总，不静默覆盖', async () => {
@@ -836,6 +872,14 @@ describe('目录递归上传（F4 Task 2）', () => {
         return [
           fileEntry('a.txt', 5, `${root}/a.txt`),
           { name: '空 目录', path: `${root}/空 目录`, is_dir: true, size: 0 },
+          // F5 R2：特殊文件（FIFO/设备）不得进入递归文件计划。
+          {
+            name: '设备',
+            path: `${root}/设备`,
+            is_dir: false,
+            is_file: false,
+            size: 0,
+          },
           // Windows junction/mount point 由后端标记 is_symlink=true，前端一视同仁
           // 视为链接类目录/文件并跳过，不进入递归。
           {
@@ -899,6 +943,7 @@ describe('目录递归上传（F4 Task 2）', () => {
     expect(notice.textContent).toContain('文件 2')
     expect(notice.textContent).toContain('失败 0')
     expect(notice.getAttribute('title')).toContain('符号链接 2')
+    expect(notice.getAttribute('title')).toContain('跳过特殊文件 1')
     // 符号链接/跳过不进入失败色：本批入队成功仍为 success。
     expect(notice.getAttribute('role')).toBe('status')
     // 成功的目录整体移出选择。

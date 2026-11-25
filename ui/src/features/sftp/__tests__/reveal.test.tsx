@@ -31,7 +31,14 @@ let remoteEntries: RemoteEntry[] = []
 let revealError: string | null = null
 
 function localEntry(name: string, isDir = false): LocalEntry {
-  return { name, path: `${HOME}/${name}`, is_dir: isDir, size: 1, is_symlink: false }
+  return {
+    name,
+    path: `${HOME}/${name}`,
+    is_dir: isDir,
+    is_file: !isDir,
+    size: 1,
+    is_symlink: false,
+  }
 }
 
 function remoteEntry(name: string, isDir = false): RemoteEntry {

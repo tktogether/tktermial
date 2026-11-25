@@ -15,7 +15,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import App from '../../../App'
-import SftpPopout from '../SftpPopout'
+import SftpPopout, { SftpPopoutInvalid } from '../SftpPopout'
 import type { SftpPopoutContext } from '../popoutQuery'
 import {
   TRANSFER_STORAGE_KEY,
@@ -131,6 +131,13 @@ function renderPopout(context: SftpPopoutContext = CONTEXT) {
   return render(<SftpPopout context={context} />)
 }
 
+/** 构造带 dataTransfer.types 的拖放事件（jsdom 无原生 DragEvent 数据）。 */
+function dragEventWithTypes(type: string, types: string[]): Event {
+  const event = new Event(type, { bubbles: true, cancelable: true })
+  Object.defineProperty(event, 'dataTransfer', { value: { types } })
+  return event
+}
+
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === 'undefined') {
     vi.stubGlobal(
@@ -221,16 +228,25 @@ describe('SftpPopout：标题栏与共享内容', () => {
     expect(document.querySelector('.vault-overlay')).toBeNull()
   })
 
-  it('HTML5 拖放兜底：dragover/drop 阻止默认导航（R1 Minor 13）', () => {
+  it('HTML5 文件拖放兜底：仅 Files 阻止默认导航；文本拖放不拦截（R2 Minor 5）', () => {
     renderPopout()
 
-    const dragover = new Event('dragover', { bubbles: true, cancelable: true })
-    expect(window.dispatchEvent(dragover)).toBe(false)
-    expect(dragover.defaultPrevented).toBe(true)
+    for (const type of ['dragover', 'drop']) {
+      const fileEvent = dragEventWithTypes(type, ['Files'])
+      expect(window.dispatchEvent(fileEvent)).toBe(false)
+      expect(fileEvent.defaultPrevented).toBe(true)
 
-    const drop = new Event('drop', { bubbles: true, cancelable: true })
-    expect(window.dispatchEvent(drop)).toBe(false)
-    expect(drop.defaultPrevented).toBe(true)
+      const textEvent = dragEventWithTypes(type, ['text/plain'])
+      expect(window.dispatchEvent(textEvent)).toBe(true)
+      expect(textEvent.defaultPrevented).toBe(false)
+    }
+  })
+
+  it('非法参数弹窗同样阻止文件拖放默认导航（R2 Minor 6）', () => {
+    render(<SftpPopoutInvalid />)
+    const event = dragEventWithTypes('drop', ['Files'])
+    expect(window.dispatchEvent(event)).toBe(false)
+    expect(event.defaultPrevented).toBe(true)
   })
 
   it('popout 远端 reveal 禁用：有本地副本也只提示回主窗口（R1 I3）', async () => {

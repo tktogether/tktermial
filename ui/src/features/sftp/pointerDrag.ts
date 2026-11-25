@@ -9,8 +9,8 @@
 //!   普通点击/勾选不受影响；
 //! - 指针安全（R1）：记录 pointerId 并对拖拽源 `setPointerCapture`；仅接受
 //!   主键释放与同一 pointerId；`buttons===0`、`pointercancel`、
-//!   `lostpointercapture`、窗口 `blur`/指针离开窗口、第二指针按下均取消，
-//!   不保留陈旧载荷；
+//!   `lostpointercapture`、窗口 `blur`/指针离开窗口、拖拽期间任何新
+//!   pointerdown（同一/第二指针）均取消，不保留陈旧载荷；
 //! - 落点：`document.elementFromPoint` + 最近 `[data-side]` 祖先判定栏位，
 //!   只允许落到对侧栏；落点元素交给浏览器复用 `dropTargetDirectory`；
 //! - 高亮：进入/离开/取消时向订阅者广播当前悬停侧；
@@ -117,7 +117,7 @@ function cleanup(): void {
   window.removeEventListener('pointerup', onPointerUp, true)
   window.removeEventListener('pointercancel', onPointerCancel, true)
   window.removeEventListener('keydown', onKeyDown, true)
-  window.removeEventListener('pointerdown', onForeignPointerDown, true)
+  window.removeEventListener('pointerdown', onAnyPointerDown, true)
   window.removeEventListener('pointerout', onWindowPointerOut, true)
   window.removeEventListener('blur', onAbort)
   document.documentElement.removeEventListener('pointerleave', onAbort)
@@ -214,10 +214,10 @@ function onLostPointerCapture(): void {
   onAbort()
 }
 
-/** 第二指针按下（或拖拽期间的任何新按下）取消当前拖拽。 */
-function onForeignPointerDown(event: PointerEvent): void {
+/** 拖拽期间任何新 pointerdown（同一/第二指针、右键按下）一律取消。
+ * 初始按下在监听注册之前发生（capture 阶段已过），不会自我取消。 */
+function onAnyPointerDown(): void {
   if (drag === null) return
-  if (event.pointerId === drag.pointerId) return
   cleanup()
 }
 
@@ -279,8 +279,9 @@ export function beginInternalDrag<T>(
   window.addEventListener('pointerup', onPointerUp, true)
   window.addEventListener('pointercancel', onPointerCancel, true)
   window.addEventListener('keydown', onKeyDown, true)
-  // 第二指针/拖拽期间新按下：取消旧拖拽，避免旧载荷继续参与落点。
-  window.addEventListener('pointerdown', onForeignPointerDown, true)
+  // 拖拽期间任何新按下（同一/第二指针、右键按下）取消旧拖拽；
+  // 初始按下早于本监听注册，不会自我取消。
+  window.addEventListener('pointerdown', onAnyPointerDown, true)
   // 指针离开窗口：pointerout（relatedTarget=null）+ documentElement
   // pointerleave 双保险；普通子元素间移动不会命中。
   window.addEventListener('pointerout', onWindowPointerOut, true)

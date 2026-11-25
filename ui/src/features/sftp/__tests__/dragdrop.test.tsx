@@ -31,12 +31,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { homeDir } from '@tauri-apps/api/path'
 import DualPane from '../DualPane'
-import { joinLocalPath } from '../dragDrop'
+import { joinLocalPath, isLocalDragPayload, isRemoteDragPayload } from '../dragDrop'
 import { cancelInternalDrag } from '../pointerDrag'
 import { useSftpViewContextStore } from '../sftpViewContext'
 import type {
   ConflictHandler,
   ConflictStrategy,
+  LocalEntry,
+  RemoteEntry,
   TransferAddResult,
   TransferJob,
 } from '../transferApi'
@@ -51,12 +53,12 @@ const invokeMock = vi.mocked(invoke)
 const HOME = '/home/user'
 const SESSION_ID = 7
 
-let localEntries = [
-  { name: 'inbox', path: `${HOME}/inbox`, is_dir: true, size: 0 },
-  { name: 'local.txt', path: `${HOME}/local.txt`, is_dir: false, size: 12 },
+let localEntries: LocalEntry[] = [
+  { name: 'inbox', path: `${HOME}/inbox`, is_dir: true, is_file: false, size: 0 },
+  { name: 'local.txt', path: `${HOME}/local.txt`, is_dir: false, is_file: true, size: 12 },
 ]
 
-let remoteEntries = [
+let remoteEntries: RemoteEntry[] = [
   { name: 'archive', path: '/archive', is_dir: true, size: 0 },
   { name: 'remote.txt', path: '/remote.txt', is_dir: false, size: 34 },
 ]
@@ -75,8 +77,8 @@ beforeEach(() => {
   vi.clearAllMocks()
   useSftpViewContextStore.getState().reset()
   localEntries = [
-    { name: 'inbox', path: `${HOME}/inbox`, is_dir: true, size: 0 },
-    { name: 'local.txt', path: `${HOME}/local.txt`, is_dir: false, size: 12 },
+    { name: 'inbox', path: `${HOME}/inbox`, is_dir: true, is_file: false, size: 0 },
+    { name: 'local.txt', path: `${HOME}/local.txt`, is_dir: false, is_file: true, size: 12 },
   ]
   remoteEntries = [
     { name: 'archive', path: '/archive', is_dir: true, size: 0 },
@@ -700,6 +702,23 @@ describe('内部 Pointer 指针安全（R1 C1）', () => {
     await waitFor(() => expect(addCalls()).toHaveLength(1))
   })
 
+  it('拖拽期间同一 pointerId 的新按下也取消（R2 Minor 2）', async () => {
+    await renderPane()
+    startDrag(localRow('local.txt'), screen.getByTestId('remote-list'))
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('1')
+
+    // 同一指针再次按下（右键/系统重复按下）：旧拖拽立即取消。
+    fireEvent.pointerDown(document.body, {
+      button: 2,
+      pointerId: 1,
+      clientX: 20,
+      clientY: 20,
+    })
+    expect(remoteSide().getAttribute('data-drag-over')).toBe('0')
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1, clientX: 40, clientY: 40 })
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
   it('阈值 <4px：不进入拖拽、不落点、不吞 click', async () => {
     await renderPane()
     dropTarget = screen.getByTestId('remote-list')
@@ -800,5 +819,124 @@ describe('恶意/非法名称（R1 I5 恢复）', () => {
     const notice = await screen.findByTestId('local-drop-notice')
     expect(notice.textContent).toContain('拖拽内容无效')
     expect(addCalls()).toHaveLength(0)
+  })
+})
+
+describe('特殊文件/链接拖拽拒绝（R2 I4）', () => {
+  it('本地特殊文件（is_file=false）：源侧提示且不入队', async () => {
+    localEntries = [
+      ...localEntries,
+      {
+        name: 'fifo',
+        path: `${HOME}/fifo`,
+        is_dir: false,
+        is_file: false,
+        size: 0,
+      },
+    ]
+    await renderPane()
+    dragRow(screen.getByTestId('local-entry-fifo'), screen.getByTestId('remote-list'))
+
+    expect(screen.getByTestId('local-drop-notice').textContent).toContain(
+      '特殊文件或链接不支持拖拽',
+    )
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('本地链接文件（is_symlink=true）：源侧提示且不入队', async () => {
+    localEntries = [
+      ...localEntries,
+      {
+        name: 'link.txt',
+        path: `${HOME}/link.txt`,
+        is_dir: false,
+        is_file: true,
+        is_symlink: true,
+        size: 1,
+      },
+    ]
+    await renderPane()
+    dragRow(
+      screen.getByTestId('local-entry-link.txt'),
+      screen.getByTestId('remote-list'),
+    )
+
+    expect(screen.getByTestId('local-drop-notice').textContent).toContain(
+      '特殊文件或链接不支持拖拽',
+    )
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('远端链接文件：源侧提示且不入队', async () => {
+    remoteEntries = [
+      ...remoteEntries,
+      {
+        name: 'rlink.txt',
+        path: '/rlink.txt',
+        is_dir: false,
+        size: 1,
+        is_symlink: true,
+      },
+    ]
+    await renderPane()
+    dragRow(
+      screen.getByTestId('remote-entry-rlink.txt'),
+      screen.getByTestId('local-list'),
+    )
+
+    expect(screen.getByTestId('remote-drop-notice').textContent).toContain(
+      '特殊文件或链接不支持拖拽',
+    )
+    await waitFor(() => expect(addCalls()).toHaveLength(0))
+  })
+
+  it('载荷守卫：特殊/链接拒绝，旧载荷 undefined 兼容', () => {
+    expect(
+      isLocalDragPayload({ path: '/a', name: 'a.txt', isDir: false }),
+    ).toBe(true)
+    expect(
+      isLocalDragPayload({
+        path: '/a',
+        name: 'a.txt',
+        isDir: false,
+        isFile: false,
+      }),
+    ).toBe(false)
+    expect(
+      isLocalDragPayload({
+        path: '/a',
+        name: 'a.txt',
+        isDir: false,
+        isSymlink: true,
+      }),
+    ).toBe(false)
+    expect(
+      isLocalDragPayload({
+        path: '/a',
+        name: 'a.txt',
+        isDir: false,
+        isFile: 'yes',
+      }),
+    ).toBe(false)
+
+    expect(
+      isRemoteDragPayload({ path: '/a', name: 'a.txt', is_dir: false }),
+    ).toBe(true)
+    expect(
+      isRemoteDragPayload({
+        path: '/a',
+        name: 'a.txt',
+        is_dir: false,
+        is_file: false,
+      }),
+    ).toBe(false)
+    expect(
+      isRemoteDragPayload({
+        path: '/a',
+        name: 'a.txt',
+        is_dir: false,
+        is_symlink: true,
+      }),
+    ).toBe(false)
   })
 })

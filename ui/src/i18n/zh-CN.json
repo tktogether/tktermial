@@ -464,10 +464,11 @@
     "revealInvalidPath": "路径无效，无法在资源管理器中显示",
     "revealFailed": "无法在资源管理器中显示：{{reason}}",
     "unsupportedFileType": "不支持的文件类型，已跳过",
-    "systemDropSkippedSpecial": "跳过特殊文件 {{count}}",
     "systemDropFailed": "系统拖入处理失败，请重试",
     "revealLocalMissing": "文件不存在或已被移动",
-    "revealPopoutDisabled": "弹出窗口不支持定位本地副本，请在主窗口操作"
+    "revealPopoutDisabled": "弹出窗口不支持定位本地副本，请在主窗口操作",
+    "specialDragUnsupported": "特殊文件或链接不支持拖拽，请使用批量上传/下载",
+    "skippedSpecialCount": "跳过特殊文件 {{count}}"
   },
   "tabs": {
     "label": "会话页签"

@@ -23,6 +23,9 @@ export interface LocalDragPayload {
   name: string
   isDir: boolean
   size: number
+  /** F5 R2：是否为普通文件/链接（旧载荷缺省视为普通文件/非链接）。 */
+  isFile?: boolean
+  isSymlink?: boolean
 }
 
 /** 远端拖拽源载荷（后端行字段直通，保持 snake_case）。 */
@@ -32,6 +35,9 @@ export interface RemoteDragPayload {
   is_dir: boolean
   /** 文件大小（入队登记用；旧载荷缺省按 0）。 */
   size?: number
+  /** F5 R2：是否为普通文件/链接（旧载荷缺省视为普通文件/非链接）。 */
+  is_file?: boolean
+  is_symlink?: boolean
 }
 
 /**
@@ -42,6 +48,47 @@ export interface RemoteDragPayload {
 export function isSafeEntryName(name: string): boolean {
   if (name === '' || name === '.' || name === '..') return false
   return !name.includes('/') && !name.includes('\\')
+}
+
+/**
+ * 本地源载荷守卫（F5 R2）：字段/名称/类型校验；显式 `isFile=false` 或
+ * `isSymlink=true` 一律拒绝（特殊文件/链接不得入队）。旧载荷缺省视为
+ * 普通文件/非链接。
+ */
+export function isLocalDragPayload(value: unknown): value is LocalDragPayload {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.path === 'string' &&
+    typeof record.name === 'string' &&
+    isSafeEntryName(record.name) &&
+    typeof record.isDir === 'boolean' &&
+    (record.isFile === undefined || typeof record.isFile === 'boolean') &&
+    (record.isSymlink === undefined || typeof record.isSymlink === 'boolean') &&
+    record.isFile !== false &&
+    record.isSymlink !== true
+  )
+}
+
+/** 远端源载荷守卫（F5 R2）：同上，字段为 snake_case。 */
+export function isRemoteDragPayload(value: unknown): value is RemoteDragPayload {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.path === 'string' &&
+    typeof record.name === 'string' &&
+    isSafeEntryName(record.name) &&
+    typeof record.is_dir === 'boolean' &&
+    (record.size === undefined ||
+      (typeof record.size === 'number' &&
+        Number.isFinite(record.size) &&
+        record.size >= 0)) &&
+    (record.is_file === undefined || typeof record.is_file === 'boolean') &&
+    (record.is_symlink === undefined ||
+      typeof record.is_symlink === 'boolean') &&
+    record.is_file !== false &&
+    record.is_symlink !== true
+  )
 }
 
 /** drop 目标目录：目录行取该行路径，文件行与空白区取当前路径。 */

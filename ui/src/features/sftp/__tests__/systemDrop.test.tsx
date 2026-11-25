@@ -150,6 +150,8 @@ beforeEach(() => {
   )
 })
 
+const ORIGINAL_TRACK_ENQUEUED = useTransferStore.getState().trackEnqueued
+
 afterEach(() => {
   cleanup()
   delete (document as { elementFromPoint?: unknown }).elementFromPoint
@@ -157,6 +159,7 @@ afterEach(() => {
     configurable: true,
     value: 1,
   })
+  useTransferStore.setState({ trackEnqueued: ORIGINAL_TRACK_ENQUEUED })
 })
 
 function emit(payload: Payload): void {
@@ -471,6 +474,29 @@ describe('系统拖入边界（R1 I3/I4/I5）', () => {
 
     emit({ type: 'drop', paths: [second], position: { x: 1, y: 1 } })
     await waitFor(() => expect(transferCalls()).toHaveLength(2))
+  })
+
+  it('未预期异常：提示失败、尝试补登记、finally 复位 busy（R2 Minor 3/6）', async () => {
+    probes.set(DROP_FILE, probeFile('a.txt', DROP_FILE))
+    const track = vi.fn().mockRejectedValue(new Error('track failed'))
+    useTransferStore.setState({ trackEnqueued: track as never })
+    await renderPane()
+    dropElement = screen.getByTestId('remote-list')
+
+    emit({ type: 'drop', paths: [DROP_FILE], position: { x: 1, y: 1 } })
+    const notice = await screen.findByTestId('remote-batch-notice')
+    expect(notice.textContent).toContain('系统拖入处理失败')
+    // 成功路径登记一次失败 → catch 补登记一次（两次尝试）。
+    await waitFor(() => expect(track).toHaveBeenCalledTimes(2))
+
+    // busy 已复位：第二次拖入会继续探测而不是提示“批量操作进行中”。
+    emit({ type: 'drop', paths: [DROP_FILE], position: { x: 1, y: 1 } })
+    await waitFor(() =>
+      expect(
+        invokeMock.mock.calls.filter(([command]) => command === 'local_probe_entry'),
+      ).toHaveLength(2),
+    )
+    expect(screen.queryByTestId('remote-drop-notice')).toBeNull()
   })
 
   it('探测名称不安全：跳过且不入队', async () => {

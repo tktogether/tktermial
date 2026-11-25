@@ -70,6 +70,7 @@ function dirEntry(
     name,
     path,
     is_dir: true,
+    is_file: false,
     size,
     ...(mtimeSecs === undefined ? {} : { mtime_secs: mtimeSecs }),
   }
@@ -85,6 +86,7 @@ function fileEntry(
     name,
     path,
     is_dir: false,
+    is_file: true,
     size,
     ...(mtimeSecs === undefined ? {} : { mtime_secs: mtimeSecs }),
   }

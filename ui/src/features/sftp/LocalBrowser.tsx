@@ -100,12 +100,12 @@ import {
 import { useTransferStore, type EnqueueRequest } from './transferStore'
 import {
   dropTargetDirectory,
+  isRemoteDragPayload,
   isSafeEntryName,
   joinLocalPath,
   joinRemotePath,
   type DropNotice,
   type LocalDragPayload,
-  type RemoteDragPayload,
 } from './dragDrop'
 import { beginInternalDrag, registerInternalDropHandler } from './pointerDrag'
 import {
@@ -161,22 +161,6 @@ interface BatchNotice {
   kind: 'success' | 'partial'
   message: string
   detail?: string
-}
-
-/** 远端源载荷守卫：字段缺失/类型不符/名称不安全均拒绝（下载侧防护）。 */
-function isRemoteDragPayload(value: unknown): value is RemoteDragPayload {
-  if (typeof value !== 'object' || value === null) return false
-  const record = value as Record<string, unknown>
-  return (
-    typeof record.path === 'string' &&
-    typeof record.name === 'string' &&
-    isSafeEntryName(record.name) &&
-    typeof record.is_dir === 'boolean' &&
-    (record.size === undefined ||
-      (typeof record.size === 'number' &&
-        Number.isFinite(record.size) &&
-        record.size >= 0))
-  )
 }
 
 /**
@@ -843,6 +827,7 @@ function LocalBrowserView({
     let files = 0
     let skipped = 0
     let symlinks = 0
+    let special = 0
     let limited = 0
     let unhandled = 0
     let unsafe = 0
@@ -910,6 +895,12 @@ function LocalBrowserView({
         symlinks += 1
         continue
       }
+      // F5 R2：特殊文件（FIFO/字符/块设备等 is_file=false）不调用入队。
+      if (!entry.is_dir && entry.is_file === false) {
+        special += 1
+        noteFailure(entry.name, t('sftp.unsupportedFileType'))
+        continue
+      }
       if (!entry.is_dir) {
         files += 1
         if (!(await enqueueUploadFile(entry.path, entry.name, entry.size, peerPath))) {
@@ -953,6 +944,7 @@ function LocalBrowserView({
       directories += tree.directories.length
       files += tree.files.length
       symlinks += tree.symlinks
+      special += tree.special
       unsafe += tree.unsafe
       // 该选中目录内的部分失败时保留选择，便于缩小范围后重试。
       let entryFailed = tree.failures.length > 0 || tree.unsafe > 0
@@ -1041,6 +1033,9 @@ function LocalBrowserView({
             invalid,
             failed,
           }),
+          ...(special > 0
+            ? [t('sftp.skippedSpecialCount', { count: special })]
+            : []),
           ...details,
         ].join('\n'),
       })
@@ -1346,26 +1341,39 @@ function LocalBrowserView({
   // 落点处理器随渲染刷新：闭包读取当前 path/sessionId 与最新回调。
   useEffect(() => registerInternalDropHandler('local', handleInternalDrop))
 
-  /** 行按下：文件行登记为内部拖拽源；目录行越过阈值时提示并取消。 */
+  /** 行按下：文件行登记为内部拖拽源；目录/特殊文件/链接越过阈值时提示并取消。 */
   const startInternalDrag = (
     entry: LocalEntry,
     event: ReactPointerEvent<HTMLDivElement>,
   ): void => {
     setDropNotice(null)
     setRevealNotice(null)
+    // F5 R2：特殊文件（FIFO/设备）与链接类条目不作为拖拽源，避免打开设备
+    // 或把链接目标当普通文件入队；载荷仍带标记供远端守卫二次校验。
+    // 目录的 is_file 也为 false，必须先按 is_dir 区分，避免误报特殊文件。
+    const special =
+      entry.is_symlink === true || (!entry.is_dir && entry.is_file === false)
     const payload: LocalDragPayload = {
       path: entry.path,
       name: entry.name,
       isDir: entry.is_dir,
       size: entry.size,
+      isFile: entry.is_file !== false,
+      isSymlink: entry.is_symlink === true,
     }
     beginInternalDrag(
       {
         side: 'local',
         payload,
-        rejected: entry.is_dir,
+        rejected: entry.is_dir || special,
         onRejected: () =>
-          setDropNotice({ message: t('sftp.directoryDragUnsupported') }),
+          setDropNotice({
+            message: t(
+              special
+                ? 'sftp.specialDragUnsupported'
+                : 'sftp.directoryDragUnsupported',
+            ),
+          }),
       },
       event,
     )

@@ -42,18 +42,22 @@ import {
 import { useRestoreRepaint } from '../../platform/terminalRestore'
 import type { SessionFailure } from '../terminal/session'
 
-/** 弹出窗口不接收 Tauri 拖放事件：HTML5 dragover/drop 兜底阻止默认导航
- * （拖文件到窗口时不得把 WebView 导航到 file://；F5 Task 3 R1，Task 6 验证）。 */
+/** 弹出窗口不接收 Tauri 拖放事件：仅对含 `Files` 的 HTML5 拖放阻止默认
+ * 导航（避免把 WebView 导航到 file://），不拦截文本/URL 拖放；F5 R2，
+ * Task 6 验证。 */
 function usePopoutDropGuard(): void {
   useEffect(() => {
-    const prevent = (event: DragEvent): void => {
+    const preventFileDrop = (event: DragEvent): void => {
+      const types = event.dataTransfer?.types
+      if (types === undefined) return
+      if (!Array.from(types as ArrayLike<string>).includes('Files')) return
       event.preventDefault()
     }
-    window.addEventListener('dragover', prevent)
-    window.addEventListener('drop', prevent)
+    window.addEventListener('dragover', preventFileDrop)
+    window.addEventListener('drop', preventFileDrop)
     return () => {
-      window.removeEventListener('dragover', prevent)
-      window.removeEventListener('drop', prevent)
+      window.removeEventListener('dragover', preventFileDrop)
+      window.removeEventListener('drop', preventFileDrop)
     }
   }, [])
 }

@@ -111,11 +111,11 @@ import { useTransferStore, type EnqueueRequest } from './transferStore'
 import { useTransferHistoryStore } from './transferHistory'
 import {
   dropTargetDirectory,
+  isLocalDragPayload,
   isSafeEntryName,
   joinLocalPath,
   joinRemotePath,
   type DropNotice,
-  type LocalDragPayload,
   type RemoteDragPayload,
 } from './dragDrop'
 import { beginInternalDrag, registerInternalDropHandler } from './pointerDrag'
@@ -192,18 +192,6 @@ interface BatchNotice {
 interface BatchDeleteFailure {
   path: string
   error: string
-}
-
-/** 本地源载荷守卫：字段缺失/类型不符/名称不安全均拒绝（上传侧防御）。 */
-function isLocalDragPayload(value: unknown): value is LocalDragPayload {
-  if (typeof value !== 'object' || value === null) return false
-  const record = value as Record<string, unknown>
-  return (
-    typeof record.path === 'string' &&
-    typeof record.name === 'string' &&
-    isSafeEntryName(record.name) &&
-    typeof record.isDir === 'boolean'
-  )
 }
 
 /** 右键菜单条目。 */
@@ -1129,7 +1117,7 @@ function RemoteBrowserView({
   // 落点处理器随渲染刷新（闭包读取当前 path/sessionId）。
   useEffect(() => registerInternalDropHandler('remote', handleInternalDrop))
 
-  /** 文件行按下登记为内部拖拽源（目录行不可拖拽，不登记）。 */
+  /** 文件行按下登记为内部拖拽源（目录不可拖拽；链接类文件源侧拒绝）。 */
   const startInternalDrag = (
     entry: RemoteEntry,
     event: ReactPointerEvent<HTMLDivElement>,
@@ -1137,13 +1125,24 @@ function RemoteBrowserView({
     if (entry.is_dir) return
     setDropNotice(null)
     setRevealNotice(null)
+    const isSymlink = entry.is_symlink === true
     const payload: RemoteDragPayload = {
       path: entry.path,
       name: entry.name,
       is_dir: false,
       size: entry.size,
+      is_symlink: isSymlink,
     }
-    beginInternalDrag({ side: 'remote', payload }, event)
+    beginInternalDrag(
+      {
+        side: 'remote',
+        payload,
+        rejected: isSymlink,
+        onRejected: () =>
+          setDropNotice({ message: t('sftp.specialDragUnsupported') }),
+      },
+      event,
+    )
   }
 
   /**
@@ -1169,11 +1168,6 @@ function RemoteBrowserView({
     }
     // 记录起始目录：批量期间导航后不覆盖新目录的结果条。
     const startPath = pathRef.current
-    setBatchBusy(true)
-    setBatchNotice(null)
-    setDropNotice(null)
-    setActionError(null)
-    setRevealNotice(null)
     const requests: EnqueueRequest[] = []
     const results: TransferAddResult[] = []
     const details: string[] = []
@@ -1235,7 +1229,14 @@ function RemoteBrowserView({
       }
     }
 
+    // 已登记标记：成功登记后 catch 不重复登记；未登记时 catch 尽力补登记。
+    let tracked = false
     try {
+      setBatchBusy(true)
+      setBatchNotice(null)
+      setDropNotice(null)
+      setActionError(null)
+      setRevealNotice(null)
       for (const rawPath of rawPaths) {
         let probe: LocalProbeEntry
         try {
@@ -1258,9 +1259,9 @@ function RemoteBrowserView({
           symlinks += 1
           continue
         }
-// 防御：旧后端/异常载荷返回非目录且显式 is_file=false 时跳过（R1 I4）；
-      // 缺省/undefined 按普通文件处理，兼容旧载荷。
-      if (!probe.is_dir && probe.is_file === false) {
+        // 防御：旧后端/异常载荷返回非目录且显式 is_file=false 时跳过（R1 I4）；
+        // 缺省/undefined 按普通文件处理，兼容旧载荷。
+        if (!probe.is_dir && probe.is_file === false) {
           special += 1
           noteFailure(probe.name, t('sftp.unsupportedFileType'))
           continue
@@ -1367,6 +1368,7 @@ function RemoteBrowserView({
 
       if (requests.length > 0) {
         await useTransferStore.getState().trackEnqueued(requests, results)
+        tracked = true
       }
       const queued = requests.length
       if (pathRef.current === startPath) {
@@ -1390,19 +1392,30 @@ function RemoteBrowserView({
               failed,
             }),
             ...(special > 0
-              ? [t('sftp.systemDropSkippedSpecial', { count: special })]
+              ? [t('sftp.skippedSpecialCount', { count: special })]
               : []),
             ...details,
           ].join('\n'),
         })
       }
     } catch (reason) {
-      // 未预期错误：复位 busy（finally）并给出可重试提示；不写本地路径。
-      setBatchNotice({
-        kind: 'partial',
-        message: t('sftp.systemDropFailed'),
-        detail: errorText(reason),
-      })
+      // 未预期错误：尽量登记已收集的入队请求，复位 busy（finally）；提示
+      // 仍按起始目录守卫，不覆盖批量期间导航后的新目录结果条。
+      if (!tracked && requests.length > 0) {
+        try {
+          await useTransferStore.getState().trackEnqueued(requests, results)
+          tracked = true
+        } catch {
+          // 登记失败不覆盖原始错误提示；队列仍可由后端 reconcile 对账。
+        }
+      }
+      if (pathRef.current === startPath) {
+        setBatchNotice({
+          kind: 'partial',
+          message: t('sftp.systemDropFailed'),
+          detail: errorText(reason),
+        })
+      }
     } finally {
       setBatchBusy(false)
     }

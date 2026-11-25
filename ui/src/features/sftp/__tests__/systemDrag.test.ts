@@ -85,6 +85,10 @@ describe('绝对路径过滤（安全边界）', () => {
     expect(
       sanitizeSystemPaths(['C:\\Data\\A.txt', 'c:\\data\\a.txt']),
     ).toEqual(['C:\\Data\\A.txt'])
+    // R2 Minor 4：分隔符形态归一后去重（`/` 与 `\` 视为同一路径）。
+    expect(
+      sanitizeSystemPaths(['C:/Data/A.txt', 'C:\\Data\\a.txt']),
+    ).toEqual(['C:/Data/A.txt'])
     expect(
       sanitizeSystemPaths([
         '\\\\Server\\Share\\A.txt',
