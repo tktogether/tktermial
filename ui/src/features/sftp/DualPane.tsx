@@ -232,6 +232,8 @@ export default function DualPane({
             onBatchDownloaded={handleBatchDownloaded}
             onSystemUploadReady={handleSystemUploadReady}
             disableRemoteReveal={disableRemoteReveal}
+            // F5 Task 5b R1：双栏不启用直接下载入口（保持拖拽/批量路径）。
+            directDownloadEnabled={false}
           />
         </section>
       </div>

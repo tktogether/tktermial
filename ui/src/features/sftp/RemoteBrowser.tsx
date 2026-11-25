@@ -47,6 +47,11 @@
 //!   展开，深度/节点超限兜底）；“删除选中”仅文件，应用内 ConfirmDialog
 //!   （数量 + 路径）后逐项 remote_remove(isDir=false)，部分失败保留失败项
 //!   选中并刷新列表。选择按 contextKey 隔离，路径变化由 store 清空本侧选择。
+//! - 直接下载入口（F5 Task 5b R1）：单栏浏览态（`directDownloadEnabled`）
+//!   每个文件/目录行提供行内“下载”、右键“下载”与文件行双击下载；与批量
+//!   下载共用 `runDownloadEntries` 主体（收集/递归/冲突/提示），单条使用
+//!   onConflict 且不读写选择集、不切换选择模式；下载目录未就绪或批量
+//!   进行中时入口禁用并说明原因；双栏保持默认 false，不新增入口。
 //! - 名称过滤与隐藏开关（F5 Task 1）：工具栏下方独立一行，按 contextKey
 //!   保存 remoteNameFilter/remoteShowHidden（popout 持久化）。过滤为大小写
 //!   不敏感子串、不 trim 输入、空串显示全部，在排序前应用（排序只作用于
@@ -85,6 +90,7 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
+  Download,
   Eraser,
   Eye,
   EyeOff,
@@ -207,6 +213,12 @@ export interface RemoteBrowserProps {
    * 不可用）；缺省保持既有的“本地当前路径不可用”文案。
    */
   peerPathUnavailableReason?: string
+  /**
+   * 浏览态直接下载入口（F5 Task 5b R1）：单栏为 true，文件/目录行提供
+   * 行内下载动作、右键“下载”与文件行双击下载；双栏保持默认 false，
+   * 不新增入口（继续使用拖拽与选择模式批量路径）。
+   */
+  directDownloadEnabled?: boolean
 }
 
 /** 批量操作结果提示：成功/部分失败（含原始错误 title）。 */
@@ -309,6 +321,7 @@ function RemoteBrowserView({
   disableRemoteReveal = false,
   internalDragEnabled = true,
   peerPathUnavailableReason,
+  directDownloadEnabled = false,
 }: RemoteBrowserViewProps) {
   const { t } = useTranslation()
   // 当前 contextKey 的初始视图：有保存路径直接加载，否则远端根 `/`。
@@ -692,18 +705,30 @@ function RemoteBrowserView({
     writeSelection(sortedEntries.map((entry) => entry.path))
   }
 
-  /** 批量下载（F4 Task 2）：文件直接入队，目录递归展开为本地目录 + 文件。
-   * 目录按父先建（本地已存在则合并），文件逐项冲突解析；整批共用一次性
-   * applyToAll 包装器（每批独立）。目标为本地当前路径。 */
-  const runBatchDownload = async (): Promise<void> => {
+  /** 下载主体（F5 Task 5b R1）：批量与浏览态直接下载共用。
+   *
+   * 文件直接入队，目录递归展开为本地目录 + 文件；目录按父先建（本地已
+   * 存在则合并），文件逐项冲突解析；整批共用一次性 applyToAll 包装器
+   * （每批独立）。目标为本地当前路径（单栏为已探测的下载目录）。
+   *
+   * - `updateSelection=true`：选择模式批量下载——使用 applyToAll 包装器，
+   *   收尾按失败项写回选择；
+   * - `updateSelection=false`：浏览态直接下载——单条（或单个目录）逐项
+   *   使用注入的 onConflict，不读写选择集、不切换选择模式。
+   */
+  const runDownloadEntries = async (
+    targetEntries: RemoteEntry[],
+    options: { updateSelection: boolean },
+  ): Promise<void> => {
     if (
       batchBusy ||
       !sessionValid ||
       peerPath === undefined ||
-      selectedEntries.length === 0
+      targetEntries.length === 0
     ) {
       return
     }
+    const { updateSelection } = options
     // M3：记录起始目录；批量期间导航后不得清空/覆盖新目录选择与结果条。
     const startPath = pathRef.current
     setBatchBusy(true)
@@ -715,8 +740,13 @@ function RemoteBrowserView({
     // M4：失败/未处理项保留选中；成功入队与用户跳过项从选择中移除。
     const failedPaths = new Set<string>()
     // 未注入冲突入口时保持原语义：冲突返回 conflict-unhandled（不静默覆盖）。
+    // 批量下载允许 applyToAll；浏览态直接下载只处理单条，逐项询问。
     const batchOnConflict =
-      onConflict === undefined ? undefined : createBatchConflictHandler(onConflict)
+      onConflict === undefined
+        ? undefined
+        : updateSelection
+          ? createBatchConflictHandler(onConflict)
+          : onConflict
     const details: string[] = []
     let directories = 0
     let files = 0
@@ -775,7 +805,7 @@ function RemoteBrowserView({
       }
     }
 
-    for (const entry of selectedEntries) {
+    for (const entry of targetEntries) {
       // C1：远端名称可控；不安全的名称不得拼接本地目标路径或发起入队。
       if (!isSafeEntryName(entry.name)) {
         unsafe += 1
@@ -887,7 +917,7 @@ function RemoteBrowserView({
       await useTransferStore.getState().trackEnqueued(requests, results)
     }
     const queued = requests.length
-    const remainingSelection = selectedEntries
+    const remainingSelection = targetEntries
       .filter((entry) => failedPaths.has(entry.path))
       .map((entry) => entry.path)
     setBatchBusy(false)
@@ -916,9 +946,51 @@ function RemoteBrowserView({
           ...details,
         ].join('\n'),
       })
-      writeSelection(remainingSelection)
+      // 直接下载不改写选择集（选择模式与已选路径保持不变）。
+      if (updateSelection) writeSelection(remainingSelection)
     }
     onBatchDownloaded?.()
+  }
+
+  /** 选择模式批量下载：目标为全部已选条目，收尾写回失败选择。 */
+  const runBatchDownload = async (): Promise<void> => {
+    if (
+      batchBusy ||
+      !sessionValid ||
+      peerPath === undefined ||
+      selectedEntries.length === 0
+    ) {
+      return
+    }
+    await runDownloadEntries(selectedEntries, { updateSelection: true })
+  }
+
+  /** 浏览态直接下载的禁用原因（仅单栏启用；不要求进入选择模式）。 */
+  const directDownloadDisabledReason: string | undefined =
+    !directDownloadEnabled
+      ? undefined
+      : !sessionValid
+        ? t('sftp.batchSessionDownloadUnavailable')
+        : peerPath === undefined
+          ? (peerPathUnavailableReason ?? t('sftp.downloadEntryUnavailable'))
+          : batchBusy
+            ? t('sftp.batchBusy')
+            : undefined
+
+  /** 单条目下载入口状态：链接条目跳过（与批量递归的链接语义一致）。 */
+  const entryDownloadDisabledReason = (
+    entry: RemoteEntry,
+  ): string | undefined =>
+    directDownloadDisabledReason ??
+    (entry.is_symlink === true
+      ? t('sftp.symlinkHint', { name: entry.name })
+      : undefined)
+
+  /** 浏览态直接下载：单条入队，不改变选择集、不切换选择模式。 */
+  const startDirectDownload = (entry: RemoteEntry): void => {
+    if (!directDownloadEnabled) return
+    if (entryDownloadDisabledReason(entry) !== undefined) return
+    void runDownloadEntries([entry], { updateSelection: false })
   }
 
   /** 打开批量删除确认：快照当前已选文件（只包含文件条目）。 */
@@ -1830,16 +1902,28 @@ function RemoteBrowserView({
     )
   }
 
-  /** 行右键菜单：权限/重命名/删除/在资源管理器中显示（动作入口一致）。 */
+  /** 行右键菜单：下载（仅单栏）/在资源管理器中显示/权限/重命名/删除。 */
   const rowMenu = (entry: RemoteEntry, event: MouseEvent): void => {
     event.preventDefault()
     event.stopPropagation()
     const isLink = entry.is_symlink === true
-    // 菜单宽约 160px、高约 160px（四项）：窄栏/靠右靠下时夹到窗口内。
+    const downloadReason = entryDownloadDisabledReason(entry)
+    // 菜单宽约 160px；单栏多一项“下载”，高度估算随后调整，靠右靠下时夹到窗口内。
+    const menuHeight = directDownloadEnabled ? 200 : 160
     setMenu({
       x: Math.min(event.clientX, Math.max(0, window.innerWidth - 160)),
-      y: Math.min(event.clientY, Math.max(0, window.innerHeight - 160)),
+      y: Math.min(event.clientY, Math.max(0, window.innerHeight - menuHeight)),
       entries: [
+        ...(directDownloadEnabled
+          ? [
+              {
+                label: t('sftp.download'),
+                disabled: downloadReason !== undefined,
+                title: downloadReason,
+                action: () => startDirectDownload(entry),
+              },
+            ]
+          : []),
         {
           label: t('sftp.revealInExplorer'),
           action: () => revealRemoteEntry(entry),
@@ -1864,6 +1948,21 @@ function RemoteBrowserView({
       y: Math.min(event.clientY, Math.max(0, window.innerHeight - 72)),
       entries: [{ label: t('sftp.newFolder'), action: openMkdir }],
     })
+  }
+
+  /** 文件行双击直接下载（仅单栏浏览态；不劫持复选框/动作按钮）。 */
+  const handleRowDoubleClick = (
+    entry: RemoteEntry,
+    event: MouseEvent<HTMLDivElement>,
+  ): void => {
+    if (!directDownloadEnabled || entry.is_dir || selecting) return
+    // 双击落在复选框/动作按钮上时不触发下载（点击已由对应控件处理）。
+    const target = event.target
+    if (target instanceof Element && target.closest('button, input, a')) return
+    if (entryDownloadDisabledReason(entry) !== undefined) return
+    event.preventDefault()
+    event.stopPropagation()
+    startDirectDownload(entry)
   }
 
   const renderRow = (entry: RemoteEntry, index: number): ReactNode => {
@@ -1929,6 +2028,11 @@ function RemoteBrowserView({
               ? () => navigate(entry.path)
               : undefined
         }
+        onDoubleClick={
+          directDownloadEnabled && !isDir
+            ? (event) => handleRowDoubleClick(entry, event)
+            : undefined
+        }
         onContextMenu={(event) => rowMenu(entry, event)}
       >
         {selecting && (
@@ -1978,6 +2082,24 @@ function RemoteBrowserView({
         <span className="sftp-size">{isDir ? t('sftp.noSize') : formatBytes(entry.size)}</span>
         <span className="sftp-mtime">{formatRemoteMtime(entry.mtime)}</span>
         <span className="row-actions sftp-row-actions" onClick={(e) => e.stopPropagation()}>
+          {directDownloadEnabled && (
+            <button
+              type="button"
+              className="row-btn"
+              aria-label={t('sftp.downloadEntry', { name: entry.name })}
+              title={
+                entryDownloadDisabledReason(entry) ??
+                t('sftp.downloadEntry', { name: entry.name })
+              }
+              disabled={entryDownloadDisabledReason(entry) !== undefined}
+              onClick={(e) => {
+                e.stopPropagation()
+                startDirectDownload(entry)
+              }}
+            >
+              <Download size={14} strokeWidth={1.5} />
+            </button>
+          )}
           <button
             type="button"
             className="row-btn"
@@ -2035,7 +2157,7 @@ function RemoteBrowserView({
 
   return (
     <div
-      className="remote-browser"
+      className={`remote-browser${directDownloadEnabled ? ' direct-download' : ''}`}
       data-testid="remote-browser"
       data-context-key={contextKey}
       data-host-id={hostId ?? ''}

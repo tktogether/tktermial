@@ -7,6 +7,9 @@
 //!   `peerPath`（下载 local_path 根）。校验中禁用下载但不报错；失败/无法
 //!   解析时禁用下载并显示应用内 notice + 打开设置入口，不静默改系统目录、
 //!   不创建目录、不自动下载；设置变化重新探测，旧异步结果丢弃；
+//! - 直接下载（F5 Task 5b R1）：`directDownloadEnabled` 在浏览态为每个
+//!   文件/目录行提供下载动作、右键“下载”与文件双击下载；无需选择模式，
+//!   不改变选择集；下载目录未就绪/不可用时入口禁用并说明原因；
 //! - 系统拖入：复用 `subscribeSystemDragDrop` / `resolveSystemDropTarget` /
 //!   `decideSystemDrop`；落点只接受本 pane 的 remote，上传目标固定为当前
 //!   远端路径（不按目录行），空路径/栏外/目标未就绪/处理器未登记显示既有
@@ -256,6 +259,7 @@ export default function RemoteOnlyPane({
         onPathChange={handleRemotePathChange}
         onSystemUploadReady={handleSystemUploadReady}
         internalDragEnabled={false}
+        directDownloadEnabled
         disableRemoteReveal={disableRemoteReveal}
       />
     </div>

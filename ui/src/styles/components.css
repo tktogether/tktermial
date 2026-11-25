@@ -2088,6 +2088,14 @@ tr:hover .host-cell .copy-btn,
  * 不覆盖名称或权限串（280px 窄栏下名称仍以省略号收缩，不遮挡可点区域）。 */
 .remote-browser .sftp-row:hover .sftp-name,
 .remote-browser .sftp-row:focus-within .sftp-name { padding-right: 84px; }
+/* 单栏直接下载（F5 Task 5b R1）：动作区为 4 个 24px 按钮（下载 + 权限 +
+ * 重命名 + 删除，间距 2px、左内边距 4px），悬停/聚焦时为名称预留 110px；
+ * 动作区绝对定位，不改变行网格。窄栏（≤300px）由容器查询覆盖为 0，
+ * 允许覆盖名称尾部，不产生水平溢出。 */
+.remote-browser.direct-download .sftp-row:hover .sftp-name,
+.remote-browser.direct-download .sftp-row:focus-within .sftp-name {
+  padding-right: 110px;
+}
 
 /* loading 骨架：与行同网格的占位块；不参与鼠标/读屏。 */
 .sftp-loading { flex: 1; min-height: 0; overflow: hidden; }
@@ -2223,6 +2231,12 @@ tr:hover .host-cell .copy-btn,
   .remote-only-pane .sftp-row.skeleton .sftp-skel-meta { display: none; }
   .remote-only-pane .remote-browser .sftp-row:hover .sftp-name,
   .remote-only-pane .remote-browser .sftp-row:focus-within .sftp-name {
+    padding-right: 0;
+  }
+  /* 直接下载动作区多一个按钮（F5 Task 5b R1）：窄栏同样不预留 110px，
+   * 允许覆盖名称尾部；动作区绝对定位，不产生水平溢出。 */
+  .remote-only-pane .remote-browser.direct-download .sftp-row:hover .sftp-name,
+  .remote-only-pane .remote-browser.direct-download .sftp-row:focus-within .sftp-name {
     padding-right: 0;
   }
 }
