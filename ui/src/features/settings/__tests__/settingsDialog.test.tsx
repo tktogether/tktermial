@@ -46,6 +46,11 @@ import {
   useDownloadSettingsStore,
 } from '../downloadSettings'
 import {
+  DEFAULT_TRANSFER_SETTINGS,
+  TRANSFER_SETTINGS_STORAGE_KEY,
+  useTransferSettingsStore,
+} from '../transferSettings'
+import {
   DEFAULT_TRANSFER_HISTORY_SETTINGS,
   TRANSFER_HISTORY_SETTINGS_KEY,
   useTransferHistoryStore,
@@ -146,8 +151,26 @@ function dialog(): HTMLElement {
   return screen.getByTestId('settings-dialog')
 }
 
-function section(id: 'appearance' | 'terminal' | 'download' | 'history' | 'about'): HTMLElement {
+function section(
+  id: 'appearance' | 'terminal' | 'transfer' | 'download' | 'history' | 'about',
+): HTMLElement {
   return screen.getByTestId(`settings-section-${id}`)
+}
+
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve(value: T): void
+  reject(error: unknown): void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
 
 function storedJson(key: string): unknown {
@@ -200,6 +223,9 @@ beforeEach(() => {
     useDownloadSettingsStore.setState({
       settings: { ...DEFAULT_DOWNLOAD_SETTINGS },
     })
+    useTransferSettingsStore.setState({
+      settings: { ...DEFAULT_TRANSFER_SETTINGS },
+    })
     useTransferHistoryStore.setState({
       records: [],
       settings: { ...DEFAULT_TRANSFER_HISTORY_SETTINGS },
@@ -230,19 +256,19 @@ afterEach(() => {
 })
 
 describe('默认渲染与分区范围', () => {
-  it('五个分区按固定顺序渲染', () => {
+  it('六个分区按固定顺序渲染', () => {
     openDialog()
     const content = within(dialog())
     const headings = content
       .getAllByRole('heading', { level: 3 })
       .map((heading) => heading.textContent)
-    expect(headings).toEqual(['外观', '终端', '下载', '历史', '关于'])
+    expect(headings).toEqual(['外观', '终端', '传输', '下载', '历史', '关于'])
     expect(dialog().getAttribute('role')).toBe('dialog')
     expect(dialog().getAttribute('aria-modal')).toBe('true')
     expect(dialog().getAttribute('aria-labelledby')).toBeTruthy()
   })
 
-  it('默认值：暗色主题、字号 13、光标闪烁开、历史 30 天 / 200 条', async () => {
+  it('默认值：暗色主题、字号 13、光标闪烁开、并发 3、历史 30 天 / 200 条', async () => {
     openDialog()
     const content = within(dialog())
     expect(
@@ -255,6 +281,9 @@ describe('默认渲染与分区范围', () => {
     expect(
       (content.getByRole('radio', { name: '开' }) as HTMLInputElement).checked,
     ).toBe(true)
+    expect(
+      content.getByTestId('settings-concurrency-value').textContent,
+    ).toBe('3')
     expect(
       (content.getByLabelText('保留天数') as HTMLInputElement).value,
     ).toBe('30')
@@ -299,6 +328,9 @@ describe('默认渲染与分区范围', () => {
       section('terminal').querySelector('.settings-section-effect')?.textContent,
     ).toBe('即时生效')
     expect(
+      section('transfer').querySelector('.settings-section-effect')?.textContent,
+    ).toBe('即时生效')
+    expect(
       section('download').querySelector('.settings-section-effect')?.textContent,
     ).toBe('保存后生效')
     expect(
@@ -309,19 +341,10 @@ describe('默认渲染与分区范围', () => {
     ).toBe('只读')
   })
 
-  it('不出现传输、同步、更新、语言、快捷键等未实现分区', () => {
+  it('不出现带宽、SHA256、同步、更新、语言、快捷键等未实现项', () => {
     openDialog()
     const content = within(dialog())
-    for (const absent of [
-      '传输',
-      '同步',
-      '更新',
-      '语言',
-      '快捷键',
-      '并发',
-      '带宽',
-      'SHA256',
-    ]) {
+    for (const absent of ['同步', '更新', '语言', '快捷键', '带宽', 'SHA256']) {
       expect(content.queryByText(absent)).toBeNull()
     }
   })
@@ -494,6 +517,175 @@ describe('终端分区', () => {
     expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(true)
     expect(on.checked).toBe(true)
     expect(document.activeElement).toBe(on)
+  })
+})
+
+describe('传输分区', () => {
+  function setConcurrency(value: number): void {
+    act(() => {
+      useTransferSettingsStore.setState({ settings: { concurrency: value } })
+    })
+  }
+
+  function transferCalls(): unknown[][] {
+    return invokeMock.mock.calls.filter(
+      ([command]) => command === 'transfer_set_concurrency',
+    )
+  }
+
+  it('默认并发 3；显示 1–5 范围与“只影响之后任务”的说明', () => {
+    openDialog()
+    const transfer = section('transfer')
+    expect(
+      within(transfer).getByTestId('settings-concurrency-value').textContent,
+    ).toBe('3')
+    expect(within(transfer).getByText('并发传输')).toBeTruthy()
+    const hint = within(transfer).getByText(/同时运行的传输任务上限/)
+    expect(hint.textContent).toContain('1–5')
+    expect(hint.textContent).toContain('只影响之后开始的排队任务')
+    expect(hint.textContent).toContain('进行中的任务不中断')
+    expect(
+      transfer.querySelector('.settings-section-effect')?.textContent,
+    ).toBe('即时生效')
+  })
+
+  it('边界 1/5：aria-disabled 保留焦点，点击不改变值也不调用后端', () => {
+    setConcurrency(1)
+    openDialog()
+    const decrease = screen.getByTestId(
+      'settings-concurrency-decrease',
+    ) as HTMLButtonElement
+    expect(decrease.getAttribute('aria-disabled')).toBe('true')
+    decrease.focus()
+    fireEvent.click(decrease)
+    expect(document.activeElement).toBe(decrease)
+    expect(
+      screen.getByTestId('settings-concurrency-value').textContent,
+    ).toBe('1')
+    expect(transferCalls()).toHaveLength(0)
+
+    setConcurrency(5)
+    const increase = screen.getByTestId(
+      'settings-concurrency-increase',
+    ) as HTMLButtonElement
+    expect(increase.getAttribute('aria-disabled')).toBe('true')
+    increase.focus()
+    fireEvent.click(increase)
+    expect(document.activeElement).toBe(increase)
+    expect(
+      screen.getByTestId('settings-concurrency-value').textContent,
+    ).toBe('5')
+    expect(transferCalls()).toHaveLength(0)
+  })
+
+  it('步进成功：调用后端 {limit}，成功后才写 store 并持久化', async () => {
+    const pending = deferred<undefined>()
+    invokeMock.mockImplementation((command: string) =>
+      command === 'transfer_set_concurrency'
+        ? pending.promise
+        : Promise.resolve(undefined),
+    )
+    openDialog()
+    fireEvent.click(screen.getByTestId('settings-concurrency-increase'))
+
+    // 调用经模块级 promise chain 串行化，在微任务中发出。
+    await waitFor(() => expect(transferCalls()).toHaveLength(1))
+    expect(transferCalls()).toEqual([
+      ['transfer_set_concurrency', { limit: 4 }],
+    ])
+    try {
+      // 请求未完成：界面与 store 都保持旧值。
+      expect(
+        screen.getByTestId('settings-concurrency-value').textContent,
+      ).toBe('3')
+      expect(useTransferSettingsStore.getState().settings.concurrency).toBe(3)
+    } finally {
+      // 即使断言失败也要放行 chain，避免污染同文件后续用例。
+      await act(async () => {
+        pending.resolve(undefined)
+        await pending.promise
+      })
+    }
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('settings-concurrency-value').textContent,
+      ).toBe('4'),
+    )
+    expect(useTransferSettingsStore.getState().settings.concurrency).toBe(4)
+    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({ concurrency: 4 })
+  })
+
+  it('步进减小同样调用后端 {limit:2}', async () => {
+    openDialog()
+    fireEvent.click(screen.getByTestId('settings-concurrency-decrease'))
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('settings-concurrency-value').textContent,
+      ).toBe('2'),
+    )
+    expect(transferCalls()).toEqual([
+      ['transfer_set_concurrency', { limit: 2 }],
+    ])
+    expect(useTransferSettingsStore.getState().settings.concurrency).toBe(2)
+  })
+
+  it('失败：保持旧值、store 不变，role=alert 显示错误并把详情放入 title', async () => {
+    invokeMock.mockImplementation((command: string) =>
+      command === 'transfer_set_concurrency'
+        ? Promise.reject(new Error('backend rejected: out of range'))
+        : Promise.resolve(undefined),
+    )
+    openDialog()
+    fireEvent.click(screen.getByTestId('settings-concurrency-increase'))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe('并发设置未生效，请重试')
+    expect(alert.getAttribute('title')).toContain('out of range')
+    expect(
+      screen.getByTestId('settings-concurrency-value').textContent,
+    ).toBe('3')
+    expect(useTransferSettingsStore.getState().settings.concurrency).toBe(3)
+    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toBeNull()
+  })
+
+  it('请求期间 aria-disabled 防重复，完成后恢复可用', async () => {
+    const pending = deferred<undefined>()
+    invokeMock.mockImplementation((command: string) =>
+      command === 'transfer_set_concurrency'
+        ? pending.promise
+        : Promise.resolve(undefined),
+    )
+    openDialog()
+    const increase = screen.getByTestId(
+      'settings-concurrency-increase',
+    ) as HTMLButtonElement
+    const decrease = screen.getByTestId(
+      'settings-concurrency-decrease',
+    ) as HTMLButtonElement
+    fireEvent.click(increase)
+    expect(increase.getAttribute('aria-disabled')).toBe('true')
+    expect(decrease.getAttribute('aria-disabled')).toBe('true')
+    await waitFor(() => expect(transferCalls()).toHaveLength(1))
+
+    fireEvent.click(increase)
+    fireEvent.click(decrease)
+    expect(transferCalls()).toHaveLength(1)
+
+    try {
+      expect(useTransferSettingsStore.getState().settings.concurrency).toBe(3)
+    } finally {
+      await act(async () => {
+        pending.resolve(undefined)
+        await pending.promise
+      })
+    }
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('settings-concurrency-value').textContent,
+      ).toBe('4'),
+    )
+    expect(increase.getAttribute('aria-disabled')).toBe('false')
+    expect(decrease.getAttribute('aria-disabled')).toBe('false')
   })
 })
 
@@ -1250,6 +1442,56 @@ describe('App 主窗设置入口', () => {
     expect(
       invokeMock.mock.calls.filter(([command]) => command === 'session_open'),
     ).toHaveLength(0)
+  })
+
+  it('启动时把已保存的并发应用一次（不随重渲染重复）', async () => {
+    act(() => {
+      useTransferSettingsStore.setState({ settings: { concurrency: 2 } })
+    })
+    installAppBackend()
+    render(<App />)
+
+    await waitFor(() =>
+      expect(
+        invokeMock.mock.calls.filter(
+          ([command]) => command === 'transfer_set_concurrency',
+        ),
+      ).toEqual([['transfer_set_concurrency', { limit: 2 }]]),
+    )
+    const entry = await screen.findByRole('button', { name: '设置' })
+    fireEvent.click(entry)
+    await screen.findByRole('dialog', { name: '设置' })
+    expect(
+      invokeMock.mock.calls.filter(
+        ([command]) => command === 'transfer_set_concurrency',
+      ),
+    ).toHaveLength(1)
+  })
+
+  it('启动并发应用失败时静默，不阻断界面', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'transfer_set_concurrency') {
+        throw new Error('transfer service is not initialized')
+      }
+      switch (command) {
+        case 'vault_status':
+          return { status: 'unlocked' }
+        case 'bookmarks_list':
+        case 'groups_list':
+        case 'credentials_list':
+        case 'known_hosts_list':
+        case 'transfer_list':
+          return []
+        case 'shell_probe':
+          return 'pwsh'
+        default:
+          return undefined
+      }
+    })
+    render(<App />)
+
+    expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 })
 

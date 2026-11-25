@@ -1,4 +1,5 @@
-//! 传输服务（Task 3，M2a）：队列/全局并发 3/暂停恢复/进度节流。
+//! 传输服务（Task 3，M2a）：队列/可配置全局并发（默认 3，范围 1–5）/暂停恢复/
+//! 进度节流。
 //!
 //! 本模块不依赖 Tauri 运行时：字节搬运、`.part` 长度/源指纹探测、收尾
 //! rename 与 `.part` 删除全部经 [`TransferHooks`] 注入，测试以假传输驱动；
@@ -24,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,8 +36,12 @@ use tokio::time::Instant;
 
 use crate::session::AppError;
 
-/// 全局并发上限（brief 固定：同时 Running ≤3）。
-pub const MAX_CONCURRENT_TRANSFERS: usize = 3;
+/// 全局并发下限（brief：设置范围 1–5）。
+pub const MIN_CONCURRENT_TRANSFERS: usize = 1;
+/// 全局并发上限（brief：设置范围 1–5）。
+pub const MAX_CONCURRENT_TRANSFERS: usize = 5;
+/// 默认并发（brief：默认 3）。
+pub const DEFAULT_CONCURRENT_TRANSFERS: usize = 3;
 /// 进度聚合窗口（brief 固定：每任务 ≤10Hz）。
 pub const PROGRESS_WINDOW: Duration = Duration::from_millis(100);
 
@@ -203,7 +208,83 @@ impl CancellationToken {
     }
 }
 
-/// 传输服务（队列 + 全局并发信号量 + 事件发送器）。
+/// 全局并发闸门（动态上限 + 计数式唤醒）。
+///
+/// 准入只以锁内的 `running < limit` 为准；`wake` 是可累积令牌的计数信号量，
+/// permit 释放与提高上限都补令牌，避免 `Notify::notify_waiters` 在等待者尚未
+/// 注册时丢失唤醒。降低上限不回收已发放 permit：运行中的任务自然退出，之后
+/// 按新上限准入。
+struct ConcurrencyGate {
+    running: Mutex<usize>,
+    limit: AtomicUsize,
+    wake: Semaphore,
+}
+
+impl ConcurrencyGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            running: Mutex::new(0),
+            limit: AtomicUsize::new(limit),
+            wake: Semaphore::new(0),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<GatePermit> {
+        let mut running = self.running.lock().expect("concurrency gate poisoned");
+        if *running < self.limit.load(Ordering::SeqCst) {
+            *running += 1;
+            Some(GatePermit {
+                gate: Arc::clone(self),
+            })
+        } else {
+            None
+        }
+    }
+
+    async fn acquire(self: &Arc<Self>) -> GatePermit {
+        loop {
+            if let Some(permit) = self.try_acquire() {
+                return permit;
+            }
+            // 计数令牌：一次唤醒对应一次可能的槽位变化；消费后重试。
+            // 唤醒可能是多余的（上限降低后令牌仍在），重试失败即继续等待，
+            // 真正的槽位释放会再补一个令牌。
+            self.wake
+                .acquire()
+                .await
+                .expect("concurrency wake semaphore never closed")
+                .forget();
+        }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let previous = self.limit.swap(limit, Ordering::SeqCst);
+        if limit > previous {
+            // 补足增量令牌唤醒排队任务；醒来后仍以锁内 running/limit 为准。
+            self.wake.add_permits(limit - previous);
+        }
+    }
+}
+
+/// 一次并发槽位占用；释放时归还计数并补一个唤醒令牌。
+struct GatePermit {
+    gate: Arc<ConcurrencyGate>,
+}
+
+impl Drop for GatePermit {
+    fn drop(&mut self) {
+        let mut running = self
+            .gate
+            .running
+            .lock()
+            .expect("concurrency gate poisoned");
+        *running = running.saturating_sub(1);
+        drop(running);
+        self.gate.wake.add_permits(1);
+    }
+}
+
+/// 传输服务（队列 + 全局并发闸门 + 事件发送器）。
 #[derive(Clone)]
 pub struct TransferService {
     inner: Arc<ServiceInner>,
@@ -211,7 +292,7 @@ pub struct TransferService {
 
 struct ServiceInner {
     hooks: TransferHooks,
-    permits: Arc<Semaphore>,
+    gate: Arc<ConcurrencyGate>,
     records: Mutex<HashMap<u64, Arc<Record>>>,
     /// 已关闭会话；其 bound 任务不得 resume，排队任务启动前即转 Paused。
     closed_sessions: Mutex<HashSet<u64>>,
@@ -250,12 +331,27 @@ impl TransferService {
         Self {
             inner: Arc::new(ServiceInner {
                 hooks,
-                permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS)),
+                gate: Arc::new(ConcurrencyGate::new(DEFAULT_CONCURRENT_TRANSFERS)),
                 records: Mutex::new(HashMap::new()),
                 closed_sessions: Mutex::new(HashSet::new()),
                 next_id: AtomicU64::new(1),
             }),
         }
+    }
+
+    /// 设置全局并发上限（1–5）；非法值拒绝且不改变现值。
+    ///
+    /// 只影响准入：降低上限不中断运行中的任务，既有任务释放后按新上限
+    /// 继续准入；提高上限立即补唤醒令牌让排队任务启动。
+    pub fn set_concurrency(&self, limit: usize) -> Result<(), AppError> {
+        if !(MIN_CONCURRENT_TRANSFERS..=MAX_CONCURRENT_TRANSFERS).contains(&limit) {
+            return Err(AppError::Transfer(format!(
+                "transfer concurrency {limit} out of range ({}..={})",
+                MIN_CONCURRENT_TRANSFERS, MAX_CONCURRENT_TRANSFERS
+            )));
+        }
+        self.inner.gate.set_limit(limit);
+        Ok(())
     }
 
     /// 入队并返回任务 id（`item.id` 被服务覆盖）。
@@ -606,11 +702,9 @@ impl ServiceInner {
         // resume 时旧 writer 可能仍在协作取消的最后一轮往返内，先等它停止
         // 再读权威长度，避免第二个 writer 重叠写或使用陈旧 offset。
         wait_until_stopped(&record).await;
-        // 全局并发信号量：同时 Running（含启动探测）≤ MAX_CONCURRENT_TRANSFERS。
-        let _permit = match Arc::clone(&self.permits).acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => return,
-        };
+        // 全局并发闸门：同时 Running（含启动探测）≤ 当前并发上限。
+        // permit 在本次尝试完全退出（含收尾/清理）后释放。
+        let _permit = self.gate.acquire().await;
 
         let snapshot = {
             let mut data = record.data.lock().expect("transfer record poisoned");
@@ -967,5 +1061,162 @@ fn speed_bps(bytes: u64, elapsed: Duration) -> u64 {
         0
     } else {
         (bytes as f64 / seconds).round() as u64
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    //! 并发闸门单元测试：上限、释放、动态调整与无丢失唤醒（brief Step 1）。
+
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    fn gate(limit: usize) -> Arc<ConcurrencyGate> {
+        Arc::new(ConcurrencyGate::new(limit))
+    }
+
+    #[test]
+    fn try_acquire_respects_limit_and_drop_releases_slot() {
+        let gate = gate(2);
+        let first = gate.try_acquire().expect("first slot");
+        let second = gate.try_acquire().expect("second slot");
+        assert!(
+            gate.try_acquire().is_none(),
+            "no third slot while limit is 2"
+        );
+        drop(first);
+        let third = gate.try_acquire().expect("released slot is reusable");
+        drop(second);
+        drop(third);
+        let fourth = gate.try_acquire().expect("slot back after all permits drop");
+        drop(fourth);
+    }
+
+    #[tokio::test]
+    async fn acquire_waits_until_a_permit_is_released() {
+        let gate = gate(1);
+        let permit = gate.try_acquire().expect("first slot");
+        let waiter = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move {
+                let _permit = gate.acquire().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "waiter blocks while the slot is taken");
+        drop(permit);
+        timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter woken by release")
+            .expect("waiter joined");
+    }
+
+    #[tokio::test]
+    async fn raising_limit_wakes_waiting_tasks() {
+        let gate = gate(1);
+        let permit = gate.try_acquire().expect("first slot");
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let gate = Arc::clone(&gate);
+                tokio::spawn(async move {
+                    let _permit = gate.acquire().await;
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(waiters.iter().all(|waiter| !waiter.is_finished()));
+
+        gate.set_limit(3);
+        for waiter in waiters {
+            timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("waiter woken by raised limit")
+                .expect("waiter joined");
+        }
+        drop(permit);
+    }
+
+    #[test]
+    fn lowering_limit_keeps_granted_permits_and_blocks_new() {
+        let gate = gate(3);
+        let first = gate.try_acquire().expect("first slot");
+        let second = gate.try_acquire().expect("second slot");
+        let third = gate.try_acquire().expect("third slot");
+
+        gate.set_limit(1);
+        assert!(
+            gate.try_acquire().is_none(),
+            "no new slot while three permits are out"
+        );
+        drop(first);
+        assert!(gate.try_acquire().is_none(), "two running still exceed limit 1");
+        drop(second);
+        assert!(gate.try_acquire().is_none(), "one running still reaches limit 1");
+        drop(third);
+        let permit = gate.try_acquire().expect("slot admitted after drain");
+        assert!(gate.try_acquire().is_none(), "new limit is one");
+        drop(permit);
+    }
+
+    #[test]
+    fn raising_limit_admits_only_up_to_new_limit_when_running_exceeds_old() {
+        let gate = gate(3);
+        let first = gate.try_acquire().expect("first slot");
+        let second = gate.try_acquire().expect("second slot");
+        let third = gate.try_acquire().expect("third slot");
+        gate.set_limit(1);
+        // 3 个 permit 在降低上限后仍持有；提高到 2 仍不容纳全部。
+        gate.set_limit(2);
+        assert!(gate.try_acquire().is_none(), "running 3 exceeds limit 2");
+        drop(first);
+        assert!(gate.try_acquire().is_none(), "running 2 reaches limit 2");
+        drop(second);
+        let admitted = gate
+            .try_acquire()
+            .expect("running 1 is below the new limit 2");
+        assert!(gate.try_acquire().is_none(), "limit 2 reached again");
+        drop(third);
+        drop(admitted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_waiters_all_acquire_without_lost_wakeups() {
+        const TASKS: usize = 24;
+        const LIMIT: usize = 2;
+        let gate = gate(LIMIT);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..TASKS {
+            let gate = Arc::clone(&gate);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(tokio::spawn(async move {
+                let _permit = gate.acquire().await;
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("no lost wakeup under churn")
+                .expect("task joined");
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) <= LIMIT,
+            "concurrent holders never exceeded the limit"
+        );
+        // 所有 permit 已归还：可再次占满 LIMIT 个槽位。
+        let first = gate.try_acquire().expect("slot returned");
+        let second = gate.try_acquire().expect("slot returned");
+        assert!(gate.try_acquire().is_none());
+        drop((first, second));
     }
 }

@@ -25,7 +25,8 @@ use tktermial_lib::commands::verify_transfer_complete;
 use tktermial_lib::transfers::{
     CancellationToken, Direction, EventEmitter, FinalizeFn, FingerprintProbe, PartLenProbe,
     ProgressFn, RemovePartFn, TransferEvent, TransferFuture, TransferHooks, TransferItem,
-    TransferJob, TransferRunner, TransferService, TransferState,
+    TransferJob, TransferRunner, TransferService, TransferState, DEFAULT_CONCURRENT_TRANSFERS,
+    MAX_CONCURRENT_TRANSFERS, MIN_CONCURRENT_TRANSFERS,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -52,6 +53,8 @@ struct Fake {
     max_active: AtomicUsize,
     /// 每次传输入口记录 `(id, offset)`。
     starts: Mutex<Vec<(u64, u64)>>,
+    /// 每次传输入口记录 `(id, 入口时同时传输数)`（并发准入证据）。
+    start_active: Mutex<Vec<(u64, usize)>>,
     /// `.part` 实际长度（按 part_path）；权威续传点由服务读取。
     written: Mutex<HashMap<String, u64>>,
     /// 源指纹（测试可中途修改以模拟源变化）。
@@ -95,6 +98,10 @@ impl Fake {
             .lock()
             .expect("starts lock")
             .push((job.id, job.offset));
+        self.start_active
+            .lock()
+            .expect("start active lock")
+            .push((job.id, active));
         let mut written = job.offset;
         let part = job.part_path.clone();
         self.written
@@ -279,6 +286,7 @@ fn make_fake(
         active: AtomicUsize::new(0),
         max_active: AtomicUsize::new(0),
         starts: Mutex::new(Vec::new()),
+        start_active: Mutex::new(Vec::new()),
         written: Mutex::new(HashMap::new()),
         fingerprint: Mutex::new(TransferFingerprint {
             size,
@@ -1008,4 +1016,188 @@ async fn first_attempt_without_provided_fingerprint_captures_and_exposes_it() {
         Some(captured),
         "first attempt fingerprint synced into item for persistence"
     );
+}
+
+/// 15. 并发默认值与可配置范围（brief：默认 3，范围 1–5）。
+#[tokio::test]
+async fn concurrency_defaults_to_three_and_rejects_out_of_range() {
+    assert_eq!(MIN_CONCURRENT_TRANSFERS, 1);
+    assert_eq!(MAX_CONCURRENT_TRANSFERS, 5);
+    assert_eq!(DEFAULT_CONCURRENT_TRANSFERS, 3);
+
+    let (fake, _stops, gate) = make_fake(FakeMode::Block, 0);
+    let service = make_service(&fake);
+    // 非法值拒绝且不改变现值：默认 3 仍然生效。
+    for invalid in [0usize, 6, usize::MAX] {
+        assert!(
+            service.set_concurrency(invalid).is_err(),
+            "limit {invalid} must be rejected"
+        );
+    }
+    for index in 0..6u64 {
+        service.add(item(1, &format!("invalid-{index}.part"), 0));
+    }
+    eventually(|| count_state(&service, TransferState::Running) == 3).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        count_state(&service, TransferState::Running),
+        3,
+        "default limit unchanged after invalid values"
+    );
+    assert_eq!(count_state(&service, TransferState::Queued), 3);
+    gate.send(true).expect("release blocked transfers");
+    eventually(|| count_state(&service, TransferState::Done) == 6).await;
+}
+
+/// 16. 并发设为 1：6 个任务同时最多 1 个 Running，其余排队；释放后串行完成。
+#[tokio::test]
+async fn concurrency_one_serializes_queued_transfers() {
+    let (fake, _stops, gate) = make_fake(FakeMode::Block, 0);
+    let service = make_service(&fake);
+    service.set_concurrency(1).expect("limit 1 accepted");
+    for index in 0..6u64 {
+        service.add(item(1, &format!("serial-{index}.part"), 0));
+    }
+    eventually(|| count_state(&service, TransferState::Running) == 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(count_state(&service, TransferState::Running), 1);
+    assert_eq!(count_state(&service, TransferState::Queued), 5);
+    assert_eq!(
+        fake.max_active.load(Ordering::SeqCst),
+        1,
+        "only one transfer entered the runner"
+    );
+    gate.send(true).expect("release blocked transfers");
+    eventually(|| count_state(&service, TransferState::Done) == 6).await;
+    assert_eq!(fake.max_active.load(Ordering::SeqCst), 1, "limit held");
+}
+
+/// 17. 并发设为 5：最多 5 个 Running，第 6 个保持排队。
+#[tokio::test]
+async fn concurrency_five_admits_five_transfers() {
+    let (fake, _stops, gate) = make_fake(FakeMode::Block, 0);
+    let service = make_service(&fake);
+    service.set_concurrency(5).expect("limit 5 accepted");
+    for index in 0..6u64 {
+        service.add(item(1, &format!("five-{index}.part"), 0));
+    }
+    eventually(|| count_state(&service, TransferState::Running) == 5).await;
+    eventually(|| fake.max_active.load(Ordering::SeqCst) == 5).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(count_state(&service, TransferState::Running), 5);
+    assert_eq!(count_state(&service, TransferState::Queued), 1);
+    assert_eq!(fake.max_active.load(Ordering::SeqCst), 5);
+    gate.send(true).expect("release blocked transfers");
+    eventually(|| count_state(&service, TransferState::Done) == 6).await;
+}
+
+/// 18. 运行中 3→1：已在运行的 3 个不中断（无 done、状态保持 Running）；
+/// 释放后排队任务按新上限逐个准入，不再有重叠。
+#[tokio::test]
+async fn lowering_limit_keeps_running_and_serializes_remaining() {
+    let (fake, _stops, gate) = make_fake(FakeMode::Block, 0);
+    let service = make_service(&fake);
+    for index in 0..6u64 {
+        service.add(item(1, &format!("lower-{index}.part"), 0));
+    }
+    eventually(|| count_state(&service, TransferState::Running) == 3).await;
+
+    service.set_concurrency(1).expect("lowering limit accepted");
+    // 降低上限不中断：三个运行任务仍在 Running，取消/失败事件都未发出。
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        count_state(&service, TransferState::Running),
+        3,
+        "running transfers are not cancelled by lowering the limit"
+    );
+    assert_eq!(count_state(&service, TransferState::Queued), 3);
+    assert!(
+        !fake
+            .events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .any(|event| matches!(event, TransferEvent::Done { .. })),
+        "no transfer finished while the gate is closed"
+    );
+
+    gate.send(true).expect("release blocked transfers");
+    eventually(|| count_state(&service, TransferState::Done) == 6).await;
+
+    // 前三项之后启动的任务入口处同时传输数必须 ≤1（新上限生效）。
+    let start_active = fake.start_active.lock().expect("start active lock").clone();
+    assert_eq!(start_active.len(), 6, "all six transfers ran");
+    let tail: Vec<(u64, usize)> = start_active
+        .iter()
+        .copied()
+        .filter(|(id, _)| *id >= 4)
+        .collect();
+    assert_eq!(tail.len(), 3);
+    for (id, active) in tail {
+        assert!(
+            active <= 1,
+            "queued transfer {id} started with {active} concurrent transfers"
+        );
+    }
+    assert_eq!(
+        fake.max_active.load(Ordering::SeqCst),
+        3,
+        "peak stays at the pre-lowering limit, never above"
+    );
+}
+
+/// 19. 运行中 1→3：补唤醒令牌让两个排队任务立即启动，最多 3 个，无丢失唤醒。
+#[tokio::test]
+async fn raising_limit_admits_waiting_transfers() {
+    let (fake, _stops, gate) = make_fake(FakeMode::Block, 0);
+    let service = make_service(&fake);
+    service.set_concurrency(1).expect("limit 1 accepted");
+    for index in 0..6u64 {
+        service.add(item(1, &format!("raise-{index}.part"), 0));
+    }
+    eventually(|| count_state(&service, TransferState::Running) == 1).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(count_state(&service, TransferState::Queued), 5);
+
+    service.set_concurrency(3).expect("raising limit accepted");
+    eventually(|| count_state(&service, TransferState::Running) == 3).await;
+    eventually(|| fake.max_active.load(Ordering::SeqCst) == 3).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(count_state(&service, TransferState::Running), 3);
+    assert_eq!(count_state(&service, TransferState::Queued), 3);
+
+    gate.send(true).expect("release blocked transfers");
+    eventually(|| count_state(&service, TransferState::Done) == 6).await;
+}
+
+/// 20. pause/cancel 运行中的任务会释放并发槽位：排队任务继续启动。
+#[tokio::test]
+async fn pause_and_cancel_release_concurrency_slots() {
+    let (fake, _stops, _gate) = make_fake(FakeMode::Block, 0);
+    let service = make_service(&fake);
+    service.set_concurrency(1).expect("limit 1 accepted");
+    let a = service.add(item(1, "slot-a.part", 0));
+    eventually(|| count_state(&service, TransferState::Running) == 1).await;
+    let b = service.add(item(1, "slot-b.part", 0));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(count_state(&service, TransferState::Queued), 1, "b waits for the slot");
+
+    // 暂停 a：运行中的尝试退出并释放 permit，b 准入。
+    service.pause(a).expect("pause running transfer");
+    eventually(|| find(&service, b).state == TransferState::Running).await;
+    assert_eq!(find(&service, a).state, TransferState::Paused);
+
+    let c = service.add(item(1, "slot-c.part", 0));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(count_state(&service, TransferState::Queued), 1, "c waits behind b");
+
+    // 取消 b：清理完成后槽位释放，c 准入。
+    service.cancel(b).expect("cancel running transfer");
+    eventually(|| service.list().iter().all(|item| item.id != b)).await;
+    eventually(|| find(&service, c).state == TransferState::Running).await;
+
+    // 清理剩余任务，避免后台 attempt 在测试结束后继续运行。
+    service.cancel(c).expect("cancel running transfer");
+    service.cancel(a).expect("cancel paused transfer");
+    eventually(|| service.list().is_empty()).await;
 }

@@ -1,13 +1,16 @@
 //! 应用内设置覆盖层（F5 Task 5-1b；设计方向变体 A：单列参数表）。
 //!
 //! 结构：标题行 56px（左“设置”h2 + 右 44px 关闭）→ 内容滚动区（role=region，
-//! 可聚焦，键盘翻页）→ 外观 → 终端 → 下载 → 历史 → 关于。面板固定尺寸
-//! `min(640px, calc(100vw - 48px))` × `min(640px, calc(100vh - 96px))`，
+//! 可聚焦，键盘翻页）→ 外观 → 终端 → 传输 → 下载 → 历史 → 关于。面板固定
+//! 尺寸 `min(640px, calc(100vw - 48px))` × `min(640px, calc(100vh - 96px))`，
 //! 0 圆角、1px 线、44px 控件；不参与主布局，不改变文件栏/终端尺寸。
 //!
 //! 行为边界：
 //! - 外观/终端即时生效：只调用 `useTheme`/`useTerminalSettingsStore`，
 //!   终端热更新由 5-1a 的 TerminalView 承担（不重建终端）；
+//! - 传输：步进 1–5，点击即调用 `transfer_set_concurrency`；成功后才写
+//!   store，失败保持旧值并在行内报错（详情入 title）；请求期间按钮
+//!   aria-disabled 防重复，边界同样 aria-disabled 且保留焦点；
 //! - 下载：空输入 = 系统下载目录（store 保持 null，不写入解析路径）；非空只
 //!   做前端绝对路径形态检查，再调用 `local_check_writable_dir` 探测存在/目录/
 //!   可写；错误码由前端映射为 i18n 文案，失败不写 store、输入保留；
@@ -16,7 +19,7 @@
 //! - 关闭：关闭按钮/Esc/背板（mousedown+mouseup 双确认）三条路径都先归还
 //!   入口焦点；关闭丢弃草稿，不弹确认；中文输入法组合期间 Esc 不关闭。
 //!
-//! 明确不显示：传输并发/带宽/SHA256、同步、更新、语言、快捷键等未实现项。
+//! 明确不显示：带宽限制/SHA256、同步、更新、语言、快捷键等未实现项。
 
 import {
   useEffect,
@@ -43,6 +46,12 @@ import {
   resolveSystemDownloadDir,
   useDownloadSettingsStore,
 } from './downloadSettings'
+import {
+  TRANSFER_CONCURRENCY_MAX,
+  TRANSFER_CONCURRENCY_MIN,
+  applyTransferConcurrency,
+  useTransferSettingsStore,
+} from './transferSettings'
 import {
   RETENTION_COUNT_MAX,
   RETENTION_COUNT_MIN,
@@ -240,6 +249,57 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     setCursorBlink(next)
     const target = next ? blinkOnRef : blinkOffRef
     target.current?.focus()
+  }
+
+  // —— 传输 ——
+
+  const transferConcurrency = useTransferSettingsStore(
+    (state) => state.settings.concurrency,
+  )
+  const [transferBusy, setTransferBusy] = useState(false)
+  const transferBusyRef = useRef(false)
+  const [transferError, setTransferError] = useState<string | null>(null)
+  const [transferErrorDetail, setTransferErrorDetail] = useState<string | null>(
+    null,
+  )
+  const transferLabelId = `${idSeed}-transfer-label`
+  const transferHintId = `${idSeed}-transfer-hint`
+  const transferErrorId = `${idSeed}-transfer-error`
+  const transferDecreaseDisabled =
+    transferBusy || transferConcurrency <= TRANSFER_CONCURRENCY_MIN
+  const transferIncreaseDisabled =
+    transferBusy || transferConcurrency >= TRANSFER_CONCURRENCY_MAX
+
+  /**
+   * 步进并发并立即应用：成功才写 store（含面板已关闭的情况，避免下次启动
+   * 把旧值重新推给后端）；失败保持旧值并显示行内错误。请求期间用同步 ref
+   * 挡住重复点击（同一事件循环内状态尚未提交时也有效）。
+   */
+  const changeTransferConcurrency = (next: number): void => {
+    if (transferBusyRef.current) return
+    if (next < TRANSFER_CONCURRENCY_MIN || next > TRANSFER_CONCURRENCY_MAX) {
+      return
+    }
+    if (next === transferConcurrency) return
+    transferBusyRef.current = true
+    setTransferBusy(true)
+    setTransferError(null)
+    setTransferErrorDetail(null)
+    void applyTransferConcurrency(next).then(
+      () => {
+        transferBusyRef.current = false
+        useTransferSettingsStore.getState().setConcurrency(next)
+        if (!aliveRef.current) return
+        setTransferBusy(false)
+      },
+      (error: unknown) => {
+        transferBusyRef.current = false
+        if (!aliveRef.current) return
+        setTransferBusy(false)
+        setTransferError(t('settings.transferConcurrencyError'))
+        setTransferErrorDetail(errorText(error))
+      },
+    )
   }
 
   // —— 下载 ——
@@ -804,6 +864,76 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                 </label>
               </div>
             </div>
+          </SettingsSection>
+
+          <SettingsSection
+            id="transfer"
+            title={t('settings.transferTitle')}
+            effect={t('settings.effectImmediate')}
+          >
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-label" id={transferLabelId}>
+                  {t('settings.transferConcurrency')}
+                </span>
+                <p className="settings-description" id={transferHintId}>
+                  {t('settings.transferConcurrencyHint')}
+                </p>
+              </div>
+              <div
+                role="group"
+                aria-labelledby={transferLabelId}
+                aria-describedby={
+                  transferError === null
+                    ? transferHintId
+                    : `${transferHintId} ${transferErrorId}`
+                }
+                className="settings-stepper"
+              >
+                <button
+                  type="button"
+                  className="settings-stepper-btn"
+                  aria-label={t('settings.transferConcurrencyDecrease')}
+                  aria-disabled={transferDecreaseDisabled}
+                  data-testid="settings-concurrency-decrease"
+                  onClick={() =>
+                    changeTransferConcurrency(transferConcurrency - 1)
+                  }
+                >
+                  <Minus size={16} strokeWidth={1.5} />
+                </button>
+                <output
+                  className="settings-stepper-value"
+                  data-testid="settings-concurrency-value"
+                  aria-live="polite"
+                >
+                  {transferConcurrency}
+                </output>
+                <button
+                  type="button"
+                  className="settings-stepper-btn"
+                  aria-label={t('settings.transferConcurrencyIncrease')}
+                  aria-disabled={transferIncreaseDisabled}
+                  data-testid="settings-concurrency-increase"
+                  onClick={() =>
+                    changeTransferConcurrency(transferConcurrency + 1)
+                  }
+                >
+                  <Plus size={16} strokeWidth={1.5} />
+                </button>
+              </div>
+            </div>
+            {transferError !== null && (
+              <p
+                className="settings-field-error"
+                id={transferErrorId}
+                role="alert"
+                data-testid="settings-concurrency-error"
+                title={transferErrorDetail ?? undefined}
+              >
+                {transferError}
+              </p>
+            )}
           </SettingsSection>
 
           <SettingsSection

@@ -2143,6 +2143,18 @@ pub async fn transfer_retry(id: u64, state: State<'_, AppState>) -> Result<(), A
     transfers.retry(id)
 }
 
+/// 设置全局传输并发上限（仅 1–5，默认 3）。
+///
+/// 只调整准入：已在运行的任务不中断；降低后待既有任务释放时按新上限继续
+/// 准入，提高后立即唤醒排队任务。非法值由服务拒绝且不改变现值。
+#[tauri::command]
+pub fn transfer_set_concurrency(
+    limit: usize,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    require_transfers(&state)?.set_concurrency(limit)
+}
+
 /// 列出远端目录（Task 1 `SftpSession::list_dir` 的 DTO 映射）。
 #[tauri::command]
 pub async fn remote_list(

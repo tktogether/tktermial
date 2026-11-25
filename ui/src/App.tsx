@@ -104,6 +104,10 @@ import { clearPersistedPopoutViewContexts } from './features/sftp/sftpViewContex
 import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
 import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
+import {
+  applyTransferConcurrency,
+  useTransferSettingsStore,
+} from './features/settings/transferSettings'
 import { readPopoutBootstrap } from './features/sftp/popoutQuery'
 import VaultOverlay from './features/vault/VaultOverlay'
 import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
@@ -331,6 +335,9 @@ function AppShell() {
   // F3 Task 4 R2：popout 视图快照清理也只执行一次（仅主窗启动；popout
   // 窗口不渲染 AppShell）。不依赖任何状态，避免重跑清掉运行中 popout 数据。
   const popoutViewCleanupStartedRef = useRef(false)
+  // 传输并发设置（F5 Task 5-2）：启动时只应用一次当前 store 值（StrictMode
+  // 与后续重渲染由 ref 挡住）。设置页的修改由设置页自己串行调用后端。
+  const transferConcurrencyAppliedRef = useRef(false)
   // 指纹缓存刷新代际（E2 顺手②）：并发刷新只采用最后一次请求结果，防止
   // 先发后到的旧快照覆盖新记录。
   const knownHostsRequestGenRef = useRef(0)
@@ -432,6 +439,16 @@ function AppShell() {
     transferRestoreStartedRef.current = true
     useTransferHistoryStore.getState().load()
     useTransferStore.getState().restoreFromStorage()
+  }, [])
+
+  // 启动应用持久化的传输并发（F5 Task 5-2）：只执行一次；失败静默（不阻断
+  // 启动，设置页修改时显示错误）。promise chain 保证先于/后于设置页修改
+  // 的调用仍按用户操作顺序落定。
+  useEffect(() => {
+    if (transferConcurrencyAppliedRef.current) return
+    transferConcurrencyAppliedRef.current = true
+    const { concurrency } = useTransferSettingsStore.getState().settings
+    void applyTransferConcurrency(concurrency).catch(() => {})
   }, [])
 
   useEffect(() => {

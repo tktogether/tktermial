@@ -2598,6 +2598,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--dim-strong);
 }
 .settings-section-effect.settings-effect-unsaved { color: var(--warn); }
+/* 分区内联错误（如传输并发应用失败）：与参数行留 4px，不贴分隔线。 */
+.settings-section > .settings-field-error { margin-top: 4px; }
 
 .settings-row {
   display: grid;
