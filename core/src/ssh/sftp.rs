@@ -470,34 +470,10 @@ impl SftpSession {
     /// 先深度遍历删除文件，再自底向上删除目录；符号链接按文件删除
     /// （删除链接本身，不跟随到链接目标）。根路径自身为符号链接时拒绝
     /// （链接目录的递归删除会穿透到链接目标，必须由调用方显式选择目标）。
+    /// 子目录在压入遍历队列前以 `lstat` 复核类型，`readdir` 报告为目录的
+    /// 链接不会进入遍历；路径末尾 `/` 归一（`/` 保持根）。
     pub async fn remove_dir_recursive(&self, path: &str) -> Result<(), SshError> {
-        // 根自身类型复核：不跟随链接（read_dir 在部分服务器上会穿透链接）。
-        let root = self.inner.symlink_metadata(path).await?;
-        if root.file_type().is_symlink() {
-            return Err(SshError::Io(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("refusing to remove symbolic link recursively: {path}"),
-            )));
-        }
-        let mut pending = vec![path.to_owned()];
-        let mut dirs_to_remove = Vec::new();
-        while let Some(dir) = pending.pop() {
-            for entry in self.inner.read_dir(&dir).await? {
-                let metadata = entry.metadata();
-                // 链接类条目一律按文件删除：不得把链接目录压入待遍历列表。
-                if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                    pending.push(entry.path());
-                } else {
-                    self.inner.remove_file(entry.path()).await?;
-                }
-            }
-            // 先序收集：子目录必然在父目录之后入列，逆序删除即先内容后目录。
-            dirs_to_remove.push(dir);
-        }
-        for dir in dirs_to_remove.iter().rev() {
-            self.inner.remove_dir(dir).await?;
-        }
-        Ok(())
+        remove_dir_recursive_with(self, path).await
     }
 
     /// 查询远端路径元数据；路径不存在时返回 `None`，其余错误照常返回。
@@ -546,6 +522,153 @@ impl SftpSession {
     }
 }
 
+/// 远端节点类型（lstat 语义：链接优先于目录/文件判定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteNodeKind {
+    Directory,
+    File,
+    Symlink,
+    /// FIFO/字符/块设备等特殊类型（按文件删除条目本身）。
+    Other,
+}
+
+/// 元数据 → 节点类型：链接优先，避免链接目录被当作目录遍历。
+fn remote_node_kind(attributes: &FileAttributes) -> RemoteNodeKind {
+    if attributes.file_type().is_symlink() {
+        RemoteNodeKind::Symlink
+    } else if attributes.is_dir() {
+        RemoteNodeKind::Directory
+    } else if attributes.is_regular() {
+        RemoteNodeKind::File
+    } else {
+        RemoteNodeKind::Other
+    }
+}
+
+/// 递归删除根路径归一：拒绝空路径；去掉末尾 `/`（`/` 保持根）。
+fn normalize_remote_dir_path(path: &str) -> Result<String, SshError> {
+    if path.is_empty() {
+        return Err(SshError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "remote directory path is empty",
+        )));
+    }
+    if path == "/" {
+        return Ok(String::from("/"));
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::from("/"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// 注入式递归删除（生产实现为 [`SftpSession`]，单元测试注入假远端）。
+type DeleteOpFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+trait RecursiveDeleteOps {
+    /// lstat 语义的节点类型（不跟随链接）。
+    fn node_kind<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> DeleteOpFuture<'a, Result<RemoteNodeKind, SshError>>;
+    /// 目录直接子项（路径 + readdir 报告的节点类型）。
+    fn list<'a>(
+        &'a self,
+        dir: &'a str,
+    ) -> DeleteOpFuture<'a, Result<Vec<(String, RemoteNodeKind)>, SshError>>;
+    fn remove_file<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> DeleteOpFuture<'a, Result<(), SshError>>;
+    fn remove_dir<'a>(&'a self, path: &'a str) -> DeleteOpFuture<'a, Result<(), SshError>>;
+}
+
+impl RecursiveDeleteOps for SftpSession {
+    fn node_kind<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> DeleteOpFuture<'a, Result<RemoteNodeKind, SshError>> {
+        Box::pin(async move { Ok(remote_node_kind(&self.inner.symlink_metadata(path).await?)) })
+    }
+
+    fn list<'a>(
+        &'a self,
+        dir: &'a str,
+    ) -> DeleteOpFuture<'a, Result<Vec<(String, RemoteNodeKind)>, SshError>> {
+        Box::pin(async move {
+            let mut items = Vec::new();
+            for entry in self.inner.read_dir(dir).await? {
+                let kind = remote_node_kind(&entry.metadata());
+                items.push((entry.path(), kind));
+            }
+            Ok(items)
+        })
+    }
+
+    fn remove_file<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> DeleteOpFuture<'a, Result<(), SshError>> {
+        Box::pin(async move {
+            self.inner.remove_file(path).await?;
+            Ok(())
+        })
+    }
+
+    fn remove_dir<'a>(&'a self, path: &'a str) -> DeleteOpFuture<'a, Result<(), SshError>> {
+        Box::pin(async move {
+            self.inner.remove_dir(path).await?;
+            Ok(())
+        })
+    }
+}
+
+/// 递归删除：根链接/非目录拒绝；子链接不进入遍历，只删除链接条目本身。
+async fn remove_dir_recursive_with<O: RecursiveDeleteOps + ?Sized>(
+    ops: &O,
+    path: &str,
+) -> Result<(), SshError> {
+    let root = normalize_remote_dir_path(path)?;
+    match ops.node_kind(&root).await? {
+        RemoteNodeKind::Symlink => {
+            return Err(SshError::Io(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("refusing to remove symbolic link recursively: {root}"),
+            )));
+        }
+        RemoteNodeKind::Directory => {}
+        _ => {
+            return Err(SshError::Io(std::io::Error::new(
+                ErrorKind::NotADirectory,
+                format!("remote path is not a directory: {root}"),
+            )));
+        }
+    }
+    let mut pending = vec![root];
+    let mut dirs_to_remove = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for (child, kind) in ops.list(&dir).await? {
+            if kind == RemoteNodeKind::Directory {
+                // 递归前 lstat 复核：readdir 属性可能把链接报告为目录，
+                // 链接只删除条目本身，不压入遍历队列。
+                match ops.node_kind(&child).await? {
+                    RemoteNodeKind::Directory => pending.push(child),
+                    _ => ops.remove_file(&child).await?,
+                }
+            } else {
+                ops.remove_file(&child).await?;
+            }
+        }
+        // 先序收集：子目录必然在父目录之后入列，逆序删除即先内容后目录。
+        dirs_to_remove.push(dir);
+    }
+    for dir in dirs_to_remove.iter().rev() {
+        ops.remove_dir(dir).await?;
+    }
+    Ok(())
+}
+
 /// 权限位上限（含 setuid/setgid/sticky 位）。
 const MAX_PERMISSION_MODE: u32 = 0o7777;
 
@@ -578,6 +701,11 @@ fn validate_permission_mode(mode: u32) -> Result<(), SshError> {
 type PermissionOpFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 trait PermissionOps {
+    /// 读取路径自身元数据（lstat，不跟随链接）。
+    fn symlink_metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> PermissionOpFuture<'a, Result<FileAttributes, SshError>>;
     /// 以只含 permissions 的属性写入远端路径（服务器拒绝原样上抛）。
     fn set_permissions<'a>(
         &'a self,
@@ -587,6 +715,13 @@ trait PermissionOps {
 }
 
 impl PermissionOps for SftpSession {
+    fn symlink_metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> PermissionOpFuture<'a, Result<FileAttributes, SshError>> {
+        Box::pin(async move { Ok(self.inner.symlink_metadata(path).await?) })
+    }
+
     fn set_permissions<'a>(
         &'a self,
         path: &'a str,
@@ -601,25 +736,45 @@ impl PermissionOps for SftpSession {
     }
 }
 
-/// 校验后执行 chmod（非法值不发起任何请求）。
+/// 校验后执行 chmod（非法值不发起任何请求；链接不跟随）。
 async fn chmod_with<O: PermissionOps + ?Sized>(
     ops: &O,
     path: &str,
     mode: u32,
 ) -> Result<(), SshError> {
     validate_permission_mode(mode)?;
+    // SETSTAT 在多数服务器上会跟随符号链接：必须先 lstat 拒绝链接，
+    // 保证权限只作用于条目本身，不写穿到链接目标。
+    let metadata = ops.symlink_metadata(path).await?;
+    if metadata.file_type().is_symlink() {
+        return Err(SshError::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing to change permissions of a symbolic link (not followed): {path}"),
+        )));
+    }
     ops.set_permissions(path, mode).await
+}
+
+/// 重命名目标类型（lstat 语义：链接按链接条目处理，不跟随目标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameTargetKind {
+    /// 真实目录：覆盖时拒绝（不递归删除）。
+    Directory,
+    /// 普通文件：安全替换。
+    File,
+    /// 符号链接（含链接目录）：只替换链接条目本身，不写穿目标。
+    Symlink,
 }
 
 /// 注入式重命名操作（生产实现为 [`SftpSession`]，单元测试注入假远端）。
 type RenameOpFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 trait RenameOps {
-    /// 查询目标是否为目录；不存在返回 `None`。
-    fn stat_directory<'a>(
+    /// 查询目标类型；不存在返回 `None`。
+    fn target_kind<'a>(
         &'a self,
         path: &'a str,
-    ) -> RenameOpFuture<'a, Result<Option<bool>, SshError>>;
+    ) -> RenameOpFuture<'a, Result<Option<RenameTargetKind>, SshError>>;
     /// 严格 rename（目标存在时由服务器拒绝）。
     fn rename_path<'a>(
         &'a self,
@@ -631,11 +786,21 @@ trait RenameOps {
 }
 
 impl RenameOps for SftpSession {
-    fn stat_directory<'a>(
+    fn target_kind<'a>(
         &'a self,
         path: &'a str,
-    ) -> RenameOpFuture<'a, Result<Option<bool>, SshError>> {
-        Box::pin(async move { Ok(self.stat(path).await?.map(|entry| entry.is_dir)) })
+    ) -> RenameOpFuture<'a, Result<Option<RenameTargetKind>, SshError>> {
+        Box::pin(async move {
+            Ok(self.stat(path).await?.map(|entry| {
+                if entry.is_symlink {
+                    RenameTargetKind::Symlink
+                } else if entry.is_dir {
+                    RenameTargetKind::Directory
+                } else {
+                    RenameTargetKind::File
+                }
+            }))
+        })
     }
 
     fn rename_path<'a>(
@@ -771,10 +936,11 @@ async fn rename_overwrite_with_token<O: RenameOps + ?Sized>(
     to: &str,
     token: &str,
 ) -> Result<(), SshError> {
-    let Some(target_is_dir) = ops.stat_directory(to).await? else {
+    let Some(target_kind) = ops.target_kind(to).await? else {
         return ops.rename_path(from, to).await;
     };
-    if target_is_dir {
+    // 只有真实目录拒绝；链接（含链接目录）按链接条目替换，不写穿目标。
+    if target_kind == RenameTargetKind::Directory {
         return Err(directory_target_error(to));
     }
 
@@ -785,7 +951,7 @@ async fn rename_overwrite_with_token<O: RenameOps + ?Sized>(
     ops.rename_path(from, &temp).await?;
 
     // 1b. 重新确认目标：期间可能被删除或替换为目录。
-    match ops.stat_directory(to).await {
+    match ops.target_kind(to).await {
         Ok(None) => {
             // 目标已消失：直接提交临时→目标（无备份阶段）。
             if let Err(error) = ops.rename_path(&temp, to).await {
@@ -794,11 +960,11 @@ async fn rename_overwrite_with_token<O: RenameOps + ?Sized>(
             }
             return Ok(());
         }
-        Ok(Some(true)) => {
+        Ok(Some(RenameTargetKind::Directory)) => {
             let residuals = rollback_source(ops, &temp, from).await.into_iter().collect();
             return Err(residual_error(directory_target_error(to), residuals));
         }
-        Ok(Some(false)) => {}
+        Ok(Some(RenameTargetKind::File | RenameTargetKind::Symlink)) => {}
         Err(error) => {
             let residuals = rollback_source(ops, &temp, from).await.into_iter().collect();
             return Err(residual_error(error, residuals));
@@ -812,10 +978,11 @@ async fn rename_overwrite_with_token<O: RenameOps + ?Sized>(
     }
 
     // 2b. 校验备份类型：目标可能在复核后、移动前被替换为目录。若备份为
-    // 目录，必须恢复备份→目标、临时→源，不得把目录静默移走或删除。
-    match ops.stat_directory(&backup).await {
-        Ok(Some(false)) => {}
-        Ok(Some(true)) => {
+    // 目录，必须恢复备份→目标、临时→源，不得把目录静默移走或删除；链接
+    // 备份按链接条目处理（后续只删除链接本身）。
+    match ops.target_kind(&backup).await {
+        Ok(Some(RenameTargetKind::File | RenameTargetKind::Symlink)) => {}
+        Ok(Some(RenameTargetKind::Directory)) => {
             let mut residuals = Vec::new();
             if let Some(residual) = rollback_target(ops, &backup, to).await {
                 residuals.push(residual);
@@ -868,13 +1035,19 @@ async fn rename_overwrite_with_token<O: RenameOps + ?Sized>(
 
 #[cfg(test)]
 mod tests {
+    use super::DeleteOpFuture;
     use super::RemoteEntry;
+    use super::RemoteNodeKind;
+    use super::RenameTargetKind;
+    use super::RecursiveDeleteOps;
     use super::SshError;
     use super::chmod_with;
     use super::entry_name;
+    use super::normalize_remote_dir_path;
     use super::permission_attributes;
     use super::remote_entry_from_attributes;
     use super::remote_path;
+    use super::remove_dir_recursive_with;
     use super::rename_overwrite_with;
     use super::rename_overwrite_with_token;
     use super::sort_entries;
@@ -886,7 +1059,7 @@ mod tests {
     use super::RenameOpFuture;
     use super::RenameOps;
     use russh_sftp::protocol::{FileAttributes, FileMode};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -1110,9 +1283,11 @@ mod tests {
     struct FakePermissionState {
         calls: Vec<(String, u32)>,
         fail_permission_denied: bool,
+        /// 目标为符号链接（实现须先 lstat 并拒绝，不得调用 set_permissions）。
+        symlink: bool,
     }
 
-    /// 假远端：记录 set_permissions 调用，可注入服务器拒绝。
+    /// 假远端：记录 set_permissions 调用，可注入服务器拒绝/符号链接。
     #[derive(Default)]
     struct FakePermissionRemote(Mutex<FakePermissionState>);
 
@@ -1124,12 +1299,37 @@ mod tests {
             }))
         }
 
+        fn symlink() -> Self {
+            Self(Mutex::new(FakePermissionState {
+                symlink: true,
+                ..FakePermissionState::default()
+            }))
+        }
+
         fn calls(&self) -> Vec<(String, u32)> {
             self.0.lock().expect("fake state poisoned").calls.clone()
         }
     }
 
     impl PermissionOps for FakePermissionRemote {
+        fn symlink_metadata<'a>(
+            &'a self,
+            _path: &'a str,
+        ) -> PermissionOpFuture<'a, Result<FileAttributes, SshError>> {
+            Box::pin(async move {
+                let state = self.0.lock().expect("fake state poisoned");
+                let permissions = if state.symlink {
+                    FileMode::LNK.bits() | 0o777
+                } else {
+                    FileMode::REG.bits() | 0o644
+                };
+                Ok(FileAttributes {
+                    permissions: Some(permissions),
+                    ..FileAttributes::default()
+                })
+            })
+        }
+
         fn set_permissions<'a>(
             &'a self,
             path: &'a str,
@@ -1162,6 +1362,29 @@ mod tests {
             other => panic!("invalid mode must yield Io(InvalidInput), got {other:?}"),
         }
         assert!(fake.calls().is_empty(), "no server call for invalid mode");
+    }
+
+    /// 符号链接目标：先 lstat 拒绝，不得对链接目标发起 SETSTAT。
+    #[tokio::test]
+    async fn chmod_rejects_symlink_without_set_permissions() {
+        let fake = FakePermissionRemote::symlink();
+        let error = chmod_with(&fake, "/link", 0o755)
+            .await
+            .expect_err("symlink chmod must be rejected");
+        match error {
+            SshError::Io(io) => {
+                assert_eq!(io.kind(), ErrorKind::PermissionDenied);
+                assert!(
+                    io.to_string().contains("symbolic link"),
+                    "error must state the link rejection: {io}"
+                );
+            }
+            other => panic!("symlink chmod must yield Io(PermissionDenied), got {other:?}"),
+        }
+        assert!(
+            fake.calls().is_empty(),
+            "no set_metadata/set_permissions call for a symlink"
+        );
     }
 
     /// 合法 mode 原样转发（含 0 与 special bits）。
@@ -1198,6 +1421,242 @@ mod tests {
             other => panic!("server rejection must yield Io(PermissionDenied), got {other:?}"),
         }
         assert_eq!(fake.calls(), vec![(String::from("/a.txt"), 0o755)]);
+    }
+
+    // —— 递归删除：根链接/子链接（注入式假远端） ——
+
+    #[derive(Default)]
+    struct FakeDeleteState {
+        /// 路径 → (lstat 类型, 直接子项)。
+        nodes: HashMap<String, (RemoteNodeKind, Vec<String>)>,
+        /// readdir 报告类型覆盖（模拟服务器把链接报告为目录）。
+        list_overrides: HashMap<String, RemoteNodeKind>,
+        listed: Vec<String>,
+        removed_files: Vec<String>,
+        removed_dirs: Vec<String>,
+    }
+
+    struct FakeDeleteRemote(Mutex<FakeDeleteState>);
+
+    impl FakeDeleteRemote {
+        fn new() -> Self {
+            Self(Mutex::new(FakeDeleteState::default()))
+        }
+
+        fn with_node(self, path: &str, kind: RemoteNodeKind, children: &[&str]) -> Self {
+            self.0.lock().expect("fake state poisoned").nodes.insert(
+                path.to_owned(),
+                (kind, children.iter().map(|c| (*c).to_owned()).collect()),
+            );
+            self
+        }
+
+        fn list_as(self, path: &str, kind: RemoteNodeKind) -> Self {
+            self.0
+                .lock()
+                .expect("fake state poisoned")
+                .list_overrides
+                .insert(path.to_owned(), kind);
+            self
+        }
+
+        fn listed(&self) -> Vec<String> {
+            self.0.lock().expect("fake state poisoned").listed.clone()
+        }
+
+        fn removed_files(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .expect("fake state poisoned")
+                .removed_files
+                .clone()
+        }
+
+        fn removed_dirs(&self) -> Vec<String> {
+            self.0.lock().expect("fake state poisoned").removed_dirs.clone()
+        }
+    }
+
+    impl RecursiveDeleteOps for FakeDeleteRemote {
+        fn node_kind<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> DeleteOpFuture<'a, Result<RemoteNodeKind, SshError>> {
+            let path = path.to_owned();
+            Box::pin(async move {
+                let state = self.0.lock().expect("fake state poisoned");
+                state
+                    .nodes
+                    .get(&path)
+                    .map(|(kind, _)| *kind)
+                    .ok_or_else(|| {
+                        SshError::Io(std::io::Error::new(
+                            ErrorKind::NotFound,
+                            format!("fake remote has no path: {path}"),
+                        ))
+                    })
+            })
+        }
+
+        fn list<'a>(
+            &'a self,
+            dir: &'a str,
+        ) -> DeleteOpFuture<'a, Result<Vec<(String, RemoteNodeKind)>, SshError>> {
+            let dir = dir.to_owned();
+            Box::pin(async move {
+                let mut state = self.0.lock().expect("fake state poisoned");
+                state.listed.push(dir.clone());
+                let Some((_, children)) = state.nodes.get(&dir).cloned() else {
+                    return Err(SshError::Io(std::io::Error::new(
+                        ErrorKind::NotFound,
+                        format!("fake remote has no directory: {dir}"),
+                    )));
+                };
+                Ok(children
+                    .into_iter()
+                    .map(|child| {
+                        let kind = state
+                            .list_overrides
+                            .get(&child)
+                            .copied()
+                            .or_else(|| state.nodes.get(&child).map(|(kind, _)| *kind))
+                            .unwrap_or(RemoteNodeKind::Other);
+                        (child, kind)
+                    })
+                    .collect())
+            })
+        }
+
+        fn remove_file<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> DeleteOpFuture<'a, Result<(), SshError>> {
+            let path = path.to_owned();
+            Box::pin(async move {
+                let mut state = self.0.lock().expect("fake state poisoned");
+                state.removed_files.push(path.clone());
+                state.nodes.remove(&path);
+                Ok(())
+            })
+        }
+
+        fn remove_dir<'a>(&'a self, path: &'a str) -> DeleteOpFuture<'a, Result<(), SshError>> {
+            let path = path.to_owned();
+            Box::pin(async move {
+                let mut state = self.0.lock().expect("fake state poisoned");
+                state.removed_dirs.push(path.clone());
+                state.nodes.remove(&path);
+                Ok(())
+            })
+        }
+    }
+
+    /// 递归删除根为链接：拒绝且不读取/删除任何条目（不跟随链接目标）。
+    #[tokio::test]
+    async fn remove_dir_recursive_rejects_symlink_root() {
+        let fake = FakeDeleteRemote::new()
+            .with_node("/link", RemoteNodeKind::Symlink, &[]);
+        let error = remove_dir_recursive_with(&fake, "/link")
+            .await
+            .expect_err("symlink root must be rejected");
+        match error {
+            SshError::Io(io) => {
+                assert_eq!(io.kind(), ErrorKind::InvalidInput);
+                assert!(io.to_string().contains("symbolic link"), "explicit: {io}");
+            }
+            other => panic!("symlink root must yield Io(InvalidInput), got {other:?}"),
+        }
+        assert!(fake.listed().is_empty(), "link root is never listed");
+        assert!(fake.removed_files().is_empty());
+        assert!(fake.removed_dirs().is_empty());
+    }
+
+    /// 根不是目录：拒绝（不把 read_dir 失败当作空目录成功）。
+    #[tokio::test]
+    async fn remove_dir_recursive_rejects_non_directory_root() {
+        let fake = FakeDeleteRemote::new()
+            .with_node("/a.txt", RemoteNodeKind::File, &[]);
+        let error = remove_dir_recursive_with(&fake, "/a.txt")
+            .await
+            .expect_err("file root must be rejected");
+        match error {
+            SshError::Io(io) => assert_eq!(io.kind(), ErrorKind::NotADirectory),
+            other => panic!("file root must yield Io(NotADirectory), got {other:?}"),
+        }
+        assert!(fake.listed().is_empty());
+        assert!(fake.removed_files().is_empty());
+    }
+
+    /// 子链接只删除链接本身、不进入遍历；子目录先内容后目录；尾斜杠归一。
+    #[tokio::test]
+    async fn remove_dir_recursive_deletes_links_as_entries_without_traversal() {
+        let fake = FakeDeleteRemote::new()
+            .with_node(
+                "/dir",
+                RemoteNodeKind::Directory,
+                &["/dir/file", "/dir/link", "/dir/sub"],
+            )
+            .with_node("/dir/file", RemoteNodeKind::File, &[])
+            .with_node("/dir/link", RemoteNodeKind::Symlink, &[])
+            .with_node("/dir/sub", RemoteNodeKind::Directory, &["/dir/sub/inner"])
+            .with_node("/dir/sub/inner", RemoteNodeKind::File, &[]);
+
+        remove_dir_recursive_with(&fake, "/dir/")
+            .await
+            .expect("directory with links is removed");
+
+        assert_eq!(
+            fake.listed(),
+            vec![String::from("/dir"), String::from("/dir/sub")],
+            "link path must never be listed as a directory"
+        );
+        assert_eq!(
+            fake.removed_files(),
+            vec![
+                String::from("/dir/file"),
+                String::from("/dir/link"),
+                String::from("/dir/sub/inner")
+            ]
+        );
+        assert_eq!(
+            fake.removed_dirs(),
+            vec![String::from("/dir/sub"), String::from("/dir")],
+            "child directories removed before their parent"
+        );
+    }
+
+    /// readdir 把链接报告为目录：递归前 lstat 复核，链接按文件删除、不遍历。
+    #[tokio::test]
+    async fn remove_dir_recursive_rechecks_child_kind_before_traversal() {
+        let fake = FakeDeleteRemote::new()
+            .with_node("/dir", RemoteNodeKind::Directory, &["/dir/race"])
+            .with_node("/dir/race", RemoteNodeKind::Symlink, &[])
+            .list_as("/dir/race", RemoteNodeKind::Directory);
+
+        remove_dir_recursive_with(&fake, "/dir")
+            .await
+            .expect("readdir link is removed as an entry");
+
+        assert_eq!(
+            fake.listed(),
+            vec![String::from("/dir")],
+            "link must not be listed/traversed as a directory"
+        );
+        assert_eq!(fake.removed_files(), vec![String::from("/dir/race")]);
+    }
+
+    #[test]
+    fn normalize_remote_dir_path_handles_trailing_slashes() {
+        assert_eq!(normalize_remote_dir_path("/").expect("root"), "/");
+        assert_eq!(normalize_remote_dir_path("///").expect("root"), "/");
+        assert_eq!(normalize_remote_dir_path("/dir/").expect("dir"), "/dir");
+        assert_eq!(normalize_remote_dir_path("/dir///").expect("dir"), "/dir");
+        assert_eq!(normalize_remote_dir_path("dir").expect("relative"), "dir");
+        let error = normalize_remote_dir_path("").expect_err("empty rejected");
+        match error {
+            SshError::Io(io) => assert_eq!(io.kind(), ErrorKind::InvalidInput),
+            other => panic!("empty path must yield Io(InvalidInput), got {other:?}"),
+        }
     }
 
     /// 续传偏移边界：0 与文件尾（= 源大小）合法。
@@ -1246,6 +1705,8 @@ mod tests {
     struct FakeRemoteState {
         /// 路径 → 是否目录。
         entries: HashMap<String, bool>,
+        /// 标记为符号链接的路径（链接目录 entries 仍为 true，但类型按链接）。
+        symlinks: HashSet<String>,
         renames: Vec<(String, String)>,
         removes: Vec<String>,
         /// 第 n 次 rename 调用注入失败（1 起，可多次）。
@@ -1307,6 +1768,24 @@ mod tests {
             self
         }
 
+        /// 标记路径为符号链接（entries 的目录位仍保留：模拟链接目录）。
+        fn mark_symlink(self, path: &str) -> Self {
+            self.0
+                .lock()
+                .expect("fake state poisoned")
+                .symlinks
+                .insert(path.to_owned());
+            self
+        }
+
+        fn is_symlink(&self, path: &str) -> bool {
+            self.0
+                .lock()
+                .expect("fake state poisoned")
+                .symlinks
+                .contains(path)
+        }
+
         fn renames(&self) -> Vec<(String, String)> {
             self.0.lock().expect("fake state poisoned").renames.clone()
         }
@@ -1326,14 +1805,22 @@ mod tests {
     }
 
     impl RenameOps for FakeRemote {
-        fn stat_directory<'a>(
+        fn target_kind<'a>(
             &'a self,
             path: &'a str,
-        ) -> RenameOpFuture<'a, Result<Option<bool>, SshError>> {
+        ) -> RenameOpFuture<'a, Result<Option<RenameTargetKind>, SshError>> {
             let path = path.to_owned();
             Box::pin(async move {
                 let state = self.0.lock().expect("fake state poisoned");
-                Ok(state.entries.get(&path).copied())
+                Ok(state.entries.get(&path).map(|is_dir| {
+                    if state.symlinks.contains(&path) {
+                        RenameTargetKind::Symlink
+                    } else if *is_dir {
+                        RenameTargetKind::Directory
+                    } else {
+                        RenameTargetKind::File
+                    }
+                }))
             })
         }
 
@@ -1367,21 +1854,30 @@ mod tests {
                         format!("fake remote has no path: {from}"),
                     )));
                 };
+                // 链接标记随 rename 移动（链接条目本身被移动，不跟随目标）。
+                let was_symlink = state.symlinks.remove(&from);
                 state.entries.insert(to.clone(), is_dir);
+                state.symlinks.remove(&to);
+                if was_symlink {
+                    state.symlinks.insert(to.clone());
+                }
                 if let Some((when, path, is_dir)) = replace_path
                     && when == call
                 {
+                    state.symlinks.remove(&path);
                     state.entries.insert(path, is_dir);
                 }
                 if let Some((when, path)) = remove_path
                     && when == call
                 {
                     state.entries.remove(&path);
+                    state.symlinks.remove(&path);
                 }
                 if let Some((when, is_dir)) = replace_destination
                     && when == call
                 {
-                    state.entries.insert(to, is_dir);
+                    state.entries.insert(to.clone(), is_dir);
+                    state.symlinks.remove(&to);
                 }
                 Ok(())
             })
@@ -1396,6 +1892,7 @@ mod tests {
                     return Err(SshError::Connect("injected remove failure".into()));
                 }
                 state.entries.remove(&path);
+                state.symlinks.remove(&path);
                 Ok(())
             })
         }
@@ -1811,18 +2308,32 @@ mod tests {
 
     /// 目标 symlink 指向目录：stat 报目录即按目录拒绝（不跟随删除目标内容）。
     #[tokio::test]
-    async fn rename_overwrite_treats_symlink_directory_target_as_directory() {
-        let fake = FakeRemote::with_entries(&[("/src", false), ("/dst", true)]);
-        let error = rename_overwrite_with(&fake, "/src", "/dst")
+    async fn rename_overwrite_replaces_symlink_directory_target_without_following() {
+        let fake = FakeRemote::with_entries(&[("/src", false), ("/dst", true)])
+            .mark_symlink("/dst");
+        rename_overwrite_with(&fake, "/src", "/dst")
             .await
-            .expect_err("symlink-to-directory target must be rejected");
-        assert!(
-            error.to_string().contains("directory"),
-            "explicit directory rejection: {error}"
+            .expect("symlink target is replaced as a link entry");
+
+        let renames = fake.renames();
+        assert_eq!(
+            renames.len(),
+            3,
+            "source→temp, target(link)→backup, temp→target: {renames:?}"
         );
-        assert!(fake.renames().is_empty(), "no move issued for symlink directory");
-        assert!(fake.removes().is_empty(), "symlink target contents not touched");
-        assert_eq!(fake.contains("/src"), Some(false));
-        assert_eq!(fake.contains("/dst"), Some(true));
+        let temp = renames[0].1.clone();
+        let backup = renames[1].1.clone();
+        assert_eq!(renames[1].0, "/dst", "the link itself is moved to backup");
+        assert_eq!(renames[2], (temp.clone(), "/dst".to_owned()));
+        assert_eq!(fake.contains("/src"), None, "source replaced");
+        assert_eq!(
+            fake.contains("/dst"),
+            Some(false),
+            "target is now the replacement file"
+        );
+        assert!(!fake.is_symlink("/dst"), "link marker removed with replacement");
+        assert!(fake.contains(&temp).is_none(), "temp cleaned by commit");
+        assert!(fake.contains(&backup).is_none(), "backup link removed");
+        assert_eq!(fake.removes(), vec![backup], "only the link backup removed");
     }
 }

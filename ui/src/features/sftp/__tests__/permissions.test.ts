@@ -71,13 +71,22 @@ describe('formatOwner（只展示 uid:gid）', () => {
 })
 
 describe('parsePermissionInput（八进制 / rwx 字符串）', () => {
-  it('八进制输入：1–4 位、可带前导 0', () => {
+  it('八进制输入：1–4 位、可带一个前导零', () => {
     expect(parsePermissionInput('755')).toEqual({ ok: true, mode: 0o755 })
     expect(parsePermissionInput('0755')).toEqual({ ok: true, mode: 0o755 })
     expect(parsePermissionInput('0644')).toEqual({ ok: true, mode: 0o644 })
     expect(parsePermissionInput('0')).toEqual({ ok: true, mode: 0 })
     expect(parsePermissionInput('7777')).toEqual({ ok: true, mode: 0o7777 })
     expect(parsePermissionInput('754')).toEqual({ ok: true, mode: 0o754 })
+    // 特殊位 4 位值可再带一个前导 0（04755/07777）。
+    expect(parsePermissionInput('04755')).toEqual({ ok: true, mode: 0o4755 })
+    expect(parsePermissionInput('07777')).toEqual({ ok: true, mode: 0o7777 })
+    expect(parsePermissionInput('0475')).toEqual({ ok: true, mode: 0o475 })
+    expect(parsePermissionInput('0999')).toEqual({ ok: false, reason: 'invalid' })
+    expect(parsePermissionInput('077777')).toEqual({
+      ok: false,
+      reason: 'out-of-range',
+    })
   })
 
   it('权限串输入：9 位与带类型前缀的 10 位都接受', () => {

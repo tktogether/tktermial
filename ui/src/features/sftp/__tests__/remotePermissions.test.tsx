@@ -158,6 +158,21 @@ describe('远端权限/属主/链接展示', () => {
     expect(menuItem.hasAttribute('disabled')).toBe(true)
     expect(menuItem.getAttribute('title')).toContain('不跟随链接')
   })
+
+  it('链接目录统一使用“链接”文案（lstat 语义下不存在链接目录分支）', async () => {
+    listMock.mockResolvedValue([
+      // 兼容夹具：即使 is_dir=true（部分服务器/旧载荷），链接仍按链接文案。
+      dirEntry('link-dir', { is_dir: true, is_symlink: true, mode: 0o120777 }),
+    ])
+    renderBrowser()
+    const row = await screen.findByTestId('remote-entry-link-dir')
+    expect(row.textContent).toContain('链接')
+    expect(row.textContent).not.toContain('链接目录')
+    // 名称 title 使用统一链接提示（不写“链接目录”）。
+    const name = row.querySelector('.sftp-name')
+    expect(name?.getAttribute('title')).toContain('符号链接')
+    expect(name?.getAttribute('title')).not.toContain('链接目录')
+  })
 })
 
 describe('权限修改对话框', () => {
@@ -255,13 +270,28 @@ describe('权限修改对话框', () => {
     )
   })
 
-  it('取消/Esc 关闭且不发起修改；进行中不响应 Esc', async () => {
-    await openPermissionDialog(fileEntry('a.txt', { mode: 0o644 }))
+  it('取消/Esc 关闭、焦点归还触发按钮；进行中不响应 Esc', async () => {
+    listMock.mockResolvedValue([fileEntry('a.txt', { mode: 0o644 })])
+    renderBrowser()
+    const row = await screen.findByTestId('remote-entry-a.txt')
+    const trigger = within(row).getByRole('button', { name: '权限' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    await screen.findByTestId('remote-permission-dialog')
+
+    // 焦点陷阱：最后可聚焦元素 Tab 回到输入框。
+    const save = screen.getByTestId('permission-save')
+    save.focus()
+    fireEvent.keyDown(save, { key: 'Tab' })
+    expect(document.activeElement).toBe(screen.getByTestId('permission-input'))
+
     fireEvent.keyDown(window, { key: 'Escape' })
     await waitFor(() =>
       expect(screen.queryByTestId('remote-permission-dialog')).toBeNull(),
     )
     expect(chmodMock).not.toHaveBeenCalled()
+    // 关闭后焦点归还触发按钮。
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
 
     // 进行中（未 resolve）：Esc 不关闭，避免丢失提交上下文。
     let resolve: (() => void) | undefined
@@ -270,13 +300,15 @@ describe('权限修改对话框', () => {
         resolve = res
       }),
     )
-    const row = await screen.findByTestId('remote-entry-a.txt')
-    fireEvent.click(within(row).getByRole('button', { name: '权限' }))
+    fireEvent.click(trigger)
     fireEvent.click(screen.getByTestId('permission-save'))
     await waitFor(() => expect(chmodMock).toHaveBeenCalled())
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(screen.getByTestId('remote-permission-dialog')).toBeTruthy()
     resolve?.()
+    await waitFor(() =>
+      expect(screen.queryByTestId('remote-permission-dialog')).toBeNull(),
+    )
   })
 })
 
@@ -337,6 +369,11 @@ describe('远端链接不跟随（目录树/批量下载）', () => {
     expect(css).toMatch(/\.sftp-readonly-badge\s*\{[^}]*cursor:\s*pointer/)
     expect(css).toMatch(/\.permission-dialog\s*\{[^}]*min-width:\s*360px/)
     expect(css).toMatch(/\.delete-reconcile-list\s*\{[^}]*max-height:\s*160px[^}]*overflow:\s*auto/)
+    // 动作按钮出现时为名称/权限串预留空间，不覆盖可读内容。
+    expect(css).toMatch(
+      /\.remote-browser \.sftp-row:hover \.sftp-name[^{]*\{[^}]*padding-right:\s*84px/,
+    )
+    expect(css).toMatch(/\.sftp-batch-notice\.info\s*\{[^}]*color:\s*var\(--text\)/)
     expect(css).toMatch(
       /@media \(max-width: 520px\)[\s\S]*\.permission-dialog[\s\S]*width:\s*calc\(100vw - 24px\)/,
     )

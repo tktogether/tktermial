@@ -10,7 +10,7 @@
 //!
 //! 复用 ConfirmDialog 的面板语法；重试为危险动作，初始焦点在关闭按钮。
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlertDialogLayer } from '../../components/alertDialogStack'
 
@@ -24,8 +24,15 @@ export interface DeleteReconcileState {
   phase: DeleteReconcilePhase
   /** 目标是否仍存在；null 表示核对中或父目录读取失败。 */
   targetExists: boolean | null
+  /**
+   * 目标已变为不可递归删除的类型（真实文件/符号链接；仅在父目录读取成功
+   * 且目标确为非目录/链接时为 true）。父目录或子项读取失败时为 false。
+   */
+  typeChanged: boolean
   /** 目标仍存在且可递归删除（仍为目录且不是链接）。 */
   retryable: boolean
+  /** 目标目录的子项是否读取成功；false 时不得展示/声称“已无剩余项”。 */
+  remainingKnown: boolean
   /** 目标目录下仍存在的条目（完整路径；只列直接子项）。 */
   remaining: string[]
   /** 剩余项是否被截断（超过展示上限）。 */
@@ -47,20 +54,29 @@ export default function DeleteReconcileDialog({
 }: DeleteReconcileDialogProps) {
   const { t } = useTranslation()
   const { isTop, zIndex } = useAlertDialogLayer(state !== null)
+  const panelRef = useRef<HTMLDivElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
   const busy = state !== null && state.phase !== 'ready'
+  const open = state !== null
+
+  // 初始焦点只落在打开时（阶段变化不重复抢焦点，避免重试时焦点丢失）。
+  useEffect(() => {
+    if (!open || !isTop) return
+    closeRef.current?.focus()
+  }, [open, isTop])
 
   useEffect(() => {
-    if (state === null || !isTop) return
-    closeRef.current?.focus()
+    if (!open || !isTop) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       event.stopPropagation()
+      // 核对/重试进行中不关闭：避免丢弃在途操作结果。
+      if (busy) return
       onClose()
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [state, isTop, onClose])
+  }, [open, isTop, onClose, busy])
 
   if (state === null) return null
 
@@ -70,6 +86,35 @@ export default function DeleteReconcileDialog({
       : state.phase === 'retrying'
         ? t('sftp.deleteRetrying')
         : null
+  const retryLabel =
+    state.phase === 'retrying'
+      ? t('sftp.deleteRetrying')
+      : state.phase === 'reconciling'
+        ? t('sftp.deleteReconciling')
+        : t('sftp.deleteRetry')
+  const retryDisabled = busy || state.targetExists === false || state.typeChanged
+  const targetExistsAttr =
+    state.targetExists === null ? 'unknown' : state.targetExists ? '1' : '0'
+
+  /** Tab 在对话框内循环（与现有 dialog 的初始焦点/键盘阻断一致的小步增强）。 */
+  const trapFocus = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (event.key !== 'Tab') return
+    const focusables = Array.from(
+      panelRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], select, textarea, [tabindex]:not([tabindex="-1"])',
+      ) ?? [],
+    )
+    if (focusables.length === 0) return
+    const first = focusables[0]
+    const last = focusables[focusables.length - 1]
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault()
+      last.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first.focus()
+    }
+  }
 
   return (
     <div
@@ -78,13 +123,19 @@ export default function DeleteReconcileDialog({
       onMouseDown={(event) => event.preventDefault()}
     >
       <div
+        ref={panelRef}
         role="alertdialog"
         aria-modal="true"
         aria-label={t('sftp.deleteIncompleteTitle')}
         aria-busy={busy}
         className="overlay-panel confirm-dialog delete-reconcile-dialog"
         data-testid="remote-delete-reconcile"
+        data-phase={state.phase}
+        data-target-exists={targetExistsAttr}
+        data-type-changed={state.typeChanged ? '1' : '0'}
+        data-remaining-known={state.remainingKnown ? '1' : '0'}
         onKeyDown={(event) => {
+          trapFocus(event)
           if (event.key === 'Enter' || event.ctrlKey || event.metaKey || event.altKey) {
             event.stopPropagation()
           }
@@ -111,7 +162,7 @@ export default function DeleteReconcileDialog({
           </p>
         )}
 
-        {state.targetExists === true && !state.retryable && (
+        {state.typeChanged && (
           <p className="overlay-error" data-testid="delete-reconcile-changed">
             {t('sftp.deleteTypeChanged', { path: state.path })}
           </p>
@@ -123,31 +174,33 @@ export default function DeleteReconcileDialog({
           </p>
         )}
 
-        {state.targetExists === true && state.retryable && (
-          <div className="delete-reconcile-remaining">
-            <h3 className="delete-reconcile-subtitle">
-              {t('sftp.deleteRemainingTitle', { count: state.remaining.length })}
-            </h3>
-            {state.remaining.length === 0 ? (
-              <p className="overlay-hint" data-testid="delete-reconcile-empty">
-                {t('sftp.deleteRemainingEmpty')}
-              </p>
-            ) : (
-              <ul className="delete-reconcile-list" data-testid="delete-reconcile-list">
-                {state.remaining.map((path) => (
-                  <li key={path} className="delete-reconcile-item">
-                    {path}
-                  </li>
-                ))}
-              </ul>
-            )}
-            {state.truncated && (
-              <p className="overlay-hint" data-testid="delete-reconcile-truncated">
-                {t('sftp.deleteRemainingTruncated')}
-              </p>
-            )}
-          </div>
-        )}
+        {state.targetExists === true &&
+          state.retryable &&
+          state.remainingKnown && (
+            <div className="delete-reconcile-remaining">
+              <h3 className="delete-reconcile-subtitle">
+                {t('sftp.deleteRemainingTitle', { count: state.remaining.length })}
+              </h3>
+              {state.remaining.length === 0 ? (
+                <p className="overlay-hint" data-testid="delete-reconcile-empty">
+                  {t('sftp.deleteRemainingEmpty')}
+                </p>
+              ) : (
+                <ul className="delete-reconcile-list" data-testid="delete-reconcile-list">
+                  {state.remaining.map((path) => (
+                    <li key={path} className="delete-reconcile-item">
+                      {path}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {state.truncated && (
+                <p className="overlay-hint" data-testid="delete-reconcile-truncated">
+                  {t('sftp.deleteRemainingTruncated')}
+                </p>
+              )}
+            </div>
+          )}
 
         <div className="overlay-actions">
           <button
@@ -155,6 +208,7 @@ export default function DeleteReconcileDialog({
             type="button"
             className="btn"
             onClick={onClose}
+            disabled={busy}
             data-testid="delete-reconcile-close"
           >
             {t('sftp.deleteClose')}
@@ -163,10 +217,10 @@ export default function DeleteReconcileDialog({
             type="button"
             className="btn btn-danger"
             onClick={onRetry}
-            disabled={busy}
+            disabled={retryDisabled}
             data-testid="delete-reconcile-retry"
           >
-            {busy ? t('sftp.deleteRetrying') : t('sftp.deleteRetry')}
+            {retryLabel}
           </button>
         </div>
       </div>

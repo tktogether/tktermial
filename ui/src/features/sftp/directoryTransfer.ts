@@ -3,10 +3,10 @@
 //! - 只收集元数据，不建目录、不入队；调用方先按 `directories` 顺序
 //!   （父目录先于子目录，BFS）创建目标目录，再按 `files` 顺序逐文件入队；
 //! - 空目录保留在 `directories`（调用方建目录后无需文件）；
-//! - 不跟随任何链接类条目：本地 `is_symlink=true`（符号链接；Windows
-//!   另含 junction/mount point 等 reparse point）的文件/目录一律跳过并
-//!   计数（远端条目无 symlink 元数据时按普通目录遍历，边界由深度/节点
-//!   上限兜底并在 UI 报告）；
+//! - 不跟随任何链接类条目：本地/远端 `is_symlink=true`（符号链接；本地
+//!   另含 Windows junction/mount point 等 reparse point）的文件/目录一律
+//!   跳过并计数；远端 lstat 已把链接目录置 `is_dir=false`，本函数仍以
+//!   `is_symlink` 为最终判定，避免任何调用方遗漏；
 //! - 名称安全：每层条目名必须是单层名称（拒绝空、`.`、`..`、分隔符），
 //!   不安全项不进入计划、不拼接目标路径；
 //! - 失败隔离：单个目录读取失败/返回格式异常记入 `failures`，继续同级

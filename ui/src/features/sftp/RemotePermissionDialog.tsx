@@ -10,7 +10,7 @@
 //! - 交互：Esc/取消关闭（进行中不响应 Esc），初始焦点在输入框；阻断全局
 //!   快捷键冒泡；复用 ConfirmDialog 的面板语法与 alertdialog 层级仲裁。
 
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlertDialogLayer } from '../../components/alertDialogStack'
 import type { RemoteEntry } from './transferApi'
@@ -55,6 +55,7 @@ function PermissionBody({
   const { t } = useTranslation()
   const inputId = useId()
   const inputRef = useRef<HTMLInputElement>(null)
+  const panelRef = useRef<HTMLFormElement>(null)
   const [value, setValue] = useState(() => formatModeOctal(entry.mode) ?? '')
   const [inputError, setInputError] = useState<string | null>(null)
   const { isTop, zIndex } = useAlertDialogLayer(true)
@@ -96,6 +97,26 @@ function PermissionBody({
     onSave(result.mode)
   }
 
+  /** Tab 在对话框内循环（与现有 dialog 的初始焦点/键盘阻断一致的小步增强）。 */
+  const trapFocus = (event: ReactKeyboardEvent<HTMLFormElement>): void => {
+    if (event.key !== 'Tab') return
+    const focusables = Array.from(
+      panelRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], select, textarea, [tabindex]:not([tabindex="-1"])',
+      ) ?? [],
+    )
+    if (focusables.length === 0) return
+    const first = focusables[0]
+    const last = focusables[focusables.length - 1]
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault()
+      last.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first.focus()
+    }
+  }
+
   return (
     <div
       className="overlay-backdrop"
@@ -103,6 +124,7 @@ function PermissionBody({
       onMouseDown={(event) => event.preventDefault()}
     >
       <form
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label={t('sftp.permissionTitle')}
@@ -114,6 +136,7 @@ function PermissionBody({
           submit()
         }}
         onKeyDown={(event) => {
+          trapFocus(event)
           if (event.key === 'Enter' || event.ctrlKey || event.metaKey || event.altKey) {
             event.stopPropagation()
           }

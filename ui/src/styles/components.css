@@ -1703,6 +1703,8 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-batch-notice.success { color: var(--green-text); }
 .sftp-batch-notice.partial { color: var(--danger-text); }
+/* 中性结果（如重试时目标已不存在）：不使用成功样式，避免暗示本次删除成功。 */
+.sftp-batch-notice.info { color: var(--text); }
 
 /* 动作失败条（新建/重命名/删除）：i18n 原因 + 原始错误 title。 */
 .sftp-action-error {
@@ -2076,6 +2078,10 @@ tr:hover .host-cell .copy-btn,
 .sftp-row:focus-within .sftp-size,
 .sftp-row:focus-within .sftp-mtime,
 .sftp-row:focus-within .sftp-perms { visibility: hidden; }
+/* 远端行动作区（权限/重命名/删除）出现时为名称格预留右侧空间：动作按钮
+ * 不覆盖名称或权限串（280px 窄栏下名称仍以省略号收缩，不遮挡可点区域）。 */
+.remote-browser .sftp-row:hover .sftp-name,
+.remote-browser .sftp-row:focus-within .sftp-name { padding-right: 84px; }
 
 /* loading 骨架：与行同网格的占位块；不参与鼠标/读屏。 */
 .sftp-loading { flex: 1; min-height: 0; overflow: hidden; }

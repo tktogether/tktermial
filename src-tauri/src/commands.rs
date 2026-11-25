@@ -1362,15 +1362,24 @@ pub struct SftpProbe {
     pub sftp: Arc<SftpSession>,
 }
 
+/// `stat`（lstat 语义）结果 → 目标是否存在。
+///
+/// 链接一律按存在处理（含悬空链接）：上传/重命名的冲突预判不得把链接当作
+/// 不存在而静默写入；链接目录不在本层判定 `is_dir`（由调用方按
+/// `is_symlink` 单独处理，不跟随目标）。
+fn remote_target_exists(entry: Option<&RemoteEntry>) -> bool {
+    entry.is_some()
+}
+
 impl TargetProbe for SftpProbe {
     fn exists(&self, path: String) -> ExistsFuture {
         let sftp = Arc::clone(&self.sftp);
         Box::pin(async move {
-            Ok(sftp
+            let entry = sftp
                 .stat(&path)
                 .await
-                .map_err(|e| AppError::Ssh(e.to_string()))?
-                .is_some())
+                .map_err(|e| AppError::Ssh(e.to_string()))?;
+            Ok(remote_target_exists(entry.as_ref()))
         })
     }
 }
@@ -1790,27 +1799,58 @@ async fn open_sftp_for(
     service.sftp(session_id).await.map_err(|e| e.to_string())
 }
 
+/// 收尾目标状态（lstat 语义）：链接目录不是目录，只替换链接条目本身。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FinalizeTargetState {
+    exists: bool,
+    /// 真实目录（`lstat` 类型为目录且不是链接）。
+    is_directory: bool,
+    /// 符号链接（含链接目录/悬空链接）。
+    is_symlink: bool,
+}
+
+/// `stat` 结果 → 收尾目标状态（链接优先，不跟随）。
+fn finalize_target_state(entry: Option<&RemoteEntry>) -> FinalizeTargetState {
+    match entry {
+        None => FinalizeTargetState::default(),
+        Some(entry) => FinalizeTargetState {
+            exists: true,
+            is_directory: entry.is_dir && !entry.is_symlink,
+            is_symlink: entry.is_symlink,
+        },
+    }
+}
+
 /// 远端收尾：rename `.part` → 目标名。
 ///
 /// 目标已存在时要求任务携带 Overwrite 授权（Rename 候选或入队时目标不存在的
 /// 任务未获授权）：目标在预判后被他人创建即拒绝收尾并保留 `.part`。获授权时
 /// 优先直接 rename（POSIX 原子替换）；服务器拒绝覆盖重命名（如 Windows
 /// OpenSSH）才先删目标再重试一次。
+///
+/// 链接语义（lstat）：目标为符号链接（含链接目录/悬空链接）时只替换链接
+/// 条目本身；`rename` 与 `remove_file` 都不跟随链接，不写穿链接目标。
+/// 目标为真实目录时明确拒绝（不递归删除/不写穿）。
 async fn finalize_remote(
     sftp: &SftpSession,
     part: &str,
     target: &str,
     overwrite_authorized: bool,
 ) -> Result<(), String> {
-    let target_exists = sftp
+    let entry = sftp
         .stat(target)
         .await
-        .map_err(|e| e.to_string())?
-        .is_some();
-    ensure_overwrite_authorized(target, target_exists, overwrite_authorized)?;
+        .map_err(|e| e.to_string())?;
+    let target_state = finalize_target_state(entry.as_ref());
+    ensure_overwrite_authorized(target, target_state.exists, overwrite_authorized)?;
+    if target_state.is_directory {
+        return Err(format!(
+            "refusing to replace remote directory target: {target}"
+        ));
+    }
     match sftp.rename(part, target).await {
         Ok(()) => Ok(()),
-        Err(first) if target_exists => {
+        Err(first) if target_state.exists => {
             let part_exists = sftp
                 .stat(part)
                 .await
@@ -1819,6 +1859,8 @@ async fn finalize_remote(
             if !part_exists {
                 return Err(first.to_string());
             }
+            // 目标存在（文件或链接）：先删除目标条目本身（链接只删链接），
+            // 再重试 rename；不递归删除、不跟随链接目标。
             sftp.remove_file(Path::new(target))
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1873,6 +1915,34 @@ fn transfer_item(transfers: &TransferService, id: u64) -> Result<TransferItem, A
         .ok_or_else(|| AppError::Transfer(format!("transfer not found: {id}")))
 }
 
+/// 远端下载源 `stat` 结果 → 续传指纹。
+///
+/// 明确拒绝链接源（含悬空链接/链接目录）：下载打开会跟随链接，若把链接
+/// 当普通文件会写到链接目标之外；本应用不跟随远端链接，链接源必须由用户
+/// 选择真实目标。真实目录同样拒绝（v1 以文件为粒度，目录由 UI 逐文件展开）。
+fn remote_download_fingerprint(
+    entry: Option<RemoteEntry>,
+    remote_path: &str,
+) -> Result<Option<TransferFingerprint>, AppError> {
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    if entry.is_symlink {
+        return Err(AppError::Transfer(format!(
+            "remote source is a symbolic link (not followed): {remote_path}"
+        )));
+    }
+    if entry.is_dir {
+        return Err(AppError::Transfer(format!(
+            "remote source is a directory: {remote_path}"
+        )));
+    }
+    Ok(Some(TransferFingerprint {
+        size: entry.size,
+        mtime_secs: entry.mtime,
+    }))
+}
+
 /// 异步读取远端源 stat 并刷新下载指纹缓存（`None` 表示源不存在）。
 async fn refresh_download_fingerprint(
     state: &AppState,
@@ -1885,17 +1955,8 @@ async fn refresh_download_fingerprint(
         .stat(remote_path)
         .await
         .map_err(|e| AppError::Ssh(e.to_string()))?;
-    // v1 传输以文件为粒度（目录由 UI 逐文件展开）；拒绝目录源，避免把空
-    // size 的目录当文件下载。
-    if entry.as_ref().is_some_and(|entry| entry.is_dir) {
-        return Err(AppError::Transfer(format!(
-            "remote source is a directory: {remote_path}"
-        )));
-    }
-    let fingerprint = entry.map(|entry| TransferFingerprint {
-        size: entry.size,
-        mtime_secs: entry.mtime,
-    });
+    // 链接源/目录源在命令层显式拒绝（不跟随链接、不把目录当文件）。
+    let fingerprint = remote_download_fingerprint(entry, remote_path)?;
     state
         .download_fingerprints
         .lock()
@@ -2098,6 +2159,9 @@ pub async fn remote_list(
 
 /// 远端路径是否存在（前端上传前的显式冲突检查用；transfer_add 内部
 /// 也走同一 stat 语义）。
+///
+/// `stat` 为 lstat 语义：符号链接（含悬空链接、链接目录）一律按存在返回；
+/// 不跟随/不解析链接目标（探针只回答“该路径上是否已有条目”）。
 #[tauri::command]
 pub async fn remote_stat_exists(
     session_id: u64,
@@ -2106,11 +2170,11 @@ pub async fn remote_stat_exists(
 ) -> Result<bool, AppError> {
     let service = state.service().ok_or_else(vault_locked_error)?;
     let sftp = service.sftp(session_id).await?;
-    Ok(sftp
+    let entry = sftp
         .stat(&remote_path)
         .await
-        .map_err(|e| AppError::Ssh(e.to_string()))?
-        .is_some())
+        .map_err(|e| AppError::Ssh(e.to_string()))?;
+    Ok(remote_target_exists(entry.as_ref()))
 }
 
 /// 创建远端目录（Task 1 `SftpSession::mkdir` 薄封装；单层，不建父目录）。
@@ -5088,5 +5152,132 @@ mod local_list_roots_tests {
             assert_eq!(roots[0].name, "/");
             assert_eq!(roots[0].path, "/");
         }
+    }
+}
+
+// —— F5 Task 4 R1：远端链接语义（lstat/不跟随） ——
+
+#[cfg(test)]
+mod remote_symlink_semantics_tests {
+    use super::*;
+
+    fn entry(
+        path: &str,
+        is_dir: bool,
+        is_symlink: bool,
+        size: u64,
+        mtime: Option<u64>,
+    ) -> RemoteEntry {
+        RemoteEntry {
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            path: path.to_owned(),
+            is_dir,
+            size,
+            mtime,
+            mode: None,
+            is_symlink,
+            uid: None,
+            gid: None,
+        }
+    }
+
+    /// 探针只回答“路径上是否已有条目”：悬空链接/链接目录都按存在处理。
+    #[test]
+    fn remote_target_exists_counts_symlinks_including_dangling() {
+        assert!(!remote_target_exists(None), "missing path is absent");
+        let dangling = entry("/dangling", false, true, 0, None);
+        assert!(remote_target_exists(Some(&dangling)));
+        // lstat 语义：链接目录 is_dir=false，但探针仍按存在返回 true。
+        let link_dir = entry("/link-dir", false, true, 0, None);
+        assert!(!link_dir.is_dir, "link directory is not a directory");
+        assert!(remote_target_exists(Some(&link_dir)));
+        let file = entry("/a.txt", false, false, 12, None);
+        assert!(remote_target_exists(Some(&file)));
+    }
+
+    /// 下载源为链接（文件链接/链接目录/悬空链接）：命令层拒绝，不返回指纹。
+    #[test]
+    fn download_source_rejects_symlinks_without_following() {
+        for (path, is_dir) in [("/link", false), ("/link-dir", true), ("/dangling", false)] {
+            let source = entry(path, is_dir, true, 10, Some(1_700_000_000));
+            let error = remote_download_fingerprint(Some(source), path)
+                .expect_err("symlink source must be rejected");
+            match error {
+                AppError::Transfer(message) => {
+                    assert!(
+                        message.contains("symbolic link"),
+                        "explicit symlink rejection: {message}"
+                    );
+                    assert!(
+                        message.contains("not followed"),
+                        "state the no-follow decision: {message}"
+                    );
+                }
+                other => panic!("symlink source must yield Transfer error, got {other}"),
+            }
+        }
+    }
+
+    /// 目录源拒绝；普通文件返回指纹；不存在返回 None。
+    #[test]
+    fn download_source_fingerprint_rules() {
+        let directory = entry("/docs", true, false, 0, None);
+        let error = remote_download_fingerprint(Some(directory), "/docs")
+            .expect_err("directory source rejected");
+        match error {
+            AppError::Transfer(message) => assert!(message.contains("directory")),
+            other => panic!("directory source must yield Transfer error, got {other}"),
+        }
+
+        let file = entry("/a.bin", false, false, 123, Some(1_700_000_000));
+        let fingerprint = remote_download_fingerprint(Some(file), "/a.bin")
+            .expect("file source accepted")
+            .expect("fingerprint present");
+        assert_eq!(fingerprint.size, 123);
+        assert_eq!(fingerprint.mtime_secs, Some(1_700_000_000));
+
+        assert_eq!(
+            remote_download_fingerprint(None, "/missing").expect("missing is None"),
+            None
+        );
+    }
+
+    /// 收尾目标状态：链接（含链接目录/悬空链接）按链接条目处理，
+    /// 只有真实目录才算目录（覆盖时拒绝）。
+    #[test]
+    fn finalize_target_state_treats_links_as_link_entries() {
+        let file = entry("/a.txt", false, false, 1, None);
+        assert_eq!(
+            finalize_target_state(Some(&file)),
+            FinalizeTargetState {
+                exists: true,
+                is_directory: false,
+                is_symlink: false,
+            }
+        );
+
+        // 链接目录：后端 lstat 已置 is_dir=false；即使夹具同时置 is_dir=true
+        // 也必须按链接处理，不判为目录。
+        let link_dir = entry("/link-dir", true, true, 0, None);
+        assert_eq!(
+            finalize_target_state(Some(&link_dir)),
+            FinalizeTargetState {
+                exists: true,
+                is_directory: false,
+                is_symlink: true,
+            }
+        );
+
+        let dangling = entry("/dangling", false, true, 0, None);
+        assert!(finalize_target_state(Some(&dangling)).exists);
+        assert!(!finalize_target_state(Some(&dangling)).is_directory);
+
+        let directory = entry("/docs", true, false, 0, None);
+        assert!(finalize_target_state(Some(&directory)).is_directory);
+
+        assert_eq!(
+            finalize_target_state(None),
+            FinalizeTargetState::default()
+        );
     }
 }

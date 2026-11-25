@@ -67,8 +67,9 @@
 //!   跳过链接，不展开/不递归。
 //! - 删除对账（F5 Task 4）：目录递归删除失败后刷新当前/父目录，重新列出
 //!   目标剩余项并保留错误摘要，提供重试/关闭；重试前重新确认目标仍是目录
-//!   （非链接），目标消失/类型变化/读取失败均明确说明，不把部分删除显示
-//!   为成功。
+//!   （非链接）。`remainingKnown` 与 `typeChanged` 独立：子项读取失败不显示
+//!   “已无剩余项”，读取失败也不会被误判为类型变化；目标消失用中性提示；
+//!   核对/重试进行中禁用关闭与 Esc，不把部分删除显示为成功。
 
 import {
   useCallback,
@@ -199,7 +200,7 @@ export interface RemoteBrowserProps {
 
 /** 批量操作结果提示：成功/部分失败（含原始错误 title）。 */
 interface BatchNotice {
-  kind: 'success' | 'partial'
+  kind: 'success' | 'partial' | 'info'
   message: string
   detail?: string
 }
@@ -341,6 +342,10 @@ function RemoteBrowserView({
     useState<DeleteReconcileState | null>(null)
   // 对账/重试代次：关闭对话框或发起新一轮后，晚到的读取结果不得回写。
   const deleteReconcileSeqRef = useRef(0)
+  // 对话框关闭后的焦点归还目标（打开动作的触发元素；行可能已删除时回退刷新）。
+  const permissionReturnFocusRef = useRef<HTMLElement | null>(null)
+  const deleteReturnFocusRef = useRef<HTMLElement | null>(null)
+  const refreshButtonRef = useRef<HTMLButtonElement | null>(null)
   // 清理对话框：打开时快照当前目录与传输保护路径，关闭后清空。
   const [cleanup, setCleanup] = useState<{
     dir: string
@@ -765,8 +770,8 @@ function RemoteBrowserView({
         noteFailure(entry.path, t('sftp.unsafeEntryName'))
         continue
       }
-      // 远端无 symlink 元数据：条目按列表的 is_dir 判定；若服务端未把链接
-      // 目录标记为目录，则按文件入队（不进入递归，边界在报告中记录）。
+      // 远端链接一律不跟随（后端 lstat 标记 is_symlink，链接目录 is_dir=false）：
+// 直接跳过并计数，不拼接本地目标、不进入递归。
       if (entry.is_symlink === true) {
         symlinks += 1
         continue
@@ -1010,6 +1015,14 @@ function RemoteBrowserView({
     setPrompt({ kind: 'rename', entry })
   }
 
+  /** 关闭对话框后归还焦点（目标已卸载时回退刷新按钮；下一拍避开卸载提交）。 */
+  const restoreFocus = (target: HTMLElement | null, fallback?: HTMLElement | null): void => {
+    window.setTimeout(() => {
+      if (target?.isConnected) target.focus()
+      else fallback?.focus()
+    }, 0)
+  }
+
   /** 打开权限对话框：链接条目拒绝（不跟随链接修改目标权限）。 */
   const openPermission = (entry: RemoteEntry): void => {
     setMenu(null)
@@ -1018,9 +1031,22 @@ function RemoteBrowserView({
       setActionError(t('sftp.permissionSymlinkUnsupported'))
       return
     }
+    permissionReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null
     setPermissionError(null)
     setPermissionBusy(false)
     setPermissionTarget(entry)
+  }
+
+  /** 关闭权限对话框并归还焦点（成功/取消共用）。 */
+  const closePermission = (): void => {
+    const target = permissionReturnFocusRef.current
+    permissionReturnFocusRef.current = null
+    setPermissionTarget(null)
+    setPermissionError(null)
+    restoreFocus(target, refreshButtonRef.current)
   }
 
   /** 提交权限修改：成功关闭并刷新；失败保留对话框与原始错误。 */
@@ -1033,6 +1059,9 @@ function RemoteBrowserView({
       () => {
         setPermissionBusy(false)
         setPermissionTarget(null)
+        const focusTarget = permissionReturnFocusRef.current
+        permissionReturnFocusRef.current = null
+        restoreFocus(focusTarget, refreshButtonRef.current)
         setBatchNotice({
           kind: 'success',
           message: t('sftp.permissionSaved', {
@@ -1053,6 +1082,10 @@ function RemoteBrowserView({
   const requestDelete = (entry: RemoteEntry): void => {
     setMenu(null)
     setActionError(null)
+    deleteReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null
     setPendingDelete(entry)
   }
 
@@ -1152,7 +1185,9 @@ function RemoteBrowserView({
     targetPath: string,
   ): Promise<{
     targetExists: boolean | null
+    typeChanged: boolean
     retryable: boolean
+    remainingKnown: boolean
     remaining: string[]
     truncated: boolean
     listingError: string | null
@@ -1166,7 +1201,9 @@ function RemoteBrowserView({
       if (!Array.isArray(response)) {
         return {
           targetExists: null,
+          typeChanged: false,
           retryable: false,
+          remainingKnown: false,
           remaining: [],
           truncated: false,
           listingError: t('sftp.invalidResponse'),
@@ -1176,7 +1213,9 @@ function RemoteBrowserView({
     } catch (reason) {
       return {
         targetExists: null,
+        typeChanged: false,
         retryable: false,
+        remainingKnown: false,
         remaining: [],
         truncated: false,
         listingError: errorText(reason),
@@ -1186,7 +1225,9 @@ function RemoteBrowserView({
     if (current === undefined) {
       return {
         targetExists: false,
+        typeChanged: false,
         retryable: false,
+        remainingKnown: false,
         remaining: [],
         truncated: false,
         listingError: null,
@@ -1195,9 +1236,12 @@ function RemoteBrowserView({
     // 只有仍是目录且不是链接才允许递归重试（不跟随链接）。
     const retryable = current.is_dir && current.is_symlink !== true
     if (!retryable) {
+      // 父目录读取成功且目标确为非目录/链接：明确“类型已变化”。
       return {
         targetExists: true,
+        typeChanged: true,
         retryable: false,
+        remainingKnown: false,
         remaining: [],
         truncated: false,
         listingError: null,
@@ -1208,7 +1252,9 @@ function RemoteBrowserView({
       if (!Array.isArray(children)) {
         return {
           targetExists: true,
+          typeChanged: false,
           retryable: true,
+          remainingKnown: false,
           remaining: [],
           truncated: false,
           listingError: t('sftp.invalidResponse'),
@@ -1216,7 +1262,9 @@ function RemoteBrowserView({
       }
       return {
         targetExists: true,
+        typeChanged: false,
         retryable: true,
+        remainingKnown: true,
         remaining: children
           .slice(0, DELETE_RECONCILE_LIST_LIMIT)
           .map((entry) => entry.path),
@@ -1226,7 +1274,9 @@ function RemoteBrowserView({
     } catch (reason) {
       return {
         targetExists: true,
+        typeChanged: false,
         retryable: true,
+        remainingKnown: false,
         remaining: [],
         truncated: false,
         listingError: errorText(reason),
@@ -1243,7 +1293,9 @@ function RemoteBrowserView({
       error,
       phase: 'reconciling',
       targetExists: null,
+      typeChanged: false,
       retryable: false,
+      remainingKnown: false,
       remaining: [],
       truncated: false,
       listingError: null,
@@ -1260,6 +1312,13 @@ function RemoteBrowserView({
     })
   }
 
+  /** 对账对话框关闭/目标消失/重试成功后的焦点归还（行已删除则回退刷新）。 */
+  const restoreDeleteFocus = (): void => {
+    const target = deleteReturnFocusRef.current
+    deleteReturnFocusRef.current = null
+    restoreFocus(target, refreshButtonRef.current)
+  }
+
   /** 重试删除：重新确认目标仍是目录（非链接）再递归删除，失败继续对账。 */
   const retryDelete = (): void => {
     const current = deleteReconcile
@@ -1269,17 +1328,13 @@ function RemoteBrowserView({
     setDeleteReconcile({ ...current, phase: 'retrying' })
     void inspectDeleteTarget(current.path).then((inspection) => {
       if (deleteReconcileSeqRef.current !== seq) return
+      // 读取失败（父目录或目标子项）不得判为类型变化：保留明确读取错误，
+      // 清空旧剩余项/旧类型结论，重试按钮仍可再次核对。
       if (inspection.listingError !== null) {
         setDeleteReconcile((state) =>
           state === null || state.path !== current.path
             ? state
-            : {
-                ...state,
-                phase: 'ready',
-                listingError: inspection.listingError,
-                targetExists: inspection.targetExists,
-                retryable: false,
-              },
+            : { ...state, phase: 'ready', ...inspection },
         )
         return
       }
@@ -1287,24 +1342,27 @@ function RemoteBrowserView({
         // 目标已不存在：不得声称本次重试成功删除，只说明目标已不在。
         setDeleteReconcile(null)
         setBatchNotice({
-          kind: 'success',
+          kind: 'info',
           message: t('sftp.deleteTargetAbsent'),
         })
+        restoreDeleteFocus()
         reload()
         return
       }
-      if (!inspection.retryable) {
+      if (inspection.typeChanged) {
         setDeleteReconcile((state) =>
           state === null || state.path !== current.path
             ? state
-            : {
-                ...state,
-                phase: 'ready',
-                targetExists: true,
-                retryable: false,
-                remaining: [],
-                truncated: false,
-              },
+            : { ...state, phase: 'ready', ...inspection },
+        )
+        return
+      }
+      if (!inspection.retryable) {
+        // 防御：无 listingError 但不可重试（理论上仅 typeChanged/不存在）。
+        setDeleteReconcile((state) =>
+          state === null || state.path !== current.path
+            ? state
+            : { ...state, phase: 'ready', ...inspection },
         )
         return
       }
@@ -1316,6 +1374,7 @@ function RemoteBrowserView({
             kind: 'success',
             message: t('sftp.deleteRetrySucceeded', { path: current.path }),
           })
+          restoreDeleteFocus()
           reload()
         },
         (reason: unknown) => {
@@ -1326,10 +1385,12 @@ function RemoteBrowserView({
     })
   }
 
-  /** 关闭对账对话框：作废晚到的核对结果并刷新当前目录。 */
+  /** 关闭对账对话框：仅 ready 阶段可关闭（核对/重试进行中不丢结果）。 */
   const closeDeleteReconcile = (): void => {
+    if (deleteReconcile !== null && deleteReconcile.phase !== 'ready') return
     deleteReconcileSeqRef.current += 1
     setDeleteReconcile(null)
+    restoreDeleteFocus()
     reload()
   }
 
@@ -1794,10 +1855,9 @@ function RemoteBrowserView({
     const isDir = entry.is_dir
     const isLink = entry.is_symlink === true
     const selected = selectedSet.has(entry.path)
-    const linkHint = t(
-      isDir ? 'sftp.symlinkDirHint' : 'sftp.symlinkHint',
-      { name: entry.name },
-    )
+    // 远端链接一律不跟随：后端 lstat 已把链接目录置 is_dir=false，因此
+    // 统一使用“链接”徽标/提示（不存在“链接目录”分支）。
+    const linkHint = t('sftp.symlinkHint', { name: entry.name })
     // 权限/属主只展示：模式串 + 八进制 + uid:gid 集中在权限徽标 title，
     // 权限对话框展示完整信息；链接条目不提供权限修改（不跟随链接）。
     const modeText = formatModeString(entry.mode)
@@ -1885,7 +1945,7 @@ function RemoteBrowserView({
           <span className="sftp-name-text">{entry.name}</span>
           {isLink && (
             <span className="sftp-link-badge" title={linkHint}>
-              {t(isDir ? 'sftp.symlinkDirBadge' : 'sftp.symlinkBadge')}
+              {t('sftp.symlinkBadge')}
             </span>
           )}
           {modeText !== null && (
@@ -2050,6 +2110,7 @@ function RemoteBrowserView({
           <FolderTree size={14} strokeWidth={1.5} />
         </button>
         <button
+          ref={refreshButtonRef}
           type="button"
           className="row-btn"
           aria-label={t('sftp.refresh')}
@@ -2477,8 +2538,7 @@ function RemoteBrowserView({
         onSave={submitPermission}
         onCancel={() => {
           if (permissionBusy) return
-          setPermissionTarget(null)
-          setPermissionError(null)
+          closePermission()
         }}
       />
 

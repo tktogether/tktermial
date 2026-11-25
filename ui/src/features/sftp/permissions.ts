@@ -15,9 +15,9 @@ export const MAX_PERMISSION_MODE = 0o7777
 /** 权限位掩码（类型位不参与展示/输入）。 */
 const PERMISSION_MASK = 0o7777
 
-/** 八进制输入为 1–4 位（4 位已覆盖 0o7777）。 */
-const OCTAL_INPUT = /^[0-7]{1,4}$/
-/** 全部为八进制数字但超过 4 位：明确“超范围”，而非“格式非法”。 */
+/** 八进制输入：1–4 位，允许一个可选前导零（`04755`/`07777`）。 */
+const OCTAL_INPUT = /^0?[0-7]{1,4}$/
+/** 全部为八进制数字但超出允许长度：明确“超范围”，而非“格式非法”。 */
 const OCTAL_TOO_LONG = /^[0-7]+$/
 /** 9 位权限串（可带一个类型前缀 `-`/`d`/`l` 等）。 */
 const SYMBOLIC_INPUT = /^[-bcdlps]?[r-][w-][xsS-][r-][w-][xsS-][r-][w-][xtT-]$/

@@ -45,6 +45,18 @@ let parentEntries: RemoteEntry[]
 let remainingEntries: RemoteEntry[]
 /** 置 true 后父目录读取失败（模拟会话断开/权限拒绝）。 */
 let failParentReads: boolean
+/** 置 true 后目标子项读取失败（父目录仍可读）。 */
+let failChildReads: boolean
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
 
 beforeEach(() => {
   useSftpViewContextStore.getState().reset()
@@ -54,13 +66,17 @@ beforeEach(() => {
     { ...dirEntry('sub'), path: '/docs/sub' },
   ]
   failParentReads = false
+  failChildReads = false
   listMock.mockReset()
   listMock.mockImplementation(async (_sessionId, path) => {
     if (path === '/') {
       if (failParentReads) throw new Error('connection closed')
       return parentEntries
     }
-    if (path === '/docs') return remainingEntries
+    if (path === '/docs') {
+      if (failChildReads) throw new Error('permission denied reading children')
+      return remainingEntries
+    }
     return []
   })
   removeMock.mockReset()
@@ -165,6 +181,8 @@ describe('远端目录删除失败对账', () => {
     const notice = await screen.findByTestId('remote-batch-notice')
     expect(notice.textContent).toContain('目标已不存在')
     expect(notice.textContent).not.toContain('重试删除成功')
+    expect(notice.className).toContain('info')
+    expect(notice.className).not.toContain('success')
     expect(removeMock).toHaveBeenCalledTimes(1)
   })
 
@@ -206,5 +224,120 @@ describe('远端目录删除失败对账', () => {
     const list = await screen.findByTestId('delete-reconcile-list')
     expect(list.textContent).toContain('/docs/only.txt')
     expect(list.textContent).not.toContain('/docs/kept.txt')
+  })
+
+  it('父目录可读、目标子项不可读：显示读取失败，不声称已无剩余项', async () => {
+    failChildReads = true
+    removeMock.mockRejectedValueOnce(new Error('child delete failed'))
+    render(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} />)
+    await requestDirDelete()
+
+    const listError = await screen.findByTestId('delete-reconcile-list-error')
+    expect(listError.textContent).toContain('无法读取剩余项')
+    expect(screen.queryByTestId('delete-reconcile-empty')).toBeNull()
+    expect(screen.queryByTestId('delete-reconcile-list')).toBeNull()
+    const dialog = screen.getByTestId('remote-delete-reconcile')
+    expect(dialog.getAttribute('data-remaining-known')).toBe('0')
+    expect(dialog.getAttribute('data-type-changed')).toBe('0')
+    expect(dialog.getAttribute('data-target-exists')).toBe('1')
+    // 读取失败不阻止重试（重试会重新核对类型与子项）。
+    expect(
+      screen.getByTestId('delete-reconcile-retry').hasAttribute('disabled'),
+    ).toBe(false)
+  })
+
+  it('重试时目标子项不可读：不得显示类型变化，保留重试入口', async () => {
+    removeMock.mockRejectedValueOnce(new Error('partial delete failed'))
+    render(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} />)
+    await requestDirDelete()
+    await screen.findByTestId('delete-reconcile-list')
+
+    failChildReads = true
+    fireEvent.click(screen.getByTestId('delete-reconcile-retry'))
+
+    await screen.findByTestId('delete-reconcile-list-error')
+    expect(screen.queryByTestId('delete-reconcile-changed')).toBeNull()
+    const dialog = screen.getByTestId('remote-delete-reconcile')
+    expect(dialog.getAttribute('data-type-changed')).toBe('0')
+    expect(dialog.getAttribute('data-remaining-known')).toBe('0')
+    expect(removeMock).toHaveBeenCalledTimes(1)
+    expect(
+      screen.getByTestId('delete-reconcile-retry').hasAttribute('disabled'),
+    ).toBe(false)
+  })
+
+  it('成功核对清除旧 listingError：剩余项恢复展示', async () => {
+    failChildReads = true
+    removeMock.mockRejectedValueOnce(new Error('first failure'))
+    render(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} />)
+    await requestDirDelete()
+    await screen.findByTestId('delete-reconcile-list-error')
+
+    failChildReads = false
+    removeMock.mockRejectedValueOnce(new Error('second failure'))
+    fireEvent.click(screen.getByTestId('delete-reconcile-retry'))
+    await waitFor(() => expect(removeMock).toHaveBeenCalledTimes(2))
+
+    const list = await screen.findByTestId('delete-reconcile-list')
+    expect(list.textContent).toContain('/docs/kept.txt')
+    expect(screen.queryByTestId('delete-reconcile-list-error')).toBeNull()
+  })
+
+  it('重试进行中：禁用关闭/Esc，按钮文案按 phase 显示', async () => {
+    removeMock.mockRejectedValueOnce(new Error('first failure'))
+    render(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} />)
+    await requestDirDelete()
+    await screen.findByTestId('delete-reconcile-list')
+
+    const pending = deferred<void>()
+    removeMock.mockReturnValueOnce(pending.promise)
+    fireEvent.click(screen.getByTestId('delete-reconcile-retry'))
+    await waitFor(() => expect(removeMock).toHaveBeenCalledTimes(2))
+
+    const retry = screen.getByTestId('delete-reconcile-retry')
+    const close = screen.getByTestId('delete-reconcile-close')
+    await waitFor(() => expect(retry.textContent).toBe('正在重试删除…'))
+    expect(retry.hasAttribute('disabled')).toBe(true)
+    expect(close.hasAttribute('disabled')).toBe(true)
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.getByTestId('remote-delete-reconcile')).toBeTruthy()
+
+    pending.resolve()
+    await waitFor(() =>
+      expect(screen.queryByTestId('remote-delete-reconcile')).toBeNull(),
+    )
+  })
+
+  it('焦点陷阱：Tab 在对话框内循环；关闭后焦点归还（行已重挂载时回退刷新）', async () => {
+    removeMock.mockRejectedValueOnce(new Error('partial delete failed'))
+    render(<RemoteBrowser hostId="bm-1" sessionId={SESSION_ID} />)
+    const row = await screen.findByTestId('remote-entry-docs')
+    const trigger = within(row).getByRole('button', { name: '删除' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    fireEvent.click(
+      within(screen.getByRole('alertdialog')).getByRole('button', { name: '删除' }),
+    )
+    await screen.findByTestId('remote-delete-reconcile')
+    await screen.findByTestId('delete-reconcile-list')
+
+    // 最后可聚焦元素（重试）Tab 回到关闭按钮。
+    const retry = screen.getByTestId('delete-reconcile-retry')
+    const close = screen.getByTestId('delete-reconcile-close')
+    retry.focus()
+    fireEvent.keyDown(retry, { key: 'Tab' })
+    expect(document.activeElement).toBe(close)
+
+    fireEvent.click(close)
+    await waitFor(() =>
+      expect(screen.queryByTestId('remote-delete-reconcile')).toBeNull(),
+    )
+    // 对账期间刷新会重挂载行（旧触发按钮已断开）：回退到工具栏刷新按钮。
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: '刷新' }),
+      ),
+    )
+    expect(trigger.isConnected).toBe(false)
   })
 })
