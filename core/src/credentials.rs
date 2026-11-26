@@ -184,7 +184,11 @@ mod serde_zeroing_bytes_option {
 }
 
 /// 整库 JSON 文档（加密前的明文形态）；具名字段便于后续扩展。
+///
+/// `deny_unknown_fields`：v1 契约之外出现未知字段即拒绝（旧客户端不得静默
+/// 读入并丢弃未知字段，迁移也不得把它们静默抹掉）。
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VaultDoc {
     /// 文档格式版本；旧文档缺字段按 1 处理，保存时写 1。
     #[serde(default = "default_schema_version")]
@@ -197,7 +201,16 @@ struct VaultDoc {
     host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
 }
 
-/// 读到不支持的文档版本：拒绝为损坏库（message 含版本说明，供命令层映射）。
+/// 版本校验：仅接受 1..=当前版本（缺字段已由 serde 默认 1）；
+/// 0 与 >1 均拒绝为损坏库（message 含版本说明，供命令层映射）。
+fn ensure_supported_schema_version(version: u32) -> Result<(), CredError> {
+    if !(1..=VAULT_SCHEMA_VERSION).contains(&version) {
+        return Err(unsupported_version(version));
+    }
+    Ok(())
+}
+
+/// 读到不支持的文档版本：拒绝为损坏库。
 fn unsupported_version(version: u32) -> CredError {
     CredError::Corrupt(format!("unsupported vault version {version}"))
 }
@@ -285,9 +298,7 @@ impl CredentialStore {
             credentials,
             host_bindings,
         } = serde_json::from_slice(&plaintext)?;
-        if schema_version > VAULT_SCHEMA_VERSION {
-            return Err(unsupported_version(schema_version));
-        }
+        ensure_supported_schema_version(schema_version)?;
         Ok(Self::from_decrypted(path, master, credentials, host_bindings))
     }
 
@@ -610,14 +621,22 @@ impl CredentialStore {
 
     /// 以完整文档快照覆盖内存集合与绑定（保存失败的回滚入口；不落盘）。
     ///
-    /// 快照必须自洽：绑定只能指向存在的凭证，且 owner 唯一；否则拒绝且
-    /// 不改变内存（fail closed，避免把半恢复状态当作成功）。
+    /// 快照必须自洽：凭证 id 不得重复，绑定只能指向存在的凭证，且 owner 唯一；
+    /// 否则拒绝且不改变内存（fail closed，避免把半恢复状态当作成功）。
     pub fn restore_document(
         &self,
         credentials: Vec<Credential>,
         host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
     ) -> Result<(), CredError> {
-        let present: HashSet<uuid::Uuid> = credentials.iter().map(|c| c.id).collect();
+        let mut present = HashSet::with_capacity(credentials.len());
+        for credential in &credentials {
+            if !present.insert(credential.id) {
+                return Err(CredError::Corrupt(format!(
+                    "snapshot has duplicate credential id {}",
+                    credential.id
+                )));
+            }
+        }
         let mut owners = HashSet::new();
         for (credential_id, owner) in &host_bindings {
             if !present.contains(credential_id) {

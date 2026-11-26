@@ -1007,6 +1007,80 @@ fn restore_document_restores_full_snapshot_and_rejects_inconsistent_one() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// schema_version=0 拒绝（缺字段仍默认 1）。
+#[test]
+fn schema_zero_is_rejected_as_corrupt() {
+    let dir = temp_dir("schema-zero");
+    let path = dir.join("vault.age");
+    write_age_doc(
+        &path,
+        MASTER,
+        &serde_json::json!({ "schema_version": 0, "credentials": [] }),
+    );
+
+    let Some(err) = CredentialStore::open(&path, MASTER).err() else {
+        panic!("schema 0 must be rejected");
+    };
+    match err {
+        CredError::Corrupt(message) => assert!(
+            message.contains("unsupported vault version 0"),
+            "corrupt message must name version 0, got {message}"
+        ),
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// v1 契约之外的未知顶层字段：拒绝为损坏库（不得静默丢弃）。
+#[test]
+fn unknown_top_level_fields_are_rejected_as_corrupt() {
+    let dir = temp_dir("schema-unknown-field");
+    let path = dir.join("vault.age");
+    write_age_doc(
+        &path,
+        MASTER,
+        &serde_json::json!({ "credentials": [], "future_field": 1 }),
+    );
+
+    let Some(err) = CredentialStore::open(&path, MASTER).err() else {
+        panic!("unknown field must be rejected");
+    };
+    assert!(
+        matches!(err, CredError::Corrupt(_)),
+        "unknown field must map to Corrupt, got {err:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// restore_document 拒绝重复凭证 id 的快照（fail closed，不改变内存）。
+#[test]
+fn restore_document_rejects_duplicate_credential_ids() {
+    let dir = temp_dir("restore-duplicate");
+    let path = dir.join("vault.age");
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    let duplicate = sample_password(Uuid::new_v4());
+    let id = duplicate.id;
+    let snapshot = vec![
+        Credential {
+            id,
+            name: String::from("first"),
+            kind: duplicate.kind.clone(),
+        },
+        Credential {
+            id,
+            name: String::from("second"),
+            kind: duplicate.kind,
+        },
+    ];
+
+    let err = store
+        .restore_document(snapshot, std::collections::HashMap::new())
+        .expect_err("duplicate ids must be rejected");
+    assert!(err.to_string().contains("duplicate credential id"), "got {err}");
+    assert!(store.all().is_empty(), "失败不改变内存集合");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// 秘密永不进入 Debug 输出（凭证/认证材料均只呈现占位）。
 #[test]
 fn debug_output_never_contains_secret_bytes() {

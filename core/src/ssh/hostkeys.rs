@@ -284,25 +284,44 @@ fn now_unix_millis() -> u64 {
 /// 进程内自增序号，保证同一次调用使用独占的临时文件名。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 原子写入（与 credentials::write_atomic 同款）：先写同目录临时文件并刷盘，
-/// 再 rename 覆盖目标文件（同目录保证同一卷，rename 在 Windows 上亦可覆盖
-/// 既有文件）。
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// 同目录唯一临时路径：文件名 + 进程 id + 进程内序号（并发写不互撞）。
+fn unique_tmp_path(path: &Path) -> io::Result<PathBuf> {
     let file_name = path.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "known_hosts path has no file name")
     })?;
-    let tmp = path.with_file_name(format!(
-        "{}.{}.tmp",
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(path.with_file_name(format!(
+        "{}.{}.{}.tmp",
         file_name.to_string_lossy(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        std::process::id(),
+        seq
+    )))
+}
+
+/// 原子写入（与 credentials::write_atomic 同款）：`create_new` 写同目录唯一
+/// 临时文件并刷盘，再 rename 覆盖目标文件（同目录保证同一卷，rename 在
+/// Windows 上亦可覆盖既有文件）。任一失败都尽力删除本次创建的 `.tmp`。
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = unique_tmp_path(path)?;
+    write_atomic_to_tmp(path, &tmp, bytes)
+}
+
+/// 以指定临时文件完成原子写（测试可固定临时名验证 `create_new` 不覆盖）。
+fn write_atomic_to_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+    // 临时名已被占用时直接失败（不覆盖他人文件，也无需清理）。
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)?;
+    let mut result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if result.is_ok() {
+        result = std::fs::rename(tmp, path);
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// 读取文件中的全部 `(键, 指纹)` 记录；文件不存在视为空集合。
@@ -442,8 +461,9 @@ pub(super) async fn verify_host_key(
 #[cfg(test)]
 mod tests {
     use super::{
-        fingerprint_of, read_entries, verify_host_key, HostKeyConfirm, HostKeyDecision,
-        HostKeyPrompt, HostKeyPromptInfo, KnownHosts,
+        fingerprint_of, read_entries, unique_tmp_path, verify_host_key, write_atomic,
+        write_atomic_to_tmp,
+        HostKeyConfirm, HostKeyDecision, HostKeyPrompt, HostKeyPromptInfo, KnownHosts,
     };
     use crate::ssh::SshError;
     use russh::keys::PublicKeyOrCertificate;
@@ -960,6 +980,121 @@ mod tests {
         assert!(missing.exists(), "reset creates the record file");
         assert_eq!(KnownHosts::new(&missing).list().unwrap(), Vec::new());
         std::fs::remove_file(&missing).unwrap();
+    }
+
+    // —— G1-09：known_hosts 原子写临时名/清理 ——
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tk-known-hosts-g1-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn tmp_entries(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read temp dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    /// 临时名含进程 id 且进程内唯一；仅命名不创建文件。
+    #[test]
+    fn atomic_temp_names_are_unique_and_include_pid() {
+        let dir = temp_dir("tmp-names");
+        let target = dir.join("known_hosts");
+        let pid = std::process::id().to_string();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let tmp = unique_tmp_path(&target).expect("unique temp path");
+            let name = tmp
+                .file_name()
+                .expect("temp file name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(name.contains(&pid), "临时名必须含进程 id: {name}");
+            assert!(seen.insert(name.clone()), "临时名不得重复: {name}");
+        }
+        assert!(tmp_entries(&dir).is_empty(), "仅命名不得创建文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `create_new`：预留的临时名已存在时拒绝写入，不覆盖既有文件、不删它。
+    #[test]
+    fn atomic_create_new_never_overwrites_reserved_tmp() {
+        let dir = temp_dir("tmp-reserved");
+        let target = dir.join("known_hosts");
+        let reserved = dir.join("known_hosts.reserved.tmp");
+        std::fs::write(&reserved, b"keep").expect("reserve temp path");
+
+        let err = write_atomic_to_tmp(&target, &reserved, b"record")
+            .expect_err("create_new must refuse an existing temp file");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&reserved).expect("read reserved"),
+            b"keep",
+            "不得覆盖既有临时文件"
+        );
+        assert!(!target.exists(), "目标不得被替换");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 原子写失败（目标被目录占用）清理本次 `.tmp`；恢复后写成功。
+    #[test]
+    fn atomic_write_failure_leaves_no_tmp_files() {
+        let dir = temp_dir("tmp-failure");
+        let target = dir.join("known_hosts");
+        std::fs::create_dir(&target).expect("block target with directory");
+
+        assert!(write_atomic(&target, b"record").is_err());
+        assert!(tmp_entries(&dir).is_empty(), "失败后不得遗留 .tmp");
+
+        std::fs::remove_dir(&target).expect("unblock target");
+        write_atomic(&target, b"record").expect("write recovers");
+        assert!(tmp_entries(&dir).is_empty(), "成功后不得遗留 .tmp");
+        assert_eq!(std::fs::read(&target).expect("read target"), b"record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发原子写：全部成功、最终内容为某一次完整写入、无 `.tmp` 残留。
+    #[test]
+    fn concurrent_atomic_writes_leave_no_tmp() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = temp_dir("tmp-concurrent");
+        let target = dir.join("known_hosts");
+        let payloads: Vec<Vec<u8>> = (0..4)
+            .map(|i| format!("host{i}:22 SHA256:{}
+", "A".repeat(256)).into_bytes())
+            .collect();
+        let barrier = Arc::new(Barrier::new(payloads.len()));
+        let mut handles = Vec::new();
+        for payload in payloads.clone() {
+            let target = target.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                write_atomic(&target, &payload)
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("writer thread").expect("atomic write");
+        }
+
+        let content = std::fs::read(&target).expect("read final file");
+        assert!(payloads.contains(&content), "最终文件必须是某一次完整写入");
+        assert!(tmp_entries(&dir).is_empty(), "并发写后不得遗留 .tmp");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 最小 async 驱动（测试环境无 tokio feature 依赖时用）：轮询阻塞等待。

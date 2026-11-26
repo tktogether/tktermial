@@ -494,6 +494,31 @@ impl AppState {
             VaultSlot::Locked => {}
         }
         let path = self.data_dir.join("vault.json");
+        // G1-01：空口令不得直接解锁。M0 遗留库的“空口令可解”只允许走显式
+        // 迁移；非遗留库的空口令与普通错误口令一致呈现 bad_passphrase。
+        if password.is_empty() {
+            match legacy_vault_doc(&path) {
+                Ok(Some(_)) => {
+                    log::info!("vault_unlock status=legacy_migration_required reason=empty_passphrase");
+                    return Err(VaultError::new(
+                        VaultErrorCode::LegacyMigrationRequired,
+                        "credential vault requires explicit migration",
+                    ));
+                }
+                Ok(None) => {
+                    log::info!("vault_unlock status=bad_passphrase reason=empty_passphrase");
+                    return Err(VaultError::new(
+                        VaultErrorCode::BadPassphrase,
+                        CredError::BadPassword.to_string(),
+                    ));
+                }
+                Err(e) => {
+                    let mapped = VaultError::from(e);
+                    log::info!("vault_unlock status={} error={mapped}", mapped.code.as_str());
+                    return Err(mapped);
+                }
+            }
+        }
         let store = match CredentialStore::open(&path, password) {
             Ok(store) => store,
             Err(CredError::BadPassword) => {
@@ -666,43 +691,48 @@ impl AppState {
                 .expect("master rotation lock poisoned");
             throttle.check(Instant::now())?;
         }
-        let store = {
-            let slot = self.vault.lock().expect("vault slot poisoned");
-            match &*slot {
-                VaultSlot::Unlocked { store, .. } => Arc::clone(store),
-                _ => {
-                    log::info!("vault_change_master status=invalid_state reason=locked");
-                    return Err(VaultError::invalid_state("credential vault is locked"));
-                }
+        // 全程持有槽位锁（与解锁同款串行化）：磁盘验证、内存比对与轮换之间
+        // 不允许并发 add/delete 造成“校验的是 A、轮换的是 B”。
+        let slot = self.vault.lock().expect("vault slot poisoned");
+        let store = match &*slot {
+            VaultSlot::Unlocked { store, .. } => Arc::clone(store),
+            _ => {
+                log::info!("vault_change_master status=invalid_state reason=locked");
+                return Err(VaultError::invalid_state("credential vault is locked"));
             }
         };
         // 磁盘解密验证（真实 KDF）：内存字符串一致但磁盘无法解密同样拒绝。
         let path = self.data_dir.join("vault.json");
-        if let Err(e) = decrypt_vault_doc(&path, current_password) {
-            match e {
-                CredError::BadPassword => {
-                    let failures = self
-                        .master_rotation
-                        .lock()
-                        .expect("master rotation lock poisoned")
-                        .record_failure(Instant::now());
-                    log::warn!(
-                        "vault_change_master status=bad_passphrase failures={failures}"
-                    );
-                    return Err(VaultError::new(
-                        VaultErrorCode::BadPassphrase,
-                        CredError::BadPassword.to_string(),
-                    ));
-                }
-                other => {
-                    let mapped = VaultError::from(other);
-                    log::warn!(
-                        "vault_change_master status={} error={mapped}",
-                        mapped.code.as_str()
-                    );
-                    return Err(mapped);
-                }
+        let disk_doc = match decrypt_vault_doc(&path, current_password) {
+            Ok(doc) => doc,
+            Err(CredError::BadPassword) => {
+                let failures = self
+                    .master_rotation
+                    .lock()
+                    .expect("master rotation lock poisoned")
+                    .record_failure(Instant::now());
+                log::warn!("vault_change_master status=bad_passphrase failures={failures}");
+                return Err(VaultError::new(
+                    VaultErrorCode::BadPassphrase,
+                    CredError::BadPassword.to_string(),
+                ));
             }
+            Err(other) => {
+                let mapped = VaultError::from(other);
+                log::warn!(
+                    "vault_change_master status={} error={mapped}",
+                    mapped.code.as_str()
+                );
+                return Err(mapped);
+            }
+        };
+        // G1-04：同口令外部替换/外部修改必须拒绝——磁盘文档与内存集合、绑定
+        // 不一致时不得轮换，也不得用内存内容覆盖磁盘（用户需重启后重新解锁）。
+        if !disk_document_matches_memory(&disk_doc, &store) {
+            log::warn!("vault_change_master status=invalid_state reason=external_change");
+            return Err(VaultError::invalid_state(
+                "credential vault was modified outside the app; restart and unlock again",
+            ));
         }
         // 磁盘验证通过：core 以内存 master 复核并轮换，失败恢复旧 master。
         store
@@ -1705,10 +1735,13 @@ fn default_schema_version() -> u32 {
 /// 类型；磁盘契约是稳定面（serde 字段名 + `Vec<Credential>` 序列化），此处
 /// 按契约镜像读取，不改动 core。
 ///
-/// `schema_version` 缺失按 1；读到 >1 拒绝（旧客户端不得静默丢字段）。
+/// `schema_version` 缺失按 1；读到 0 或 >1 拒绝（旧客户端不得静默丢字段）。
 /// `host_bindings` 同为核心文档字段：迁移必须原样重包，否则遗留库的
 /// host-owned 绑定会被静默丢弃（凭证退化为 shared）。旧文档缺该字段时默认空。
+///
+/// `deny_unknown_fields`：v1 契约之外出现未知字段即拒绝（迁移不得静默丢弃）。
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VaultFileDoc {
     #[serde(default = "default_schema_version")]
     schema_version: u32,
@@ -1718,9 +1751,9 @@ struct VaultFileDoc {
     host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
 }
 
-/// 读到不支持的文档版本：按损坏处理（message 含版本说明，命令层映射 corrupt）。
+/// 版本校验：仅接受 1..=当前版本（缺字段已由 serde 默认 1）；0 与 >1 均拒绝。
 fn ensure_supported_schema(doc: &VaultFileDoc) -> Result<(), CredError> {
-    if doc.schema_version > VAULT_SCHEMA_VERSION {
+    if !(1..=VAULT_SCHEMA_VERSION).contains(&doc.schema_version) {
         return Err(CredError::Corrupt(format!(
             "unsupported vault version {}",
             doc.schema_version
@@ -1754,22 +1787,79 @@ fn decrypt_vault_doc(path: &Path, password: &str) -> Result<VaultFileDoc, CredEr
     Ok(doc)
 }
 
-/// 遗留库判定：空口令能否解密且载荷确为本库文档。
+/// 遗留库判定：空口令能否解密且载荷**确实**是本库文档。
 ///
-/// 返回 `Ok(None)` 表示非遗留库（正常库口令错误 / 其他空口令 age 文件）。
+/// 只有 age 的文件钥匙解包失败（`DecryptionFailed`）才视为“非遗留库”并返回
+/// `Ok(None)`；截断/MAC/header/IO 等其他解密错误按损坏/IO 分类，绝不冒充口令错误。
+///
+/// 载荷存在性校验先于严格反序列化（`VaultFileDoc` 的 serde default 不能把
+/// `{}` 当成空库）：
+/// - 明文必须是 JSON object；
+/// - `credentials` 必须存在且为数组；
+/// - `host_bindings` 缺省或为 object；
+/// - 未知顶层字段在结构校验后由 `deny_unknown_fields` 拒绝（corrupt）。
+///   任一结构缺失 → `Ok(None)`（不判遗留、不写盘）。
 fn legacy_vault_doc(path: &Path) -> Result<Option<VaultFileDoc>, CredError> {
     let ciphertext = std::fs::read(path)?;
     let plaintext = match age::decrypt(&scrypt_identity(""), &ciphertext) {
         Ok(plaintext) => plaintext,
-        // 空口令解不开：非遗留库。
-        Err(_) => return Ok(None),
+        // 只有文件钥匙解包失败才算“空口令解不开”（非遗留库）。
+        Err(age::DecryptError::DecryptionFailed) => return Ok(None),
+        Err(e) => return Err(map_age_decrypt_error(e)),
     };
     let plaintext = Zeroizing::new(plaintext);
+    let value: serde_json::Value = serde_json::from_slice(&plaintext)?;
+    let Some(object) = value.as_object() else {
+        return Ok(None);
+    };
+    let Some(credentials) = object.get("credentials") else {
+        return Ok(None);
+    };
+    if !credentials.is_array() {
+        return Ok(None);
+    }
+    match object.get("host_bindings") {
+        None => {}
+        Some(value) if value.is_object() => {}
+        Some(_) => return Ok(None),
+    }
     let mut doc: VaultFileDoc = serde_json::from_slice(&plaintext)?;
     ensure_supported_schema(&doc)?;
     // 旧文档缺字段（默认 1）统一按当前版本重包写盘。
     doc.schema_version = VAULT_SCHEMA_VERSION;
     Ok(Some(doc))
+}
+
+/// 磁盘解密文档与内存集合/绑定是否一致（G1-04）。
+///
+/// 凭证按 id 排序后序列化逐字节比较（不得只比数量）；绑定按
+/// `(credential_id, owner)` 排序比较。序列化失败按不一致处理（fail closed）。
+fn disk_document_matches_memory(doc: &VaultFileDoc, store: &CredentialStore) -> bool {
+    let mut disk_credentials = doc.credentials.clone();
+    let mut memory_credentials = store.all();
+    disk_credentials.sort_by_key(|credential| credential.id);
+    memory_credentials.sort_by_key(|credential| credential.id);
+
+    let mut disk_bindings: Vec<(uuid::Uuid, uuid::Uuid)> = doc
+        .host_bindings
+        .iter()
+        .map(|(credential_id, owner)| (*credential_id, *owner))
+        .collect();
+    let mut memory_bindings: Vec<(uuid::Uuid, uuid::Uuid)> =
+        store.bindings_snapshot().into_iter().collect();
+    disk_bindings.sort_unstable();
+    memory_bindings.sort_unstable();
+    if disk_bindings != memory_bindings {
+        return false;
+    }
+
+    match (
+        serde_json::to_vec(&disk_credentials),
+        serde_json::to_vec(&memory_credentials),
+    ) {
+        (Ok(disk), Ok(memory)) => disk == memory,
+        _ => false,
+    }
 }
 
 /// 以新口令重加密并原子写入文档（迁移/重建入口）。
@@ -7421,6 +7511,512 @@ mod unlock_tests {
             .err()
             .expect("schema 2 rejected on read");
         assert!(err.to_string().contains("unsupported vault version"), "got {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— G1 修复轮 1：遗留库空口令/载荷校验、外部变更与磁盘比对、日志 ——
+
+    /// 日志捕获（当前线程过滤）：验证口令/路径不出现在安全日志。
+    static LOG_CAPTURE_INIT: std::sync::Once = std::sync::Once::new();
+    static LOG_CAPTURE: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+    struct LogCapture;
+
+    impl log::Log for LogCapture {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            LOG_CAPTURE.lock().expect("log capture lock poisoned").push((
+                format!("{:?}", std::thread::current().id()),
+                record.args().to_string(),
+            ));
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOG_CAPTURE_LOGGER: LogCapture = LogCapture;
+
+    fn init_log_capture() {
+        LOG_CAPTURE_INIT.call_once(|| {
+            let _ = log::set_logger(&LOG_CAPTURE_LOGGER);
+            log::set_max_level(log::LevelFilter::Info);
+        });
+    }
+
+    fn clear_thread_logs() {
+        let thread = format!("{:?}", std::thread::current().id());
+        LOG_CAPTURE
+            .lock()
+            .expect("log capture lock poisoned")
+            .retain(|(owner, _)| owner != &thread);
+    }
+
+    fn captured_thread_logs() -> Vec<String> {
+        let thread = format!("{:?}", std::thread::current().id());
+        LOG_CAPTURE
+            .lock()
+            .expect("log capture lock poisoned")
+            .iter()
+            .filter(|(owner, _)| owner == &thread)
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+
+    /// G1-01：空口令 + 遗留库 → legacy_migration_required（不得进入 Unlocked），
+    /// 磁盘字节不变；显式迁移后可用新口令解锁。
+    #[test]
+    fn empty_passphrase_on_legacy_vault_requires_migration() {
+        let dir = temp_dir("legacy-empty-pass");
+        let vault_path = dir.join("vault.json");
+        write_age_vault(&vault_path, "", &serde_json::json!({ "credentials": [] }));
+        let original = std::fs::read(&vault_path).expect("read legacy vault");
+
+        let state = AppState::init(&dir).expect("init");
+        let err = state
+            .vault_unlock("")
+            .expect_err("empty passphrase must not unlock legacy vault");
+        assert_vault_code(&err, VaultErrorCode::LegacyMigrationRequired);
+        assert!(
+            matches!(*state.vault.lock().expect("vault slot"), VaultSlot::Locked),
+            "遗留库空口令解锁后槽位必须保持 Locked"
+        );
+        assert_eq!(
+            std::fs::read(&vault_path).expect("read vault"),
+            original,
+            "解锁不得改写磁盘"
+        );
+
+        state
+            .vault_migrate_legacy(MIGRATION_TARGET)
+            .expect("explicit migration succeeds after empty-passphrase rejection");
+        assert!(state.vault_list().expect("list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 非遗留库的空口令仍按 bad_passphrase（不得误报迁移）。
+        let modern_dir = temp_dir("modern-empty-pass");
+        {
+            let state = AppState::init(&modern_dir).expect("init");
+            state.vault_create(MASTER).expect("create vault");
+        }
+        let state = AppState::init(&modern_dir).expect("reinit");
+        let err = state
+            .vault_unlock("")
+            .expect_err("empty passphrase on modern vault is bad passphrase");
+        assert_vault_code(&err, VaultErrorCode::BadPassphrase);
+        let _ = std::fs::remove_dir_all(&modern_dir);
+    }
+
+    /// G1-02：`{}`、未知字段对象、数组、标量都不是遗留库 → bad_passphrase，
+    /// 不迁移、不覆盖。
+    #[test]
+    fn legacy_payload_shape_validation_rejects_non_vault_documents() {
+        let shapes = [
+            ("empty-object", serde_json::json!({})),
+            ("unknown-only", serde_json::json!({ "foo": 1 })),
+            ("array", serde_json::json!([])),
+            ("scalar", serde_json::json!(42)),
+            ("string", serde_json::json!("not-a-vault")),
+        ];
+        for (label, shape) in shapes {
+            let dir = temp_dir(&format!("legacy-shape-{label}"));
+            let vault_path = dir.join("vault.json");
+            write_age_vault(&vault_path, "", &shape);
+            let original = std::fs::read(&vault_path).expect("read payload");
+
+            let state = AppState::init(&dir).expect("init");
+            let err = state
+                .vault_unlock(MIGRATION_TARGET)
+                .expect_err("non-vault payload must not be treated as legacy");
+            assert_vault_code(&err, VaultErrorCode::BadPassphrase);
+
+            let err = state
+                .vault_migrate_legacy(MIGRATION_TARGET)
+                .expect_err("non-vault payload must not migrate");
+            assert_vault_code(&err, VaultErrorCode::InvalidState);
+            assert_eq!(
+                std::fs::read(&vault_path).expect("read payload"),
+                original,
+                "非本库载荷不得被覆盖 ({label})"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// G1-02/G1-05：`credentials` 必须存在且为数组、`host_bindings` 必须是对象；
+    /// 载荷损坏（截断）不得误报 bad_passphrase。
+    #[test]
+    fn legacy_payload_field_checks_and_corrupt_classification() {
+        // credentials 缺失/类型错误、host_bindings 类型错误 → 非遗留库。
+        let shapes = [
+            ("missing-credentials", serde_json::json!({ "host_bindings": {} })),
+            (
+                "credentials-not-array",
+                serde_json::json!({ "credentials": {} }),
+            ),
+            (
+                "bindings-not-object",
+                serde_json::json!({ "credentials": [], "host_bindings": [] }),
+            ),
+        ];
+        for (label, shape) in shapes {
+            let dir = temp_dir(&format!("legacy-fields-{label}"));
+            let vault_path = dir.join("vault.json");
+            write_age_vault(&vault_path, "", &shape);
+            let state = AppState::init(&dir).expect("init");
+            let err = state
+                .vault_unlock(MIGRATION_TARGET)
+                .expect_err("malformed legacy shape rejected as passphrase");
+            assert_vault_code(&err, VaultErrorCode::BadPassphrase);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 空口令加密 + 截断载荷：错误分类必须是 corrupt（不是 bad_passphrase）。
+        let dir = temp_dir("legacy-truncated");
+        let vault_path = dir.join("vault.json");
+        write_age_vault(&vault_path, "", &serde_json::json!({ "credentials": [] }));
+        let ciphertext = std::fs::read(&vault_path).expect("read vault");
+        std::fs::write(&vault_path, &ciphertext[..ciphertext.len() / 2]).expect("truncate vault");
+        let original = std::fs::read(&vault_path).expect("read truncated vault");
+
+        let state = AppState::init(&dir).expect("init");
+        let err = state
+            .vault_unlock(MIGRATION_TARGET)
+            .expect_err("truncated legacy payload is corrupt");
+        assert_vault_code(&err, VaultErrorCode::Corrupt);
+        assert!(
+            !err.message.contains("bad passphrase"),
+            "截断不得误报口令错误: {}",
+            err.message
+        );
+        assert_eq!(
+            std::fs::read(&vault_path).expect("read vault"),
+            original,
+            "损坏载荷不得被改写"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G1-06/G1-07：未知顶层字段与 schema_version=0 同样 corrupt，且不写盘。
+    #[test]
+    fn legacy_unknown_fields_and_schema_zero_are_corrupt() {
+        for (label, payload) in [
+            (
+                "unknown-field",
+                serde_json::json!({ "credentials": [], "future_field": true }),
+            ),
+            (
+                "schema-zero",
+                serde_json::json!({ "schema_version": 0, "credentials": [] }),
+            ),
+        ] {
+            let dir = temp_dir(&format!("legacy-corrupt-{label}"));
+            let vault_path = dir.join("vault.json");
+            write_age_vault(&vault_path, "", &payload);
+            let original = std::fs::read(&vault_path).expect("read payload");
+
+            let state = AppState::init(&dir).expect("init");
+            let err = state
+                .vault_unlock(MIGRATION_TARGET)
+                .expect_err("invalid legacy payload rejected");
+            assert_vault_code(&err, VaultErrorCode::Corrupt);
+            let err = state
+                .vault_migrate_legacy(MIGRATION_TARGET)
+                .expect_err("invalid legacy payload not migratable");
+            assert_vault_code(&err, VaultErrorCode::Corrupt);
+            assert_eq!(
+                std::fs::read(&vault_path).expect("read payload"),
+                original,
+                "原文件必须保持不变 ({label})"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 正常库（正确口令）含未知字段/schema 0 同样拒绝。
+        for (label, payload) in [
+            (
+                "modern-unknown",
+                serde_json::json!({ "credentials": [], "future_field": true }),
+            ),
+            (
+                "modern-schema-zero",
+                serde_json::json!({ "schema_version": 0, "credentials": [] }),
+            ),
+        ] {
+            let dir = temp_dir(&format!("modern-corrupt-{label}"));
+            let vault_path = dir.join("vault.json");
+            write_age_vault(&vault_path, MASTER, &payload);
+            let state = AppState::init(&dir).expect("init");
+            let err = state.vault_unlock(MASTER).expect_err("invalid payload rejected");
+            assert_vault_code(&err, VaultErrorCode::Corrupt);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// G1-04：同一当前口令被外部替换成不同凭证内容 → invalid_state，
+    /// 不轮换、不覆盖磁盘；内存 master 保持不变。
+    #[test]
+    fn external_disk_change_is_rejected_without_rotating_master() {
+        let dir = temp_dir("rotation-external-change");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let id = state.vault_add(sample(), None).expect("add credential");
+        let vault_path = dir.join("vault.json");
+        let original = std::fs::read(&vault_path).expect("read original vault");
+
+        // 外部进程用同一口令写入不同内容（同 id 凭证、不同秘密/名称）。
+        let external = serde_json::json!({
+            "schema_version": 1,
+            "credentials": [{
+                "id": id,
+                "name": "external-content",
+                "kind": { "Password": { "secret": [101, 120, 116] } }
+            }]
+        });
+        write_age_vault(&vault_path, MASTER, &external);
+        let external_bytes = std::fs::read(&vault_path).expect("read external vault");
+
+        let err = state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect_err("external change must abort rotation");
+        assert_vault_code(&err, VaultErrorCode::InvalidState);
+        assert!(
+            err.message.contains("modified outside"),
+            "message explains external change: {}",
+            err.message
+        );
+        assert_eq!(
+            std::fs::read(&vault_path).expect("read vault after rejection"),
+            external_bytes,
+            "拒绝时不得覆盖外部磁盘内容"
+        );
+        assert_eq!(
+            state.vault_list().expect("list")[0].name,
+            "dev-server",
+            "内存内容不被外部变更污染"
+        );
+
+        // 内存 master 未轮换：恢复原盘后仍以旧口令保存与解锁。
+        std::fs::write(&vault_path, &original).expect("restore original vault");
+        state.vault_add(sample(), None).expect("save with in-memory master");
+        drop(state);
+        let reopened = AppState::init(&dir).expect("reinit");
+        reopened.vault_unlock(MASTER).expect("old master still valid");
+        let stale = AppState::init(&dir).expect("reinit stale");
+        let err = stale
+            .vault_unlock(NEW_MASTER)
+            .expect_err("new master never applied");
+        assert_vault_code(&err, VaultErrorCode::BadPassphrase);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G1-08：轮换的 IO 与损坏错误分类。
+    #[test]
+    fn vault_change_master_reports_io_and_corrupt() {
+        let io_dir = temp_dir("rotation-io");
+        let state = AppState::init(&io_dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let vault_path = io_dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault file");
+        std::fs::create_dir(&vault_path).expect("block vault path");
+        let err = state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect_err("unreadable vault is io");
+        assert_vault_code(&err, VaultErrorCode::Io);
+        let _ = std::fs::remove_dir_all(&io_dir);
+
+        let corrupt_dir = temp_dir("rotation-corrupt");
+        let state = AppState::init(&corrupt_dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        std::fs::write(corrupt_dir.join("vault.json"), b"not-an-age-file")
+            .expect("corrupt vault");
+        let err = state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect_err("corrupt vault is corrupt");
+        assert_vault_code(&err, VaultErrorCode::Corrupt);
+        let _ = std::fs::remove_dir_all(&corrupt_dir);
+    }
+
+    /// G1-08：解锁成功必须重置修改主口令的失败限速。
+    #[test]
+    fn unlock_success_resets_master_rotation_throttle() {
+        let dir = temp_dir("rotation-throttle-reset");
+        {
+            let state = AppState::init(&dir).expect("init");
+            state.vault_create(MASTER).expect("create vault");
+            for _ in 1..=5 {
+                let err = state
+                    .vault_change_master("wrong-current", NEW_MASTER)
+                    .expect_err("wrong current passphrase");
+                assert_vault_code(&err, VaultErrorCode::BadPassphrase);
+            }
+            let err = state
+                .vault_change_master(MASTER, NEW_MASTER)
+                .expect_err("locked out");
+            assert_vault_code(&err, VaultErrorCode::InvalidState);
+        }
+
+        let state = AppState::init(&dir).expect("reinit");
+        state.vault_unlock(MASTER).expect("unlock resets throttle");
+        let err = state
+            .vault_change_master("wrong-current", NEW_MASTER)
+            .expect_err("single failure below threshold");
+        assert_vault_code(&err, VaultErrorCode::BadPassphrase);
+        state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect("rotation allowed right after unlock");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G1-08：迁移写失败（只读目标阻止 rename）保留原库；恢复权限后可重试。
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn legacy_migration_write_failure_preserves_original() {
+        let dir = temp_dir("legacy-migrate-write-fail");
+        let vault_path = dir.join("vault.json");
+        write_age_vault(&vault_path, "", &serde_json::json!({ "credentials": [] }));
+        let original = std::fs::read(&vault_path).expect("read legacy vault");
+
+        let mut permissions = std::fs::metadata(&vault_path).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&vault_path, permissions).expect("make vault read-only");
+
+        let state = AppState::init(&dir).expect("init");
+        let err = state
+            .vault_migrate_legacy(MIGRATION_TARGET)
+            .expect_err("rename over read-only target fails");
+        assert_vault_code(&err, VaultErrorCode::Io);
+        assert!(tmp_entries(&dir).is_empty(), "失败迁移不得遗留 .tmp");
+        assert_eq!(
+            std::fs::read(&vault_path).expect("read vault"),
+            original,
+            "写失败时原库保持不变"
+        );
+
+        let mut permissions = std::fs::metadata(&vault_path).expect("metadata").permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&vault_path, permissions).expect("clear read-only");
+        state
+            .vault_migrate_legacy(MIGRATION_TARGET)
+            .expect("retry migration after permission recovery");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G1-08：`vault_update` 恢复失败必须 fail closed（槽位锁回 Locked，
+    /// 服务卸载，错误含二次失败信息）。
+    #[test]
+    fn vault_update_restore_failure_fails_closed() {
+        let dir = temp_dir("vault-update-restore-fail");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let id = state.vault_add(sample(), None).expect("add credential");
+
+        // 内存集合制造重复 id（保存前的历史异常状态）：恢复快照将不自洽。
+        {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("vault must be unlocked");
+            };
+            store
+                .add(Credential {
+                    id,
+                    name: String::from("duplicate-id"),
+                    kind: CredentialKind::Password {
+                        secret: zeroize::Zeroizing::new(b"dup".to_vec()),
+                    },
+                })
+                .expect("seed duplicate id in memory");
+        }
+
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault file");
+        std::fs::create_dir(&vault_path).expect("block vault path");
+
+        let err = state
+            .vault_update(id, String::from("renamed"), None, false)
+            .expect_err("save and restore both fail");
+        assert!(
+            err.to_string().contains("rollback failed"),
+            "二次错误必须报告: {err}"
+        );
+        assert!(err.to_string().contains("re-unlock"), "提示重新解锁: {err}");
+        assert!(
+            matches!(*state.vault.lock().expect("vault slot"), VaultSlot::Locked),
+            "恢复失败必须锁回槽位（fail closed）"
+        );
+        assert!(state.service().is_none(), "服务必须卸载");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G1-08/G1-09：命令层临时名唯一且含进程 id；不创建文件。
+    #[test]
+    fn command_tmp_names_are_unique_and_include_pid() {
+        let dir = temp_dir("command-tmp-names");
+        let target = dir.join("vault.json");
+        let pid = std::process::id().to_string();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let tmp = unique_tmp_path(&target).expect("unique temp path");
+            let name = tmp
+                .file_name()
+                .expect("temp file name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(name.contains(&pid), "临时名必须含进程 id: {name}");
+            assert!(seen.insert(name), "临时名不得重复");
+        }
+        assert!(tmp_entries(&dir).is_empty(), "仅命名不得创建文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G1-08：修改主口令的安全日志不含口令/新口令/完整路径。
+    #[test]
+    fn change_master_logs_contain_no_secrets_or_paths() {
+        init_log_capture();
+        clear_thread_logs();
+
+        let dir = temp_dir("rotation-logs");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let wrong_current = "wrong-current-passphrase-zzz";
+        state
+            .vault_change_master(wrong_current, NEW_MASTER)
+            .expect_err("wrong current");
+        state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect("rotation succeeds");
+
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault file");
+        std::fs::create_dir(&vault_path).expect("block vault path");
+        state
+            .vault_change_master(NEW_MASTER, MASTER)
+            .expect_err("io failure logged");
+
+        let logs = captured_thread_logs();
+        assert!(
+            logs.iter().any(|log| log.contains("status=ok")),
+            "成功日志必须被捕获: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|log| log.contains("status=bad_passphrase")),
+            "口令错误日志必须被捕获: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|log| log.contains("status=io")),
+            "IO 日志必须被捕获: {logs:?}"
+        );
+        let dir_text = dir.to_string_lossy().into_owned();
+        for log in &logs {
+            assert!(!log.contains(MASTER), "日志不得含当前口令: {log}");
+            assert!(!log.contains(NEW_MASTER), "日志不得含新口令: {log}");
+            assert!(!log.contains(wrong_current), "日志不得含错误口令: {log}");
+            assert!(!log.contains(&dir_text), "日志不得含完整路径: {log}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
