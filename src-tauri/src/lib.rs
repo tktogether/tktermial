@@ -73,10 +73,12 @@ pub fn run() {
       commands::shell_probe,
       // 当前会话弹出大窗口（F1 Task 2）
       commands::sftp_popout_open,
-      // 凭证库口令交互（Task 11）
+      // 凭证库口令交互（Task 11；G1 结构化错误与显式迁移/主口令轮换）
       commands::vault_status,
       commands::vault_unlock,
       commands::vault_create,
+      commands::vault_migrate_legacy,
+      commands::vault_change_master,
       // 主机指纹记录（S5 展示/清除/损坏文件重建）
       commands::known_hosts_list,
       commands::known_hosts_forget,

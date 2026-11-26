@@ -2,15 +2,17 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
-use tk_core::credentials::{Credential, CredentialKind, CredentialStore, CredError};
+use tk_core::credentials::{Credential, CredentialKind, CredError, CredentialStore};
 use uuid::Uuid;
 
 const MASTER: &str = "correct-horse-battery-staple";
+/// 修改主口令的目标口令（满足命令层 12–1024 策略）。
+const ROTATED: &str = "rotated-master-passphrase-2026";
 
 /// 在系统临时目录下创建一次性的独立目录，测试之间互不影响。
 fn temp_dir(label: &str) -> PathBuf {
@@ -752,6 +754,256 @@ fn bind_unbind_and_delete_keep_binding_consistent() {
     assert!(store.bindings_snapshot().is_empty());
     assert!(store.all().is_empty());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// —— G1：schema_version、主口令轮换、原子写临时文件清理 ——
+
+/// 以指定口令写入一份本库形态的 JSON 文档（age 口令加密）。
+fn write_age_doc(path: &Path, password: &str, doc: &serde_json::Value) {
+    let plaintext = serde_json::to_vec(doc).expect("serialize vault doc");
+    let encryptor =
+        age::Encryptor::with_user_passphrase(age::secrecy::SecretString::from(password.to_owned()));
+    let mut ciphertext = Vec::new();
+    let mut writer = encryptor.wrap_output(&mut ciphertext).expect("wrap output");
+    writer.write_all(&plaintext).expect("write plaintext");
+    writer.finish().expect("finish encryption");
+    fs::write(path, &ciphertext).expect("write vault");
+}
+
+/// 读取并解密本库文档为 JSON（断言磁盘内容用）。
+fn read_age_doc(path: &Path, password: &str) -> serde_json::Value {
+    let ciphertext = fs::read(path).expect("read vault");
+    let plaintext = age::decrypt(
+        &age::scrypt::Identity::new(age::secrecy::SecretString::from(password.to_owned())),
+        &ciphertext,
+    )
+    .expect("decrypt vault");
+    serde_json::from_slice(&plaintext).expect("parse vault doc")
+}
+
+/// 临时目录中是否存在原子写遗留的 `.tmp` 文件。
+fn tmp_entries(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .expect("read temp dir")
+        .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect()
+}
+
+/// 旧文档缺 `schema_version` 字段：默认为 1 可读；保存后写 1。
+#[test]
+fn schema_version_defaults_to_one_and_save_writes_one() {
+    let dir = temp_dir("schema-default");
+    let path = dir.join("vault.age");
+    let id = Uuid::new_v4();
+    let legacy = serde_json::json!({
+        "credentials": [{
+            "id": id,
+            "name": "legacy-schema",
+            "kind": { "Password": { "secret": [108, 101, 103, 97, 99, 121] } }
+        }]
+    });
+    write_age_doc(&path, MASTER, &legacy);
+
+    let store = CredentialStore::open(&path, MASTER).expect("旧文档缺字段按 1 兼容");
+    assert_eq!(store.all().len(), 1);
+    store.save().expect("save upgraded doc");
+
+    let saved = read_age_doc(&path, MASTER);
+    assert_eq!(
+        saved["schema_version"],
+        serde_json::json!(1),
+        "保存必须写入 schema_version=1"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 读到更高 schema_version：拒绝为损坏库，文案含 unsupported vault version。
+#[test]
+fn unsupported_schema_version_is_reported_as_corrupt() {
+    let dir = temp_dir("schema-unsupported");
+    let path = dir.join("vault.age");
+    write_age_doc(
+        &path,
+        MASTER,
+        &serde_json::json!({ "schema_version": 2, "credentials": [] }),
+    );
+
+    let Some(err) = CredentialStore::open(&path, MASTER).err() else {
+        panic!("schema 2 must be rejected");
+    };
+    match err {
+        CredError::Corrupt(message) => assert!(
+            message.contains("unsupported vault version"),
+            "corrupt message must explain unsupported version, got {message}"
+        ),
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// change_master：当前口令错误拒绝；成功后磁盘按新口令加密，旧口令失效。
+#[test]
+fn change_master_rotates_disk_passphrase() {
+    let dir = temp_dir("change-master");
+    let path = dir.join("vault.age");
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    let id = store.add(sample_password(Uuid::new_v4())).expect("add");
+    store.save().expect("save");
+
+    let err = store
+        .change_master("wrong-current-pass", ROTATED)
+        .expect_err("wrong current passphrase must fail");
+    assert!(
+        matches!(err, CredError::BadPassword),
+        "wrong current passphrase → BadPassword, got {err:?}"
+    );
+
+    store.change_master(MASTER, ROTATED).expect("rotate master");
+    // 轮换后内存 master 已更新：再次保存使用新口令。
+    store.add(sample_key(Uuid::new_v4())).expect("add after rotate");
+    store.save().expect("save with rotated master");
+
+    let reopened = CredentialStore::open(&path, ROTATED).expect("new passphrase opens vault");
+    assert_eq!(reopened.all().len(), 2, "凭证保留");
+    assert!(reopened.secret(id).is_ok(), "原凭证秘密仍可取");
+    let err = CredentialStore::open(&path, MASTER).err();
+    assert!(matches!(err, Some(CredError::BadPassword)), "旧口令必须失效, got {err:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// change_master 保存失败：恢复旧 master（失败后 save 仍能用旧口令解密）。
+#[test]
+fn change_master_restores_old_master_when_save_fails() {
+    let dir = temp_dir("change-master-save-fail");
+    let path = dir.join("vault.age");
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    store.add(sample_password(Uuid::new_v4())).expect("add");
+    store.save().expect("save");
+
+    // 目标路径被目录占用：save 必然失败。
+    fs::remove_file(&path).expect("remove vault file");
+    fs::create_dir(&path).expect("block vault path with directory");
+
+    let err = store
+        .change_master(MASTER, ROTATED)
+        .expect_err("save must fail while path is blocked");
+    assert!(err.to_string().contains("io error"), "got {err}");
+    assert!(tmp_entries(&dir).is_empty(), "失败不得遗留 .tmp");
+
+    fs::remove_dir(&path).expect("unblock vault path");
+    store.save().expect("save with restored master");
+
+    let reopened = CredentialStore::open(&path, MASTER).expect("restored master decrypts disk");
+    assert_eq!(reopened.all().len(), 1);
+    let err = CredentialStore::open(&path, ROTATED).err();
+    assert!(matches!(err, Some(CredError::BadPassword)), "新口令不生效, got {err:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 原子写失败清理临时文件：目录被阻塞时 save 失败且不遗留 `.tmp`。
+#[test]
+fn atomic_write_failure_leaves_no_tmp_files() {
+    let dir = temp_dir("atomic-tmp");
+    let path = dir.join("vault.age");
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    store.add(sample_password(Uuid::new_v4())).expect("add");
+
+    fs::remove_file(&path).expect("remove vault file");
+    fs::create_dir(&path).expect("block vault path with directory");
+    store.save().expect_err("save must fail");
+    assert!(tmp_entries(&dir).is_empty(), "失败后不得遗留 .tmp");
+
+    fs::remove_dir(&path).expect("unblock vault path");
+    store.save().expect("save recovers");
+    assert!(tmp_entries(&dir).is_empty(), "成功后不得遗留 .tmp");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// create 拒绝覆盖既有库，且错误文案不含完整路径。
+#[test]
+fn create_existing_error_does_not_leak_path() {
+    let dir = temp_dir("create-exists");
+    let path = dir.join("vault.age");
+    CredentialStore::create(&path, MASTER).expect("create vault");
+
+    let Some(err) = CredentialStore::create(&path, MASTER).err() else {
+        panic!("existing vault must be rejected");
+    };
+    assert!(
+        matches!(&err, CredError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+        "expected AlreadyExists, got {err:?}"
+    );
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains(&*dir.to_string_lossy()),
+        "错误文案不得含完整路径, got {rendered}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 迁移入口：由已解密文档直接构造 store（不重读盘、不重做 KDF）；
+/// 绑定与秘密原样保留，可继续保存。
+#[test]
+fn from_decrypted_builds_store_without_rereading_disk() {
+    let dir = temp_dir("from-decrypted");
+    let path = dir.join("vault.age");
+    let id = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let credentials = vec![sample_password(id)];
+    let bindings = std::collections::HashMap::from([(id, owner)]);
+
+    let store =
+        CredentialStore::from_decrypted(&path, MASTER, credentials, bindings.clone());
+    assert_eq!(store.all().len(), 1);
+    assert_eq!(store.owner_of(id), Some(owner), "绑定原样保留");
+    assert!(matches!(
+        store.secret(id).expect("secret kept"),
+        CredentialKind::Password { .. }
+    ));
+
+    store.save().expect("save adopted vault");
+    let reopened = CredentialStore::open(&path, MASTER).expect("reopen");
+    assert_eq!(reopened.owner_of(id), Some(owner));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// restore_document：完整文档快照覆盖内存集合与绑定；不自洽快照拒绝且不改内存。
+#[test]
+fn restore_document_restores_full_snapshot_and_rejects_inconsistent_one() {
+    let dir = temp_dir("restore-document");
+    let path = dir.join("vault.age");
+    let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    let shared = sample_password(Uuid::new_v4());
+    let shared_id = shared.id;
+    let owned = sample_key(Uuid::new_v4());
+    let owned_id = owned.id;
+    let owner = Uuid::new_v4();
+    store.add(shared).expect("add shared");
+    store.add_host_owned(owned, owner).expect("add host-owned");
+    store.save().expect("save");
+
+    let snapshot = store.all();
+    let bindings = store.bindings_snapshot();
+    store.delete(shared_id).expect("delete shared");
+    store.delete(owned_id).expect("delete owned");
+    assert!(store.all().is_empty());
+
+    store
+        .restore_document(snapshot.clone(), bindings.clone())
+        .expect("restore snapshot");
+    assert_eq!(store.all().len(), 2, "凭证恢复");
+    assert_eq!(store.owner_of(owned_id), Some(owner), "绑定恢复");
+
+    let before = store.all();
+    let bad = CredentialStore::from_decrypted(&path, MASTER, Vec::new(), bindings.clone());
+    let err = bad
+        .restore_document(Vec::new(), bindings)
+        .expect_err("binding referencing unknown credential must be rejected");
+    assert!(err.to_string().contains("unknown credential"), "got {err}");
+    assert!(bad.all().is_empty(), "失败不改变内存集合");
+    assert_eq!(before.len(), 2);
     let _ = fs::remove_dir_all(&dir);
 }
 

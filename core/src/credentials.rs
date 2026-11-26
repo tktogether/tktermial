@@ -21,16 +21,23 @@
 //!   旧库缺该字段默认空（全部 shared），不自动迁移。绑定属于凭证库文档，
 //!   `save` 与凭证集合一并原子落盘。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use age::secrecy::SecretString;
+use age::secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+
+/// 当前凭证库文档格式版本；读到更高版本即拒绝（避免旧客户端静默丢字段）。
+const VAULT_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    VAULT_SCHEMA_VERSION
+}
 
 /// 单条凭证：名称与认证材料。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -179,6 +186,9 @@ mod serde_zeroing_bytes_option {
 /// 整库 JSON 文档（加密前的明文形态）；具名字段便于后续扩展。
 #[derive(Default, Serialize, Deserialize)]
 struct VaultDoc {
+    /// 文档格式版本；旧文档缺字段按 1 处理，保存时写 1。
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
     #[serde(default)]
     credentials: Vec<Credential>,
     /// host-owned 绑定：credential_id → owner_bookmark_id。旧库无此字段时
@@ -187,35 +197,60 @@ struct VaultDoc {
     host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
 }
 
+/// 读到不支持的文档版本：拒绝为损坏库（message 含版本说明，供命令层映射）。
+fn unsupported_version(version: u32) -> CredError {
+    CredError::Corrupt(format!("unsupported vault version {version}"))
+}
+
 /// 进程内自增序号，保证同一次调用使用独占的临时文件名。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 原子写入：先写同目录临时文件并刷盘，再 rename 覆盖目标文件
-/// （同目录保证同一卷，rename 在 Windows 上亦可覆盖既有文件）。
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// 同目录唯一临时路径：文件名 + 进程 id + 进程内序号（并发写入不互撞）。
+fn unique_tmp_path(path: &Path) -> std::io::Result<PathBuf> {
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "vault path has no file name")
     })?;
-    let tmp = path.with_file_name(format!(
-        "{}.{}.tmp",
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(path.with_file_name(format!(
+        "{}.{}.{}.tmp",
         file_name.to_string_lossy(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        std::process::id(),
+        seq
+    )))
+}
+
+/// 原子写入：先以 `create_new` 写同目录唯一临时文件并刷盘，再 rename 覆盖目标
+/// （同目录保证同一卷，rename 在 Windows 上亦可覆盖既有文件）。任一失败都尽力
+/// 删除本次创建的临时文件，磁盘不留 `.tmp` 残留。
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = unique_tmp_path(path)?;
+    // 临时名已被占用时直接失败（不覆盖他人文件，也无需清理）。
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let mut result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if result.is_ok() {
+        result = std::fs::rename(&tmp, path);
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    if result.is_err() {
+        // 尽力清理本次创建的临时文件；清理错误不遮蔽原始错误。
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// 口令加密的凭证库。秘密仅在内存存在，落盘永远是 age 密文。
 pub struct CredentialStore {
     /// 凭证库文件路径。
     path: PathBuf,
-    /// 主口令；`SecretString` 丢弃时清零。
-    master: SecretString,
+    /// 主口令（`Mutex` 内部可变：`change_master` 需在 `&self` 上轮换）；
+    /// `SecretString` 丢弃时清零。
+    master: Mutex<SecretString>,
+    /// 保存/轮换主口令的串行化锁：`save` 与 `change_master` 互斥，
+    /// 避免“轮换中途被并发保存写入旧口令密文”。
+    write_lock: Mutex<()>,
     /// 凭证集合；`&self` 方法经 `Mutex` 获得内部可变性，Tauri 命令层可跨线程共享。
     vault: Mutex<Vec<Credential>>,
     /// host-owned 绑定（credential_id → owner_bookmark_id）。锁序固定为
@@ -229,20 +264,15 @@ impl CredentialStore {
         if path.exists() {
             return Err(CredError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                format!("credential vault already exists: {}", path.display()),
+                "credential vault already exists",
             )));
         }
-        let store = Self {
-            path: path.to_path_buf(),
-            master: SecretString::from(master.to_owned()),
-            vault: Mutex::new(Vec::new()),
-            host_bindings: Mutex::new(HashMap::new()),
-        };
+        let store = Self::from_decrypted(path, master, Vec::new(), HashMap::new());
         store.save()?;
         Ok(store)
     }
 
-    /// 打开既有凭证库：读盘 → age 口令解密 → JSON 解析。
+    /// 打开既有凭证库：读盘 → age 口令解密 → JSON 解析 → 版本校验。
     pub fn open(path: &Path, master: &str) -> Result<Self, CredError> {
         let ciphertext = std::fs::read(path)?;
         let plaintext = Zeroizing::new(age::decrypt(
@@ -251,15 +281,31 @@ impl CredentialStore {
         )
         .map_err(map_decrypt_error)?);
         let VaultDoc {
+            schema_version,
             credentials,
             host_bindings,
         } = serde_json::from_slice(&plaintext)?;
-        Ok(Self {
+        if schema_version > VAULT_SCHEMA_VERSION {
+            return Err(unsupported_version(schema_version));
+        }
+        Ok(Self::from_decrypted(path, master, credentials, host_bindings))
+    }
+
+    /// 由已解密文档直接构造 store（迁移路径）：不读盘、不重新做 KDF。
+    /// 版本校验由调用方在解密后完成。
+    pub fn from_decrypted(
+        path: &Path,
+        master: &str,
+        credentials: Vec<Credential>,
+        host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
+    ) -> Self {
+        Self {
             path: path.to_path_buf(),
-            master: SecretString::from(master.to_owned()),
+            master: Mutex::new(SecretString::from(master.to_owned())),
+            write_lock: Mutex::new(()),
             vault: Mutex::new(credentials),
             host_bindings: Mutex::new(host_bindings),
-        })
+        }
     }
 
     /// 追加共享凭证，返回其 id。
@@ -496,7 +542,14 @@ impl CredentialStore {
 
     /// 把当前凭证集合与 host-owned 绑定整体 JSON 序列化 → age 口令加密 →
     /// 原子落盘（两者在同一文档内，不会出现“凭证已写、绑定未写”的裂缝）。
+    /// 与 [`Self::change_master`] 经 `write_lock` 串行化。
     pub fn save(&self) -> Result<(), CredError> {
+        let _write = self.write_lock.lock().expect("credential write lock poisoned");
+        self.save_locked()
+    }
+
+    /// 已持有 `write_lock` 的保存实现：序列化整个文档 → age 加密 → 原子写。
+    fn save_locked(&self) -> Result<(), CredError> {
         let (credentials, host_bindings) = {
             // 锁序固定：vault → host_bindings。
             let vault = self.vault.lock().expect("credential vault poisoned");
@@ -506,14 +559,20 @@ impl CredentialStore {
                 .expect("credential host bindings poisoned");
             (vault.clone(), bindings.clone())
         };
+        let master = self
+            .master
+            .lock()
+            .expect("credential master poisoned")
+            .clone();
         let doc = VaultDoc {
+            schema_version: VAULT_SCHEMA_VERSION,
             credentials,
             host_bindings,
         };
         // JSON 明文缓冲丢弃时清零；密文无需清零。
         let json = Zeroizing::new(serde_json::to_vec(&doc)?);
         drop(doc);
-        let encryptor = age::Encryptor::with_user_passphrase(self.master.clone());
+        let encryptor = age::Encryptor::with_user_passphrase(master);
         let mut ciphertext = Vec::with_capacity(json.len());
         let mut writer = encryptor.wrap_output(&mut ciphertext)?;
         writer.write_all(&json)?;
@@ -521,4 +580,70 @@ impl CredentialStore {
         write_atomic(&self.path, &ciphertext)?;
         Ok(())
     }
+
+    /// 轮换主口令：当前口令与内存 master 比较（错误 → [`CredError::BadPassword`]），
+    /// 设置新 master 后整库以新口令重新加密落盘；保存失败恢复旧 master。
+    ///
+    /// 新口令策略由调用方（命令层）校验；本方法只负责一致性。
+    /// `&self`（store 被 `Arc` 与 `SessionService` 共享，不能要求独占借用）。
+    pub fn change_master(&self, current: &str, new: &str) -> Result<(), CredError> {
+        let _write = self.write_lock.lock().expect("credential write lock poisoned");
+        {
+            let master = self.master.lock().expect("credential master poisoned");
+            if !constant_time_eq(master.expose_secret().as_bytes(), current.as_bytes()) {
+                return Err(CredError::BadPassword);
+            }
+        }
+        let previous = {
+            let mut master = self.master.lock().expect("credential master poisoned");
+            std::mem::replace(&mut *master, SecretString::from(new.to_owned()))
+        };
+        match self.save_locked() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // 恢复旧 master（`previous` 在赋值处被丢弃并清零）。
+                *self.master.lock().expect("credential master poisoned") = previous;
+                Err(e)
+            }
+        }
+    }
+
+    /// 以完整文档快照覆盖内存集合与绑定（保存失败的回滚入口；不落盘）。
+    ///
+    /// 快照必须自洽：绑定只能指向存在的凭证，且 owner 唯一；否则拒绝且
+    /// 不改变内存（fail closed，避免把半恢复状态当作成功）。
+    pub fn restore_document(
+        &self,
+        credentials: Vec<Credential>,
+        host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
+    ) -> Result<(), CredError> {
+        let present: HashSet<uuid::Uuid> = credentials.iter().map(|c| c.id).collect();
+        let mut owners = HashSet::new();
+        for (credential_id, owner) in &host_bindings {
+            if !present.contains(credential_id) {
+                return Err(CredError::Corrupt(
+                    "snapshot binding references unknown credential".into(),
+                ));
+            }
+            if !owners.insert(*owner) {
+                return Err(CredError::Corrupt(
+                    "snapshot has duplicate host owners".into(),
+                ));
+            }
+        }
+        *self.vault.lock().expect("credential vault poisoned") = credentials;
+        *self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned") = host_bindings;
+        Ok(())
+    }
+}
+
+/// 口令比较（避免长度不同时的短路差异；比较内容仍为内存字符串）。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
