@@ -82,6 +82,32 @@ impl BookmarkStore {
         Ok(cleared)
     }
 
+    /// 解除全部书签的凭证引用（`credential_id` → `None`），返回被解除的
+    /// 书签数。G2 重建凭证库前的引用清理：一次文档锁内修改并在有变更时
+    /// 一次性原子落盘，避免逐条 upsert 产生“部分解除”的中间态。
+    ///
+    /// 语义同 `upsert`/`clear_credential`：无引用时不写盘；写盘失败恢复调用
+    /// 前的内存集合并返回 `Err`——错误即“引用未被解除”，调用方不得继续
+    /// 视为清理成功。
+    pub fn clear_all_credential_references(&self) -> Result<usize, StoreError> {
+        let mut doc = self.doc.lock().expect("store lock poisoned");
+        let previous = doc.bookmarks.clone();
+        let mut cleared = 0;
+        for bookmark in doc.bookmarks.items_mut() {
+            if bookmark.credential_id.is_some() {
+                bookmark.credential_id = None;
+                cleared += 1;
+            }
+        }
+        if cleared > 0
+            && let Err(e) = write_doc_atomic(&self.path, &doc)
+        {
+            doc.bookmarks = previous;
+            return Err(e);
+        }
+        Ok(cleared)
+    }
+
     /// 仅更新指定书签的 `last_connected_at`，返回书签是否存在（不存在不写盘）。
     ///
     /// 与 `upsert` 相比只改时间戳字段：读取/写入在同一文档锁内完成，
@@ -105,5 +131,164 @@ impl BookmarkStore {
     pub fn save(&self) -> Result<(), StoreError> {
         let doc = self.doc.lock().expect("store lock poisoned");
         write_doc_atomic(&self.path, &doc)
+    }
+}
+
+#[cfg(test)]
+mod clear_all_credential_references_tests {
+    use super::*;
+    use crate::model::Bookmark;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-bookmarks-store-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn bookmark(credential_id: Option<Uuid>, name: &str) -> Bookmark {
+        Bookmark {
+            id: Uuid::new_v4(),
+            name: String::from(name),
+            group_id: None,
+            host: String::from("10.0.0.8"),
+            port: 22,
+            username: String::from("root"),
+            credential_id,
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+            tunnels: Vec::new(),
+        }
+    }
+
+    fn persisted_credential_ids(path: &Path) -> Vec<Option<Uuid>> {
+        let bytes = std::fs::read(path).expect("read bookmarks file");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("parse bookmarks");
+        value["bookmarks"]
+            .as_array()
+            .expect("bookmarks array")
+            .iter()
+            .map(|b| {
+                b.get("credential_id")
+                    .and_then(|id| {
+                        if id.is_null() {
+                            None
+                        } else {
+                            Some(serde_json::from_value(id.clone()).expect("credential id"))
+                        }
+                    })
+            })
+            .collect()
+    }
+
+    /// 一次调用解除全部引用并原子落盘；不相关字段（名称/主机/分组）保持。
+    #[test]
+    fn clear_all_credential_references_clears_every_reference() {
+        let dir = temp_dir("clear-all");
+        let path = dir.join("bookmarks.json");
+        let store = BookmarkStore::load(&path).expect("load store");
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let b1 = bookmark(Some(first), "one");
+        let b2 = bookmark(Some(second), "two");
+        let b3 = bookmark(None, "three");
+        for b in [&b1, &b2, &b3] {
+            store.upsert(b.clone()).expect("seed bookmark");
+        }
+
+        let cleared = store
+            .clear_all_credential_references()
+            .expect("clear all references");
+        assert_eq!(cleared, 2, "只统计原本带引用的书签");
+        let listed = store.list();
+        assert_eq!(listed.len(), 3, "书签数量不变");
+        assert!(
+            listed.iter().all(|b| b.credential_id.is_none()),
+            "内存中全部 credential_id 已置空: {listed:?}"
+        );
+        assert_eq!(listed[0].name, "one", "其他字段保持");
+        assert_eq!(listed[0].host, "10.0.0.8");
+
+        let ids = persisted_credential_ids(&path);
+        assert_eq!(ids, vec![None, None, None], "磁盘同样已置空");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 无引用返回 0 且不改变文档（再次加载仍为同一集合）。
+    #[test]
+    fn clear_all_credential_references_without_references_is_noop() {
+        let dir = temp_dir("clear-none");
+        let path = dir.join("bookmarks.json");
+        let store = BookmarkStore::load(&path).expect("load store");
+        let b = bookmark(None, "bare");
+        store.upsert(b).expect("seed bookmark");
+        let before = std::fs::read(&path).expect("read before");
+
+        assert_eq!(
+            store
+                .clear_all_credential_references()
+                .expect("noop succeeds"),
+            0
+        );
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(
+            std::fs::read(&path).expect("read after"),
+            before,
+            "无引用不触发写盘"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 写盘失败：返回 Err 且内存回到调用前（引用未解除），磁盘保持原状。
+    #[cfg(windows)]
+    #[test]
+    fn clear_all_credential_references_write_failure_rolls_back_memory() {
+        let dir = temp_dir("clear-fail");
+        let path = dir.join("bookmarks.json");
+        let store = BookmarkStore::load(&path).expect("load store");
+        let credential = Uuid::new_v4();
+        let b1 = bookmark(Some(credential), "one");
+        let b2 = bookmark(Some(credential), "two");
+        for b in [&b1, &b2] {
+            store.upsert(b.clone()).expect("seed bookmark");
+        }
+        let before = std::fs::read(&path).expect("read before");
+        let original_permissions = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions();
+        let mut readonly = original_permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).expect("make bookmarks read-only");
+
+        let err = store
+            .clear_all_credential_references()
+            .expect_err("read-only target fails the atomic write");
+        assert!(
+            matches!(err, StoreError::Io(_)),
+            "write failure surfaces as io: {err}"
+        );
+        assert!(
+            store
+                .list()
+                .iter()
+                .all(|b| b.credential_id == Some(credential)),
+            "内存引用已回滚"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after"),
+            before,
+            "磁盘未被改写"
+        );
+
+        std::fs::set_permissions(&path, original_permissions).expect("restore permissions");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

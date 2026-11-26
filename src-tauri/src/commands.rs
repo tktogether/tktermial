@@ -49,7 +49,7 @@ use tk_core::ssh::{
     BandwidthLimiter, HostKeyConfirm, KnownHostEntry, KnownHosts, RemoteEntry, SftpSession, SshAuth,
     SshConfig, SshError, SshSession, TransferFingerprint,
 };
-use tk_core::model::Bookmark;
+use tk_core::model::{Bookmark, Group};
 use tk_core::store::{BookmarkStore, GroupStore};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -723,6 +723,274 @@ impl AppState {
         Ok(())
     }
 
+    /// G2：备份并重建凭证库（口令丢失/库损坏后的显式恢复入口）。
+    ///
+    /// 顺序固定（失败回滚优先）：
+    /// 1. 校验新口令策略；槽位必须 `Locked`（已解锁/缺失 → `invalid_state`）；
+    /// 2. 读取并校验 `bookmarks.json`（缺失跳过引用清理；损坏中止且不写盘）；
+    /// 3. 复制 `vault.json` → `vault.json.bak-<unix_ms>`（create_new，不覆盖）；
+    /// 4. 书签存在时复制 → `bookmarks.json.bak-<同一后缀>`；
+    /// 5. 用新口令原子写空凭证库（`schema_version=1`）；失败时旧库仍在；
+    /// 6. 一次原子写清空全部书签 `credential_id`；失败从 vault 备份恢复旧库；
+    /// 7. 成功后槽位 `Unlocked`、装配服务，返回备份文件名与解除引用数。
+    ///
+    /// 不删除主机/分组/known_hosts/传输历史；不自动清理旧备份；日志只记
+    /// 备份文件名与数量，不记口令/完整路径。
+    pub fn vault_rebuild(&self, new_password: &str) -> Result<VaultRebuildResult, VaultError> {
+        // 1. 口令策略先于槽位判定。
+        if Self::validate_new_master(new_password).is_err() {
+            log::info!("vault_rebuild status=weak_passphrase");
+            return Err(VaultError::weak_passphrase());
+        }
+        // 固定锁序 gate → vault（与删除/清理路径一致）：写锁阻止并发书签
+        // upsert 在校验后把旧 credential_id 写回。
+        let _gate = self
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        match &*slot {
+            VaultSlot::Locked => {}
+            VaultSlot::Unlocked { .. } => {
+                log::info!("vault_rebuild status=invalid_state reason=unlocked");
+                return Err(VaultError::invalid_state(
+                    "credential vault is already unlocked",
+                ));
+            }
+            VaultSlot::Missing => {
+                log::info!("vault_rebuild status=invalid_state reason=missing");
+                return Err(VaultError::invalid_state("credential vault does not exist"));
+            }
+        }
+        let vault_path = self.data_dir.join("vault.json");
+        // 2. 读取并校验书签文件；损坏必须在任何写盘动作前中止。
+        let bookmarks_path = self.data_dir.join("bookmarks.json");
+        let bookmarks_bytes = match std::fs::read(&bookmarks_path) {
+            Ok(bytes) => {
+                if serde_json::from_slice::<BookmarksFileDoc>(&bytes).is_err() {
+                    log::warn!("vault_rebuild status=corrupt reason=bookmarks");
+                    return Err(VaultError::new(
+                        VaultErrorCode::Corrupt,
+                        "bookmarks file is corrupt",
+                    ));
+                }
+                Some(bytes)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                log::warn!("vault_rebuild status=io step=bookmarks_read kind={:?}", e.kind());
+                return Err(VaultError::new(
+                    VaultErrorCode::Io,
+                    format!("failed to read bookmarks file: {e}"),
+                ));
+            }
+        };
+        let vault_bytes = match std::fs::read(&vault_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                log::warn!("vault_rebuild status=io step=vault_read kind={:?}", e.kind());
+                return Err(VaultError::new(
+                    VaultErrorCode::Io,
+                    format!("failed to read credential vault: {e}"),
+                ));
+            }
+        };
+        // 3. 备份 vault（同一重建的 vault/bookmarks 共用一个后缀；冲突追加区分）。
+        let unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let suffix = unique_backup_suffix(&self.data_dir, unix_ms);
+        let vault_backup_name = format!("{VAULT_BACKUP_PREFIX}{suffix}");
+        let vault_backup_path = self.data_dir.join(&vault_backup_name);
+        if let Err(e) = write_backup_new(&vault_backup_path, &vault_bytes) {
+            log::warn!(
+                "vault_rebuild status=io step=vault_backup kind={:?}",
+                e.kind()
+            );
+            return Err(VaultError::new(
+                VaultErrorCode::Io,
+                format!("failed to back up credential vault: {e}"),
+            ));
+        }
+        // 4. 书签备份（存在时）；失败移除刚建的 vault 备份并中止，原文件不变。
+        let mut backup_bookmarks_file = None;
+        if let Some(bytes) = &bookmarks_bytes {
+            let name = format!("{BOOKMARKS_BACKUP_PREFIX}{suffix}");
+            let path = self.data_dir.join(&name);
+            if let Err(e) = write_backup_new(&path, bytes) {
+                let _ = std::fs::remove_file(&vault_backup_path);
+                log::warn!(
+                    "vault_rebuild status=io step=bookmarks_backup kind={:?}",
+                    e.kind()
+                );
+                return Err(VaultError::new(
+                    VaultErrorCode::Io,
+                    format!("failed to back up bookmarks file: {e}"),
+                ));
+            }
+            backup_bookmarks_file = Some(name);
+        }
+        // 5. 新口令空库原子写；rename 前失败时旧库仍在。
+        let empty = VaultFileDoc {
+            schema_version: VAULT_SCHEMA_VERSION,
+            credentials: Vec::new(),
+            host_bindings: HashMap::new(),
+        };
+        if let Err(e) = write_vault_doc(&vault_path, &empty, new_password) {
+            let mapped = VaultError::from(e);
+            log::warn!(
+                "vault_rebuild status={} step=vault_write",
+                mapped.code.as_str()
+            );
+            return Err(mapped);
+        }
+        // 6. 清空全部书签引用（一次原子写）；文件缺失则跳过；失败从备份恢复旧库。
+        let cleared_bookmarks = if bookmarks_bytes.is_some() {
+            match self.bookmarks.clear_all_credential_references() {
+                Ok(cleared) => cleared,
+                Err(e) => {
+                    let restored = match restore_vault_from_backup(&vault_backup_path, &vault_path)
+                    {
+                        Ok(()) => true,
+                        Err(restore_err) => {
+                            log::warn!(
+                                "vault_rebuild restore_failed kind={:?}",
+                                restore_err.kind()
+                            );
+                            false
+                        }
+                    };
+                    log::warn!(
+                        "vault_rebuild status=io step=bookmarks_write cleared=0 restored={restored}"
+                    );
+                    return Err(VaultError::new(
+                        VaultErrorCode::Io,
+                        format!("failed to clear bookmark references: {e}"),
+                    ));
+                }
+            }
+        } else {
+            0
+        };
+        // 7. 成功：新口令构造 store，槽位 Unlocked，装配服务。
+        let store = Arc::new(CredentialStore::from_decrypted(
+            &vault_path,
+            new_password,
+            Vec::new(),
+            HashMap::new(),
+        ));
+        *self
+            .service
+            .write()
+            .expect("service lock poisoned") = Some(self.assemble_service(Arc::clone(&store)));
+        *slot = VaultSlot::Unlocked {
+            store,
+            index: Vec::new(),
+        };
+        self.master_rotation
+            .lock()
+            .expect("master rotation lock poisoned")
+            .reset();
+        log::info!(
+            "vault_rebuild status=ok vault_backup={vault_backup_name} bookmarks_backup={} cleared={cleared_bookmarks}",
+            backup_bookmarks_file.as_deref().unwrap_or("none")
+        );
+        Ok(VaultRebuildResult {
+            backup_vault_file: Some(vault_backup_name),
+            backup_bookmarks_file,
+            cleared_bookmarks,
+        })
+    }
+
+    /// G2：列出数据目录中的备份文件，只返回匹配前缀的普通文件（不跟随链接、
+    /// 不返回目录），按修改时间降序；目录为空时返回空列表。
+    pub fn vault_list_backups(&self) -> Result<Vec<VaultBackupInfo>, VaultError> {
+        let entries = std::fs::read_dir(&self.data_dir).map_err(|e| {
+            VaultError::new(
+                VaultErrorCode::Io,
+                format!("failed to list backup directory: {e}"),
+            )
+        })?;
+        let mut backups = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                VaultError::new(
+                    VaultErrorCode::Io,
+                    format!("failed to read backup entry: {e}"),
+                )
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(kind) = backup_kind_for(&name) else {
+                continue;
+            };
+            let file_type = entry.file_type().map_err(|e| {
+                VaultError::new(
+                    VaultErrorCode::Io,
+                    format!("failed to inspect backup entry: {e}"),
+                )
+            })?;
+            // 符号链接/目录不出现；metadata 不跟随链接。
+            if !file_type.is_file() || file_type.is_symlink() {
+                continue;
+            }
+            let metadata = entry.metadata().map_err(|e| {
+                VaultError::new(
+                    VaultErrorCode::Io,
+                    format!("failed to inspect backup metadata: {e}"),
+                )
+            })?;
+            let path = self.data_dir.join(&name).to_string_lossy().into_owned();
+            backups.push(VaultBackupInfo {
+                name,
+                path,
+                kind,
+                modified_at_ms: modified_at_ms(&metadata),
+            });
+        }
+        // 稳定排序：修改时间降序，同时间按名称升序（两次调用顺序一致）。
+        backups.sort_by(|a, b| {
+            b.modified_at_ms
+                .cmp(&a.modified_at_ms)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(backups)
+    }
+
+    /// G2：删除指定备份文件（只允许数据目录下匹配 `vault.json.bak-*` /
+    /// `bookmarks.json.bak-*` 的普通文件；拒绝路径穿越/子目录/符号链接）。
+    pub fn vault_delete_backup(&self, name: &str) -> Result<(), VaultError> {
+        if !backup_name_is_valid(name) {
+            log::warn!("vault_delete_backup status=io reason=invalid_name");
+            return Err(VaultError::new(
+                VaultErrorCode::Io,
+                "invalid backup file name",
+            ));
+        }
+        let path = self.data_dir.join(name);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|e| {
+            VaultError::new(
+                VaultErrorCode::Io,
+                format!("failed to stat backup file: {e}"),
+            )
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            log::warn!("vault_delete_backup status=io reason=not_regular_file");
+            return Err(VaultError::new(
+                VaultErrorCode::Io,
+                "backup entry is not a regular file",
+            ));
+        }
+        std::fs::remove_file(&path).map_err(|e| {
+            VaultError::new(
+                VaultErrorCode::Io,
+                format!("failed to delete backup file: {e}"),
+            )
+        })?;
+        log::info!("vault_delete_backup status=ok name={name}");
+        Ok(())
+    }
+
     /// 追加凭证并落盘；返回新 id。`owner` 为 None 时创建共享凭证，
     /// Some(bookmark_id) 时创建 host-owned 凭证并绑定该主机。落盘失败时回滚
     /// 内存（store + 索引 + 绑定）。
@@ -1292,6 +1560,31 @@ pub struct VaultStatus {
     pub status: &'static str,
 }
 
+/// 重建凭证库的结果（G2）：只返回备份文件名（不含完整路径）与解除引用数。
+#[derive(Debug, Serialize)]
+pub struct VaultRebuildResult {
+    pub backup_vault_file: Option<String>,
+    pub backup_bookmarks_file: Option<String>,
+    pub cleared_bookmarks: usize,
+}
+
+/// 备份文件类别（G2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultBackupKind {
+    Vault,
+    Bookmarks,
+}
+
+/// 备份列表项：名称、数据目录下的完整路径、类别与修改时间（毫秒）。
+#[derive(Debug, Serialize)]
+pub struct VaultBackupInfo {
+    pub name: String,
+    pub path: String,
+    pub kind: VaultBackupKind,
+    pub modified_at_ms: u64,
+}
+
 /// 查询凭证库状态（前端据此渲染创建/解锁覆盖层或主界面）。
 #[tauri::command]
 pub fn vault_status(state: State<'_, AppState>) -> VaultStatus {
@@ -1335,6 +1628,30 @@ pub fn vault_change_master(
     state.vault_change_master(current_password.as_str(), new_password.as_str())
 }
 
+/// 备份并重建凭证库（G2）：旧库/书签先备份，新口令写空库，书签引用全解除。
+#[tauri::command]
+pub fn vault_rebuild(
+    new_password: Zeroizing<String>,
+    state: State<'_, AppState>,
+) -> Result<VaultRebuildResult, VaultError> {
+    state.vault_rebuild(new_password.as_str())
+}
+
+/// 列出数据目录中的备份文件（普通文件，按修改时间降序）。
+#[tauri::command]
+pub fn vault_list_backups(state: State<'_, AppState>) -> Result<Vec<VaultBackupInfo>, VaultError> {
+    state.vault_list_backups()
+}
+
+/// 删除指定备份文件（仅数据目录下匹配前缀的普通文件；UI 需二次确认）。
+#[tauri::command]
+pub fn vault_delete_backup(
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<(), VaultError> {
+    state.vault_delete_backup(&name)
+}
+
 // —— 主机指纹记录（S5：展示/清除/损坏文件重建） ——
 
 /// 全部 known_hosts 记录（`{host, port, fingerprint}`）；文件损坏返回错误。
@@ -1363,6 +1680,22 @@ pub fn known_hosts_reset(state: State<'_, AppState>) -> Result<(), AppError> {
 
 /// 命令层镜像的文档格式版本（与 core `VaultDoc` 契约一致）。
 const VAULT_SCHEMA_VERSION: u32 = 1;
+
+/// 重建备份文件名前缀（后缀为 UNIX 毫秒，冲突时追加 `-<n>`）。
+const VAULT_BACKUP_PREFIX: &str = "vault.json.bak-";
+const BOOKMARKS_BACKUP_PREFIX: &str = "bookmarks.json.bak-";
+
+/// 书签文件校验镜像（与 core `StoreDoc` 同一磁盘契约：`bookmarks`/`groups`）。
+/// 重建前只确认文件可解析；引用清理仍由 `BookmarkStore` 在共享文档锁内完成。
+/// 字段只经 serde 反序列化校验，不在命令层读取。
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct BookmarksFileDoc {
+    #[serde(default)]
+    bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    groups: Vec<Group>,
+}
 
 fn default_schema_version() -> u32 {
     VAULT_SCHEMA_VERSION
@@ -1500,6 +1833,88 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// 备份文件类别判定：仅接受两个固定前缀且后缀非空。
+fn backup_kind_for(name: &str) -> Option<VaultBackupKind> {
+    if let Some(suffix) = name.strip_prefix(VAULT_BACKUP_PREFIX)
+        && !suffix.is_empty()
+    {
+        return Some(VaultBackupKind::Vault);
+    }
+    if let Some(suffix) = name.strip_prefix(BOOKMARKS_BACKUP_PREFIX)
+        && !suffix.is_empty()
+    {
+        return Some(VaultBackupKind::Bookmarks);
+    }
+    None
+}
+
+/// 删除入口的名称校验：单一路径组件 + 匹配前缀（拒绝路径穿越/子目录/绝对路径）。
+fn backup_name_is_valid(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) {
+        return false;
+    }
+    if components.next().is_some() {
+        return false;
+    }
+    backup_kind_for(name).is_some()
+}
+
+/// 不跟随链接的存在性判定（悬空符号链接也视为已占用）。
+fn path_exists_no_follow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// 选定本次重建的备份后缀：以 UNIX 毫秒为基准；同名备份已存在时追加
+/// `-<n>` 区分，保证不覆盖既有备份，且 vault/bookmarks 两个名称共用后缀。
+fn unique_backup_suffix(dir: &Path, unix_ms: u128) -> String {
+    let mut suffix = unix_ms.to_string();
+    let mut attempt = 0u32;
+    loop {
+        let vault_free = !path_exists_no_follow(&dir.join(format!("{VAULT_BACKUP_PREFIX}{suffix}")));
+        let bookmarks_free =
+            !path_exists_no_follow(&dir.join(format!("{BOOKMARKS_BACKUP_PREFIX}{suffix}")));
+        if vault_free && bookmarks_free {
+            return suffix;
+        }
+        attempt += 1;
+        suffix = format!("{unix_ms}-{attempt}");
+    }
+}
+
+/// 新建备份文件（`create_new`：绝不覆盖既有文件）；失败清理本次写入。
+fn write_backup_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+/// 文件修改时间的 UNIX 毫秒（读取失败按 0，排序仍稳定）。
+fn modified_at_ms(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 从 vault 备份原子恢复目标库（书签清理失败的回滚路径）。
+fn restore_vault_from_backup(backup: &Path, vault: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(backup)?;
+    write_atomic(vault, &bytes)
 }
 
 /// 把会话事件通道转发为 Tauri 事件；`Closed` 事件后停止。
@@ -7007,6 +7422,531 @@ mod unlock_tests {
             .expect("schema 2 rejected on read");
         assert!(err.to_string().contains("unsupported vault version"), "got {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— G2：备份并重建凭证库（失败顺序与回滚） ——
+
+    /// 重建目标口令（≥12 字符）。
+    const REBUILT_MASTER: &str = "cmd-test-rebuilt-master";
+    /// 第二次重建目标口令（≥12 字符）。
+    const SECOND_REBUILT_MASTER: &str = "cmd-test-rebuilt-master-2";
+
+    /// 目录下匹配前缀的条目名（含目录/链接，供断言“未创建”）。
+    fn backup_names(dir: &Path, prefix: &str) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read backup dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with(prefix))
+            .collect()
+    }
+
+    /// 设为只读并返回原权限（测试结束后必须恢复，才能清理目录）。
+    fn set_readonly(path: &Path) -> std::fs::Permissions {
+        let original = std::fs::metadata(path)
+            .expect("read metadata")
+            .permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(path, readonly).expect("set read-only");
+        original
+    }
+
+    fn restore_permissions(path: &Path, original: std::fs::Permissions) {
+        std::fs::set_permissions(path, original).expect("restore permissions");
+    }
+
+    /// 夹具：建库、加一条共享凭证与三条书签（两条引用、一条未配置），
+    /// 返回 (credential_id, 引用数)。返回时 AppState 已释放，盘上为 Locked。
+    fn seed_vault_with_references(dir: &Path) -> (uuid::Uuid, usize) {
+        let state = AppState::init(dir).expect("init seed");
+        state.vault_create(MASTER).expect("create seed vault");
+        let credential = state.vault_add(sample(), None).expect("seed credential");
+        for b in [
+            bookmark_with(Some(credential), "web-01"),
+            bookmark_with(Some(credential), "web-02"),
+            bookmark_with(None, "bare"),
+        ] {
+            state.bookmarks.upsert(b).expect("seed bookmark");
+        }
+        (credential, 2)
+    }
+
+    /// 成功：旧库/书签备份存在且可用旧口令打开；新库只接受新口令；全部书签
+    /// 引用解除并落盘；返回备份文件名（同一次重建后缀一致）与解除数量。
+    #[test]
+    fn vault_rebuild_backs_up_then_clears_references_and_unlocks() {
+        let dir = temp_dir("rebuild-success");
+        seed_vault_with_references(&dir);
+        let vault_before = std::fs::read(dir.join("vault.json")).expect("read seed vault");
+        let bookmarks_before =
+            std::fs::read(dir.join("bookmarks.json")).expect("read seed bookmarks");
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        assert!(matches!(
+            &*state.vault.lock().expect("vault slot"),
+            VaultSlot::Locked
+        ));
+        let result = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect("rebuild succeeds");
+
+        let vault_backup = result.backup_vault_file.expect("vault backup name");
+        let bookmarks_backup = result
+            .backup_bookmarks_file
+            .expect("bookmarks backup name");
+        assert_eq!(result.cleared_bookmarks, 2, "全部引用解除计数");
+        assert!(vault_backup.starts_with("vault.json.bak-"));
+        assert!(bookmarks_backup.starts_with("bookmarks.json.bak-"));
+        assert_eq!(
+            vault_backup.strip_prefix("vault.json.bak-"),
+            bookmarks_backup.strip_prefix("bookmarks.json.bak-"),
+            "同一次重建两个备份后缀一致"
+        );
+
+        // 备份是原文件的字节副本；旧库可用旧口令打开且凭证仍在。
+        let vault_backup_path = dir.join(&vault_backup);
+        assert_eq!(
+            std::fs::read(&vault_backup_path).expect("read vault backup"),
+            vault_before,
+            "vault 备份为原文件副本"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(&bookmarks_backup)).expect("read bookmarks backup"),
+            bookmarks_before,
+            "bookmarks 备份为原文件副本"
+        );
+        let old_store = CredentialStore::open(&vault_backup_path, MASTER)
+            .expect("backup opens with the old passphrase");
+        assert_eq!(old_store.all().len(), 1, "旧凭证保留在备份中");
+
+        // 新库：新口令可开、旧口令不可开，且为空库。
+        let vault_path = dir.join("vault.json");
+        let new_store = CredentialStore::open(&vault_path, REBUILT_MASTER)
+            .expect("new vault opens with the new passphrase");
+        assert!(new_store.all().is_empty(), "重建后为空凭证库");
+        assert!(matches!(
+            CredentialStore::open(&vault_path, MASTER),
+            Err(CredError::BadPassword)
+        ));
+
+        // 内存与槽位：引用全部解除、服务已装配、槽位 Unlocked。
+        assert!(
+            state
+                .bookmarks
+                .list()
+                .iter()
+                .all(|b| b.credential_id.is_none()),
+            "内存书签引用全部解除"
+        );
+        assert!(state.vault_list().expect("list").is_empty());
+        assert!(state.service().is_some(), "解锁后装配会话服务");
+        assert!(matches!(
+            &*state.vault.lock().expect("vault slot"),
+            VaultSlot::Unlocked { .. }
+        ));
+
+        // 落盘引用同步解除；重开后可再次用新口令解锁。
+        drop(state);
+        let reopened = AppState::init(&dir).expect("reinit after rebuild");
+        let listed = reopened.bookmarks.list();
+        assert_eq!(listed.len(), 3, "书签本身不删除");
+        assert!(
+            listed.iter().all(|b| b.credential_id.is_none()),
+            "落盘书签引用全部解除"
+        );
+        reopened
+            .vault_unlock(REBUILT_MASTER)
+            .expect("new passphrase unlocks after reload");
+        assert!(reopened.vault_list().expect("list after reload").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 拒绝：弱口令（策略先于槽位）、已解锁、vault 缺失；拒绝时不创建备份。
+    #[test]
+    fn vault_rebuild_rejects_weak_passphrase_unlocked_and_missing() {
+        let dir = temp_dir("rebuild-reject");
+        seed_vault_with_references(&dir);
+        let vault_before = std::fs::read(dir.join("vault.json")).expect("read vault");
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        let err = state
+            .vault_rebuild(&"x".repeat(11))
+            .expect_err("11-char passphrase rejected");
+        assert_vault_code(&err, VaultErrorCode::WeakPassphrase);
+        assert_eq!(
+            std::fs::read(dir.join("vault.json")).expect("read vault"),
+            vault_before,
+            "弱口令不触碰磁盘"
+        );
+        assert!(backup_names(&dir, "vault.json.bak-").is_empty());
+
+        state.vault_unlock(MASTER).expect("unlock for invalid_state case");
+        let err = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect_err("unlocked slot rejected");
+        assert_vault_code(&err, VaultErrorCode::InvalidState);
+        assert!(backup_names(&dir, "vault.json.bak-").is_empty());
+        drop(state);
+
+        let missing = temp_dir("rebuild-missing");
+        let state = AppState::init(&missing).expect("init without vault");
+        let err = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect_err("missing vault rejected");
+        assert_vault_code(&err, VaultErrorCode::InvalidState);
+        assert!(backup_names(&missing, "vault.json.bak-").is_empty());
+        let _ = std::fs::remove_dir_all(&missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// vault 原子写失败（目标只读）：返回 io，旧库仍可用旧口令打开，书签引用未变。
+    #[test]
+    fn vault_rebuild_vault_write_failure_keeps_old_vault_and_references() {
+        let dir = temp_dir("rebuild-vault-ro");
+        seed_vault_with_references(&dir);
+        let vault_before = std::fs::read(dir.join("vault.json")).expect("read vault");
+        let bookmarks_before =
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks");
+        let original = set_readonly(&dir.join("vault.json"));
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        let err = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect_err("read-only vault fails the new vault write");
+        assert_vault_code(&err, VaultErrorCode::Io);
+        assert!(matches!(
+            &*state.vault.lock().expect("vault slot"),
+            VaultSlot::Locked
+        ));
+        restore_permissions(&dir.join("vault.json"), original);
+
+        assert_eq!(
+            std::fs::read(dir.join("vault.json")).expect("read vault"),
+            vault_before,
+            "旧库字节不变"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks"),
+            bookmarks_before,
+            "书签引用未变"
+        );
+        CredentialStore::open(&dir.join("vault.json"), MASTER)
+            .expect("old passphrase still opens the old vault");
+        assert!(matches!(
+            CredentialStore::open(&dir.join("vault.json"), REBUILT_MASTER),
+            Err(CredError::BadPassword)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 书签原子写失败（目标只读）：返回 io，且 vault 已从备份恢复为旧库
+    ///（旧口令可开、新口令不可开），书签引用未变。
+    #[test]
+    fn vault_rebuild_bookmark_write_failure_restores_old_vault() {
+        let dir = temp_dir("rebuild-bookmarks-ro");
+        seed_vault_with_references(&dir);
+        let vault_before = std::fs::read(dir.join("vault.json")).expect("read vault");
+        let bookmarks_before =
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks");
+        let original = set_readonly(&dir.join("bookmarks.json"));
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        let err = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect_err("read-only bookmarks fails reference cleanup");
+        assert_vault_code(&err, VaultErrorCode::Io);
+        assert!(matches!(
+            &*state.vault.lock().expect("vault slot"),
+            VaultSlot::Locked
+        ));
+        restore_permissions(&dir.join("bookmarks.json"), original);
+
+        assert_eq!(
+            std::fs::read(dir.join("vault.json")).expect("read vault"),
+            vault_before,
+            "vault 已从备份恢复为原字节"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks"),
+            bookmarks_before,
+            "书签原子写回滚，引用未变"
+        );
+        CredentialStore::open(&dir.join("vault.json"), MASTER)
+            .expect("old passphrase opens restored vault");
+        assert!(matches!(
+            CredentialStore::open(&dir.join("vault.json"), REBUILT_MASTER),
+            Err(CredError::BadPassword)
+        ));
+        assert!(
+            state
+                .bookmarks
+                .list()
+                .iter()
+                .all(|b| b.credential_id.is_some() || b.name == "bare"),
+            "内存引用已由 clear_all 回滚"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 书签文件缺失：重建成功、cleared=0、无 bookmarks 备份（不重建书签文件）。
+    #[test]
+    fn vault_rebuild_without_bookmarks_file_skips_cleanup() {
+        let dir = temp_dir("rebuild-no-bookmarks");
+        let (credential, _) = seed_vault_with_references(&dir);
+        let bookmarks_path = dir.join("bookmarks.json");
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        std::fs::remove_file(&bookmarks_path).expect("remove bookmarks before rebuild");
+        let result = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect("rebuild without bookmarks");
+        assert_eq!(result.cleared_bookmarks, 0);
+        assert!(result.backup_bookmarks_file.is_none());
+        assert!(result.backup_vault_file.is_some());
+        assert!(
+            backup_names(&dir, "bookmarks.json.bak-").is_empty(),
+            "缺失时无书签备份"
+        );
+        assert!(!bookmarks_path.exists(), "重建不创建书签文件");
+        assert_eq!(
+            state.bookmarks.list()[0].credential_id,
+            Some(credential),
+            "缺失文件时跳过引用清理"
+        );
+        CredentialStore::open(&dir.join("vault.json"), REBUILT_MASTER)
+            .expect("new vault written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 书签损坏：在与任何写盘动作前中止；vault 与 bookmarks 字节不变、无备份。
+    #[test]
+    fn vault_rebuild_aborts_on_corrupt_bookmarks_without_writing() {
+        let dir = temp_dir("rebuild-corrupt-bookmarks");
+        seed_vault_with_references(&dir);
+        let vault_before = std::fs::read(dir.join("vault.json")).expect("read vault");
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        let corrupt = b"not-a-bookmarks-document".to_vec();
+        std::fs::write(dir.join("bookmarks.json"), &corrupt).expect("corrupt bookmarks");
+        let err = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect_err("corrupt bookmarks abort the rebuild");
+        assert_vault_code(&err, VaultErrorCode::Corrupt);
+
+        assert_eq!(
+            std::fs::read(dir.join("vault.json")).expect("read vault"),
+            vault_before,
+            "vault 字节不变"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks"),
+            corrupt,
+            "书签文件字节不变"
+        );
+        assert!(backup_names(&dir, "vault.json.bak-").is_empty());
+        assert!(backup_names(&dir, "bookmarks.json.bak-").is_empty());
+        CredentialStore::open(&dir.join("vault.json"), MASTER)
+            .expect("old passphrase still opens the untouched vault");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 两次重建：生成两组互不覆盖的备份（同一次重建后缀一致，跨次不同）。
+    #[test]
+    fn vault_rebuild_twice_generates_distinct_backups() {
+        let dir = temp_dir("rebuild-twice");
+        seed_vault_with_references(&dir);
+        let state = AppState::init(&dir).expect("reinit locked");
+        let first = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect("first rebuild");
+        let first_vault = first.backup_vault_file.clone().expect("vault backup");
+        let first_bookmarks = first.backup_bookmarks_file.clone().expect("bookmarks backup");
+        drop(state);
+
+        let state = AppState::init(&dir).expect("reinit locked for second rebuild");
+        let second = state
+            .vault_rebuild(SECOND_REBUILT_MASTER)
+            .expect("second rebuild");
+        let second_vault = second.backup_vault_file.clone().expect("vault backup");
+        let second_bookmarks = second
+            .backup_bookmarks_file
+            .clone()
+            .expect("bookmarks backup");
+
+        assert_ne!(first_vault, second_vault, "两次重建不覆盖 vault 备份");
+        assert_ne!(first_bookmarks, second_bookmarks, "两次重建不覆盖书签备份");
+        assert_eq!(
+            first_vault.strip_prefix("vault.json.bak-"),
+            first_bookmarks.strip_prefix("bookmarks.json.bak-")
+        );
+        assert_eq!(
+            second_vault.strip_prefix("vault.json.bak-"),
+            second_bookmarks.strip_prefix("bookmarks.json.bak-")
+        );
+        let mut vault_backups = backup_names(&dir, "vault.json.bak-");
+        vault_backups.sort();
+        assert_eq!(vault_backups.len(), 2, "两次备份均保留");
+
+        CredentialStore::open(&dir.join(&first_vault), MASTER)
+            .expect("first backup keeps the original passphrase");
+        CredentialStore::open(&dir.join(&second_vault), REBUILT_MASTER)
+            .expect("second backup keeps the first rebuilt passphrase");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 删除备份：合法普通文件可删；路径穿越/子目录/目录/非前缀/符号链接拒绝。
+    #[test]
+    fn vault_delete_backup_only_removes_regular_matching_files() {
+        let dir = temp_dir("backup-delete");
+        let state = AppState::init(&dir).expect("init");
+
+        let valid = dir.join("vault.json.bak-legit");
+        std::fs::write(&valid, b"backup").expect("seed valid backup");
+        state
+            .vault_delete_backup("vault.json.bak-legit")
+            .expect("valid backup deleted");
+        assert!(!valid.exists());
+
+        for bad in [
+            "../vault.json.bak-escape",
+            "nested/vault.json.bak-child",
+            "nested\\vault.json.bak-child",
+            "notes.txt",
+            "vault.json",
+            "vault.json.bak-",
+            "bookmarks.json.bak-",
+        ] {
+            let err = state
+                .vault_delete_backup(bad)
+                .expect_err("illegal backup name rejected");
+            assert_vault_code(&err, VaultErrorCode::Io);
+        }
+
+        let absolute = dir.join("vault.json.bak-absolute");
+        std::fs::write(&absolute, b"absolute").expect("seed absolute");
+        let err = state
+            .vault_delete_backup(&absolute.to_string_lossy())
+            .expect_err("absolute path rejected");
+        assert_vault_code(&err, VaultErrorCode::Io);
+        assert!(absolute.exists(), "拒绝路径穿越时不得删除目标");
+
+        let subdir = dir.join("vault.json.bak-dir");
+        std::fs::create_dir(&subdir).expect("seed directory entry");
+        let err = state
+            .vault_delete_backup("vault.json.bak-dir")
+            .expect_err("directory rejected");
+        assert_vault_code(&err, VaultErrorCode::Io);
+        assert!(subdir.is_dir(), "目录不得被删除");
+
+        // 符号链接：平台允许创建时验证拒绝；无权限时跳过该子断言。
+        let target = dir.join("vault.json.bak-target");
+        std::fs::write(&target, b"linked").expect("seed symlink target");
+        let link = dir.join("vault.json.bak-link");
+        #[cfg(windows)]
+        let link_result = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(unix)]
+        let link_result = std::os::unix::fs::symlink(&target, &link);
+        if link_result.is_ok() {
+            let err = state
+                .vault_delete_backup("vault.json.bak-link")
+                .expect_err("symlink rejected");
+            assert_vault_code(&err, VaultErrorCode::Io);
+            assert!(
+                std::fs::symlink_metadata(&link).is_ok(),
+                "符号链接本身不得被删除"
+            );
+            assert!(target.exists(), "符号链接目标不得被删除");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 列表备份：只列匹配前缀的普通文件；空目录返回空；链接/目录/非法名不出现；
+    /// 顺序稳定且 modified_at_ms 降序。
+    #[test]
+    fn vault_list_backups_filters_regular_files_and_sorts_descending() {
+        let dir = temp_dir("backup-list");
+        let state = AppState::init(&dir).expect("init");
+        assert!(
+            state.vault_list_backups().expect("empty dir lists").is_empty(),
+            "空目录返回空列表"
+        );
+
+        std::fs::write(dir.join("vault.json.bak-alpha"), b"a").expect("seed vault backup");
+        std::fs::write(dir.join("bookmarks.json.bak-beta"), b"b").expect("seed bookmarks backup");
+        std::fs::write(dir.join("notes.txt"), b"n").expect("seed unrelated file");
+        std::fs::create_dir(dir.join("vault.json.bak-dir")).expect("seed directory");
+        std::fs::create_dir(dir.join("bookmarks.json.bak-dir")).expect("seed directory");
+
+        let listed = state.vault_list_backups().expect("list backups");
+        assert_eq!(listed.len(), 2, "只列普通备份文件: {listed:?}");
+        let alpha = listed
+            .iter()
+            .find(|b| b.name == "vault.json.bak-alpha")
+            .expect("vault backup listed");
+        assert!(
+            matches!(alpha.kind, VaultBackupKind::Vault),
+            "kind 区分 vault"
+        );
+        assert_eq!(
+            Path::new(&alpha.path),
+            dir.join("vault.json.bak-alpha"),
+            "path 为数据目录下的完整路径"
+        );
+        let beta = listed
+            .iter()
+            .find(|b| b.name == "bookmarks.json.bak-beta")
+            .expect("bookmarks backup listed");
+        assert!(matches!(beta.kind, VaultBackupKind::Bookmarks));
+        assert!(alpha.modified_at_ms > 0 && beta.modified_at_ms > 0);
+
+        assert!(
+            listed
+                .windows(2)
+                .all(|pair| pair[0].modified_at_ms >= pair[1].modified_at_ms),
+            "按 modified_at_ms 降序: {listed:?}"
+        );
+        let again = state.vault_list_backups().expect("list again");
+        let names: Vec<&str> = listed.iter().map(|b| b.name.as_str()).collect();
+        let names_again: Vec<&str> = again.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, names_again, "同一目录两次列表顺序稳定");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// IPC 线上契约：重建结果字段与备份 kind 词（前端 G3 按此渲染）。
+    #[test]
+    fn vault_rebuild_and_backup_info_wire_contract() {
+        let result = VaultRebuildResult {
+            backup_vault_file: Some(String::from("vault.json.bak-1")),
+            backup_bookmarks_file: None,
+            cleared_bookmarks: 3,
+        };
+        let json = serde_json::to_value(&result).expect("serialize rebuild result");
+        assert_eq!(json["backup_vault_file"], "vault.json.bak-1");
+        assert!(json["backup_bookmarks_file"].is_null());
+        assert_eq!(json["cleared_bookmarks"], 3);
+        assert_eq!(
+            json.as_object().expect("object").len(),
+            3,
+            "结果只含契约字段"
+        );
+
+        let info = VaultBackupInfo {
+            name: String::from("bookmarks.json.bak-1"),
+            path: String::from("/data/bookmarks.json.bak-1"),
+            kind: VaultBackupKind::Bookmarks,
+            modified_at_ms: 1234,
+        };
+        let json = serde_json::to_value(&info).expect("serialize backup info");
+        assert_eq!(json["name"], "bookmarks.json.bak-1");
+        assert_eq!(json["path"], "/data/bookmarks.json.bak-1");
+        assert_eq!(json["kind"], "bookmarks");
+        assert_eq!(json["modified_at_ms"], 1234);
     }
 }
 

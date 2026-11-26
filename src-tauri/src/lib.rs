@@ -81,6 +81,9 @@ pub fn run() {
       commands::vault_create,
       commands::vault_migrate_legacy,
       commands::vault_change_master,
+      commands::vault_rebuild,
+      commands::vault_list_backups,
+      commands::vault_delete_backup,
       // 主机指纹记录（S5 展示/清除/损坏文件重建）
       commands::known_hosts_list,
       commands::known_hosts_forget,
