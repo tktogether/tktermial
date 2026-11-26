@@ -17,6 +17,8 @@ pub fn run() {
   #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
     if let Some(main) = app.get_webview_window("main") {
+      // 与弹出窗口聚焦流程一致：先还原最小化，再显示并聚焦。
+      let _ = main.unminimize();
       let _ = main.show();
       let _ = main.set_focus();
     }
