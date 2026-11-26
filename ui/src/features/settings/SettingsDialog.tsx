@@ -79,6 +79,9 @@ import {
   useTransferHistoryStore,
 } from '../sftp/transferHistory'
 import { detectPathPlatform, isAbsoluteDirectoryPath } from './pathCheck'
+import { useUpdateStore } from '../update/updateStore'
+import { useUpdateSettings } from '../update/updateSettings'
+import type { UpdateErrorCode } from '../update/updateClient'
 
 export interface SettingsDialogProps {
   /** 是否打开；关闭即卸载并丢弃草稿。 */
@@ -132,6 +135,22 @@ function SettingsSection({
   )
 }
 
+/** 更新错误码 → 固定文案 key（不渲染后端 message）。 */
+function updateErrorMessageKey(code: UpdateErrorCode): string {
+  switch (code) {
+    case 'network':
+      return 'update.errorNetwork'
+    case 'signature':
+      return 'update.errorSignature'
+    case 'http':
+      return 'update.errorHttp'
+    case 'io':
+      return 'update.errorIo'
+    default:
+      return 'update.errorUnknown'
+  }
+}
+
 /** 后端探测错误 → 稳定码 → i18n key；未知错误按探测失败处理。 */
 function downloadProbeErrorKey(raw: string): string {
   const code = raw.trim()
@@ -172,6 +191,20 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const { theme, setTheme } = useTheme()
   const idSeed = useId()
   const titleId = `${idSeed}-title`
+  const updateAutoCheckId = `${idSeed}-update-auto-check`
+  // 更新提示（Task 4）：提示层打开期间设置页让出焦点陷阱与 Esc，避免与
+  // 顶层更新对话框争抢焦点/同时关闭。
+  const updatePromptOpen = useUpdateStore((state) => state.promptOpen)
+  const updatePhase = useUpdateStore((state) => state.phase)
+  const updateInfo = useUpdateStore((state) => state.info)
+  const updateError = useUpdateStore((state) => state.error)
+  const updateLastCheckedAt = useUpdateStore((state) => state.lastCheckedAt)
+  const autoCheck = useUpdateSettings((state) => state.autoCheck)
+  const skippedVersion = useUpdateSettings((state) => state.skippedVersion)
+  const setAutoCheck = useUpdateSettings((state) => state.setAutoCheck)
+  const clearSkippedVersion = useUpdateSettings(
+    (state) => state.clearSkippedVersion,
+  )
   const panelRef = useRef<HTMLDivElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
   const darkRadioRef = useRef<HTMLInputElement>(null)
@@ -200,24 +233,26 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   }, [theme])
 
   useModalFocusTrap({
-    open: true,
+    open: !updatePromptOpen,
     panelRef,
     initialFocusRef,
   })
 
   // Esc 关闭：中文输入法组合中（isComposing）不关闭；alertdialog 打开时
-  // 让出（由上层对话框处理 Esc 与焦点）。
+  // 让出（由上层对话框处理 Esc 与焦点）；更新提示层打开时让出（Esc 归
+  // 更新对话框的“稍后”）。
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       if (event.isComposing) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
+      if (updatePromptOpen) return
       event.preventDefault()
       onCloseRef.current()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [updatePromptOpen])
 
   /** 面板 keydown：Enter/Ctrl/Meta/Alt 不冒泡到全局快捷键；Tab/Esc 保留。 */
   const onPanelKeyDown = (
@@ -1031,6 +1066,43 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     version === undefined
       ? '—'
       : (version ?? t('settings.aboutVersionUnknown'))
+
+  // —— 关于：更新状态（Task 4） ——
+
+  const updateBusy =
+    updatePhase === 'checking' ||
+    updatePhase === 'downloading' ||
+    updatePhase === 'installing'
+  let updateStatusText: string
+  if (updatePhase === 'checking') {
+    updateStatusText = t('settings.updateStatusChecking')
+  } else if (updatePhase === 'error') {
+    updateStatusText = t('settings.updateStatusError')
+  } else if (
+    (updatePhase === 'available' ||
+      updatePhase === 'downloading' ||
+      updatePhase === 'installing') &&
+    updateInfo !== null
+  ) {
+    updateStatusText =
+      skippedVersion === updateInfo.version
+        ? t('settings.updateStatusSkipped', { version: updateInfo.version })
+        : t('settings.updateStatusAvailable', { version: updateInfo.version })
+  } else if (updatePhase === 'up-to-date') {
+    updateStatusText = t('settings.updateStatusUpToDate', { version: versionText })
+  } else if (skippedVersion !== null) {
+    updateStatusText = t('settings.updateStatusSkipped', {
+      version: skippedVersion,
+    })
+  } else {
+    updateStatusText = t('settings.updateStatusIdle')
+  }
+  const lastCheckedText =
+    updateLastCheckedAt === null
+      ? null
+      : t('settings.updateLastChecked', {
+          time: new Date(updateLastCheckedAt).toLocaleString('zh-CN'),
+        })
 
   return (
     <OverlayBackdrop onCancel={onClose}>
@@ -1949,7 +2021,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
           <SettingsSection
             id="about"
             title={t('settings.aboutTitle')}
-            effect={t('settings.aboutReadonly')}
+            effect={t('settings.updateEffect')}
           >
             <dl className="settings-about-list">
               <div className="settings-about-row">
@@ -1976,6 +2048,76 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                 </dd>
               </div>
             </dl>
+            <div className="settings-about-update">
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <label className="settings-label" htmlFor={updateAutoCheckId}>
+                    {t('settings.updateAutoCheck')}
+                  </label>
+                </div>
+                <label className="settings-switch">
+                  <input
+                    id={updateAutoCheckId}
+                    type="checkbox"
+                    role="switch"
+                    className="settings-switch-input"
+                    checked={autoCheck}
+                    data-testid="settings-update-auto-check"
+                    onChange={(event) => setAutoCheck(event.target.checked)}
+                  />
+                  <span className="settings-switch-track" aria-hidden="true" />
+                </label>
+              </div>
+              <div className="settings-update-status-block">
+                <p
+                  className="settings-status-line"
+                  role="status"
+                  aria-live="polite"
+                  data-testid="settings-update-status"
+                >
+                  {updateStatusText}
+                </p>
+                {updatePhase === 'error' && (
+                  <p
+                    className="settings-field-error"
+                    role="alert"
+                    data-testid="settings-update-error"
+                  >
+                    {updateError === null
+                      ? t('update.errorUnknown')
+                      : t(updateErrorMessageKey(updateError.code))}
+                  </p>
+                )}
+                {lastCheckedText !== null && (
+                  <p
+                    className="settings-status-line"
+                    data-testid="settings-update-last-checked"
+                  >
+                    {lastCheckedText}
+                  </p>
+                )}
+              </div>
+              <div className="settings-action-row">
+                {skippedVersion !== null && (
+                  <button
+                    type="button"
+                    className="btn settings-action-secondary"
+                    onClick={() => clearSkippedVersion()}
+                  >
+                    {t('settings.updateResume')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary settings-action-primary settings-update-check"
+                  disabled={updateBusy}
+                  data-testid="settings-update-check"
+                  onClick={() => void useUpdateStore.getState().check(true)}
+                >
+                  {t('settings.updateCheckNow')}
+                </button>
+              </div>
+            </div>
           </SettingsSection>
         </div>
       </div>

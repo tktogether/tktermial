@@ -1,0 +1,301 @@
+//! 更新提示对话框（Task 4）：available / downloading / installing / error 四态
+//! （idle/checking/up-to-date 不渲染）。
+//!
+//! 行为边界：
+//! - 状态与动作全部来自 `useUpdateStore`，本组件不直接 import Tauri 插件；
+//! - `promptOpen=false` 或 phase 为 idle/checking/up-to-date 时返回 `null`；
+//! - 下载/安装阶段不可关闭：无取消/稍后/跳过，Esc 与背板点击均无效；
+//! - 更新说明按纯文本渲染（React 文本节点），最多 4000 字符，超出截断并
+//!   提示；`white-space: pre-wrap` 保留换行；不解析 HTML/Markdown；
+//! - 错误只按 code 映射固定文案，绝不渲染 `UpdateStoreError.message`；
+//! - 会话计数取 `useWorkspace.tabs` 中 status 为 negotiating|established 的
+//!   pane 总数；>0 时提示安装将关闭这些会话；
+//! - 打开聚焦主按钮；Esc 在可关闭状态等同“稍后”。
+
+import { useEffect, useId, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
+import OverlayBackdrop from '../../components/OverlayBackdrop'
+import { useModalFocusTrap } from '../../components/useModalFocusTrap'
+import { useWorkspace } from '../../stores/workspace'
+import { useUpdateStore, type UpdateStoreState } from './updateStore'
+import type { UpdateErrorCode } from './updateClient'
+
+/** 更新说明最大字符数（按 Unicode 码点计；超出截断）。 */
+const UPDATE_NOTES_MAX_CHARS = 4000
+
+/** 活动会话状态：协商中与已建立（安装会关闭它们）。 */
+const ACTIVE_SESSION_STATUSES = new Set(['negotiating', 'established'])
+
+/** 统计全部页签中活动会话数。 */
+function countActiveSessions(
+  tabs: readonly { panes: readonly { status: string }[] }[],
+): number {
+  let count = 0
+  for (const tab of tabs) {
+    for (const pane of tab.panes) {
+      if (ACTIVE_SESSION_STATUSES.has(pane.status)) count += 1
+    }
+  }
+  return count
+}
+
+/** 错误码 → i18n key（不渲染原始错误字符串）。 */
+function updateErrorMessageKey(code: UpdateErrorCode): string {
+  switch (code) {
+    case 'network':
+      return 'update.errorNetwork'
+    case 'signature':
+      return 'update.errorSignature'
+    case 'http':
+      return 'update.errorHttp'
+    case 'io':
+      return 'update.errorIo'
+    default:
+      return 'update.errorUnknown'
+  }
+}
+
+/** 字节数 → 可读大小（B/KB/MB/GB/TB，一位小数）。 */
+function formatUpdateBytes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const
+  let amount = value
+  let unit = 0
+  while (amount >= 1024 && unit < units.length - 1) {
+    amount /= 1024
+    unit += 1
+  }
+  return unit === 0
+    ? `${Math.round(amount)} ${units[unit]}`
+    : `${amount.toFixed(1)} ${units[unit]}`
+}
+
+/** 可关闭状态：仅 available / error；下载与安装进行中不可关闭。 */
+function isDismissable(phase: UpdateStoreState['phase']): boolean {
+  return phase === 'available' || phase === 'error'
+}
+
+export default function UpdateDialog() {
+  const { t } = useTranslation()
+  const titleId = useId()
+  const panelRef = useRef<HTMLDivElement>(null)
+  const primaryRef = useRef<HTMLButtonElement>(null)
+
+  const phase = useUpdateStore((state) => state.phase)
+  const info = useUpdateStore((state) => state.info)
+  const progress = useUpdateStore((state) => state.progress)
+  const error = useUpdateStore((state) => state.error)
+  const promptOpen = useUpdateStore((state) => state.promptOpen)
+  const tabs = useWorkspace((state) => state.tabs)
+
+  const visible =
+    promptOpen &&
+    phase !== 'idle' &&
+    phase !== 'checking' &&
+    phase !== 'up-to-date'
+  const locked = phase === 'downloading' || phase === 'installing'
+
+  useModalFocusTrap({
+    open: visible,
+    panelRef,
+    initialFocusRef: primaryRef,
+  })
+
+  // 进入下载/安装后原主按钮卸载或禁用：焦点收回面板，避免落到 body。
+  useEffect(() => {
+    if (!locked) return
+    panelRef.current?.focus()
+  }, [locked])
+
+  // Esc：可关闭状态等同“稍后”；下载/安装中无效；alertdialog 打开时让出。
+  useEffect(() => {
+    if (!visible || !isDismissable(phase)) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      if (event.isComposing) return
+      if (document.querySelector('[role="alertdialog"]') !== null) return
+      event.preventDefault()
+      useUpdateStore.getState().dismiss()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [phase, visible])
+
+  if (!visible) return null
+
+  const dismiss = (): void => {
+    if (!isDismissable(useUpdateStore.getState().phase)) return
+    useUpdateStore.getState().dismiss()
+  }
+
+  /** 错误态重试：检查失败（无 info）重新手动检查；下载/安装失败重新下载。 */
+  const retry = (): void => {
+    const state = useUpdateStore.getState()
+    if (state.info !== null) {
+      void state.downloadAndInstall()
+    } else {
+      void state.check(true)
+    }
+  }
+
+  const sessionCount = countActiveSessions(tabs)
+  const notesText = info?.notes ?? ''
+  const notesChars = Array.from(notesText)
+  const notesTruncated = notesChars.length > UPDATE_NOTES_MAX_CHARS
+  const notesVisible = notesTruncated
+    ? notesChars.slice(0, UPDATE_NOTES_MAX_CHARS).join('')
+    : notesText
+  const hasNotes = notesText.trim() !== ''
+  const dateText =
+    info !== null && info.date !== null ? info.date.trim() : ''
+
+  const received = progress?.received ?? 0
+  const total = progress?.total ?? null
+  const percent =
+    total !== null && total > 0
+      ? Math.min(100, Math.max(0, (received / total) * 100))
+      : 0
+
+  return (
+    <OverlayBackdrop onCancel={dismiss} locked={locked}>
+      <div
+        ref={panelRef}
+        className="overlay-panel update-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
+        <h2 className="overlay-title" id={titleId}>
+          {t('update.title')}
+        </h2>
+
+        {phase === 'available' && info !== null && (
+          <>
+            <h3 className="update-version">
+              {t('update.availableTitle', { version: info.version })}
+            </h3>
+            {dateText !== '' && (
+              <p className="update-date">{t('update.date', { date: dateText })}</p>
+            )}
+            <div className="update-notes-block">
+              <span className="update-notes-label">{t('update.notes')}</span>
+              {hasNotes ? (
+                <div className="update-notes" data-testid="update-notes">
+                  {notesVisible}
+                </div>
+              ) : (
+                <p className="update-notes-empty">{t('update.noNotes')}</p>
+              )}
+              {notesTruncated && (
+                <p className="update-notes-truncated">
+                  {t('update.notesTruncated')}
+                </p>
+              )}
+            </div>
+            <p className="update-session-warning">
+              {sessionCount > 0
+                ? t('update.sessionWarning', { count: sessionCount })
+                : t('update.installWarning')}
+            </p>
+            <div className="overlay-actions update-actions">
+              <button
+                type="button"
+                className="btn update-action-secondary"
+                onClick={() => useUpdateStore.getState().skip()}
+              >
+                {t('update.skipVersion')}
+              </button>
+              <button
+                type="button"
+                className="btn update-action-secondary"
+                onClick={dismiss}
+              >
+                {t('update.later')}
+              </button>
+              <button
+                ref={primaryRef}
+                type="button"
+                className="btn btn-primary update-action-primary"
+                onClick={() => void useUpdateStore.getState().downloadAndInstall()}
+              >
+                {t('update.downloadAndInstall')}
+              </button>
+            </div>
+          </>
+        )}
+
+        {phase === 'downloading' && (
+          <div className="update-progress-block">
+            <div
+              className="update-progress"
+              role="progressbar"
+              aria-label={t('update.downloading')}
+              aria-valuemin={0}
+              aria-valuemax={total ?? undefined}
+              aria-valuenow={total !== null ? Math.min(received, total) : undefined}
+            >
+              <div
+                className="update-progress-fill"
+                style={{ width: `${percent}%` }}
+              />
+            </div>
+            <p className="update-progress-text" data-testid="update-progress-text">
+              {total !== null
+                ? t('update.progress', {
+                    received: formatUpdateBytes(received),
+                    total: formatUpdateBytes(total),
+                  })
+                : t('update.progressUnknown', {
+                    received: formatUpdateBytes(received),
+                  })}
+            </p>
+            <div className="overlay-actions update-actions">
+              <button
+                type="button"
+                className="btn btn-primary update-action-primary"
+                disabled
+                ref={primaryRef}
+              >
+                {t('update.downloading')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {phase === 'installing' && (
+          <p className="update-state-text" role="status">
+            {t('update.installing')}
+          </p>
+        )}
+
+        {phase === 'error' && (
+          <>
+            <p className="overlay-error" role="alert">
+              {error === null
+                ? t('update.errorUnknown')
+                : t(updateErrorMessageKey(error.code))}
+            </p>
+            <div className="overlay-actions update-actions">
+              <button
+                type="button"
+                className="btn update-action-secondary"
+                onClick={dismiss}
+              >
+                {t('update.later')}
+              </button>
+              <button
+                ref={primaryRef}
+                type="button"
+                className="btn btn-primary update-action-primary"
+                onClick={retry}
+              >
+                {t('update.retry')}
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </OverlayBackdrop>
+  )
+}

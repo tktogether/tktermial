@@ -215,4 +215,36 @@ describe('useUpdateSettings', () => {
       setItem.mockRestore()
     }
   })
+
+  it('重复/并发同类点击不产生重复写盘', () => {
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    try {
+      useUpdateSettings.getState().setAutoCheck(false)
+      useUpdateSettings.getState().setAutoCheck(false)
+      expect(setItem).toHaveBeenCalledTimes(1)
+
+      useUpdateSettings.getState().skipVersion('1.2.3')
+      useUpdateSettings.getState().skipVersion('1.2.3')
+      useUpdateSettings.getState().skipVersion('1.2.3')
+      expect(setItem).toHaveBeenCalledTimes(2)
+
+      useUpdateSettings.getState().clearSkippedVersion()
+      useUpdateSettings.getState().clearSkippedVersion()
+      expect(setItem).toHaveBeenCalledTimes(3)
+      expect(stored()).toEqual({ autoCheck: false, skippedVersion: null })
+    } finally {
+      setItem.mockRestore()
+    }
+  })
+
+  it('跳过版本跨会话读取：新读盘结果与写盘一致', () => {
+    useUpdateSettings.getState().setAutoCheck(false)
+    useUpdateSettings.getState().skipVersion('2.0.0')
+    // 模拟重启：直接按持久化载荷读取（store 初始值与 readUpdateSettings 同源）。
+    expect(readUpdateSettings()).toEqual({
+      autoCheck: false,
+      skippedVersion: '2.0.0',
+    })
+    expect(stored()).toEqual({ autoCheck: false, skippedVersion: '2.0.0' })
+  })
 })

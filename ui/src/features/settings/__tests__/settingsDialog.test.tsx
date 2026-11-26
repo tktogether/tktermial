@@ -58,12 +58,25 @@ import {
   useTransferHistoryStore,
   type TransferHistoryRecord,
 } from '../../sftp/transferHistory'
+import { useUpdateStore } from '../../update/updateStore'
+import type { UpdateStoreState } from '../../update/updateStore'
+import {
+  UPDATE_SETTINGS_STORAGE_KEY,
+  useUpdateSettings,
+} from '../../update/updateSettings'
+import type { PendingUpdate } from '../../update/updateClient'
 import App from '../../../App'
 import { useWorkspace } from '../../../stores/workspace'
 import type { Bookmark } from '../../connections/store'
 import '../../../i18n'
 
+const checkForUpdateMock = vi.hoisted(() => vi.fn())
+
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn() }))
+vi.mock('../../update/updateClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../update/updateClient')>()
+  return { ...actual, checkForUpdate: checkForUpdateMock }
+})
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
 vi.mock('@tauri-apps/api/path', () => ({
@@ -293,7 +306,11 @@ beforeEach(() => {
       persistenceEnabled: true,
     })
     useWorkspace.setState({ tabs: [], activeTabId: null })
+    useUpdateStore.setState(useUpdateStore.getInitialState(), true)
+    useUpdateSettings.setState({ autoCheck: true, skippedVersion: null })
   })
+  checkForUpdateMock.mockReset()
+  checkForUpdateMock.mockResolvedValue(null)
   invokeMock.mockReset()
   invokeMock.mockImplementation(async (command: string) => {
     if (command === 'local_check_writable_dir') return undefined
@@ -397,15 +414,22 @@ describe('默认渲染与分区范围', () => {
     ).toBe('保存后生效')
     expect(
       section('about').querySelector('.settings-section-effect')?.textContent,
-    ).toBe('只读')
+    ).toBe('可修改')
   })
 
-  it('不出现同步、更新、语言、快捷键等未实现项', () => {
+  it('不出现同步、语言、快捷键等未实现项；关于分区已有更新控件', () => {
     openDialog()
     const content = within(dialog())
-    for (const absent of ['同步', '更新', '语言', '快捷键']) {
+    for (const absent of ['同步', '语言', '快捷键']) {
       expect(content.queryByText(absent)).toBeNull()
     }
+    const about = section('about')
+    expect(
+      within(about).getByRole('switch', { name: '启动时自动检查更新' }),
+    ).toBeTruthy()
+    expect(
+      within(about).getByRole('button', { name: '检查更新' }),
+    ).toBeTruthy()
   })
 
   it('下载默认跟随系统目录并显示解析路径；空输入时保存与恢复默认禁用', async () => {
@@ -1767,7 +1791,7 @@ describe('焦点与关闭协议', () => {
   it('Tab/Shift+Tab 在面板内循环，焦点外逃被收回', () => {
     openDialog()
     const close = screen.getByTestId('settings-close')
-    const last = screen.getByRole('button', { name: '修改主口令' })
+    const last = screen.getByRole('button', { name: '检查更新' })
 
     close.focus()
     fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
@@ -1875,6 +1899,161 @@ describe('关于分区', () => {
       expect(screen.getByTestId('settings-version').textContent).toBe('未知'),
     )
     expect(screen.getByTestId('settings-version').textContent).not.toBe('0.0.0')
+  })
+})
+
+describe('关于分区：更新控件', () => {
+  function makePending(version = '1.4.0'): PendingUpdate {
+    return {
+      version,
+      notes: null,
+      date: null,
+      download: vi.fn(async () => {}),
+      install: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+    }
+  }
+
+  function setUpdateState(patch: Partial<UpdateStoreState>): void {
+    act(() => {
+      useUpdateStore.setState(patch)
+    })
+  }
+
+  function autoCheckSwitch(): HTMLInputElement {
+    return within(section('about')).getByRole('switch', {
+      name: '启动时自动检查更新',
+    }) as HTMLInputElement
+  }
+
+  function statusLine(): HTMLElement {
+    return within(section('about')).getByTestId('settings-update-status')
+  }
+
+  it('自动检查开关默认开启；关闭写入 tk-update-settings', () => {
+    openDialog()
+    const toggle = autoCheckSwitch()
+    expect(toggle.checked).toBe(true)
+    fireEvent.click(toggle)
+    expect(useUpdateSettings.getState().autoCheck).toBe(false)
+    expect(storedJson(UPDATE_SETTINGS_STORAGE_KEY)).toEqual({
+      autoCheck: false,
+      skippedVersion: null,
+    })
+    expect(toggle.checked).toBe(false)
+  })
+
+  it('检查更新按钮调用 check(true)，成功后状态显示当前版本', async () => {
+    openDialog()
+    fireEvent.click(
+      within(section('about')).getByRole('button', { name: '检查更新' }),
+    )
+    await waitFor(() =>
+      expect(checkForUpdateMock).toHaveBeenCalledTimes(1),
+    )
+    await waitFor(() =>
+      expect(statusLine().textContent).toBe('当前已是最新版本 0.1.0'),
+    )
+    expect(useUpdateStore.getState().manual).toBe(true)
+  })
+
+  it('状态行：尚未检查 / 检查中 / 发现新版本 / 已跳过', () => {
+    openDialog()
+    expect(statusLine().textContent).toBe('尚未检查')
+
+    setUpdateState({ phase: 'checking' })
+    expect(statusLine().textContent).toBe('检查中…')
+    expect(
+      (
+        within(section('about')).getByRole('button', {
+          name: '检查更新',
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true)
+
+    setUpdateState({
+      phase: 'available',
+      info: makePending('1.4.0'),
+      promptOpen: false,
+    })
+    expect(statusLine().textContent).toBe('发现新版本 1.4.0')
+
+    act(() => {
+      useUpdateSettings.setState({ skippedVersion: '1.4.0' })
+    })
+    expect(statusLine().textContent).toBe('已跳过版本 1.4.0')
+  })
+
+  it('下载/安装期间检查按钮禁用', () => {
+    openDialog()
+    for (const phase of ['downloading', 'installing'] as const) {
+      setUpdateState({
+        phase,
+        info: makePending('1.4.0'),
+        promptOpen: true,
+      })
+      expect(
+        (
+          within(section('about')).getByRole('button', {
+            name: '检查更新',
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true)
+    }
+  })
+
+  it('检查失败显示固定摘要与按 code 映射的原因，不渲染原始 message', () => {
+    openDialog()
+    setUpdateState({
+      phase: 'error',
+      error: { code: 'signature', message: 'raw backend signature detail' },
+      promptOpen: false,
+    })
+    expect(statusLine().textContent).toBe('检查更新失败')
+    const reason = within(section('about')).getByTestId('settings-update-error')
+    expect(reason.textContent).toBe('更新包签名校验失败，已拒绝安装。')
+    expect(within(section('about')).queryByText(/raw backend/)).toBeNull()
+  })
+
+  it('有检查时间时显示上次检查', () => {
+    openDialog()
+    setUpdateState({ lastCheckedAt: '2026-11-26T10:20:30.000Z' })
+    const text = within(section('about')).getByTestId(
+      'settings-update-last-checked',
+    ).textContent
+    expect(text).toContain('上次检查：')
+    expect(text).toContain('2026')
+  })
+
+  it('skippedVersion 非空时显示恢复提示；点击清除并隐藏', () => {
+    act(() => {
+      useUpdateSettings.setState({ skippedVersion: '1.4.0' })
+      useUpdateSettings.getState().skipVersion('1.4.0')
+    })
+    openDialog()
+    const resume = within(section('about')).getByRole('button', {
+      name: '恢复提示',
+    })
+    fireEvent.click(resume)
+    expect(useUpdateSettings.getState().skippedVersion).toBeNull()
+    expect(storedJson(UPDATE_SETTINGS_STORAGE_KEY)).toEqual({
+      autoCheck: true,
+      skippedVersion: null,
+    })
+    expect(
+      within(section('about')).queryByRole('button', { name: '恢复提示' }),
+    ).toBeNull()
+  })
+
+  it('更新提示打开时 Esc 不关闭设置页', () => {
+    openDialog()
+    setUpdateState({
+      phase: 'available',
+      info: makePending('1.4.0'),
+      promptOpen: true,
+    })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.getByTestId('settings-dialog')).toBeTruthy()
   })
 })
 
@@ -2361,6 +2540,33 @@ describe('App 主窗设置入口', () => {
     ).toHaveLength(0)
   })
 
+  it('更新提示打开时全局快捷键不穿透背景工作区', async () => {
+    installAppBackend()
+    render(<App />)
+    await screen.findByRole('button', { name: '设置' })
+
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '1.4.0',
+          notes: null,
+          date: null,
+          download: vi.fn(async () => {}),
+          install: vi.fn(async () => {}),
+          close: vi.fn(async () => {}),
+        },
+        promptOpen: true,
+      })
+    })
+    await screen.findByRole('dialog', { name: '软件更新' })
+
+    fireEvent.keyDown(window, { key: 't', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toEqual([])
+    fireEvent.keyDown(window, { key: '\\', ctrlKey: true })
+    expect(useWorkspace.getState().tabs).toEqual([])
+  })
+
   it('启动时把已保存的并发应用一次（不随重渲染重复）', async () => {
     act(() => {
       useTransferSettingsStore.setState({
@@ -2719,6 +2925,25 @@ describe('CSS 规格', () => {
       expect(invalid, selector).toContain('outline: 1px solid var(--focus-ring)')
       expect(invalid, selector).toContain('outline-offset: 1px')
     }
+  })
+
+  it('关于分区更新开关为直角轨道、44×24 命中区并有可见焦点描边', () => {
+    expect(cssRule('.settings-about-update')).toContain(
+      'border-top: 1px solid var(--line)',
+    )
+    const track = cssRule('.settings-switch-track')
+    expect(track).toContain('width: 44px')
+    expect(track).toContain('height: 24px')
+    expect(track).toContain('border: 1px solid var(--line-strong)')
+    expect(cssRule('.settings-switch-input:checked + .settings-switch-track')).toContain(
+      'background: var(--accent-strong)',
+    )
+    expect(
+      cssRule(
+        '.settings-switch:has(.settings-switch-input:focus) .settings-switch-track',
+      ),
+    ).toContain('outline: 1px solid var(--focus-ring)')
+    expect(cssRule('.settings-update-check')).toContain('height: 44px')
   })
 
   it('说明色对 cell/panel 的对比度 ≥4.5:1（浅色 ≥8:1）', () => {

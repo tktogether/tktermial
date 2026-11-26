@@ -107,6 +107,9 @@ import { clearPersistedPopoutViewContexts } from './features/sftp/sftpViewContex
 import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
 import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
+import UpdateAutoCheck from './features/update/UpdateAutoCheck'
+import UpdateDialog from './features/update/UpdateDialog'
+import { useUpdateStore } from './features/update/updateStore'
 import {
   applyTransferBandwidth,
   applyTransferConcurrency,
@@ -398,6 +401,8 @@ function AppShell() {
   // workspace 页签状态（store 记账，App 簿记会话生命周期）。
   const tabs = useWorkspace((s) => s.tabs)
   const activeTabId = useWorkspace((s) => s.activeTabId)
+  // 更新提示层（Task 4）：打开期间全局快捷键不穿透到背景页签/会话。
+  const updatePromptOpen = useUpdateStore((s) => s.promptOpen)
   // 传输进度/完成事件订阅（Task 11）：正 id 行挂接后端事件，增删跟随。
   useTransferEvents()
   // 在途 open 的代际守卫（按 pane 计）：pane 已关闭/被取代时晚到 resolve 回收。
@@ -514,6 +519,12 @@ function AppShell() {
   useEffect(() => {
     checkVaultStatus()
   }, [checkVaultStatus])
+
+  // 更新提示层（Task 4）是系统级模态：打开时关闭只读的传输总览，避免两层
+  // 焦点陷阱互相抢焦点。设置页由自身让出焦点与 Esc。
+  useEffect(() => {
+    if (updatePromptOpen) setOverviewOpen(false)
+  }, [updatePromptOpen])
 
   // 恢复通知只读取一次：失败静默（不阻断启动），提示可关闭且不重复弹出。
   useEffect(() => {
@@ -1906,6 +1917,8 @@ function AppShell() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (vaultStatus !== 'unlocked') return
+      // 更新提示层打开时全局键位全部让出（Esc/Enter 归提示层）。
+      if (updatePromptOpen) return
       // 确认对话框打开时不接管全局键位（对话框内 Enter/Esc 归对话框；
       // 焦点意外落在层外时本守卫兜底）。焦点在对话框内时对话框已阻断
       // 冒泡，本守卫主要覆盖焦点逃逸的边缘情况。
@@ -1956,6 +1969,7 @@ function AppShell() {
     overviewOpen,
     runTitleAction,
     splitActive,
+    updatePromptOpen,
     vaultStatus,
   ])
 
@@ -2625,6 +2639,10 @@ function AppShell() {
         onClose={() => setOverviewOpen(false)}
         bookmarks={overviewBookmarks}
       />
+      {/* 更新提示与启动自动检查（Task 4）：仅在解锁后的主布局挂载；提示层
+       * 位于总览/设置之上，主机指纹与确认对话框（alertdialog）仍在其上。 */}
+      <UpdateAutoCheck />
+      <UpdateDialog />
       {/* 主机指纹确认（Round 10/S3/S4）：
        * 首连：信任 → known_hosts 记录并继续连接；取消 → 中止且不写入。
        * 变更：勾选核实并确认 → CAS 更新记录后继续；取消并断开 → 中止且
