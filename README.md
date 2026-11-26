@@ -2,11 +2,30 @@
 
 # TKtermial
 
-跨平台 SSH 终端客户端（Windows / Linux，Android 在规划中）。基于 Tauri 2 + Rust 核心 + xterm.js。
+跨平台 SSH 终端客户端（Windows；Android 在规划中；Linux 不作为交付目标）。基于 Tauri 2 + Rust 核心 + xterm.js。
+
+## 下载与安装
+
+Windows 安装包发布在 [Releases](https://github.com/tktogether/tktermial/releases/latest)。下载名称形如 `*-setup.exe` 的安装包并运行；安装范围为当前用户。每个 Release 提供 `SHA256SUMS`，可在安装前核对下载文件。
+
+## 自动更新
+
+已安装的版本会在应用内检查签名更新包并提示安装。更新安装会退出应用，当前终端会话会中断。更新签名与发布流程见 [发布运维手册](docs/ops/release-runbook.md)，版本发布说明位于 [docs/releases](docs/releases)。
+
+## 构建
+
+需要 Node.js 24、pnpm 10.22、Rust stable（含 rustfmt 与 clippy）以及 WebView2 运行时。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm tauri build
+```
+
+安装包输出到 `target/release/bundle/`。CI 与发布工作流位于 [`.github/workflows`](.github/workflows)。
 
 ## 状态
 
-项目处于早期开发阶段（M0-M1）。
+项目处于 M2 开发阶段，当前进行文件管理收口。
 
 ## 许可
 

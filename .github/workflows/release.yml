@@ -1,0 +1,212 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的标签（必须已存在），例如 v0.1.0'
+        required: true
+        type: string
+      dry_run:
+        description: '只构建并上传 workflow artifact，不创建 Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  windows-release:
+    name: Windows release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate tag and version
+        shell: pwsh
+        run: |
+          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "无效的发布标签 '$env:TAG'，应为 vMAJOR.MINOR.PATCH"
+          }
+          node scripts/check-release-version.mjs $env:TAG
+
+      - name: Verify release notes and load body
+        id: notes
+        shell: pwsh
+        run: |
+          $notesPath = "docs/releases/$env:TAG.md"
+          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
+            throw "缺少发布说明: $notesPath"
+          }
+          $body = Get-Content -Raw -LiteralPath $notesPath
+          if ([string]::IsNullOrWhiteSpace($body)) {
+            throw "发布说明为空: $notesPath"
+          }
+          $delimiter = 'RELEASE_NOTES_EOF'
+          if ($body -match "(?m)^$delimiter`$") {
+            throw "发布说明包含保留分隔行: $delimiter"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "body<<$delimiter"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value $body
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value $delimiter
+
+      - name: Check signing secrets
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw '未配置 Secrets: TAURI_SIGNING_PRIVATE_KEY'
+          }
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+            throw '未配置 Secrets: TAURI_SIGNING_PRIVATE_KEY_PASSWORD'
+          }
+          Write-Host '签名密钥配置检查通过（未输出密钥内容）'
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.22.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint UI
+        run: pnpm --filter ui lint
+
+      - name: Test UI
+        run: pnpm --filter ui test
+
+      - name: Build UI
+        run: pnpm --filter ui build
+
+      - name: Lint Rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test Rust
+        run: cargo test --workspace
+
+      - name: Build bundles (dry run)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build
+
+      - name: Build and upload draft release
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ env.TAG }}
+          releaseName: TKtermial ${{ env.TAG }}
+          releaseBody: ${{ steps.notes.outputs.body }}
+          releaseDraft: true
+          prerelease: false
+          updaterJsonPreferNsis: true
+          args: ''
+          tauriScript: pnpm tauri
+
+      - name: Verify updater signature version
+        shell: pwsh
+        run: |
+          $bundleDir = 'target/release/bundle/nsis'
+          if (-not (Test-Path -LiteralPath $bundleDir -PathType Container)) {
+            throw "未找到构建产物目录: $bundleDir"
+          }
+          $expected = "version:$($env:TAG.TrimStart('v'))"
+          $sigFiles = @(Get-ChildItem -LiteralPath $bundleDir -Filter '*.sig' -File -Recurse)
+          if ($sigFiles.Count -eq 0) {
+            throw "未找到更新包签名文件（*.sig）: $bundleDir"
+          }
+          foreach ($sigFile in $sigFiles) {
+            $raw = Get-Content -Raw -LiteralPath $sigFile.FullName
+            try {
+              $decodedBytes = [Convert]::FromBase64String($raw.Trim())
+            } catch {
+              throw "$($sigFile.Name) 不是有效的 base64 签名文件: $($_.Exception.Message)"
+            }
+            $decoded = [Text.Encoding]::UTF8.GetString($decodedBytes)
+            $trusted = @($decoded -split "`r?`n" | Where-Object { $_ -like 'trusted comment:*' })
+            if ($trusted.Count -eq 0) {
+              throw "$($sigFile.Name) 解码后缺少 trusted comment"
+            }
+            if (-not ($trusted -match [regex]::Escape($expected))) {
+              throw "$($sigFile.Name) 的 trusted comment 不含 $expected"
+            }
+            Write-Host "签名版本检查通过: $($sigFile.Name)"
+          }
+
+      - name: Update draft release notes
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit $env:TAG --notes-file "docs/releases/$env:TAG.md"
+
+      - name: Generate SHA256SUMS
+        shell: pwsh
+        run: |
+          $bundleDir = 'target/release/bundle/nsis'
+          $files = @(Get-ChildItem -LiteralPath $bundleDir -File -Recurse | Sort-Object FullName)
+          if ($files.Count -eq 0) {
+            throw "没有可校验的构建产物: $bundleDir"
+          }
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          $lines | Set-Content -LiteralPath 'SHA256SUMS' -Encoding ascii
+          Get-Content -LiteralPath 'SHA256SUMS'
+
+      - name: Upload SHA256SUMS to release
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload $env:TAG SHA256SUMS --clobber
+
+      - name: Upload dry-run artifacts
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tktermial-${{ env.TAG }}-dry-run
+          path: |
+            target/release/bundle/**
+            SHA256SUMS
+          if-no-files-found: error
