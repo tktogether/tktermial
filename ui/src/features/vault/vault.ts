@@ -17,6 +17,7 @@ export type VaultErrorCode =
   | 'weak_passphrase'
   | 'corrupt'
   | 'io'
+  | 'recovery_incomplete'
   | 'already_exists'
   | 'legacy_migration_required'
   | 'invalid_state'
@@ -33,6 +34,7 @@ const VAULT_ERROR_CODES: readonly VaultErrorCode[] = [
   'weak_passphrase',
   'corrupt',
   'io',
+  'recovery_incomplete',
   'already_exists',
   'legacy_migration_required',
   'invalid_state',
@@ -106,6 +108,8 @@ export function vaultErrorMessageKey(code: VaultErrorCode): string {
       return 'vault.corrupt'
     case 'io':
       return 'vault.io'
+    case 'recovery_incomplete':
+      return 'vault.recoveryIncomplete'
     case 'already_exists':
       return 'vault.alreadyExists'
     case 'invalid_state':
@@ -176,4 +180,29 @@ export function changeMasterPassphrase(
   return invoke('vault_change_master', { currentPassword, newPassword }).then(
     () => undefined,
   )
+}
+
+/** 启动时损坏主机目录文件被隔离后的恢复通知（G2-01）。 */
+export interface BookmarksRecoveryNotice {
+  /** 数据目录下的备份文件名（界面只显示该名称）。 */
+  backup_file: string
+  /** 备份文件完整路径（仅用于“在资源管理器中显示”）。 */
+  backup_path: string
+}
+
+/**
+ * 读取恢复通知：后端实际结构为 `{ backupFile, backupPath }`（camelCase），
+ * 兼容旧/简报中的 `{ backup_file, backup_path }`（camelCase 优先）。无通知返回 null。
+ */
+export function fetchBookmarksRecoveryNotice(): Promise<BookmarksRecoveryNotice | null> {
+  return invoke<unknown>('bookmarks_recovery_notice').then((raw) => {
+    if (typeof raw !== 'object' || raw === null) return null
+    const record = raw as Record<string, unknown>
+    const backupFile = record.backupFile ?? record.backup_file
+    const backupPath = record.backupPath ?? record.backup_path
+    if (typeof backupFile !== 'string' || typeof backupPath !== 'string') {
+      return null
+    }
+    return { backup_file: backupFile, backup_path: backupPath }
+  })
 }

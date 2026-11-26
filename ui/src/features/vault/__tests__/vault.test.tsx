@@ -26,6 +26,7 @@ import { failureForCode } from '../../terminal/session'
 import {
   changeMasterPassphrase,
   deleteVaultBackup,
+  fetchBookmarksRecoveryNotice,
   listVaultBackups,
   migrateLegacyVault,
   parseVaultError,
@@ -590,6 +591,9 @@ describe('vault.ts 结构化错误与命令契约（G3）', () => {
     expect(parseVaultError('credential vault: bad passphrase').code).toBe('bad_passphrase')
     expect(parseVaultError('credential vault is corrupt: invalid header').code).toBe('corrupt')
     expect(parseVaultError('credential vault io error: disk full').code).toBe('io')
+    expect(parseVaultError({ code: 'recovery_incomplete', message: 'x' }).code).toBe(
+      'recovery_incomplete',
+    )
     expect(parseVaultError('weak passphrase: too short').code).toBe('weak_passphrase')
     expect(parseVaultError('credential vault already exists').code).toBe('already_exists')
     expect(
@@ -641,6 +645,32 @@ describe('vault.ts 结构化错误与命令契约（G3）', () => {
 
     invokeMock.mockResolvedValueOnce(undefined)
     await expect(listVaultBackups()).resolves.toEqual([])
+  })
+
+  it('bookmarks_recovery_notice：实际 camelCase 优先，snake_case 兜底，null 原样返回', async () => {
+    invokeMock.mockResolvedValueOnce({
+      backupFile: 'bookmarks.json.bak-2',
+      backupPath: 'D:\\data\\bookmarks.json.bak-2',
+      backup_file: 'ignored.json',
+      backup_path: 'D:\\ignored.json',
+    })
+    await expect(fetchBookmarksRecoveryNotice()).resolves.toEqual({
+      backup_file: 'bookmarks.json.bak-2',
+      backup_path: 'D:\\data\\bookmarks.json.bak-2',
+    })
+    expect(invokeMock).toHaveBeenCalledWith('bookmarks_recovery_notice')
+
+    invokeMock.mockResolvedValueOnce({
+      backup_file: 'bookmarks.json.bak-3',
+      backup_path: 'D:\\data\\bookmarks.json.bak-3',
+    })
+    await expect(fetchBookmarksRecoveryNotice()).resolves.toEqual({
+      backup_file: 'bookmarks.json.bak-3',
+      backup_path: 'D:\\data\\bookmarks.json.bak-3',
+    })
+
+    invokeMock.mockResolvedValueOnce(null)
+    await expect(fetchBookmarksRecoveryNotice()).resolves.toBeNull()
   })
 })
 

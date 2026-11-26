@@ -2813,6 +2813,59 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   padding: 0 10px;
   font: 12px/1 var(--font-ui);
 }
+.vault-backup-status {
+  margin: 0;
+  font: 12px/1.5 var(--font-ui);
+  color: var(--green-text);
+}
+.vault-policy {
+  margin: 0;
+  font: 500 12px/1.5 var(--font-ui);
+  color: var(--warn);
+}
+.vault-link:disabled {
+  color: var(--disabled-text);
+  text-decoration: none;
+  cursor: default;
+}
+.vault-recovery-backups { display: flex; flex-direction: column; gap: 8px; }
+.vault-backup-error-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.vault-backup-error-row .overlay-error { flex: 1 1 200px; }
+/* 主机目录损坏恢复通知（G2-01）：warn 边框 + 可关闭；不阻塞解锁/主流程。 */
+.recovery-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  width: min(560px, calc(100vw - 32px));
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--warn);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--text);
+}
+.recovery-notice-text { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+.recovery-notice-error { flex-basis: 100%; color: var(--danger-text); }
+.recovery-notice-actions { display: flex; align-items: center; gap: 6px; }
+.recovery-notice-action {
+  min-height: 32px;
+  padding: 0 10px;
+  font: 12px/1 var(--font-ui);
+}
+.recovery-notice-close { width: 32px; height: 32px; }
+/* 主界面通知条：贴文件头下缘整行显示，不压缩主区宽度。 */
+.app-recovery-notice {
+  width: 100%;
+  max-width: none;
+  flex-shrink: 0;
+  border: 0;
+  border-bottom: 1px solid var(--warn);
+}
 
 /* ===== 凭证库抽屉列表 ===== */
 
@@ -3325,6 +3378,13 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-backup-delete { color: var(--danger-text); }
 .settings-backup-delete:hover { border-color: var(--danger-text); }
+.settings-backup-error-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.settings-backup-error-row .settings-field-error { flex: 1 1 200px; }
 
 /* 关于：四行只读字段，前三行 44px，摘要行可换行增高。 */
 .settings-about-list {

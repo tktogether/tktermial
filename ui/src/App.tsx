@@ -114,8 +114,16 @@ import {
   useTransferSettingsStore,
 } from './features/settings/transferSettings'
 import { readPopoutBootstrap } from './features/sftp/popoutQuery'
-import VaultOverlay from './features/vault/VaultOverlay'
-import { fetchVaultStatus, type VaultStatus } from './features/vault/vault'
+import VaultOverlay, {
+  RecoveryNoticeBar,
+  VaultWindowControls,
+} from './features/vault/VaultOverlay'
+import {
+  fetchBookmarksRecoveryNotice,
+  fetchVaultStatus,
+  type BookmarksRecoveryNotice,
+  type VaultStatus,
+} from './features/vault/vault'
 import { writeClipboardText } from './features/terminal/clipboard'
 import {
   FAVORITES_FILTER_ID,
@@ -261,6 +269,11 @@ function AppShell() {
   const [vaultStatus, setVaultStatus] = useState<'loading' | 'status-error' | VaultStatus>(
     'loading',
   )
+  // 启动时主机目录损坏隔离通知（G2-01）：可关闭，不阻塞解锁/主流程。
+  const [recoveryNotice, setRecoveryNotice] = useState<BookmarksRecoveryNotice | null>(
+    null,
+  )
+  const [recoveryNoticeDismissed, setRecoveryNoticeDismissed] = useState(false)
   const [groups, setGroups] = useState<Group[]>([])
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([])
   const [credentials, setCredentials] = useState<CredentialSummary[]>([])
@@ -501,6 +514,20 @@ function AppShell() {
   useEffect(() => {
     checkVaultStatus()
   }, [checkVaultStatus])
+
+  // 恢复通知只读取一次：失败静默（不阻断启动），提示可关闭且不重复弹出。
+  useEffect(() => {
+    let active = true
+    void fetchBookmarksRecoveryNotice().then(
+      (notice) => {
+        if (active) setRecoveryNotice(notice)
+      },
+      () => {},
+    )
+    return () => {
+      active = false
+    }
+  }, [])
 
   // F3 Task 4 R2：应用重启后后端 session id 可能复用，主窗启动先丢弃上一
   // 进程写入的 `tk-sftp-popout-view`。同一次运行内 popout 关闭重开仍可恢复；
@@ -1934,10 +1961,21 @@ function AppShell() {
 
   // —— 渲染 ——
 
+  const visibleRecoveryNotice = recoveryNoticeDismissed ? null : recoveryNotice
+  const dismissRecoveryNotice = (): void => setRecoveryNoticeDismissed(true)
+
   if (vaultStatus === 'loading') {
     return (
-      <div className="vault-overlay" role="status" aria-live="polite">
-        <span className="vault-status-message">{t('vault.loading')}</span>
+      <div className="vault-overlay">
+        <VaultWindowControls />
+        <RecoveryNoticeBar
+          notice={visibleRecoveryNotice}
+          onDismiss={dismissRecoveryNotice}
+          className="vault-recovery-notice"
+        />
+        <span className="vault-status-message" role="status" aria-live="polite">
+          {t('vault.loading')}
+        </span>
       </div>
     )
   }
@@ -1945,6 +1983,12 @@ function AppShell() {
   if (vaultStatus === 'status-error') {
     return (
       <div className="vault-overlay">
+        <VaultWindowControls />
+        <RecoveryNoticeBar
+          notice={visibleRecoveryNotice}
+          onDismiss={dismissRecoveryNotice}
+          className="vault-recovery-notice"
+        />
         <span className="vault-status-message vault-status-error" role="alert">
           {t('vault.statusError')}
         </span>
@@ -1960,6 +2004,8 @@ function AppShell() {
       <VaultOverlay
         mode={vaultStatus === 'missing' ? 'create' : 'unlock'}
         onUnlocked={() => setVaultStatus('unlocked')}
+        recoveryNotice={visibleRecoveryNotice}
+        onDismissRecoveryNotice={dismissRecoveryNotice}
       />
     )
   }
@@ -2070,6 +2116,11 @@ function AppShell() {
           </div>
         </div>
       </header>
+      <RecoveryNoticeBar
+        notice={visibleRecoveryNotice}
+        onDismiss={dismissRecoveryNotice}
+        className="app-recovery-notice"
+      />
       <div className="app-main">
         {!sidebarCollapsed && (
         <>

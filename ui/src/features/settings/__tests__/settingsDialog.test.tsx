@@ -1920,6 +1920,15 @@ describe('安全分区：修改主口令', () => {
     fireEvent.change(confirmInput(), { target: { value: 'next-passphrase-1' } })
     fireEvent.click(submit())
 
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain(
+      '旧主口令立即失效；不会自动备份当前凭证库；已复制到外部的旧库/备份仍可被旧口令解密；确定修改？',
+    )
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'vault_change_master'),
+    ).toBe(false)
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认修改' }))
+
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith('vault_change_master', {
         currentPassword: 'current-passphrase',
@@ -1937,6 +1946,26 @@ describe('安全分区：修改主口令', () => {
     expect(within(security()).queryByRole('alert')).toBeNull()
   })
 
+  it('取消确认：不调用命令、字段保留、不显示成功状态', async () => {
+    openDialog()
+    fireEvent.change(currentInput(), { target: { value: 'current-passphrase' } })
+    fireEvent.change(newInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.change(confirmInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.click(submit())
+
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'vault_change_master'),
+    ).toBe(false)
+    expect(currentInput().value).toBe('current-passphrase')
+    expect(newInput().value).toBe('next-passphrase-1')
+    expect(
+      within(security()).getByTestId('settings-change-master-status').textContent,
+    ).toBe('')
+  })
+
   it('当前口令错误：按 code 本地化并保留输入，不渲染后端 message', async () => {
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'vault_change_master') {
@@ -1949,6 +1978,8 @@ describe('安全分区：修改主口令', () => {
     fireEvent.change(newInput(), { target: { value: 'next-passphrase-1' } })
     fireEvent.change(confirmInput(), { target: { value: 'next-passphrase-1' } })
     fireEvent.click(submit())
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认修改' }))
 
     const alert = await within(security()).findByRole('alert')
     expect(alert.textContent).toBe('主口令错误，请重试。')
@@ -1988,6 +2019,8 @@ describe('安全分区：修改主口令', () => {
     fireEvent.change(newInput(), { target: { value: 'next-passphrase-1' } })
     fireEvent.change(confirmInput(), { target: { value: 'next-passphrase-1' } })
     fireEvent.click(submit())
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认修改' }))
 
     const form = security().querySelector('form') as HTMLFormElement
     await waitFor(() => expect(form.getAttribute('aria-busy')).toBe('true'))
@@ -2065,6 +2098,117 @@ describe('安全分区：备份列表', () => {
         path: vaultBackup.path,
       }),
     )
+  })
+
+  it('加载中显示文案，完成后进入空态', async () => {
+    const pending = deferred<unknown[]>()
+    invokeMock.mockImplementation((command: string) =>
+      command === 'vault_list_backups' ? pending.promise : Promise.resolve(undefined),
+    )
+    openDialog()
+    const loading = await within(security()).findByTestId('settings-backups-loading')
+    expect(loading.textContent).toBe('正在读取备份列表…')
+    await act(async () => {
+      pending.resolve([])
+      await pending.promise
+    })
+    expect(
+      await within(security()).findByTestId('settings-backups-empty'),
+    ).toBeTruthy()
+  })
+
+  it('加载失败显示错误与重试；重试成功后显示列表', async () => {
+    let fail = true
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_list_backups') {
+        if (fail) throw { code: 'io', message: 'list failed' }
+        return [vaultBackup]
+      }
+      return undefined
+    })
+    openDialog()
+    const error = await within(security()).findByTestId('settings-backup-load-error')
+    expect(error.getAttribute('role')).toBe('alert')
+    expect(error.textContent).toBe('无法读写凭证库，请检查磁盘空间或权限。')
+    expect(within(security()).queryByTestId('settings-backups-empty')).toBeNull()
+
+    fail = false
+    fireEvent.click(within(security()).getByTestId('settings-backup-retry'))
+    expect(
+      await within(security()).findByTestId(`settings-backup-${vaultBackup.name}`),
+    ).toBeTruthy()
+    expect(within(security()).queryByTestId('settings-backup-load-error')).toBeNull()
+  })
+
+  it('删除成功但刷新失败：保留成功状态、行已移除、刷新错误可重试', async () => {
+    let listCalls = 0
+    let refreshFails = true
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_list_backups') {
+        listCalls += 1
+        if (listCalls === 1) return [vaultBackup]
+        if (refreshFails) throw { code: 'io', message: 'refresh failed' }
+        return []
+      }
+      return undefined
+    })
+    openDialog()
+    const row = await within(security()).findByTestId(
+      `settings-backup-${vaultBackup.name}`,
+    )
+    fireEvent.click(within(row).getByRole('button', { name: '删除备份' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除备份' }))
+
+    await waitFor(() =>
+      expect(
+        within(security()).getByTestId('settings-backup-status').textContent,
+      ).toBe('已删除备份。'),
+    )
+    expect(
+      within(security()).queryByTestId(`settings-backup-${vaultBackup.name}`),
+    ).toBeNull()
+    expect(within(security()).getByTestId('settings-backup-load-error').textContent).toBe(
+      '无法读写凭证库，请检查磁盘空间或权限。',
+    )
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'vault_delete_backup'),
+    ).toHaveLength(1)
+
+    refreshFails = false
+    fireEvent.click(within(security()).getByTestId('settings-backup-retry'))
+    expect(
+      await within(security()).findByTestId('settings-backups-empty'),
+    ).toBeTruthy()
+    expect(within(security()).queryByTestId('settings-backup-load-error')).toBeNull()
+    expect(
+      within(security()).getByTestId('settings-backup-status').textContent,
+    ).toBe('已删除备份。')
+  })
+
+  it('删除请求进行中：行级按钮显示删除中并禁用', async () => {
+    const pending = deferred<undefined>()
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'vault_list_backups') return Promise.resolve([vaultBackup])
+      if (command === 'vault_delete_backup') return pending.promise
+      return Promise.resolve(undefined)
+    })
+    openDialog()
+    const row = await within(security()).findByTestId(
+      `settings-backup-${vaultBackup.name}`,
+    )
+    fireEvent.click(within(row).getByRole('button', { name: '删除备份' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除备份' }))
+
+    const deleting = await within(security()).findByRole('button', {
+      name: '删除中…',
+    })
+    expect((deleting as HTMLButtonElement).disabled).toBe(true)
+    await act(async () => {
+      pending.resolve(undefined)
+      await pending.promise
+    })
   })
 
   it('删除需应用内确认；成功后调用 vault_delete_backup 并刷新列表', async () => {

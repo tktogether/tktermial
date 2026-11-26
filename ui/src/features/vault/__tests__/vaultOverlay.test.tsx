@@ -257,6 +257,160 @@ describe('VaultOverlay 创建与解锁', () => {
   })
 })
 
+describe('VaultOverlay 策略提示与错误字段', () => {
+  it('迁移/重建视图显示“至少 12 个字符”策略提示', async () => {
+    invokeMock.mockRejectedValueOnce({
+      code: 'legacy_migration_required',
+      message: 'migration required',
+    })
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} />)
+    fireEvent.change(vaultInput(), { target: { value: 'legacy-passphrase' } })
+    fireEvent.click(screen.getByRole('button', { name: '解锁' }))
+    await screen.findByRole('heading', { name: '迁移旧版凭证库' })
+    expect(screen.getByText('主口令至少 12 个字符。')).toBeTruthy()
+    cleanup()
+
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }))
+    expect(screen.getByRole('heading', { name: '备份并重建凭证库' })).toBeTruthy()
+    expect(screen.getByText('主口令至少 12 个字符。')).toBeTruthy()
+  })
+
+  it('IO 等表单级错误不标记口令字段 aria-invalid，焦点落到错误文案', async () => {
+    invokeMock.mockRejectedValueOnce({ code: 'io', message: 'disk full' })
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} />)
+    fireEvent.change(vaultInput(), { target: { value: 'some-passphrase' } })
+    fireEvent.click(screen.getByRole('button', { name: '解锁' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe('无法读写凭证库，请检查磁盘空间或权限。')
+    expect(vaultInput().value).toBe('some-passphrase')
+    expect(vaultInput().getAttribute('aria-invalid')).toBeNull()
+    await waitFor(() => expect(document.activeElement).toBe(alert))
+  })
+
+  it('创建错误 already_exists 也是表单错误，不标红口令字段', async () => {
+    invokeMock.mockRejectedValueOnce({
+      code: 'already_exists',
+      message: 'credential vault already exists',
+    })
+    render(<VaultOverlay mode="create" onUnlocked={vi.fn()} />)
+    fireEvent.change(vaultInput(), { target: { value: 'correct-passphrase' } })
+    fireEvent.change(confirmInput(), { target: { value: 'correct-passphrase' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建' }))
+
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      '凭证库已存在，请重新检查状态或重启应用。',
+    )
+    expect(vaultInput().getAttribute('aria-invalid')).toBeNull()
+    expect(confirmInput().getAttribute('aria-invalid')).toBeNull()
+  })
+})
+
+describe('VaultOverlay 重建恢复与备份重试', () => {
+  it('recovery_incomplete：本地化文案、保留输入并提供备份列表显示入口', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_rebuild') {
+        throw { code: 'recovery_incomplete', message: 'raw backend detail' }
+      }
+      if (command === 'vault_list_backups') return [BACKUP_VAULT]
+      return undefined
+    })
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }))
+    fireEvent.change(vaultInput(), { target: { value: 'new-master-passphrase' } })
+    fireEvent.change(confirmInput(), { target: { value: 'new-master-passphrase' } })
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe(
+      '重建失败，旧库可能已被替换；请使用备份列表恢复。',
+    )
+    expect(alert.textContent).not.toContain('raw backend detail')
+    expect(vaultInput().value).toBe('new-master-passphrase')
+    expect(vaultInput().getAttribute('aria-invalid')).toBeNull()
+    const recovery = await screen.findByTestId('vault-recovery-backups')
+    expect(recovery.textContent).toContain(BACKUP_VAULT.name)
+    fireEvent.click(
+      within(recovery).getByRole('button', { name: '在资源管理器中显示备份' }),
+    )
+    expect(invokeMock).toHaveBeenCalledWith('local_reveal_path', {
+      path: BACKUP_VAULT.path,
+    })
+  })
+
+  it('重建成功但备份路径查询失败：显示独立错误与重试，重试后按钮可用', async () => {
+    let listCalls = 0
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_rebuild') {
+        return {
+          backup_vault_file: BACKUP_VAULT.name,
+          backup_bookmarks_file: null,
+          cleared_bookmarks: 1,
+        }
+      }
+      if (command === 'vault_list_backups') {
+        listCalls += 1
+        if (listCalls === 1) throw { code: 'io', message: 'list failed' }
+        return [BACKUP_VAULT]
+      }
+      return undefined
+    })
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }))
+    fireEvent.change(vaultInput(), { target: { value: 'new-master-passphrase' } })
+    fireEvent.change(confirmInput(), { target: { value: 'new-master-passphrase' } })
+    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
+
+    expect(
+      await screen.findByText('无法读写凭证库，请检查磁盘空间或权限。'),
+    ).toBeTruthy()
+    const show = screen.getByRole('button', {
+      name: '在资源管理器中显示备份',
+    }) as HTMLButtonElement
+    expect(show.disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() =>
+      expect(
+        (
+          screen.getByRole('button', {
+            name: '在资源管理器中显示备份',
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    )
+    expect(
+      screen.queryByText('无法读写凭证库，请检查磁盘空间或权限。'),
+    ).toBeNull()
+  })
+
+  it('解锁 busy 时恢复入口禁用，晚到成功不切换视图', async () => {
+    const pending = deferred<void>()
+    const onUnlocked = vi.fn()
+    invokeMock.mockImplementationOnce(() => pending.promise)
+    render(<VaultOverlay mode="unlock" onUnlocked={onUnlocked} />)
+    fireEvent.change(vaultInput(), { target: { value: 'typed-passphrase' } })
+    fireEvent.click(screen.getByRole('button', { name: '解锁' }))
+
+    const recover = screen.getByRole('button', {
+      name: '无法解锁？备份并重建凭证库',
+    }) as HTMLButtonElement
+    expect(recover.disabled).toBe(true)
+    fireEvent.click(recover)
+    expect(screen.getByRole('heading', { name: '解锁凭证库' })).toBeTruthy()
+
+    await act(async () => {
+      pending.resolve(undefined)
+      await pending.promise
+    })
+    await waitFor(() => expect(onUnlocked).toHaveBeenCalledTimes(1))
+    expect(screen.getByRole('heading', { name: '解锁凭证库' })).toBeTruthy()
+    expect(vaultInput().value).toBe('typed-passphrase')
+  })
+})
+
 describe('VaultOverlay 备份并重建', () => {
   function enterRebuild(): void {
     render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} />)
@@ -439,6 +593,9 @@ describe('App 凭证库状态探测', () => {
 
     expect(screen.getByText('正在读取凭证库…')).toBeTruthy()
     expect(screen.queryByRole('form')).toBeNull()
+    expect(screen.getByRole('button', { name: '最小化' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '退出应用' })).toBeTruthy()
+    expect(document.querySelector('[data-tauri-drag-region]')).not.toBeNull()
     await act(async () => {
       pending.resolve({ status: 'missing' })
       await pending.promise
@@ -456,6 +613,8 @@ describe('App 凭证库状态探测', () => {
       await screen.findByText('无法读取凭证库状态。'),
     ).toBeTruthy()
     expect(screen.getByRole('button', { name: '重新检查' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '最小化' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '退出应用' })).toBeTruthy()
     expect(screen.queryByRole('form', { name: '解锁凭证库' })).toBeNull()
 
     invokeMock.mockResolvedValueOnce({ status: 'locked' })
@@ -487,5 +646,74 @@ describe('App 凭证库状态探测', () => {
     render(<App />)
     expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy()
     expect(screen.queryByRole('heading', { name: '解锁凭证库' })).toBeNull()
+  })
+
+  it('损坏主机目录通知（snake_case 兜底）：可见、可显示备份、可关闭；无通知不渲染', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') return { status: 'locked' }
+      if (command === 'bookmarks_recovery_notice') {
+        return {
+          backup_file: 'bookmarks.json.bak-1700000000000',
+          backup_path: 'D:\\data\\bookmarks.json.bak-1700000000000',
+        }
+      }
+      return undefined
+    })
+    render(<App />)
+
+    const notice = await screen.findByTestId('recovery-notice')
+    expect(notice.textContent).toContain(
+      '主机目录文件损坏，已备份为 bookmarks.json.bak-1700000000000；主机列表为空',
+    )
+    fireEvent.click(
+      within(notice).getByRole('button', { name: '在资源管理器中显示备份' }),
+    )
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('local_reveal_path', {
+        path: 'D:\\data\\bookmarks.json.bak-1700000000000',
+      }),
+    )
+    fireEvent.click(within(notice).getByRole('button', { name: '关闭提示' }))
+    await waitFor(() =>
+      expect(screen.queryByTestId('recovery-notice')).toBeNull(),
+    )
+    cleanup()
+
+    invokeMock.mockReset()
+    invokeMock.mockImplementation(async (command: string) =>
+      command === 'vault_status' ? { status: 'locked' } : undefined,
+    )
+    render(<App />)
+    await screen.findByRole('heading', { name: '解锁凭证库' })
+    expect(screen.queryByTestId('recovery-notice')).toBeNull()
+  })
+
+  it('实际 camelCase 通知在解锁后主界面仍可见并优先解析', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'vault_status':
+          return { status: 'unlocked' }
+        case 'bookmarks_recovery_notice':
+          return {
+            backupFile: 'bookmarks.json.bak-42',
+            backupPath: 'D:\\data\\bookmarks.json.bak-42',
+          }
+        case 'bookmarks_list':
+        case 'groups_list':
+        case 'credentials_list':
+        case 'known_hosts_list':
+        case 'transfer_list':
+          return []
+        case 'shell_probe':
+          return 'pwsh'
+        default:
+          return undefined
+      }
+    })
+    render(<App />)
+
+    const notice = await screen.findByTestId('recovery-notice')
+    expect(notice.textContent).toContain('bookmarks.json.bak-42')
+    expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy()
   })
 })

@@ -8,6 +8,9 @@
 //! 口令仅存于本组件表单状态；错误按结构化 code 本地化，不渲染后端 message。
 //! 除 bad_passphrase 外错误保留输入；bad_passphrase 清空并回焦。IME 组合态
 //! Enter 不提交。覆盖层提供最小化/关闭按钮与顶部拖动区。
+//!
+//! 恢复竞态（G3 R1）：提交使用请求序号 + 视图令牌，晚到响应不得改写已切换
+//! 的视图；busy 期间“无法解锁？”不可用。消息/备份刷新失败均可就地重试。
 
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -24,6 +27,7 @@ import {
   rebuildVault,
   unlockVault,
   vaultErrorMessageKey,
+  type BookmarksRecoveryNotice,
   type VaultBackupInfo,
   type VaultRebuildResult,
 } from './vault'
@@ -32,16 +36,20 @@ export interface VaultOverlayProps {
   mode: 'create' | 'unlock'
   /** 解锁/创建/迁移/重建完成后进入应用。 */
   onUnlocked: () => void
+  /** 启动时主机目录损坏隔离通知（可选；仅展示，不阻塞解锁）。 */
+  recoveryNotice?: BookmarksRecoveryNotice | null
+  /** 关闭通知（由上层保持已关闭状态）。 */
+  onDismissRecoveryNotice?: () => void
 }
 
 type VaultView = 'create' | 'unlock' | 'migrate' | 'rebuild'
 
-/** 口令策略下限（与后端 validate_new_master 一致）。 */
+/** 口令策略下限（与后端 validate_new_master 一致，按字符计）。 */
 const MIN_PASSPHRASE_LENGTH = 12
 
 interface VaultErrorState {
   text: string
-  /** 错误归属字段（aria-invalid/describedby）；null=仅保留输入不标记字段。 */
+  /** 字段级错误归属；null=表单级错误（聚焦错误文案，不标记口令字段）。 */
   field: 'password' | 'confirm' | 'both' | null
 }
 
@@ -51,7 +59,103 @@ interface BackupRow {
   path: string | null
 }
 
-export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
+/** 无边框窗口的拖动区与最小化/退出按钮（覆盖层与 App 状态页共用）。 */
+export function VaultWindowControls() {
+  const { t } = useTranslation()
+  return (
+    <>
+      <span className="vault-drag-strip" data-tauri-drag-region aria-hidden="true" />
+      <div className="vault-window-controls">
+        <button
+          type="button"
+          className="icon-btn vault-window-btn"
+          aria-label={t('vault.minimize')}
+          title={t('vault.minimize')}
+          onClick={() => void minimizeWindow()}
+        >
+          <Minus size={14} strokeWidth={1.5} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn vault-window-btn"
+          aria-label={t('vault.exit')}
+          title={t('vault.exit')}
+          onClick={() => void closeWindow()}
+        >
+          <X size={14} strokeWidth={1.5} />
+        </button>
+      </div>
+    </>
+  )
+}
+
+/** 主机目录损坏恢复通知：可关闭，不阻塞解锁/主流程。 */
+export function RecoveryNoticeBar({
+  notice,
+  onDismiss,
+  className,
+}: {
+  notice: BookmarksRecoveryNotice | null
+  onDismiss?: () => void
+  className?: string
+}) {
+  const { t } = useTranslation()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  if (notice === null) return null
+  const reveal = (): void => {
+    setBusy(true)
+    setError(null)
+    void invoke('local_reveal_path', { path: notice.backup_path })
+      .catch(() => {
+        setError(t('vault.recoveryRevealFailed'))
+      })
+      .finally(() => setBusy(false))
+  }
+  return (
+    <div
+      className={`recovery-notice${className === undefined ? '' : ` ${className}`}`}
+      data-testid="recovery-notice"
+    >
+      <span className="recovery-notice-text" role="status">
+        {t('vault.recoveryNotice', { name: notice.backup_file })}
+      </span>
+      {error !== null && (
+        <span className="recovery-notice-error" role="alert">
+          {error}
+        </span>
+      )}
+      <div className="recovery-notice-actions">
+        <button
+          type="button"
+          className="btn recovery-notice-action"
+          disabled={busy}
+          onClick={reveal}
+        >
+          {t('vault.showBackup')}
+        </button>
+        {onDismiss !== undefined && (
+          <button
+            type="button"
+            className="icon-btn recovery-notice-close"
+            aria-label={t('vault.dismissNotice')}
+            title={t('vault.dismissNotice')}
+            onClick={onDismiss}
+          >
+            <X size={14} strokeWidth={1.5} />
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export default function VaultOverlay({
+  mode,
+  onUnlocked,
+  recoveryNotice = null,
+  onDismissRecoveryNotice,
+}: VaultOverlayProps) {
   const { t } = useTranslation()
   const idSeed = useId()
   const [view, setView] = useState<VaultView>(mode)
@@ -64,9 +168,19 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
   const [rebuildBackups, setRebuildBackups] = useState<VaultBackupInfo[]>([])
   const [removedBackups, setRemovedBackups] = useState<string[]>([])
   const [backupError, setBackupError] = useState<string | null>(null)
+  const [backupStatus, setBackupStatus] = useState<string | null>(null)
+  const [backupLoading, setBackupLoading] = useState(false)
+  const [deletingBackup, setDeletingBackup] = useState<string | null>(null)
+  const [recoveryIncomplete, setRecoveryIncomplete] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<BackupRow | null>(null)
   const passwordRef = useRef<HTMLInputElement>(null)
   const confirmRef = useRef<HTMLInputElement>(null)
+  const errorRef = useRef<HTMLParagraphElement>(null)
+  const enterAppRef = useRef<HTMLButtonElement>(null)
+  const busyRef = useRef(false)
+  // 请求序号 + 视图令牌：晚到响应不得污染已切换视图或新输入。
+  const requestSeqRef = useRef(0)
+  const viewRef = useRef<VaultView>(mode)
   const titleId = `${idSeed}-title`
   const hintId = `${idSeed}-hint`
   const errorId = `${idSeed}-error`
@@ -96,38 +210,64 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
         : view === 'migrate'
           ? 'vault.migrateAction'
           : 'vault.rebuildAction'
-  const busyKey = view === 'unlock' ? 'vault.busyUnlock' : 'vault.busyCreate'
+  const busyKey =
+    view === 'unlock'
+      ? 'vault.busyUnlock'
+      : view === 'migrate'
+        ? 'vault.busyMigrate'
+        : view === 'rebuild'
+          ? 'vault.busyRebuild'
+          : 'vault.busyCreate'
 
-  /** 切换视图并丢弃上次输入/错误（迁移/重建是新的口令上下文）。 */
+  /** 切换视图并丢弃上次输入/错误；同时作废在途请求。 */
   const showView = useCallback((next: VaultView): void => {
+    requestSeqRef.current += 1
+    viewRef.current = next
     setView(next)
     setPassword('')
     setConfirm('')
     setError(null)
     setBackupError(null)
+    setBackupStatus(null)
     setRebuildChecked(false)
+    setRecoveryIncomplete(false)
   }, [])
 
   // 视图切换后把焦点放回主口令（迁移由解锁错误触发，焦点原本在口令框）。
   useEffect(() => {
+    if (busyRef.current) return
     passwordRef.current?.focus()
   }, [view])
 
+  // 表单级错误（非口令字段）：焦点落到错误文案，读屏与键盘都能定位。
+  useEffect(() => {
+    if (error !== null && error.field === null) errorRef.current?.focus()
+  }, [error])
+
+  // 重建成功：焦点进入“进入应用”，避免落在已消失的提交按钮。
+  useEffect(() => {
+    if (rebuildResult !== null) enterAppRef.current?.focus()
+  }, [rebuildResult])
+
   const loadBackups = useCallback(async (): Promise<void> => {
+    setBackupLoading(true)
+    setBackupError(null)
     try {
       const list = await listVaultBackups()
       setRebuildBackups(list)
     } catch (raw) {
       const payload = parseVaultError(raw)
       setBackupError(t(vaultErrorMessageKey(payload.code)))
+    } finally {
+      setBackupLoading(false)
     }
   }, [t])
 
-  // 重建成功：按名称在备份列表中定位路径（结果本身只含文件名）。
+  // 重建成功/恢复不完整：按名称在备份列表中定位路径（结果只含文件名）。
   useEffect(() => {
-    if (rebuildResult === null) return
+    if (rebuildResult === null && !recoveryIncomplete) return
     void loadBackups()
-  }, [rebuildResult, loadBackups])
+  }, [rebuildResult, recoveryIncomplete, loadBackups])
 
   const revealBackup = (path: string): void => {
     setBackupError(null)
@@ -140,26 +280,33 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
   const performDeleteBackup = async (row: BackupRow): Promise<void> => {
     setPendingDelete(null)
     setBackupError(null)
+    setBackupStatus(null)
+    setDeletingBackup(row.name)
     try {
       await deleteVaultBackup(row.name)
       setRemovedBackups((previous) => [...previous, row.name])
+      setBackupStatus(t('settings.backupDeleted'))
+      // 删除已成功；刷新失败只作为独立错误 + 重试，不回滚成功状态。
       await loadBackups()
     } catch (raw) {
       const payload = parseVaultError(raw)
       setBackupError(t(vaultErrorMessageKey(payload.code)))
+    } finally {
+      setDeletingBackup(null)
     }
   }
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
-    if (busy) return
+    if (busyRef.current) return
+    if (view === 'rebuild' && !rebuildChecked) return
     if (password === '') {
       setError({ text: t('vault.passwordEmpty'), field: 'password' })
       passwordRef.current?.focus()
       return
     }
     if (isCreateLike) {
-      if (password.length < MIN_PASSPHRASE_LENGTH) {
+      if (Array.from(password).length < MIN_PASSPHRASE_LENGTH) {
         setError({ text: t('vault.weakPassphrase'), field: 'password' })
         passwordRef.current?.focus()
         return
@@ -170,30 +317,51 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
         return
       }
     }
+    const requestId = requestSeqRef.current + 1
+    requestSeqRef.current = requestId
+    const submittedView = view
+    busyRef.current = true
     setBusy(true)
     setError(null)
+    setRecoveryIncomplete(false)
     let pending: Promise<unknown>
-    if (view === 'create') pending = createVault(password)
-    else if (view === 'unlock') pending = unlockVault(password)
-    else if (view === 'migrate') pending = migrateLegacyVault(password)
+    if (submittedView === 'create') pending = createVault(password)
+    else if (submittedView === 'unlock') pending = unlockVault(password)
+    else if (submittedView === 'migrate') pending = migrateLegacyVault(password)
     else pending = rebuildVault(password)
     void pending.then(
       (result) => {
-        if (view === 'rebuild') {
-          const rebuild = result as VaultRebuildResult
-          setBusy(false)
+        if (
+          requestSeqRef.current !== requestId ||
+          viewRef.current !== submittedView
+        ) {
+          return
+        }
+        busyRef.current = false
+        setBusy(false)
+        if (submittedView === 'rebuild') {
           setPassword('')
           setConfirm('')
-          setRebuildResult(rebuild)
+          setRebuildResult(result as VaultRebuildResult)
           return
         }
         // 创建/解锁/迁移成功：上层随即切换主界面，口令随组件丢弃。
         onUnlocked()
       },
       (raw: unknown) => {
+        if (
+          requestSeqRef.current !== requestId ||
+          viewRef.current !== submittedView
+        ) {
+          return
+        }
+        busyRef.current = false
         setBusy(false)
         const payload = parseVaultError(raw)
-        if (view === 'unlock' && payload.code === 'legacy_migration_required') {
+        if (
+          submittedView === 'unlock' &&
+          payload.code === 'legacy_migration_required'
+        ) {
           showView('migrate')
           return
         }
@@ -205,8 +373,17 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
           passwordRef.current?.focus()
           return
         }
-        // 其余错误（弱口令/损坏/IO/状态）：保留输入，等待用户修正或重试。
-        setError({ text, field: isCreateLike ? 'password' : null })
+        if (payload.code === 'weak_passphrase') {
+          setError({ text, field: 'password' })
+          passwordRef.current?.focus()
+          return
+        }
+        // 其余错误（损坏/IO/已存在/恢复不完整）：表单级错误，字段不标红；
+        // 口令保留，用户可修正或重试。
+        setError({ text, field: null })
+        if (payload.code === 'recovery_incomplete') {
+          setRecoveryIncomplete(true)
+        }
       },
     )
   }
@@ -243,31 +420,35 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
   }
 
   const successMode = rebuildResult !== null
+  const backupActionsDisabled = backupLoading || deletingBackup !== null
+
+  const backupErrorRow = (): React.ReactNode => {
+    if (backupError === null) return null
+    return (
+      <div className="vault-backup-error-row">
+        <p className="overlay-error" role="alert">
+          {backupError}
+        </p>
+        <button
+          type="button"
+          className="btn vault-backup-action"
+          disabled={backupLoading}
+          onClick={() => void loadBackups()}
+        >
+          {t('vault.retry')}
+        </button>
+      </div>
+    )
+  }
 
   return (
     <div className="vault-overlay">
-      {/* 顶部拖动区：无边框窗口下按住空白拖动（按钮位于其上层，不拦截命中）。 */}
-      <span className="vault-drag-strip" data-tauri-drag-region aria-hidden="true" />
-      <div className="vault-window-controls">
-        <button
-          type="button"
-          className="icon-btn vault-window-btn"
-          aria-label={t('vault.minimize')}
-          title={t('vault.minimize')}
-          onClick={() => void minimizeWindow()}
-        >
-          <Minus size={14} strokeWidth={1.5} />
-        </button>
-        <button
-          type="button"
-          className="icon-btn vault-window-btn"
-          aria-label={t('vault.exit')}
-          title={t('vault.exit')}
-          onClick={() => void closeWindow()}
-        >
-          <X size={14} strokeWidth={1.5} />
-        </button>
-      </div>
+      <VaultWindowControls />
+      <RecoveryNoticeBar
+        notice={recoveryNotice}
+        onDismiss={onDismissRecoveryNotice}
+        className="vault-recovery-notice"
+      />
       {/* 品牌区（Round 8）：等宽字标 + 副行，与文件头语法呼应。 */}
       <div className="vault-brand" aria-hidden="true">
         <span className="vault-brand-mark">TKTERMINAL</span>
@@ -295,7 +476,7 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
           <p className="overlay-hint" role="status">
             {t('vault.rebuildSuccess')}
           </p>
-          {backupRows.length === 0 ? null : (
+          {backupRows.length > 0 && (
             <ul className="vault-backup-list">
               {backupRows.map((row) => (
                 <li className="vault-backup-row" key={row.name}>
@@ -304,14 +485,18 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
                       {row.name}
                     </span>
                     <span className="vault-backup-kind">
-                      {t(row.kind === 'vault' ? 'vault.backupVault' : 'vault.backupBookmarks')}
+                      {t(
+                        row.kind === 'vault'
+                          ? 'vault.backupVault'
+                          : 'vault.backupBookmarks',
+                      )}
                     </span>
                   </div>
                   <div className="vault-backup-actions">
                     <button
                       type="button"
                       className="btn vault-backup-action"
-                      disabled={row.path === null}
+                      disabled={row.path === null || backupActionsDisabled}
                       onClick={() => {
                         if (row.path !== null) revealBackup(row.path)
                       }}
@@ -321,22 +506,36 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
                     <button
                       type="button"
                       className="btn vault-backup-action"
+                      disabled={backupActionsDisabled}
                       onClick={() => setPendingDelete(row)}
                     >
-                      {t('vault.deleteBackup')}
+                      {deletingBackup === row.name
+                        ? t('settings.backupDeleting')
+                        : t('vault.deleteBackup')}
                     </button>
                   </div>
                 </li>
               ))}
             </ul>
           )}
-          {backupError !== null && (
-            <p className="overlay-error" role="alert">
-              {backupError}
+          {backupLoading && (
+            <p className="overlay-hint" role="status">
+              {t('vault.backupListLoading')}
+            </p>
+          )}
+          {backupErrorRow()}
+          {backupStatus !== null && (
+            <p className="vault-backup-status" role="status">
+              {backupStatus}
             </p>
           )}
           <div className="overlay-actions">
-            <button type="button" className="btn btn-primary" onClick={onUnlocked}>
+            <button
+              ref={enterAppRef}
+              type="button"
+              className="btn btn-primary"
+              onClick={onUnlocked}
+            >
               {t('vault.enterApp')}
             </button>
           </div>
@@ -368,6 +567,9 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
           <p className="overlay-hint" id={hintId}>
             {t(hintKey)}
           </p>
+          {(view === 'migrate' || view === 'rebuild') && (
+            <p className="vault-policy">{t('vault.passphrasePolicy')}</p>
+          )}
           <div className="field">
             <label className="field-label" htmlFor={`${idSeed}-password`}>
               {t('vault.password')}
@@ -431,13 +633,60 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
             </label>
           )}
           {error !== null && (
-            <p className="overlay-error" id={errorId} role="alert">
+            <p
+              ref={errorRef}
+              className="overlay-error"
+              id={errorId}
+              role="alert"
+              tabIndex={-1}
+            >
               {error.text}
             </p>
           )}
-          {backupError !== null && (
-            <p className="overlay-error" role="alert">
-              {backupError}
+          {recoveryIncomplete && (
+            <div className="vault-recovery-backups" data-testid="vault-recovery-backups">
+              <p className="overlay-hint">{t('vault.recoveryBackupHint')}</p>
+              {backupLoading ? (
+                <p className="overlay-hint" role="status">
+                  {t('vault.backupListLoading')}
+                </p>
+              ) : rebuildBackups.length === 0 ? (
+                <p className="overlay-hint">{t('vault.backupListEmpty')}</p>
+              ) : (
+                <ul className="vault-backup-list">
+                  {rebuildBackups.map((backup) => (
+                    <li className="vault-backup-row" key={backup.name}>
+                      <div className="vault-backup-main">
+                        <span className="vault-backup-name" title={backup.name}>
+                          {backup.name}
+                        </span>
+                        <span className="vault-backup-kind">
+                          {t(
+                            backup.kind === 'vault'
+                              ? 'vault.backupVault'
+                              : 'vault.backupBookmarks',
+                          )}
+                        </span>
+                      </div>
+                      <div className="vault-backup-actions">
+                        <button
+                          type="button"
+                          className="btn vault-backup-action"
+                          onClick={() => revealBackup(backup.path)}
+                        >
+                          {t('vault.showBackup')}
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {backupErrorRow()}
+            </div>
+          )}
+          {backupStatus !== null && (
+            <p className="vault-backup-status" role="status">
+              {backupStatus}
             </p>
           )}
           <div className="overlay-actions">
@@ -445,6 +694,7 @@ export default function VaultOverlay({ mode, onUnlocked }: VaultOverlayProps) {
               <button
                 type="button"
                 className="vault-link"
+                disabled={busy}
                 onClick={() => showView('rebuild')}
               >
                 {t('vault.recoverAction')}

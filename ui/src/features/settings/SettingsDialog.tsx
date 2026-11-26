@@ -24,6 +24,7 @@
 //! 明确不显示：同步、更新、语言、快捷键等未实现项。
 
 import {
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -840,6 +841,11 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     field: 'current' | 'new' | 'confirm' | null
   } | null>(null)
   const [masterSuccess, setMasterSuccess] = useState<string | null>(null)
+  // 提交前的独立确认（G3 R1）：确认后才调用 vault_change_master。
+  const [pendingMasterChange, setPendingMasterChange] = useState<{
+    currentPassword: string
+    newPassword: string
+  } | null>(null)
   const currentPassphraseRef = useRef<HTMLInputElement>(null)
   const newPassphraseRef = useRef<HTMLInputElement>(null)
   const confirmNewPassphraseRef = useRef<HTMLInputElement>(null)
@@ -851,34 +857,49 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
 
   const [backups, setBackups] = useState<VaultBackupInfo[]>([])
   const [backupsLoading, setBackupsLoading] = useState(true)
+  const [backupLoadError, setBackupLoadError] = useState<string | null>(null)
   const [backupError, setBackupError] = useState<string | null>(null)
   const [backupStatus, setBackupStatus] = useState<string | null>(null)
+  const [deletingBackup, setDeletingBackup] = useState<string | null>(null)
   const [pendingBackupDelete, setPendingBackupDelete] = useState<VaultBackupInfo | null>(
     null,
   )
 
-  // 打开设置即加载备份列表（失败在分区内显示，不阻塞其它设置）。
-  useEffect(() => {
-    let active = true
-    void listVaultBackups().then(
-      (list) => {
-        if (!active) return
-        setBackups(list)
-        setBackupsLoading(false)
-      },
-      (raw: unknown) => {
-        if (!active) return
-        setBackups([])
-        setBackupsLoading(false)
-        setBackupError(t(vaultErrorMessageKey(parseVaultError(raw).code)))
-      },
-    )
-    return () => {
-      active = false
+  /** 备份列表加载（loading/error/empty 三态；失败就地重试）。 */
+  const loadBackups = useCallback(async (): Promise<void> => {
+    setBackupsLoading(true)
+    setBackupLoadError(null)
+    try {
+      const list = await listVaultBackups()
+      if (!aliveRef.current) return
+      setBackups(list)
+    } catch (raw) {
+      if (!aliveRef.current) return
+      setBackupLoadError(t(vaultErrorMessageKey(parseVaultError(raw).code)))
+    } finally {
+      if (aliveRef.current) setBackupsLoading(false)
     }
   }, [t])
 
-  /** 修改主口令：本地校验（空/短/不一致）不发请求；失败按 code 映射文案。 */
+  /** 删除后的静默刷新：失败只置独立错误，不把已成功的删除误判为失败。 */
+  const refreshBackups = useCallback(async (): Promise<void> => {
+    try {
+      const list = await listVaultBackups()
+      if (!aliveRef.current) return
+      setBackups(list)
+      setBackupLoadError(null)
+    } catch (raw) {
+      if (!aliveRef.current) return
+      setBackupLoadError(t(vaultErrorMessageKey(parseVaultError(raw).code)))
+    }
+  }, [t])
+
+  // 打开设置即加载备份列表（失败在分区内显示并可重试，不阻塞其它设置）。
+  useEffect(() => {
+    void loadBackups()
+  }, [loadBackups])
+
+  /** 修改主口令：先本地校验，通过后弹出应用内确认；确认才调用后端。 */
   const submitMasterPassphrase = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     if (masterBusyRef.current) return
@@ -888,7 +909,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
       currentPassphraseRef.current?.focus()
       return
     }
-    if (newPassphrase.length < 12) {
+    if (Array.from(newPassphrase).length < 12) {
       setMasterError({ text: t('vault.weakPassphrase'), field: 'new' })
       newPassphraseRef.current?.focus()
       return
@@ -898,10 +919,25 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
       confirmNewPassphraseRef.current?.focus()
       return
     }
+    setMasterError(null)
+    setPendingMasterChange({
+      currentPassword: currentPassphrase,
+      newPassword: newPassphrase,
+    })
+  }
+
+  /** 确认对话框回调：旧主口令立即失效；不自动备份；外部旧副本仍可解密。 */
+  const performMasterChange = (): void => {
+    const pending = pendingMasterChange
+    if (pending === null) return
+    setPendingMasterChange(null)
     masterBusyRef.current = true
     setMasterBusy(true)
     setMasterError(null)
-    void changeMasterPassphrase(currentPassphrase, newPassphrase).then(
+    void changeMasterPassphrase(
+      pending.currentPassword,
+      pending.newPassword,
+    ).then(
       () => {
         masterBusyRef.current = false
         if (!aliveRef.current) return
@@ -920,10 +956,17 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
         setMasterSuccess(null)
         setMasterError({
           text: t(vaultErrorMessageKey(code)),
-          field: code === 'bad_passphrase' ? 'current' : null,
+          field:
+            code === 'bad_passphrase'
+              ? 'current'
+              : code === 'weak_passphrase'
+                ? 'new'
+                : null,
         })
         if (code === 'bad_passphrase') {
           currentPassphraseRef.current?.focus()
+        } else if (code === 'weak_passphrase') {
+          newPassphraseRef.current?.focus()
         }
       },
     )
@@ -939,21 +982,26 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     })
   }
 
-  /** 删除备份（应用内确认后执行）；成功后刷新列表。 */
+  /** 删除备份（应用内确认后执行）：删除与刷新分开记账——删除成功即提示并
+   * 先移除行，刷新失败仅显示独立错误 + 重试，绝不回退为“删除失败”。 */
   const performDeleteBackup = async (target: VaultBackupInfo): Promise<void> => {
     setPendingBackupDelete(null)
     setBackupError(null)
     setBackupStatus(null)
+    setDeletingBackup(target.name)
     try {
       await deleteVaultBackup(target.name)
-      const list = await listVaultBackups()
       if (!aliveRef.current) return
-      setBackups(list)
+      setBackups((previous) => previous.filter((item) => item.name !== target.name))
       setBackupStatus(t('settings.backupDeleted'))
     } catch (raw) {
       if (!aliveRef.current) return
       setBackupError(t(vaultErrorMessageKey(parseVaultError(raw).code)))
+      return
+    } finally {
+      if (aliveRef.current) setDeletingBackup(null)
     }
+    void refreshBackups()
   }
 
   const formatBackupTime = (modifiedAtMs: number): string =>
@@ -1792,12 +1840,44 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
             <div className="settings-backups-head">
               <span className="settings-label">{t('settings.backupsTitle')}</span>
             </div>
-            {!backupsLoading && backups.length === 0 && (
-              <p className="settings-status-line" data-testid="settings-backups-empty">
-                {t('settings.backupsEmpty')}
+            {backupsLoading ? (
+              <p
+                className="settings-status-line"
+                role="status"
+                data-testid="settings-backups-loading"
+              >
+                {t('settings.backupsLoading')}
               </p>
-            )}
-            {backups.length > 0 && (
+            ) : (
+              <>
+                {backupLoadError !== null && (
+                  <div className="settings-backup-error-row">
+                    <p
+                      className="settings-field-error"
+                      role="alert"
+                      data-testid="settings-backup-load-error"
+                    >
+                      {backupLoadError}
+                    </p>
+                    <button
+                      type="button"
+                      className="btn settings-backup-action"
+                      data-testid="settings-backup-retry"
+                      onClick={() => void loadBackups()}
+                    >
+                      {t('settings.retry')}
+                    </button>
+                  </div>
+                )}
+                {backups.length === 0 && backupLoadError === null && (
+                  <p
+                    className="settings-status-line"
+                    data-testid="settings-backups-empty"
+                  >
+                    {t('settings.backupsEmpty')}
+                  </p>
+                )}
+                {backups.length > 0 && (
               <ul className="settings-backup-list" data-testid="settings-backup-list">
                 {backups.map((backup) => (
                   <li
@@ -1823,6 +1903,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                       <button
                         type="button"
                         className="btn settings-backup-action"
+                        disabled={deletingBackup === backup.name}
                         onClick={() => revealBackup(backup.path)}
                       >
                         {t('vault.showBackup')}
@@ -1830,17 +1911,22 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                       <button
                         type="button"
                         className="btn settings-backup-action settings-backup-delete"
+                        disabled={deletingBackup === backup.name}
                         onClick={() => {
                           setBackupStatus(null)
                           setPendingBackupDelete(backup)
                         }}
                       >
-                        {t('vault.deleteBackup')}
+                        {deletingBackup === backup.name
+                          ? t('settings.backupDeleting')
+                          : t('vault.deleteBackup')}
                       </button>
                     </div>
                   </li>
                 ))}
               </ul>
+                )}
+              </>
             )}
             {backupError !== null && (
               <p
@@ -1893,6 +1979,15 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
           </SettingsSection>
         </div>
       </div>
+      {/* 修改主口令确认（G3 R1）：确认后才调用后端；取消保留表单。 */}
+      <ConfirmDialog
+        open={pendingMasterChange !== null}
+        title={t('settings.changeMaster')}
+        message={t('settings.changeMasterConfirm')}
+        confirmLabel={t('settings.changeMasterConfirmAction')}
+        onCancel={() => setPendingMasterChange(null)}
+        onConfirm={performMasterChange}
+      />
       {/* 备份删除确认（应用内，无原生弹窗）；只删除列表中的文件名。 */}
       <ConfirmDialog
         open={pendingBackupDelete !== null}
