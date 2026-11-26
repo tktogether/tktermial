@@ -10,7 +10,18 @@ pub mod transfers;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  let builder = tauri::Builder::default().plugin(tauri_plugin_clipboard_manager::init());
+  let builder = tauri::Builder::default();
+  // 发布工程 Task G4：单实例，必须作为第一个插件注册（官方要求）。
+  // 第二实例启动时由首个实例接管：显示并聚焦 main；sftp-popout 等其它
+  // 窗口不参与该回调。
+  #[cfg(desktop)]
+  let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    if let Some(main) = app.get_webview_window("main") {
+      let _ = main.show();
+      let _ = main.set_focus();
+    }
+  }));
+  let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
   // 发布工程 Task 2：自动更新与安装后重启，仅桌面端注册。
   #[cfg(desktop)]
   let builder = builder
