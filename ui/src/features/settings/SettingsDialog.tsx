@@ -1,7 +1,7 @@
 //! 应用内设置覆盖层（F5 Task 5-1b；设计方向变体 A：单列参数表）。
 //!
 //! 结构：标题行 56px（左“设置”h2 + 右 44px 关闭）→ 内容滚动区（role=region，
-//! 可聚焦，键盘翻页）→ 外观 → 终端 → 传输 → 下载 → 历史 → 关于。面板固定
+//! 可聚焦，键盘翻页）→ 外观 → 终端 → 传输 → 下载 → 历史 → 安全 → 关于。面板固定
 //! 尺寸 `min(640px, calc(100vw - 48px))` × `min(640px, calc(100vh - 96px))`，
 //! 0 圆角、1px 线、44px 控件；不参与主布局，不改变文件栏/终端尺寸。
 //!
@@ -37,8 +37,17 @@ import { getVersion } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import { Minus, Plus, X } from 'lucide-react'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
+import ConfirmDialog from '../../components/ConfirmDialog'
 import { useModalFocusTrap } from '../../components/useModalFocusTrap'
 import { useTheme } from '../../theme/theme-utils'
+import {
+  changeMasterPassphrase,
+  deleteVaultBackup,
+  listVaultBackups,
+  parseVaultError,
+  vaultErrorMessageKey,
+  type VaultBackupInfo,
+} from '../vault/vault'
 import {
   TERMINAL_FONT_SIZE_MAX,
   TERMINAL_FONT_SIZE_MIN,
@@ -819,6 +828,137 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     }
   })
 
+  // —— 安全：修改主口令 + 备份列表（G3） ——
+
+  const [currentPassphrase, setCurrentPassphrase] = useState('')
+  const [newPassphrase, setNewPassphrase] = useState('')
+  const [confirmNewPassphrase, setConfirmNewPassphrase] = useState('')
+  const [masterBusy, setMasterBusy] = useState(false)
+  const masterBusyRef = useRef(false)
+  const [masterError, setMasterError] = useState<{
+    text: string
+    field: 'current' | 'new' | 'confirm' | null
+  } | null>(null)
+  const [masterSuccess, setMasterSuccess] = useState<string | null>(null)
+  const currentPassphraseRef = useRef<HTMLInputElement>(null)
+  const newPassphraseRef = useRef<HTMLInputElement>(null)
+  const confirmNewPassphraseRef = useRef<HTMLInputElement>(null)
+  const masterHintId = `${idSeed}-master-hint`
+  const masterErrorId = `${idSeed}-master-error`
+  const currentPassphraseId = `${idSeed}-current-passphrase`
+  const newPassphraseId = `${idSeed}-new-passphrase`
+  const confirmNewPassphraseId = `${idSeed}-confirm-new-passphrase`
+
+  const [backups, setBackups] = useState<VaultBackupInfo[]>([])
+  const [backupsLoading, setBackupsLoading] = useState(true)
+  const [backupError, setBackupError] = useState<string | null>(null)
+  const [backupStatus, setBackupStatus] = useState<string | null>(null)
+  const [pendingBackupDelete, setPendingBackupDelete] = useState<VaultBackupInfo | null>(
+    null,
+  )
+
+  // 打开设置即加载备份列表（失败在分区内显示，不阻塞其它设置）。
+  useEffect(() => {
+    let active = true
+    void listVaultBackups().then(
+      (list) => {
+        if (!active) return
+        setBackups(list)
+        setBackupsLoading(false)
+      },
+      (raw: unknown) => {
+        if (!active) return
+        setBackups([])
+        setBackupsLoading(false)
+        setBackupError(t(vaultErrorMessageKey(parseVaultError(raw).code)))
+      },
+    )
+    return () => {
+      active = false
+    }
+  }, [t])
+
+  /** 修改主口令：本地校验（空/短/不一致）不发请求；失败按 code 映射文案。 */
+  const submitMasterPassphrase = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    if (masterBusyRef.current) return
+    setMasterSuccess(null)
+    if (currentPassphrase === '') {
+      setMasterError({ text: t('vault.passwordEmpty'), field: 'current' })
+      currentPassphraseRef.current?.focus()
+      return
+    }
+    if (newPassphrase.length < 12) {
+      setMasterError({ text: t('vault.weakPassphrase'), field: 'new' })
+      newPassphraseRef.current?.focus()
+      return
+    }
+    if (newPassphrase !== confirmNewPassphrase) {
+      setMasterError({ text: t('vault.confirmMismatch'), field: 'confirm' })
+      confirmNewPassphraseRef.current?.focus()
+      return
+    }
+    masterBusyRef.current = true
+    setMasterBusy(true)
+    setMasterError(null)
+    void changeMasterPassphrase(currentPassphrase, newPassphrase).then(
+      () => {
+        masterBusyRef.current = false
+        if (!aliveRef.current) return
+        setMasterBusy(false)
+        setCurrentPassphrase('')
+        setNewPassphrase('')
+        setConfirmNewPassphrase('')
+        setMasterSuccess(t('settings.changeMasterSuccess'))
+        currentPassphraseRef.current?.focus()
+      },
+      (raw: unknown) => {
+        masterBusyRef.current = false
+        if (!aliveRef.current) return
+        setMasterBusy(false)
+        const code = parseVaultError(raw).code
+        setMasterSuccess(null)
+        setMasterError({
+          text: t(vaultErrorMessageKey(code)),
+          field: code === 'bad_passphrase' ? 'current' : null,
+        })
+        if (code === 'bad_passphrase') {
+          currentPassphraseRef.current?.focus()
+        }
+      },
+    )
+  }
+
+  /** 在资源管理器中显示备份（路径来自后端备份列表，不拼接/复制）。 */
+  const revealBackup = (path: string): void => {
+    setBackupError(null)
+    setBackupStatus(null)
+    void invoke('local_reveal_path', { path }).catch((raw: unknown) => {
+      if (!aliveRef.current) return
+      setBackupError(t(vaultErrorMessageKey(parseVaultError(raw).code)))
+    })
+  }
+
+  /** 删除备份（应用内确认后执行）；成功后刷新列表。 */
+  const performDeleteBackup = async (target: VaultBackupInfo): Promise<void> => {
+    setPendingBackupDelete(null)
+    setBackupError(null)
+    setBackupStatus(null)
+    try {
+      await deleteVaultBackup(target.name)
+      const list = await listVaultBackups()
+      if (!aliveRef.current) return
+      setBackups(list)
+      setBackupStatus(t('settings.backupDeleted'))
+    } catch (raw) {
+      if (!aliveRef.current) return
+      setBackupError(t(vaultErrorMessageKey(parseVaultError(raw).code)))
+    }
+  }
+
+  const formatBackupTime = (modifiedAtMs: number): string =>
+    new Date(modifiedAtMs).toLocaleString('zh-CN')
+
   // —— 关于 ——
 
   const [version, setVersion] = useState<string | null | undefined>(undefined)
@@ -1514,6 +1654,213 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
           </SettingsSection>
 
           <SettingsSection
+            id="security"
+            title={t('settings.securityTitle')}
+            effect={t('settings.securityEffect')}
+          >
+            <form
+              className="settings-block-form settings-security-form"
+              noValidate
+              onSubmit={submitMasterPassphrase}
+              onKeyDown={onFormKeyDown}
+              aria-busy={masterBusy ? true : undefined}
+            >
+              <div className="settings-row settings-row-block">
+                <div className="settings-row-text">
+                  <span className="settings-label">{t('settings.changeMaster')}</span>
+                  <p className="settings-description" id={masterHintId}>
+                    {t('settings.changeMasterHint')}
+                  </p>
+                </div>
+                <div className="settings-security-fields">
+                  <div className="settings-security-field settings-security-field-current">
+                    <label className="settings-history-label" htmlFor={currentPassphraseId}>
+                      {t('settings.currentPassphrase')}
+                    </label>
+                    <input
+                      ref={currentPassphraseRef}
+                      id={currentPassphraseId}
+                      className="input settings-security-input"
+                      type="password"
+                      autoComplete="current-password"
+                      value={currentPassphrase}
+                      readOnly={masterBusy}
+                      aria-invalid={
+                        masterError?.field === 'current' ? true : undefined
+                      }
+                      aria-describedby={
+                        masterError?.field === 'current'
+                          ? `${masterHintId} ${masterErrorId}`
+                          : masterHintId
+                      }
+                      onChange={(event) => {
+                        setCurrentPassphrase(event.target.value)
+                        setMasterError(null)
+                        setMasterSuccess(null)
+                      }}
+                    />
+                  </div>
+                  <div className="settings-security-field">
+                    <label className="settings-history-label" htmlFor={newPassphraseId}>
+                      {t('settings.newPassphrase')}
+                    </label>
+                    <input
+                      ref={newPassphraseRef}
+                      id={newPassphraseId}
+                      className="input settings-security-input"
+                      type="password"
+                      autoComplete="new-password"
+                      value={newPassphrase}
+                      readOnly={masterBusy}
+                      aria-invalid={masterError?.field === 'new' ? true : undefined}
+                      aria-describedby={
+                        masterError?.field === 'new'
+                          ? `${masterHintId} ${masterErrorId}`
+                          : masterHintId
+                      }
+                      onChange={(event) => {
+                        setNewPassphrase(event.target.value)
+                        setMasterError(null)
+                        setMasterSuccess(null)
+                      }}
+                    />
+                  </div>
+                  <div className="settings-security-field">
+                    <label
+                      className="settings-history-label"
+                      htmlFor={confirmNewPassphraseId}
+                    >
+                      {t('settings.confirmNewPassphrase')}
+                    </label>
+                    <input
+                      ref={confirmNewPassphraseRef}
+                      id={confirmNewPassphraseId}
+                      className="input settings-security-input"
+                      type="password"
+                      autoComplete="new-password"
+                      value={confirmNewPassphrase}
+                      readOnly={masterBusy}
+                      aria-invalid={
+                        masterError?.field === 'confirm' ? true : undefined
+                      }
+                      aria-describedby={
+                        masterError?.field === 'confirm'
+                          ? `${masterHintId} ${masterErrorId}`
+                          : masterHintId
+                      }
+                      onChange={(event) => {
+                        setConfirmNewPassphrase(event.target.value)
+                        setMasterError(null)
+                        setMasterSuccess(null)
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+              {masterError !== null && (
+                <p
+                  className="settings-field-error"
+                  id={masterErrorId}
+                  role="alert"
+                  data-testid="settings-change-master-error"
+                >
+                  {masterError.text}
+                </p>
+              )}
+              <div className="settings-action-row">
+                <span
+                  className="settings-action-status"
+                  role="status"
+                  data-testid="settings-change-master-status"
+                >
+                  {masterSuccess ?? ''}
+                </span>
+                <button
+                  type="submit"
+                  className="btn btn-primary settings-action-primary"
+                  data-testid="settings-change-master"
+                  disabled={masterBusy}
+                  aria-disabled={masterBusy ? true : undefined}
+                >
+                  {masterBusy
+                    ? t('settings.changeMasterBusy')
+                    : t('settings.changeMaster')}
+                </button>
+              </div>
+            </form>
+
+            <div className="settings-backups-head">
+              <span className="settings-label">{t('settings.backupsTitle')}</span>
+            </div>
+            {!backupsLoading && backups.length === 0 && (
+              <p className="settings-status-line" data-testid="settings-backups-empty">
+                {t('settings.backupsEmpty')}
+              </p>
+            )}
+            {backups.length > 0 && (
+              <ul className="settings-backup-list" data-testid="settings-backup-list">
+                {backups.map((backup) => (
+                  <li
+                    className="settings-backup-row"
+                    key={backup.name}
+                    data-testid={`settings-backup-${backup.name}`}
+                  >
+                    <div className="settings-backup-info">
+                      <span className="settings-backup-name" title={backup.name}>
+                        {backup.name}
+                      </span>
+                      <span className="settings-backup-meta">
+                        {t(
+                          backup.kind === 'vault'
+                            ? 'vault.backupVault'
+                            : 'vault.backupBookmarks',
+                        )}
+                        {' · '}
+                        {formatBackupTime(backup.modified_at_ms)}
+                      </span>
+                    </div>
+                    <div className="settings-backup-actions">
+                      <button
+                        type="button"
+                        className="btn settings-backup-action"
+                        onClick={() => revealBackup(backup.path)}
+                      >
+                        {t('vault.showBackup')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn settings-backup-action settings-backup-delete"
+                        onClick={() => {
+                          setBackupStatus(null)
+                          setPendingBackupDelete(backup)
+                        }}
+                      >
+                        {t('vault.deleteBackup')}
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {backupError !== null && (
+              <p
+                className="settings-field-error"
+                role="alert"
+                data-testid="settings-backup-error"
+              >
+                {backupError}
+              </p>
+            )}
+            <span
+              className="settings-action-status"
+              role="status"
+              data-testid="settings-backup-status"
+            >
+              {backupStatus ?? ''}
+            </span>
+          </SettingsSection>
+
+          <SettingsSection
             id="about"
             title={t('settings.aboutTitle')}
             effect={t('settings.aboutReadonly')}
@@ -1546,6 +1893,17 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
           </SettingsSection>
         </div>
       </div>
+      {/* 备份删除确认（应用内，无原生弹窗）；只删除列表中的文件名。 */}
+      <ConfirmDialog
+        open={pendingBackupDelete !== null}
+        title={t('vault.deleteBackup')}
+        message={t('vault.deleteBackupConfirm')}
+        confirmLabel={t('vault.deleteBackup')}
+        onCancel={() => setPendingBackupDelete(null)}
+        onConfirm={() => {
+          if (pendingBackupDelete !== null) void performDeleteBackup(pendingBackupDelete)
+        }}
+      />
     </OverlayBackdrop>
   )
 }

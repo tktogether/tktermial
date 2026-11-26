@@ -1,20 +1,127 @@
-//! 凭证库口令交互的前端封装：vault_status / vault_unlock / vault_create。
+//! 凭证库口令交互的前端封装：状态/创建/解锁/迁移/重建/修改主口令/备份管理。
 //!
 //! 口令仅存在于前端表单状态与本命令参数（一次性上行），后端解锁后存于
-//! 内存 store；不落盘、不缓存、不回传。解锁错误文案按后端 CredError
-//! Display 串识别（与 session 断线分类同一模式：匹配已知文案）。
+//! 内存 store；不落盘、不缓存、不回传。G1/G2 起后端返回结构化
+//! `{ code, message }`（VaultErrorCode 为 snake_case 稳定集合）；前端按 code
+//! 映射本地化文案，不直接渲染后端 message。`parseVaultError` 同时兼容旧版
+//! 字符串错误（"credential vault: bad passphrase" 等），供过渡期使用。
 
 import { invoke } from '@tauri-apps/api/core'
 
 /** 凭证库状态：missing=未创建（首次启动）/ locked=已落盘待解锁 / unlocked=已解锁。 */
 export type VaultStatus = 'missing' | 'locked' | 'unlocked'
 
+/** 凭证库命令的结构化错误码（与后端 serde snake_case 一致）。 */
+export type VaultErrorCode =
+  | 'bad_passphrase'
+  | 'weak_passphrase'
+  | 'corrupt'
+  | 'io'
+  | 'already_exists'
+  | 'legacy_migration_required'
+  | 'invalid_state'
+  | 'internal'
+
+/** 凭证库命令错误载荷（后端 VaultError 序列化字段）。 */
+export interface VaultErrorPayload {
+  code: VaultErrorCode
+  message: string
+}
+
+const VAULT_ERROR_CODES: readonly VaultErrorCode[] = [
+  'bad_passphrase',
+  'weak_passphrase',
+  'corrupt',
+  'io',
+  'already_exists',
+  'legacy_migration_required',
+  'invalid_state',
+  'internal',
+]
+
+function isVaultErrorCode(value: string): value is VaultErrorCode {
+  return (VAULT_ERROR_CODES as readonly string[]).includes(value)
+}
+
+/** 旧版后端字符串错误 → 稳定 code（按已知 Display 文案识别）。 */
+function classifyLegacyMessage(message: string): VaultErrorCode {
+  const text = message.toLowerCase()
+  if (text.includes('bad passphrase') || text.includes('bad password')) {
+    return 'bad_passphrase'
+  }
+  if (text.includes('weak passphrase')) return 'weak_passphrase'
+  if (text.includes('already exists')) return 'already_exists'
+  if (text.includes('explicit migration') || text.includes('legacy')) {
+    return 'legacy_migration_required'
+  }
+  if (
+    text.includes('corrupt') ||
+    text.includes('decrypt') ||
+    text.includes('unsupported vault version') ||
+    text.includes('invalid vault')
+  ) {
+    return 'corrupt'
+  }
+  if (text.includes('io error')) return 'io'
+  return 'internal'
+}
+
+/** 错误信息文本（对象 message / Error / 字符串兜底）。 */
+function errorMessage(error: unknown): string {
+  if (typeof error === 'string') return error
+  if (error instanceof Error) return error.message
+  if (typeof error === 'object' && error !== null) {
+    const message = (error as { message?: unknown }).message
+    if (typeof message === 'string') return message
+  }
+  return String(error)
+}
+
+/**
+ * 解析凭证库命令错误：结构化对象按 code 读取；未知 code 归 internal；
+ * 旧版字符串按已知文案分类。绝不把后端 message 直接交给 UI 渲染。
+ */
+export function parseVaultError(error: unknown): VaultErrorPayload {
+  if (typeof error === 'object' && error !== null) {
+    const code = (error as { code?: unknown }).code
+    if (typeof code === 'string') {
+      return {
+        code: isVaultErrorCode(code) ? code : 'internal',
+        message: errorMessage(error),
+      }
+    }
+  }
+  const message = errorMessage(error)
+  return { code: classifyLegacyMessage(message), message }
+}
+
+/** 错误码 → 本地化文案键（legacy 迁移由调用方先行切换视图）。 */
+export function vaultErrorMessageKey(code: VaultErrorCode): string {
+  switch (code) {
+    case 'bad_passphrase':
+      return 'vault.badPassword'
+    case 'weak_passphrase':
+      return 'vault.weakPassphrase'
+    case 'corrupt':
+      return 'vault.corrupt'
+    case 'io':
+      return 'vault.io'
+    case 'already_exists':
+      return 'vault.alreadyExists'
+    case 'invalid_state':
+      return 'vault.invalidState'
+    case 'legacy_migration_required':
+    case 'internal':
+      return 'vault.internal'
+  }
+}
+
 export async function fetchVaultStatus(): Promise<VaultStatus> {
   const result = await invoke<{ status: string }>('vault_status')
   return result.status as VaultStatus
 }
 
-/** 解锁既有凭证库（口令错误 → 拒绝，文案含 "bad passphrase"）。 */
+/** 解锁既有凭证库；口令错误/损坏/IO/需要显式迁移以 VaultErrorPayload 拒绝。 */
 export function unlockVault(password: string): Promise<void> {
   return invoke('vault_unlock', { password }).then(() => undefined)
 }
@@ -24,7 +131,49 @@ export function createVault(password: string): Promise<void> {
   return invoke('vault_create', { password }).then(() => undefined)
 }
 
-/** 后端错误是否为主口令错误（CredError::BadPassword 的 Display 文案）。 */
-export function isBadPasswordError(error: unknown): boolean {
-  return typeof error === 'string' && error.includes('bad passphrase')
+/** 旧空口令库显式迁移：仅用户确认后重加密写盘；成功后库已解锁。 */
+export function migrateLegacyVault(newPassword: string): Promise<void> {
+  return invoke('vault_migrate_legacy', { newPassword }).then(() => undefined)
+}
+
+/** 重建结果：只含备份文件名（不含完整路径）与解除的凭证引用数。 */
+export interface VaultRebuildResult {
+  backup_vault_file: string | null
+  backup_bookmarks_file: string | null
+  cleared_bookmarks: number
+}
+
+/** 备份并重建凭证库（旧库/书签先备份，新口令写空库，引用全解除）。 */
+export function rebuildVault(newPassword: string): Promise<VaultRebuildResult> {
+  return invoke<VaultRebuildResult>('vault_rebuild', { newPassword })
+}
+
+/** 备份列表项（Rust VaultBackupInfo 无 rename_all，按 snake_case 读取）。 */
+export interface VaultBackupInfo {
+  name: string
+  path: string
+  kind: 'vault' | 'bookmarks'
+  modified_at_ms: number
+}
+
+/** 数据目录中的备份文件（按修改时间降序；非数组应答视为空列表）。 */
+export function listVaultBackups(): Promise<VaultBackupInfo[]> {
+  return invoke<VaultBackupInfo[]>('vault_list_backups').then((list) =>
+    Array.isArray(list) ? list : [],
+  )
+}
+
+/** 删除指定备份文件（后端只接受数据目录下匹配前缀的普通文件名）。 */
+export function deleteVaultBackup(name: string): Promise<void> {
+  return invoke('vault_delete_backup', { name }).then(() => undefined)
+}
+
+/** 修改主口令：当前口令以磁盘解密验证；旧主口令随后失效。 */
+export function changeMasterPassphrase(
+  currentPassword: string,
+  newPassword: string,
+): Promise<void> {
+  return invoke('vault_change_master', { currentPassword, newPassword }).then(
+    () => undefined,
+  )
 }

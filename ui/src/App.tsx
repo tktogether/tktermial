@@ -115,7 +115,7 @@ import {
 } from './features/settings/transferSettings'
 import { readPopoutBootstrap } from './features/sftp/popoutQuery'
 import VaultOverlay from './features/vault/VaultOverlay'
-import { createVault, fetchVaultStatus, unlockVault, type VaultStatus } from './features/vault/vault'
+import { fetchVaultStatus, type VaultStatus } from './features/vault/vault'
 import { writeClipboardText } from './features/terminal/clipboard'
 import {
   FAVORITES_FILTER_ID,
@@ -258,7 +258,9 @@ function AppShell() {
   // 自定义标题栏（Round 7）：最大化状态供图标切换。
   const maximized = useWindowMaximized()
 
-  const [vaultStatus, setVaultStatus] = useState<'loading' | VaultStatus>('loading')
+  const [vaultStatus, setVaultStatus] = useState<'loading' | 'status-error' | VaultStatus>(
+    'loading',
+  )
   const [groups, setGroups] = useState<Group[]>([])
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([])
   const [credentials, setCredentials] = useState<CredentialSummary[]>([])
@@ -487,11 +489,18 @@ function AppShell() {
     return map
   }, [knownHosts])
 
-  useEffect(() => {
-    void fetchVaultStatus()
-      .then(setVaultStatus)
-      .catch(() => setVaultStatus('locked'))
+  /** 读取凭证库状态：失败进入 status-error（不静默当作 locked），可重新检查。 */
+  const checkVaultStatus = useCallback((): void => {
+    setVaultStatus('loading')
+    void fetchVaultStatus().then(
+      (status) => setVaultStatus(status),
+      () => setVaultStatus('status-error'),
+    )
   }, [])
+
+  useEffect(() => {
+    checkVaultStatus()
+  }, [checkVaultStatus])
 
   // F3 Task 4 R2：应用重启后后端 session id 可能复用，主窗启动先丢弃上一
   // 进程写入的 `tk-sftp-popout-view`。同一次运行内 popout 关闭重开仍可恢复；
@@ -1926,21 +1935,31 @@ function AppShell() {
   // —— 渲染 ——
 
   if (vaultStatus === 'loading') {
-    return <div className="session-placeholder" style={{ height: '100vh' }} />
+    return (
+      <div className="vault-overlay" role="status" aria-live="polite">
+        <span className="vault-status-message">{t('vault.loading')}</span>
+      </div>
+    )
+  }
+
+  if (vaultStatus === 'status-error') {
+    return (
+      <div className="vault-overlay">
+        <span className="vault-status-message vault-status-error" role="alert">
+          {t('vault.statusError')}
+        </span>
+        <button type="button" className="btn btn-primary" onClick={checkVaultStatus}>
+          {t('vault.recheck')}
+        </button>
+      </div>
+    )
   }
 
   if (vaultStatus !== 'unlocked') {
     return (
       <VaultOverlay
         mode={vaultStatus === 'missing' ? 'create' : 'unlock'}
-        onSubmit={async (password) => {
-          if (vaultStatus === 'missing') {
-            await createVault(password)
-          } else {
-            await unlockVault(password)
-          }
-          setVaultStatus('unlocked')
-        }}
+        onUnlocked={() => setVaultStatus('unlocked')}
       />
     )
   }

@@ -2690,7 +2690,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
  * 直角语法、浮层 1 级投影（§6）。 */
 .vault-card {
   position: relative;
-  width: 360px;
+  width: min(400px, calc(100vw - 32px));
   padding: 18px 24px 24px;
   background: var(--cell);
   border: 1px solid var(--line);
@@ -2721,6 +2721,98 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   border-bottom: 1px solid var(--line);
 }
 .vault-card .overlay-title { margin: 0; font-size: 15px; }
+/* 窗口控制（G3）：顶部拖动区 + 右上最小化/退出；无边框窗口下可拖动。 */
+.vault-drag-strip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 40px;
+  z-index: 1;
+}
+.vault-window-controls {
+  position: fixed;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: flex;
+  gap: 2px;
+}
+.vault-window-btn {
+  color: var(--dim-strong);
+}
+.vault-window-btn:hover { color: var(--text); }
+/* 状态探测（G3）：loading / status-error 共用覆盖层底板，不渲染空白。 */
+.vault-status-message {
+  max-width: 420px;
+  padding: 0 24px;
+  text-align: center;
+  font: 13px/1.6 var(--font-ui);
+  color: var(--note-text);
+}
+.vault-status-error { color: var(--danger-text); }
+/* 次要动作（无法解锁 → 备份并重建）：行首文本按钮，主按钮保持在右。 */
+.vault-link {
+  margin-right: auto;
+  min-height: 44px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--dim-strong);
+  font: 12px/1.4 var(--font-ui);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.vault-link:hover { color: var(--text); }
+.vault-link:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: 2px; }
+/* 重建确认复选框：文案两行内完整可读，触控目标 ≥44px。 */
+.vault-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 0;
+  font: 12px/1.5 var(--font-ui);
+  color: var(--text);
+  cursor: pointer;
+}
+.vault-check input {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+/* 重建成功备份列表：文件名等宽可换行，动作按钮 32px 紧凑行内。 */
+.vault-backup-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+}
+.vault-backup-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.vault-backup-row:last-child { border-bottom: none; }
+.vault-backup-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.vault-backup-name {
+  font: 12px/1.5 var(--font-mono);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.vault-backup-kind { font: 12px/1.5 var(--font-ui); color: var(--note-text); }
+.vault-backup-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.vault-backup-action {
+  min-height: 32px;
+  padding: 0 10px;
+  font: 12px/1 var(--font-ui);
+}
 
 /* ===== 凭证库抽屉列表 ===== */
 
@@ -3168,6 +3260,71 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   font: 12px/1.5 var(--font-ui);
   color: var(--note-text);
 }
+
+/* 安全分区（G3）：三字段口令表单 + 备份列表；输入等宽、错误行贴表单。
+ * 当前口令独占整行，新/确认并排；窄宽由网格自动收敛为单列。 */
+.settings-security-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.settings-security-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.settings-security-field-current { grid-column: 1 / -1; }
+.settings-security-input {
+  width: 100%;
+  height: 44px;
+  font-family: var(--font-mono);
+}
+.settings-security-input[aria-invalid='true'] { border-color: var(--danger-text); }
+.settings-security-input[aria-invalid='true']:focus {
+  border-color: var(--danger-text);
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.settings-backups-head {
+  margin-top: 12px;
+  padding: 14px 0 6px;
+  border-top: 1px solid var(--line);
+}
+.settings-backup-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+}
+.settings-backup-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+.settings-backup-row:last-child { border-bottom: none; }
+.settings-backup-info { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.settings-backup-name {
+  font: 12px/1.4 var(--font-mono);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.settings-backup-meta {
+  font: 12px/1.5 var(--font-ui);
+  color: var(--note-text);
+}
+.settings-backup-actions { display: flex; gap: 6px; flex-shrink: 0; flex-wrap: wrap; }
+.settings-backup-action {
+  min-height: 32px;
+  padding: 0 10px;
+  font: 12px/1 var(--font-ui);
+}
+.settings-backup-delete { color: var(--danger-text); }
+.settings-backup-delete:hover { border-color: var(--danger-text); }
 
 /* 关于：四行只读字段，前三行 44px，摘要行可换行增高。 */
 .settings-about-list {

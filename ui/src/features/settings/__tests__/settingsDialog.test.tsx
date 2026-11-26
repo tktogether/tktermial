@@ -154,7 +154,14 @@ function dialog(): HTMLElement {
 }
 
 function section(
-  id: 'appearance' | 'terminal' | 'transfer' | 'download' | 'history' | 'about',
+  id:
+    | 'appearance'
+    | 'terminal'
+    | 'transfer'
+    | 'download'
+    | 'history'
+    | 'security'
+    | 'about',
 ): HTMLElement {
   return screen.getByTestId(`settings-section-${id}`)
 }
@@ -307,13 +314,13 @@ afterEach(() => {
 })
 
 describe('默认渲染与分区范围', () => {
-  it('六个分区按固定顺序渲染', () => {
+  it('七个分区按固定顺序渲染', () => {
     openDialog()
     const content = within(dialog())
     const headings = content
       .getAllByRole('heading', { level: 3 })
       .map((heading) => heading.textContent)
-    expect(headings).toEqual(['外观', '终端', '传输', '下载', '历史', '关于'])
+    expect(headings).toEqual(['外观', '终端', '传输', '下载', '历史', '安全', '关于'])
     expect(dialog().getAttribute('role')).toBe('dialog')
     expect(dialog().getAttribute('aria-modal')).toBe('true')
     expect(dialog().getAttribute('aria-labelledby')).toBeTruthy()
@@ -1760,7 +1767,7 @@ describe('焦点与关闭协议', () => {
   it('Tab/Shift+Tab 在面板内循环，焦点外逃被收回', () => {
     openDialog()
     const close = screen.getByTestId('settings-close')
-    const last = screen.getByLabelText('保留条数')
+    const last = screen.getByRole('button', { name: '修改主口令' })
 
     close.focus()
     fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
@@ -1868,6 +1875,255 @@ describe('关于分区', () => {
       expect(screen.getByTestId('settings-version').textContent).toBe('未知'),
     )
     expect(screen.getByTestId('settings-version').textContent).not.toBe('0.0.0')
+  })
+})
+
+describe('安全分区：修改主口令', () => {
+  function security(): HTMLElement {
+    return section('security')
+  }
+
+  function currentInput(): HTMLInputElement {
+    return within(security()).getByLabelText('当前主口令') as HTMLInputElement
+  }
+
+  function newInput(): HTMLInputElement {
+    return within(security()).getByLabelText('新主口令') as HTMLInputElement
+  }
+
+  function confirmInput(): HTMLInputElement {
+    return within(security()).getByLabelText('确认新主口令') as HTMLInputElement
+  }
+
+  function submit(): HTMLButtonElement {
+    return within(security()).getByRole('button', { name: '修改主口令' }) as HTMLButtonElement
+  }
+
+  it('分区位于“关于”之前，显示可见修改入口与策略提示', () => {
+    openDialog()
+    expect(
+      within(security()).getByRole('button', { name: '修改主口令' }),
+    ).toBeTruthy()
+    const hint = within(security()).getByText(/至少 12 个字符；修改后旧主口令立即失效/)
+    expect(hint.textContent).toContain('已复制到外部的旧凭证库/备份仍可被旧口令解密')
+    expect(security().querySelector('.settings-section-effect')?.textContent).toBe('可修改')
+    const headings = within(dialog())
+      .getAllByRole('heading', { level: 3 })
+      .map((heading) => heading.textContent)
+    expect(headings.indexOf('安全')).toBe(headings.indexOf('关于') - 1)
+  })
+
+  it('成功：调用 vault_change_master（camelCase），清空字段并显示成功状态', async () => {
+    openDialog()
+    fireEvent.change(currentInput(), { target: { value: 'current-passphrase' } })
+    fireEvent.change(newInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.change(confirmInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.click(submit())
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_change_master', {
+        currentPassword: 'current-passphrase',
+        newPassword: 'next-passphrase-1',
+      }),
+    )
+    await waitFor(() =>
+      expect(
+        within(security()).getByTestId('settings-change-master-status').textContent,
+      ).toBe('主口令已修改，下次请使用新口令。'),
+    )
+    expect(currentInput().value).toBe('')
+    expect(newInput().value).toBe('')
+    expect(confirmInput().value).toBe('')
+    expect(within(security()).queryByRole('alert')).toBeNull()
+  })
+
+  it('当前口令错误：按 code 本地化并保留输入，不渲染后端 message', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_change_master') {
+        throw { code: 'bad_passphrase', message: 'credential vault: bad passphrase' }
+      }
+      return undefined
+    })
+    openDialog()
+    fireEvent.change(currentInput(), { target: { value: 'wrong-current' } })
+    fireEvent.change(newInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.change(confirmInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.click(submit())
+
+    const alert = await within(security()).findByRole('alert')
+    expect(alert.textContent).toBe('主口令错误，请重试。')
+    expect(alert.textContent).not.toContain('credential vault')
+    expect(currentInput().value).toBe('wrong-current')
+    expect(newInput().value).toBe('next-passphrase-1')
+    expect(document.activeElement).toBe(currentInput())
+  })
+
+  it('新口令过短/两次不一致：本地拦截且不调用后端', () => {
+    openDialog()
+    fireEvent.change(currentInput(), { target: { value: 'current-passphrase' } })
+    fireEvent.change(newInput(), { target: { value: 'short-pass1' } })
+    fireEvent.change(confirmInput(), { target: { value: 'short-pass1' } })
+    fireEvent.click(submit())
+    expect(within(security()).getByRole('alert').textContent).toBe('主口令至少 12 个字符。')
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'vault_change_master'),
+    ).toBe(false)
+
+    fireEvent.change(newInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.change(confirmInput(), { target: { value: 'different-passphrase' } })
+    fireEvent.click(submit())
+    expect(within(security()).getByRole('alert').textContent).toBe('两次输入不一致')
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'vault_change_master'),
+    ).toBe(false)
+  })
+
+  it('提交中显示“修改中…”、aria-busy 并禁用重复提交', async () => {
+    const pending = deferred<void>()
+    invokeMock.mockImplementation((command: string) =>
+      command === 'vault_change_master' ? pending.promise : Promise.resolve(undefined),
+    )
+    openDialog()
+    fireEvent.change(currentInput(), { target: { value: 'current-passphrase' } })
+    fireEvent.change(newInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.change(confirmInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.click(submit())
+
+    const form = security().querySelector('form') as HTMLFormElement
+    await waitFor(() => expect(form.getAttribute('aria-busy')).toBe('true'))
+    const busyButton = within(security()).getByRole('button', {
+      name: '修改中…',
+    }) as HTMLButtonElement
+    expect(busyButton.disabled).toBe(true)
+    fireEvent.click(busyButton)
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'vault_change_master'),
+    ).toHaveLength(1)
+
+    await act(async () => {
+      pending.resolve(undefined)
+      await pending.promise
+    })
+    await waitFor(() =>
+      expect(
+        within(security()).getByTestId('settings-change-master-status').textContent,
+      ).toBe('主口令已修改，下次请使用新口令。'),
+    )
+  })
+})
+
+describe('安全分区：备份列表', () => {
+  function security(): HTMLElement {
+    return section('security')
+  }
+
+  const vaultBackup = {
+    name: 'vault.json.bak-1700000000000',
+    path: 'D:\\data\\vault.json.bak-1700000000000',
+    kind: 'vault' as const,
+    modified_at_ms: 1_700_000_000_000,
+  }
+  const bookmarksBackup = {
+    name: 'bookmarks.json.bak-1700000000000',
+    path: 'D:\\data\\bookmarks.json.bak-1700000000000',
+    kind: 'bookmarks' as const,
+    modified_at_ms: 1_700_000_000_000,
+  }
+
+  it('空态显示暂无备份文件', async () => {
+    openDialog()
+    await waitFor(() =>
+      expect(
+        within(security()).getByTestId('settings-backups-empty').textContent,
+      ).toBe('暂无备份文件。'),
+    )
+    expect(invokeMock).toHaveBeenCalledWith('vault_list_backups')
+  })
+
+  it('显示备份名称/类型/修改时间；“显示”调用 local_reveal_path', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_list_backups') return [vaultBackup, bookmarksBackup]
+      return undefined
+    })
+    openDialog()
+
+    const list = await waitFor(() => {
+      const element = within(security()).getByTestId('settings-backup-list')
+      expect(element.textContent).toContain(vaultBackup.name)
+      return element
+    })
+    expect(list.textContent).toContain(bookmarksBackup.name)
+    expect(list.textContent).toContain('旧凭证库备份')
+    expect(list.textContent).toContain('主机目录备份')
+    const timeText = new Date(vaultBackup.modified_at_ms).toLocaleString('zh-CN')
+    expect(list.textContent).toContain(timeText)
+
+    const row = within(security()).getByTestId(`settings-backup-${vaultBackup.name}`)
+    fireEvent.click(within(row).getByRole('button', { name: '在资源管理器中显示备份' }))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('local_reveal_path', {
+        path: vaultBackup.path,
+      }),
+    )
+  })
+
+  it('删除需应用内确认；成功后调用 vault_delete_backup 并刷新列表', async () => {
+    let backups: typeof vaultBackup[] = [vaultBackup]
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_list_backups') return backups
+      if (command === 'vault_delete_backup') {
+        backups = []
+        return undefined
+      }
+      return undefined
+    })
+    openDialog()
+    const row = await waitFor(() => {
+      const element = within(security()).getByTestId(`settings-backup-${vaultBackup.name}`)
+      return element
+    })
+    fireEvent.click(within(row).getByRole('button', { name: '删除备份' }))
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('删除备份后无法恢复旧凭证库。确定删除？')
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'vault_delete_backup'),
+    ).toBe(false)
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除备份' }))
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_delete_backup', {
+        name: vaultBackup.name,
+      }),
+    )
+    await waitFor(() =>
+      expect(within(security()).queryByTestId(`settings-backup-${vaultBackup.name}`)).toBeNull(),
+    )
+    expect(within(security()).getByTestId('settings-backups-empty')).toBeTruthy()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(
+      within(security()).getByTestId('settings-backup-status').textContent,
+    ).toBe('已删除备份。')
+  })
+
+  it('删除失败：显示映射错误且备份保留可重试', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_list_backups') return [vaultBackup]
+      if (command === 'vault_delete_backup') {
+        throw { code: 'io', message: 'delete failed: permission denied' }
+      }
+      return undefined
+    })
+    openDialog()
+    const row = await within(security()).findByTestId(`settings-backup-${vaultBackup.name}`)
+    fireEvent.click(within(row).getByRole('button', { name: '删除备份' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除备份' }))
+
+    const alert = await within(security()).findByTestId('settings-backup-error')
+    expect(alert.getAttribute('role')).toBe('alert')
+    expect(alert.textContent).toBe('无法读写凭证库，请检查磁盘空间或权限。')
+    expect(within(security()).getByTestId(`settings-backup-${vaultBackup.name}`)).toBeTruthy()
   })
 })
 

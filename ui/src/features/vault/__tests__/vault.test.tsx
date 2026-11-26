@@ -23,6 +23,14 @@ import {
 import type { Bookmark, CredentialSummary } from '../../connections/store'
 import { useWorkspace, type Pane, type Tab } from '../../../stores/workspace'
 import { failureForCode } from '../../terminal/session'
+import {
+  changeMasterPassphrase,
+  deleteVaultBackup,
+  listVaultBackups,
+  migrateLegacyVault,
+  parseVaultError,
+  rebuildVault,
+} from '../vault'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -565,6 +573,74 @@ describe('App 断线终端重连（C3 / I5）', () => {
     expect(
       invokeMock.mock.calls.filter(([command]) => command === 'session_open'),
     ).toHaveLength(1)
+  })
+})
+
+describe('vault.ts 结构化错误与命令契约（G3）', () => {
+  it('parseVaultError：结构化对象按 code 读取，未知 code 归内部错误', () => {
+    expect(parseVaultError({ code: 'bad_passphrase', message: 'bad' })).toEqual({
+      code: 'bad_passphrase',
+      message: 'bad',
+    })
+    expect(parseVaultError({ code: 'corrupt', message: 'broken' }).code).toBe('corrupt')
+    expect(parseVaultError({ code: 'unexpected', message: 'x' }).code).toBe('internal')
+  })
+
+  it('parseVaultError：兼容旧字符串错误文案分类', () => {
+    expect(parseVaultError('credential vault: bad passphrase').code).toBe('bad_passphrase')
+    expect(parseVaultError('credential vault is corrupt: invalid header').code).toBe('corrupt')
+    expect(parseVaultError('credential vault io error: disk full').code).toBe('io')
+    expect(parseVaultError('weak passphrase: too short').code).toBe('weak_passphrase')
+    expect(parseVaultError('credential vault already exists').code).toBe('already_exists')
+    expect(
+      parseVaultError('credential vault requires explicit migration').code,
+    ).toBe('legacy_migration_required')
+    expect(parseVaultError(new Error('boom')).code).toBe('internal')
+  })
+
+  it('迁移/重建/删除/修改主口令使用 camelCase 参数', async () => {
+    await migrateLegacyVault('new-master-passphrase')
+    expect(invokeMock).toHaveBeenCalledWith('vault_migrate_legacy', {
+      newPassword: 'new-master-passphrase',
+    })
+
+    invokeMock.mockResolvedValueOnce({
+      backup_vault_file: 'vault.json.bak-1',
+      backup_bookmarks_file: null,
+      cleared_bookmarks: 3,
+    })
+    await expect(rebuildVault('new-master-passphrase')).resolves.toEqual({
+      backup_vault_file: 'vault.json.bak-1',
+      backup_bookmarks_file: null,
+      cleared_bookmarks: 3,
+    })
+    expect(invokeMock).toHaveBeenCalledWith('vault_rebuild', {
+      newPassword: 'new-master-passphrase',
+    })
+
+    await deleteVaultBackup('vault.json.bak-1')
+    expect(invokeMock).toHaveBeenCalledWith('vault_delete_backup', {
+      name: 'vault.json.bak-1',
+    })
+
+    await changeMasterPassphrase('current-passphrase', 'next-passphrase')
+    expect(invokeMock).toHaveBeenCalledWith('vault_change_master', {
+      currentPassword: 'current-passphrase',
+      newPassword: 'next-passphrase',
+    })
+  })
+
+  it('listVaultBackups 按 snake_case 读取并容忍非数组应答', async () => {
+    invokeMock.mockResolvedValueOnce([
+      { name: 'vault.json.bak-1', path: 'D:\\vault.json.bak-1', kind: 'vault', modified_at_ms: 1 },
+    ])
+    await expect(listVaultBackups()).resolves.toEqual([
+      { name: 'vault.json.bak-1', path: 'D:\\vault.json.bak-1', kind: 'vault', modified_at_ms: 1 },
+    ])
+    expect(invokeMock).toHaveBeenCalledWith('vault_list_backups')
+
+    invokeMock.mockResolvedValueOnce(undefined)
+    await expect(listVaultBackups()).resolves.toEqual([])
   })
 })
 
