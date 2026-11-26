@@ -325,10 +325,22 @@ select.input {
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
-.app-header .product { font: 500 15px/1 var(--font-ui); color: var(--text); letter-spacing: 1px; }
+.app-header .product {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: 500 15px/1 var(--font-ui);
+  color: var(--text);
+  letter-spacing: 1px;
+}
 .app-header .meta { font: 13px/1 var(--font-ui); color: var(--dim); }
 /* 文件头日期走"机器的词"（Round 10 I 洁净项：等宽字体）。 */
 .app-header .app-meta-date { font-family: var(--font-mono); }
+/* 品牌标识（design-spec §12）：图签印章小标识为装饰性图形，尺寸由所在位置固定。 */
+.brand-mark { display: block; flex-shrink: 0; }
+.brand-mark-18 { width: 18px; height: 18px; }
+.brand-mark-24 { width: 24px; height: 24px; }
+.brand-mark-28 { width: 28px; height: 28px; }
 .app-main { flex: 1; display: flex; min-height: 0; }
 .content-area { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
 
@@ -3414,6 +3426,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   overflow-wrap: anywhere;
 }
 .settings-about-mono { font-family: var(--font-mono); }
+/* 关于“应用”行：24px 图签小标识 + 应用名，不改变行高与字段语义。 */
+.settings-about-app-value { display: flex; align-items: center; gap: 8px; }
 .settings-about-row-summary { align-items: start; padding: 10px 0; }
 .settings-about-summary {
   font: 12px/1.6 var(--font-ui);

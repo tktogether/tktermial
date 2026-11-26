@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- TKtermial 图签印章母版（design-spec §12）。纯矢量：无 text、无外部字体/图片、无渐变/圆角/阴影。 -->
+  <rect x="0" y="0" width="1024" height="1024" fill="#161C19"/>
+  <rect x="64" y="64" width="896" height="896" fill="none" stroke="#35413A" stroke-width="28"/>
+  <!-- 四角 tick：72×72，线宽 24，内框内侧（左上/右上/左下/右下 L 形）。 -->
+  <path fill="#C75B2E" d="M96 96h72v24h-48v48H96z"/>
+  <path fill="#C75B2E" d="M928 96h-72v24h48v48h24z"/>
+  <path fill="#C75B2E" d="M96 928v-72h24v48h48v24z"/>
+  <path fill="#C75B2E" d="M928 928h-72v-24h48v-48h24z"/>
+  <!-- TK 几何字形（#CBD3CB），全部直角。 -->
+  <rect x="230" y="300" width="240" height="84" fill="#CBD3CB"/>
+  <rect x="328" y="300" width="84" height="420" fill="#CBD3CB"/>
+  <rect x="540" y="300" width="84" height="420" fill="#CBD3CB"/>
+  <path fill="#CBD3CB" d="M631.889 537.333 811.889 327.333 748.111 272.667 568.111 482.667z"/>
+  <path fill="#CBD3CB" d="M568.111 537.333 748.111 747.333 811.889 692.667 631.889 482.667z"/>
+  <!-- 右下朱红方点（印章落款）。 -->
+  <rect x="820" y="820" width="120" height="120" fill="#C75B2E"/>
+</svg>

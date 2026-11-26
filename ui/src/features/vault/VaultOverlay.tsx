@@ -16,6 +16,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { invoke } from '@tauri-apps/api/core'
 import { Minus, X } from 'lucide-react'
+import brandMark from '../../assets/brand-mark.svg'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import { closeWindow, minimizeWindow } from '../../platform/windowControls'
 import {
@@ -451,6 +452,15 @@ export default function VaultOverlay({
       />
       {/* 品牌区（Round 8）：等宽字标 + 副行，与文件头语法呼应。 */}
       <div className="vault-brand" aria-hidden="true">
+        {/* 品牌区图签小标识（design-spec §12）：装饰性 28px。 */}
+        <img
+          src={brandMark}
+          alt=""
+          aria-hidden="true"
+          className="brand-mark brand-mark-28"
+          width={28}
+          height={28}
+        />
         <span className="vault-brand-mark">TKTERMINAL</span>
         <span className="vault-brand-meta">
           {t('app.workspace')} · {today}

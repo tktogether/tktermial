@@ -36,6 +36,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import brandMark from './assets/brand-mark.svg'
 import BookmarkTree from './features/connections/BookmarkTree'
 import ConnectionForm, { type BookmarkFormInput } from './features/connections/ConnectionForm'
 import CredentialForm from './features/connections/CredentialForm'
@@ -2039,6 +2040,15 @@ function AppShell() {
           <PanelLeft size={16} strokeWidth={1.5} />
         </button>
         <span className="product" data-tauri-drag-region>
+          {/* 品牌小标识（design-spec §12）：装饰性 18px，不改变标题语义。 */}
+          <img
+            src={brandMark}
+            alt=""
+            aria-hidden="true"
+            className="brand-mark brand-mark-18"
+            width={18}
+            height={18}
+          />
           {t('app.product')}
         </span>
         <span className="meta" data-tauri-drag-region>

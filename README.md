@@ -1,3 +1,5 @@
+<img src="docs/brand/logo.svg" width="72" alt="TKtermial">
+
 # TKtermial
 
 跨平台 SSH 终端客户端（Windows / Linux，Android 在规划中）。基于 Tauri 2 + Rust 核心 + xterm.js。

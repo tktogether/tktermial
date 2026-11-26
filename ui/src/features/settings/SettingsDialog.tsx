@@ -37,6 +37,7 @@ import { useTranslation } from 'react-i18next'
 import { getVersion } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import { Minus, Plus, X } from 'lucide-react'
+import brandMark from '../../assets/brand-mark.svg'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import { useModalFocusTrap } from '../../components/useModalFocusTrap'
@@ -2026,7 +2027,18 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
             <dl className="settings-about-list">
               <div className="settings-about-row">
                 <dt>{t('settings.aboutApp')}</dt>
-                <dd>{t('settings.aboutAppValue')}</dd>
+                <dd className="settings-about-app-value">
+                  {/* 关于“应用”行图签小标识（design-spec §12）：装饰性 24px。 */}
+                  <img
+                    src={brandMark}
+                    alt=""
+                    aria-hidden="true"
+                    className="brand-mark brand-mark-24"
+                    width={24}
+                    height={24}
+                  />
+                  {t('settings.aboutAppValue')}
+                </dd>
               </div>
               <div className="settings-about-row">
                 <dt>{t('settings.aboutVersion')}</dt>

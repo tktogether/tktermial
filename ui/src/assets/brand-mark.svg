@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <!-- TKtermial 图签印章小标识（应用内 18/24/28px）：无 text/字体依赖；18px 下省略四角 tick，保留 TK 与朱红方点。 -->
+  <rect x="0" y="0" width="32" height="32" fill="#161C19"/>
+  <rect x="2" y="2" width="28" height="28" fill="none" stroke="#35413A" stroke-width="1"/>
+  <rect x="7.1875" y="9.375" width="7.5" height="2.625" fill="#CBD3CB"/>
+  <rect x="10.25" y="9.375" width="2.625" height="13.125" fill="#CBD3CB"/>
+  <rect x="16.875" y="9.375" width="2.625" height="13.125" fill="#CBD3CB"/>
+  <path fill="#CBD3CB" d="M19.747 16.792 25.372 10.229 23.378 8.521 17.753 15.083z"/>
+  <path fill="#CBD3CB" d="M17.753 16.792 23.378 23.354 25.372 21.646 19.747 15.083z"/>
+  <rect x="25.625" y="25.625" width="3.75" height="3.75" fill="#C75B2E"/>
+</svg>
