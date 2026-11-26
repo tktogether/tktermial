@@ -141,6 +141,7 @@ import {
   resolveRemoteTarget,
 } from './directoryTransfer'
 import { SFTP_ROW_HEIGHT, useVirtualList } from './virtualList'
+import { isUpdatePromptOpen } from '../update/updateStore'
 
 export interface LocalBrowserProps {
   /** 视图上下文键（缺省 default；用于路径/排序/滚动隔离）。 */
@@ -506,6 +507,7 @@ function LocalBrowserView({
       setRootsLoading(false)
     }
     const onPointerDown = (event: MouseEvent): void => {
+      if (isUpdatePromptOpen()) return
       const target = event.target
       if (!(target instanceof Node)) return
       if (rootMenuRef.current?.contains(target) === true) return
@@ -513,7 +515,9 @@ function LocalBrowserView({
       close(null)
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') close('trigger')
+      if (event.key !== 'Escape') return
+      if (isUpdatePromptOpen()) return
+      close('trigger')
     }
     window.addEventListener('mousedown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
@@ -526,14 +530,21 @@ function LocalBrowserView({
   useEffect(() => {
     if (menu === null) return
     const close = (): void => setMenu(null)
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') close()
+    const onClick = (): void => {
+      // 系统级更新提示打开时，点击提示层不关闭下层菜单。
+      if (isUpdatePromptOpen()) return
+      close()
     }
-    window.addEventListener('click', close)
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      if (isUpdatePromptOpen()) return
+      close()
+    }
+    window.addEventListener('click', onClick)
     window.addEventListener('resize', close)
     window.addEventListener('keydown', onKey)
     return () => {
-      window.removeEventListener('click', close)
+      window.removeEventListener('click', onClick)
       window.removeEventListener('resize', close)
       window.removeEventListener('keydown', onKey)
     }

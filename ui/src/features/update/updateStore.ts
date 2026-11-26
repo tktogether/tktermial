@@ -9,7 +9,9 @@
 //! - `downloadAndInstall()` 先 `download` 累积进度，再 `install`；下载/安装
 //!   失败进入 `error` 并保留 `info` 供重试；下载与安装阶段不可关闭；
 //! - `dismiss`/`skip` 对未安装的 `PendingUpdate` 调用 `close()`；安装成功
-//!   后不调用 `close`（Windows 上安装已退出进程）。
+//!   后不调用 `close`（Windows 上安装已退出进程）；
+//! - `lastResult` 记录最近一次检查结果（内存），`dismiss`/`skip` 后保留，
+//!   设置页据此显示最近结果而不是“尚未检查”。
 //!
 //! 纪律：本模块不 import 任何 Tauri 插件，全部经 `updateClient.ts`。
 
@@ -40,12 +42,26 @@ export interface UpdateStoreError {
   message: string
 }
 
+/**
+ * 最近一次检查结果（内存，不持久化）。
+ *
+ * `dismiss()` 关闭提示后保留，供设置页继续显示“发现新版本/已是最新/
+ * 检查失败”，避免“尚未检查”与“上次检查”并存。下载/安装失败不覆盖它
+ * （那是下载结果，不是检查结果）。
+ */
+export type UpdateLastResult =
+  | { status: 'available'; version: string }
+  | { status: 'up-to-date' }
+  | { status: 'error'; code: UpdateErrorCode }
+
 export interface UpdateStoreState {
   phase: UpdatePhase
   info: PendingUpdate | null
   progress: UpdateProgress | null
   error: UpdateStoreError | null
   lastCheckedAt: string | null
+  /** 最近一次检查结果；`dismiss`/`skip` 后保留。 */
+  lastResult: UpdateLastResult | null
   /** 最近一次检查是否为用户手动触发。 */
   manual: boolean
   /** 是否显示更新提示层（下载/安装期间保持打开）。 */
@@ -101,6 +117,7 @@ export const useUpdateStore = create<UpdateStoreState>()((set, get) => ({
   progress: null,
   error: null,
   lastCheckedAt: null,
+  lastResult: null,
   manual: false,
   promptOpen: false,
 
@@ -129,12 +146,14 @@ export const useUpdateStore = create<UpdateStoreState>()((set, get) => ({
       // 检查失败后不得保留旧版本：错误态重试只能针对本次下载/安装失败，
       // 避免用户安装一个已无法确认仍适用的旧更新。
       closePending(get().info)
+      const storeError = toStoreError(error)
       set({
         phase: 'error',
         info: null,
         progress: null,
-        error: toStoreError(error),
+        error: storeError,
         lastCheckedAt: nowIso(),
+        lastResult: { status: 'error', code: storeError.code },
         manual,
         promptOpen: manual,
       })
@@ -150,6 +169,7 @@ export const useUpdateStore = create<UpdateStoreState>()((set, get) => ({
         progress: null,
         error: null,
         lastCheckedAt: nowIso(),
+        lastResult: { status: 'up-to-date' },
         manual,
         promptOpen: false,
       })
@@ -164,6 +184,7 @@ export const useUpdateStore = create<UpdateStoreState>()((set, get) => ({
       progress: null,
       error: null,
       lastCheckedAt: nowIso(),
+      lastResult: { status: 'available', version: next.version },
       manual,
       // 手动检查忽略跳过；自动检查命中跳过版本只保留 available，不弹提示。
       promptOpen: manual || !skipped,
@@ -231,3 +252,13 @@ export const useUpdateStore = create<UpdateStoreState>()((set, get) => ({
     set({ ...IDLE_STATE })
   },
 }))
+
+/**
+ * 更新提示层是否打开（非 React 组件/工具读取用）。
+ *
+ * 下层表单、对话框与全局 Esc/焦点监听必须在处理按键前检查本值：提示层
+ * 打开期间下层不得 preventDefault/stopPropagation、不得关闭或丢草稿。
+ */
+export function isUpdatePromptOpen(): boolean {
+  return useUpdateStore.getState().promptOpen
+}

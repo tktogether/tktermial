@@ -156,7 +156,7 @@ describe('渲染门控', () => {
     'phase=%s 且 promptOpen=true 时渲染对话框',
     (phase) => {
       show(phase)
-      const dialog = screen.getByRole('dialog', { name: '软件更新' })
+      const dialog = screen.getByRole('dialog')
       expect(dialog.getAttribute('role')).toBe('dialog')
       expect(dialog.getAttribute('aria-modal')).toBe('true')
     },
@@ -206,8 +206,13 @@ describe('available：版本、说明与会话提示', () => {
     const notes = screen.getByTestId('update-notes')
     expect(notes.textContent).toBe('第一行\n第二行')
     expect(
-      screen.getByText('当前有 3 个终端会话，安装更新将全部关闭。'),
+      screen.getByText(
+        '当前有 3 个终端会话，安装将关闭当前所有终端会话，未保存的终端输出不会保留。安装后应用将退出。',
+      ),
     ).toBeTruthy()
+    expect(
+      screen.getByText(/未保存的终端输出不会保留/).textContent,
+    ).toContain('安装将关闭当前所有终端会话')
 
     const download = screen.getByRole('button', { name: '下载并安装' })
     expect(screen.getByRole('button', { name: '稍后' })).toBeTruthy()
@@ -216,10 +221,13 @@ describe('available：版本、说明与会话提示', () => {
     expect(document.activeElement).toBe(download)
   })
 
-  it('无活动会话时使用安装退出提示', () => {
+  it('无活动会话时使用安装提醒，同样包含未保存输出提示', () => {
     show('available')
-    expect(screen.getByText('安装更新将退出应用。')).toBeTruthy()
-    expect(screen.queryByText(/终端会话/)).toBeNull()
+    const warning = screen.getByText(
+      '安装将关闭当前所有终端会话，未保存的终端输出不会保留。安装后应用将退出。',
+    )
+    expect(warning.textContent).toContain('未保存的终端输出不会保留')
+    expect(screen.queryByText(/终端会话，安装/)).toBeNull()
   })
 
   it('无日期/无说明时显示未提供说明，不显示日期行', () => {
@@ -254,6 +262,15 @@ describe('available：版本、说明与会话提示', () => {
       NOTES_MAX_CHARS,
     )
     expect(screen.queryByText('更新说明过长，已截断。')).toBeNull()
+  })
+
+  it('极大说明先预裁剪再截断，仍只渲染 4000 字符并提示', () => {
+    const huge = '丙'.repeat(200_000)
+    show('available', { info: makeInfo({ notes: huge }) })
+    expect(screen.getByTestId('update-notes').textContent).toHaveLength(
+      NOTES_MAX_CHARS,
+    )
+    expect(screen.getByText('更新说明过长，已截断。')).toBeTruthy()
   })
 })
 
@@ -313,6 +330,9 @@ describe('downloading：进度与不可关闭', () => {
     show('downloading', {
       progress: { received: 1024, total: 4096 },
     })
+    expect(
+      screen.getByRole('heading', { level: 2, name: '正在下载 v1.4.0…' }),
+    ).toBeTruthy()
     expect(screen.getAllByText('正在下载…').length).toBeGreaterThan(0)
     const bar = screen.getByRole('progressbar')
     expect(bar.getAttribute('aria-valuemin')).toBe('0')
@@ -353,6 +373,9 @@ describe('installing：不可关闭', () => {
   it('显示安装提示、无动作按钮；Esc 与背板点击均不关闭', () => {
     show('installing')
     expect(
+      screen.getByRole('heading', { level: 2, name: '正在安装 v1.4.0…' }),
+    ).toBeTruthy()
+    expect(
       screen.getByText('正在安装，应用即将退出…'),
     ).toBeTruthy()
     expect(screen.queryByRole('button')).toBeNull()
@@ -375,6 +398,9 @@ describe('error：映射文案与重试', () => {
     show('error', {
       error: { code, message: 'backend said: secret detail' },
     })
+    expect(
+      screen.getByRole('heading', { level: 2, name: '更新 v1.4.0 失败' }),
+    ).toBeTruthy()
     const alert = screen.getByRole('alert')
     expect(alert.textContent).toBe(text)
     expect(screen.queryByText(/secret detail/)).toBeNull()
@@ -385,6 +411,9 @@ describe('error：映射文案与重试', () => {
       info: null,
       error: { code: 'network', message: 'network request failed' },
     })
+    expect(
+      screen.getByRole('heading', { level: 2, name: '更新失败' }),
+    ).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     await act(async () => {
       await Promise.resolve()
@@ -432,6 +461,7 @@ describe('CSS 规格', () => {
     expect(rule('.update-notes')).toContain('white-space: pre-wrap')
     expect(rule('.update-notes')).toContain('overflow-wrap: anywhere')
     expect(rule('.overlay-panel.update-dialog')).toContain('border-radius: 0')
+    expect(rule('.update-version')).toContain('13px/1.4')
     expect(rule('.update-progress-fill')).toContain('background: var(--accent)')
   })
 })

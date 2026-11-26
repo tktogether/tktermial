@@ -13,6 +13,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlertDialogLayer } from '../../components/alertDialogStack'
+import { isUpdatePromptOpen } from '../update/updateStore'
 import type { RemoteEntry } from './transferApi'
 import {
   formatModeOctal,
@@ -84,6 +85,8 @@ function PermissionBody({
     if (!isTop) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
+      // 系统级更新提示优先：不拦截、不关闭本对话框、不丢权限输入。
+      if (isUpdatePromptOpen()) return
       event.stopPropagation()
       if (!busy) cancelRef.current()
     }

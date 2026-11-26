@@ -11,6 +11,7 @@
 
 import { useEffect, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { isUpdatePromptOpen } from '../features/update/updateStore'
 
 export interface TextPromptDialogProps {
   open: boolean
@@ -62,7 +63,10 @@ function PromptBody({
     inputRef.current?.focus()
     inputRef.current?.select()
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') cancelRef.current()
+      if (event.key !== 'Escape') return
+      // 系统级更新提示优先：不关闭本对话框、不清理草稿。
+      if (isUpdatePromptOpen()) return
+      cancelRef.current()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)

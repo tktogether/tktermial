@@ -17,6 +17,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlertDialogLayer } from '../../components/alertDialogStack'
+import { isUpdatePromptOpen } from '../update/updateStore'
 import { formatBytes } from './format'
 import {
   deleteLocalParts,
@@ -192,7 +193,10 @@ function CleanupBody({
     if (!isTop) return
     cancelRef.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && !deletingRef.current) closeRef.current()
+      if (event.key !== 'Escape') return
+      // 系统级更新提示优先：不关闭清理对话框、不丢勾选与错误上下文。
+      if (isUpdatePromptOpen()) return
+      if (!deletingRef.current) closeRef.current()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)

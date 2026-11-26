@@ -3519,7 +3519,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .update-version {
   margin: 0;
-  font: 500 15px/1.3 var(--font-ui);
+  font: 500 13px/1.4 var(--font-ui);
   color: var(--text);
 }
 .update-date {

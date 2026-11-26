@@ -140,14 +140,35 @@ export default function UpdateDialog() {
 
   const sessionCount = countActiveSessions(tabs)
   const notesText = info?.notes ?? ''
-  const notesChars = Array.from(notesText)
-  const notesTruncated = notesChars.length > UPDATE_NOTES_MAX_CHARS
+  // 先按 UTF-16 预裁剪到 2×上限 + 2：每个码点最多 2 个 code unit，可保证
+  // 超长说明在 Array.from 之前就被截断，不把极大文本整串展开成数组。
+  const notesPreviewUnits = UPDATE_NOTES_MAX_CHARS * 2 + 2
+  const notesPreview =
+    notesText.length > notesPreviewUnits
+      ? notesText.slice(0, notesPreviewUnits)
+      : notesText
+  const notesPreviewChars = Array.from(notesPreview)
+  const notesTruncated =
+    notesPreview.length < notesText.length ||
+    notesPreviewChars.length > UPDATE_NOTES_MAX_CHARS
   const notesVisible = notesTruncated
-    ? notesChars.slice(0, UPDATE_NOTES_MAX_CHARS).join('')
+    ? notesPreviewChars.slice(0, UPDATE_NOTES_MAX_CHARS).join('')
     : notesText
   const hasNotes = notesText.trim() !== ''
   const dateText =
     info !== null && info.date !== null ? info.date.trim() : ''
+
+  const infoVersion = info?.version ?? ''
+  const dialogTitle =
+    phase === 'downloading' && infoVersion !== ''
+      ? t('update.downloadingTitle', { version: infoVersion })
+      : phase === 'installing' && infoVersion !== ''
+        ? t('update.installingTitle', { version: infoVersion })
+        : phase === 'error'
+          ? infoVersion !== ''
+            ? t('update.errorTitleWithVersion', { version: infoVersion })
+            : t('update.errorTitle')
+          : t('update.title')
 
   const received = progress?.received ?? 0
   const total = progress?.total ?? null
@@ -167,7 +188,7 @@ export default function UpdateDialog() {
         tabIndex={-1}
       >
         <h2 className="overlay-title" id={titleId}>
-          {t('update.title')}
+          {dialogTitle}
         </h2>
 
         {phase === 'available' && info !== null && (

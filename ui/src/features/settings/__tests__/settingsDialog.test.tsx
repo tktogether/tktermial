@@ -64,7 +64,10 @@ import {
   UPDATE_SETTINGS_STORAGE_KEY,
   useUpdateSettings,
 } from '../../update/updateSettings'
-import type { PendingUpdate } from '../../update/updateClient'
+import {
+  UpdateClientError,
+  type PendingUpdate,
+} from '../../update/updateClient'
 import App from '../../../App'
 import { useWorkspace } from '../../../stores/workspace'
 import type { Bookmark } from '../../connections/store'
@@ -2054,6 +2057,113 @@ describe('关于分区：更新控件', () => {
     })
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(screen.getByTestId('settings-dialog')).toBeTruthy()
+  })
+
+  it('稍后关闭提示后仍显示最近一次可用更新与检查时间', async () => {
+    checkForUpdateMock.mockResolvedValue(makePending('1.4.0'))
+    openDialog()
+    fireEvent.click(
+      within(section('about')).getByRole('button', { name: '检查更新' }),
+    )
+    await waitFor(() =>
+      expect(statusLine().textContent).toBe('发现新版本 1.4.0'),
+    )
+    act(() => {
+      useUpdateStore.getState().dismiss()
+    })
+    expect(useUpdateStore.getState().phase).toBe('idle')
+    expect(useUpdateStore.getState().lastResult).toEqual({
+      status: 'available',
+      version: '1.4.0',
+    })
+    expect(statusLine().textContent).toBe('发现新版本 1.4.0')
+    expect(
+      within(section('about')).getByTestId('settings-update-last-checked')
+        .textContent,
+    ).toContain('上次检查：')
+  })
+
+  it('稍后关闭检查失败后仍显示失败状态与按 code 映射的原因', async () => {
+    checkForUpdateMock.mockRejectedValue(
+      new UpdateClientError('network request failed', 'network'),
+    )
+    openDialog()
+    fireEvent.click(
+      within(section('about')).getByRole('button', { name: '检查更新' }),
+    )
+    await waitFor(() =>
+      expect(statusLine().textContent).toBe('检查更新失败'),
+    )
+    act(() => {
+      useUpdateStore.getState().dismiss()
+    })
+    expect(useUpdateStore.getState().phase).toBe('idle')
+    expect(statusLine().textContent).toBe('检查更新失败')
+    expect(
+      within(section('about')).getByTestId('settings-update-error')
+        .textContent,
+    ).toBe('网络不可用或请求超时，请稍后重试。')
+    expect(within(section('about')).queryByText(/network request failed/)).toBeNull()
+  })
+
+  it('旧 skippedVersion 与最近可用版本不匹配时不显示已跳过', async () => {
+    act(() => {
+      useUpdateSettings.setState({ skippedVersion: '1.0.0' })
+    })
+    checkForUpdateMock.mockResolvedValue(makePending('1.4.0'))
+    openDialog()
+    fireEvent.click(
+      within(section('about')).getByRole('button', { name: '检查更新' }),
+    )
+    await waitFor(() =>
+      expect(statusLine().textContent).toBe('发现新版本 1.4.0'),
+    )
+    act(() => {
+      useUpdateStore.getState().dismiss()
+    })
+    expect(statusLine().textContent).toBe('发现新版本 1.4.0')
+  })
+
+  it('跳过与最近可用版本匹配时显示已跳过', async () => {
+    act(() => {
+      useUpdateSettings.setState({ skippedVersion: '1.4.0' })
+    })
+    checkForUpdateMock.mockResolvedValue(makePending('1.4.0'))
+    openDialog()
+    fireEvent.click(
+      within(section('about')).getByRole('button', { name: '检查更新' }),
+    )
+    await waitFor(() =>
+      expect(statusLine().textContent).toBe('已跳过版本 1.4.0'),
+    )
+    act(() => {
+      useUpdateStore.getState().skip()
+    })
+    expect(useUpdateStore.getState().lastResult).toEqual({
+      status: 'available',
+      version: '1.4.0',
+    })
+    expect(statusLine().textContent).toBe('已跳过版本 1.4.0')
+  })
+
+  it('无最近结果时旧 skippedVersion 不误显示已跳过', () => {
+    act(() => {
+      useUpdateSettings.setState({ skippedVersion: '1.0.0' })
+    })
+    openDialog()
+    expect(statusLine().textContent).toBe('尚未检查')
+    expect(
+      within(section('about')).getByRole('button', { name: '恢复提示' }),
+    ).toBeTruthy()
+  })
+
+  it('最近结果为已是最新时，稍后仍显示当前版本', () => {
+    openDialog()
+    setUpdateState({
+      phase: 'idle',
+      lastResult: { status: 'up-to-date' },
+    })
+    expect(statusLine().textContent).toContain('当前已是最新版本')
   })
 })
 

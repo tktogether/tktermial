@@ -4,8 +4,10 @@
 //! 落输入框、Esc = 取消、非法值不上抛。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import TextPromptDialog from '../TextPromptDialog'
+import UpdateDialog from '../../features/update/UpdateDialog'
+import { useUpdateStore } from '../../features/update/updateStore'
 import '../../i18n'
 
 function renderDialog(overrides: Partial<Parameters<typeof TextPromptDialog>[0]> = {}) {
@@ -28,6 +30,7 @@ function renderDialog(overrides: Partial<Parameters<typeof TextPromptDialog>[0]>
 
 afterEach(() => {
   cleanup()
+  useUpdateStore.setState(useUpdateStore.getInitialState(), true)
 })
 
 describe('TextPromptDialog 应用内输入对话框', () => {
@@ -98,5 +101,82 @@ describe('TextPromptDialog 应用内输入对话框', () => {
     expect(dialog.className).toContain('overlay-panel')
     expect(dialog.className).toContain('confirm-dialog')
     expect(dialog.className).toContain('prompt-dialog')
+  })
+
+  it('系统级更新提示打开时 Esc 只关提示，本对话框与草稿保留', () => {
+    const onCancel = vi.fn()
+    render(
+      <>
+        <TextPromptDialog
+          open
+          title="新建目录"
+          label="名称"
+          onSubmit={vi.fn()}
+          onCancel={onCancel}
+        />
+        <UpdateDialog />
+      </>,
+    )
+    const input = screen.getByRole('textbox') as HTMLInputElement
+    fireEvent.change(input, { target: { value: '草稿目录' } })
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '1.4.0',
+          notes: null,
+          date: null,
+          download: vi.fn(async () => {}),
+          install: vi.fn(async () => {}),
+          close: vi.fn(async () => {}),
+        },
+        promptOpen: true,
+      })
+    })
+    expect(screen.getByRole('dialog', { name: '软件更新' })).toBeTruthy()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog', { name: '新建目录' })).toBeTruthy()
+    expect(screen.queryByRole('dialog', { name: '软件更新' })).toBeNull()
+    expect(input.value).toBe('草稿目录')
+  })
+
+  it('系统级更新提示下载中时 Esc 不关闭任何一层', () => {
+    const onCancel = vi.fn()
+    render(
+      <>
+        <TextPromptDialog
+          open
+          title="新建目录"
+          label="名称"
+          onSubmit={vi.fn()}
+          onCancel={onCancel}
+        />
+        <UpdateDialog />
+      </>,
+    )
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'downloading',
+        info: {
+          version: '1.4.0',
+          notes: null,
+          date: null,
+          download: vi.fn(async () => {}),
+          install: vi.fn(async () => {}),
+          close: vi.fn(async () => {}),
+        },
+        progress: { received: 1, total: 2 },
+        promptOpen: true,
+      })
+    })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog', { name: '新建目录' })).toBeTruthy()
+    expect(
+      screen.getByRole('dialog', { name: '正在下载 v1.4.0…' }),
+    ).toBeTruthy()
   })
 })

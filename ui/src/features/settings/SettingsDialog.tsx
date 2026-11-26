@@ -200,6 +200,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const updateInfo = useUpdateStore((state) => state.info)
   const updateError = useUpdateStore((state) => state.error)
   const updateLastCheckedAt = useUpdateStore((state) => state.lastCheckedAt)
+  const updateLastResult = useUpdateStore((state) => state.lastResult)
   const autoCheck = useUpdateSettings((state) => state.autoCheck)
   const skippedVersion = useUpdateSettings((state) => state.skippedVersion)
   const setAutoCheck = useUpdateSettings((state) => state.setAutoCheck)
@@ -1075,26 +1076,47 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     updatePhase === 'downloading' ||
     updatePhase === 'installing'
   let updateStatusText: string
+  let updateErrorCode: UpdateErrorCode | null = null
   if (updatePhase === 'checking') {
     updateStatusText = t('settings.updateStatusChecking')
-  } else if (updatePhase === 'error') {
-    updateStatusText = t('settings.updateStatusError')
   } else if (
-    (updatePhase === 'available' ||
-      updatePhase === 'downloading' ||
-      updatePhase === 'installing') &&
+    (updatePhase === 'downloading' || updatePhase === 'installing') &&
     updateInfo !== null
   ) {
     updateStatusText =
       skippedVersion === updateInfo.version
         ? t('settings.updateStatusSkipped', { version: updateInfo.version })
         : t('settings.updateStatusAvailable', { version: updateInfo.version })
+  } else if (updatePhase === 'available' && updateInfo !== null) {
+    updateStatusText =
+      skippedVersion === updateInfo.version
+        ? t('settings.updateStatusSkipped', { version: updateInfo.version })
+        : t('settings.updateStatusAvailable', { version: updateInfo.version })
+  } else if (updatePhase === 'error') {
+    updateStatusText = t('settings.updateStatusError')
+    updateErrorCode = updateError?.code ?? null
   } else if (updatePhase === 'up-to-date') {
     updateStatusText = t('settings.updateStatusUpToDate', { version: versionText })
-  } else if (skippedVersion !== null) {
-    updateStatusText = t('settings.updateStatusSkipped', {
-      version: skippedVersion,
-    })
+  } else if (updateLastResult !== null) {
+    // 提示关闭（稍后/跳过）后仍显示最近一次检查结果，避免“尚未检查”与
+    // “上次检查”并存；跳过只在与最近 available 版本一致时才显示。
+    if (updateLastResult.status === 'available') {
+      updateStatusText =
+        skippedVersion === updateLastResult.version
+          ? t('settings.updateStatusSkipped', {
+              version: updateLastResult.version,
+            })
+          : t('settings.updateStatusAvailable', {
+              version: updateLastResult.version,
+            })
+    } else if (updateLastResult.status === 'up-to-date') {
+      updateStatusText = t('settings.updateStatusUpToDate', {
+        version: versionText,
+      })
+    } else {
+      updateStatusText = t('settings.updateStatusError')
+      updateErrorCode = updateLastResult.code
+    }
   } else {
     updateStatusText = t('settings.updateStatusIdle')
   }
@@ -2089,15 +2111,13 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                 >
                   {updateStatusText}
                 </p>
-                {updatePhase === 'error' && (
+                {updateErrorCode !== null && (
                   <p
                     className="settings-field-error"
                     role="alert"
                     data-testid="settings-update-error"
                   >
-                    {updateError === null
-                      ? t('update.errorUnknown')
-                      : t(updateErrorMessageKey(updateError.code))}
+                    {t(updateErrorMessageKey(updateErrorCode))}
                   </p>
                 )}
                 {lastCheckedText !== null && (

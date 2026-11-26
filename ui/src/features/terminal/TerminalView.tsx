@@ -43,6 +43,7 @@ import {
   type TerminalSessionBinding,
 } from './session'
 import { pickRenderer } from './renderer'
+import { isUpdatePromptOpen } from '../update/updateStore'
 import {
   pasteToSession,
   readClipboardText,
@@ -139,16 +140,22 @@ export default function TerminalView({
   useEffect(() => {
     if (ctxMenu === null) return
     const close = (): void => setCtxMenu(null)
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        close()
-      }
+    const onClick = (): void => {
+      // 系统级更新提示打开时，点击提示层不关闭终端右键菜单。
+      if (isUpdatePromptOpen()) return
+      close()
     }
-    window.addEventListener('click', close)
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      // 系统级更新提示优先：不拦截 Esc、不关闭菜单（Esc 归提示层）。
+      if (isUpdatePromptOpen()) return
+      e.stopPropagation()
+      close()
+    }
+    window.addEventListener('click', onClick)
     window.addEventListener('keydown', onKey, true)
     return () => {
-      window.removeEventListener('click', close)
+      window.removeEventListener('click', onClick)
       window.removeEventListener('keydown', onKey, true)
     }
   }, [ctxMenu])

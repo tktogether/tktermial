@@ -10,6 +10,7 @@
 //! effect 重放不恢复焦点（表单 DOM 仍在文档内）。
 
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { isUpdatePromptOpen } from '../update/updateStore'
 
 /** 单行文本类输入（Enter = 提交表单）；textarea 不在其列，保持换行。 */
 const TEXT_INPUT_TYPES = new Set(['text', 'search', 'email', 'url', 'tel', 'password', 'number'])
@@ -43,6 +44,9 @@ export function useFormKeyboard({ savingRef, blocked, onCancel }: FormKeyboardOp
     const form = formRef.current
     const onKey = (e: globalThis.KeyboardEvent): void => {
       if (e.key !== 'Escape') return
+      // 系统级更新提示层优先：本层不拦截、不关闭、不丢草稿，事件交给
+      // UpdateDialog 的 Esc 处理（下载/安装中它自己也不关闭）。
+      if (isUpdatePromptOpen()) return
       // 顶层确认/指纹对话框优先；本层不拦截，事件继续交给对话框监听。
       if (document.querySelector('[role="alertdialog"]') !== null) return
       // 保存中（或共享确认未决）：不关闭、不提交、不外传。

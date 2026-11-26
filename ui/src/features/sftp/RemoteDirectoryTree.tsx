@@ -31,6 +31,7 @@ import { ChevronRight, Folder, X } from 'lucide-react'
 import { isSafeEntryName, joinRemotePath } from './dragDrop'
 import { sortDirectoryEntries } from './sorting'
 import { listRemoteDirectory } from './transferApi'
+import { isUpdatePromptOpen } from '../update/updateStore'
 
 /** 远端根路径（树的固定根节点）。 */
 const ROOT_PATH = '/'
@@ -362,6 +363,7 @@ export default function RemoteDirectoryTree({
   // Esc / 点外关闭；焦点返回入口按钮由父组件 onClose 统一执行。
   useEffect(() => {
     const handleMouseDown = (event: MouseEvent): void => {
+      if (isUpdatePromptOpen()) return
       const target = event.target
       if (!(target instanceof Element)) return
       if (panelRef.current?.contains(target) === true) return
@@ -371,6 +373,8 @@ export default function RemoteDirectoryTree({
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
+      // 系统级更新提示优先：不关闭树、不拦截事件。
+      if (isUpdatePromptOpen()) return
       event.stopPropagation()
       onCloseRef.current()
     }

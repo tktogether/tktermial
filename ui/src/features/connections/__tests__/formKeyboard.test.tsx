@@ -14,6 +14,9 @@ import App from '../../../App'
 import ConnectionForm from '../ConnectionForm'
 import CredentialForm from '../CredentialForm'
 import type { Bookmark, CredentialSummary } from '../store'
+import UpdateDialog from '../../update/UpdateDialog'
+import { useUpdateStore } from '../../update/updateStore'
+import type { PendingUpdate } from '../../update/updateClient'
 import { useWorkspace, type Pane, type Tab } from '../../../stores/workspace'
 import '../../../i18n'
 
@@ -114,6 +117,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   invokeMock.mockResolvedValue(undefined)
   useWorkspace.setState({ tabs: [], activeTabId: null })
+  useUpdateStore.setState(useUpdateStore.getInitialState(), true)
   window.localStorage.clear()
   vi.stubGlobal('crypto', {
     ...globalThis.crypto,
@@ -378,6 +382,87 @@ describe('S7 ConnectionForm 焦点与键盘', () => {
 
     expect(document.activeElement).toBe(screen.getByLabelText('名称'))
     trigger.remove()
+  })
+})
+
+describe('更新提示层为系统级模态', () => {
+  function makePending(version = '1.4.0'): PendingUpdate {
+    return {
+      version,
+      notes: null,
+      date: null,
+      download: vi.fn(async () => {}),
+      install: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+    }
+  }
+
+  function renderFormWithUpdatePrompt(): ReturnType<typeof vi.fn> {
+    const onCancel = vi.fn()
+    render(
+      <>
+        <ConnectionForm
+          bookmark={null}
+          groups={GROUPS}
+          credentials={CREDENTIALS}
+          onSave={vi.fn()}
+          onCancel={onCancel}
+        />
+        <UpdateDialog />
+      </>,
+    )
+    return onCancel
+  }
+
+  it('表单+available：Esc 只关更新提示，表单与草稿保留', () => {
+    const onCancel = renderFormWithUpdatePrompt()
+    fireEvent.change(screen.getByLabelText('名称'), {
+      target: { value: '草稿主机' },
+    })
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: makePending(),
+        promptOpen: true,
+      })
+    })
+    expect(screen.getByRole('dialog')).toBeTruthy()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(
+      (screen.getByLabelText('名称') as HTMLInputElement).value,
+    ).toBe('草稿主机')
+  })
+
+  it('表单+downloading：Esc 不关更新提示，也不关表单/丢草稿', () => {
+    const onCancel = renderFormWithUpdatePrompt()
+    fireEvent.change(screen.getByLabelText('名称'), {
+      target: { value: '下载中草稿' },
+    })
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'downloading',
+        info: makePending(),
+        progress: { received: 10, total: 100 },
+        promptOpen: true,
+      })
+    })
+    fireEvent.keyDown(window, { key: 'Escape' })
+
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(
+      (screen.getByLabelText('名称') as HTMLInputElement).value,
+    ).toBe('下载中草稿')
+  })
+
+  it('无更新提示时 Esc 仍关闭表单', () => {
+    const onCancel = renderFormWithUpdatePrompt()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onCancel).toHaveBeenCalledTimes(1)
   })
 })
 

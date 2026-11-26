@@ -60,6 +60,7 @@ function resetStore(): void {
     progress: null,
     error: null,
     lastCheckedAt: null,
+    lastResult: null,
     manual: false,
     promptOpen: false,
   })
@@ -499,5 +500,59 @@ describe('dismiss 与 skip', () => {
     useUpdateStore.getState().skip()
     expect(useUpdateSettings.getState().skippedVersion).toBeNull()
     expect(useUpdateStore.getState().phase).toBe('idle')
+  })
+})
+
+describe('lastResult：最近检查结果', () => {
+  it('有更新 → available + version；dismiss 后保留', async () => {
+    const fixture = makePendingUpdate('1.4.0')
+    checkForUpdateMock.mockResolvedValue(fixture.info)
+    await useUpdateStore.getState().check(false)
+
+    expect(useUpdateStore.getState().lastResult).toEqual({
+      status: 'available',
+      version: '1.4.0',
+    })
+
+    useUpdateStore.getState().dismiss()
+
+    expect(useUpdateStore.getState().phase).toBe('idle')
+    expect(useUpdateStore.getState().lastResult).toEqual({
+      status: 'available',
+      version: '1.4.0',
+    })
+    expect(useUpdateStore.getState().lastCheckedAt).not.toBeNull()
+  })
+
+  it('无更新 → up-to-date；dismiss 后保留', async () => {
+    checkForUpdateMock.mockResolvedValue(null)
+    await useUpdateStore.getState().check(false)
+
+    expect(useUpdateStore.getState().lastResult).toEqual({
+      status: 'up-to-date',
+    })
+    useUpdateStore.getState().dismiss()
+    expect(useUpdateStore.getState().lastResult).toEqual({
+      status: 'up-to-date',
+    })
+  })
+
+  it('检查失败 → error + code；dismiss 后保留', async () => {
+    checkForUpdateMock.mockRejectedValue(
+      new UpdateClientError('network request failed', 'network'),
+    )
+    await useUpdateStore.getState().check(true)
+
+    expect(useUpdateStore.getState().lastResult).toEqual({
+      status: 'error',
+      code: 'network',
+    })
+    useUpdateStore.getState().dismiss()
+    expect(useUpdateStore.getState().phase).toBe('idle')
+    expect(useUpdateStore.getState().error).toBeNull()
+    expect(useUpdateStore.getState().lastResult).toEqual({
+      status: 'error',
+      code: 'network',
+    })
   })
 })

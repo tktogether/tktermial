@@ -37,6 +37,7 @@ import TransferQueue, { type TransferQueueHostFilter } from './TransferQueue'
 import { useSftpConflictQueue } from './useSftpConflictQueue'
 import { useTransferHistoryStore } from './transferHistory'
 import { useTransferStore } from './transferStore'
+import { isUpdatePromptOpen } from '../update/updateStore'
 
 /** App 传入的最小书签映射（只含 id/name，不含凭证或地址）。 */
 export interface TransferOverviewBookmark {
@@ -299,7 +300,8 @@ function TransferOverviewDialog({
     }
     const onFocusIn = (event: FocusEvent): void => {
       if (!active) return
-      // alertdialog（指纹/确认/冲突）拥有焦点时不得抢回总览。
+      // alertdialog（指纹/确认/冲突）或系统级更新提示拥有焦点时不得抢回。
+      if (isUpdatePromptOpen()) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
       const panel = panelRef.current
       const target = event.target
@@ -310,6 +312,7 @@ function TransferOverviewDialog({
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Tab') return
       // alertdialog 自己处理 Tab；总览不拦截。
+      if (isUpdatePromptOpen()) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
       const items = focusableElements()
       if (items.length === 0) {
@@ -336,6 +339,7 @@ function TransferOverviewDialog({
     // 内正常切换（relatedTarget 在面板内）不干预。
     const onFocusOut = (event: FocusEvent): void => {
       if (!active) return
+      if (isUpdatePromptOpen()) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
       if (event.relatedTarget !== null) return
       focusFirst()
@@ -345,8 +349,13 @@ function TransferOverviewDialog({
     document.addEventListener('focusout', onFocusOut)
     // capture：焦点在面板外（body）时也先于默认 Tab 顺序处理。
     window.addEventListener('keydown', onKeyDown, true)
-    // 已有 alertdialog（如异步指纹提示先到）时不得抢其初始焦点。
-    if (document.querySelector('[role="alertdialog"]') === null) focusFirst()
+    // 已有 alertdialog 或更新提示（如异步打开）时不得抢其初始焦点。
+    if (
+      !isUpdatePromptOpen() &&
+      document.querySelector('[role="alertdialog"]') === null
+    ) {
+      focusFirst()
+    }
     return () => {
       active = false
       document.removeEventListener('focusin', onFocusIn)
@@ -361,6 +370,7 @@ function TransferOverviewDialog({
     if (!open) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
+      if (isUpdatePromptOpen()) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
       event.preventDefault()
       onCloseRef.current()

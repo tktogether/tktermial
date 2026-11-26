@@ -598,11 +598,13 @@ function AppShell() {
   }, [vaultStatus, refresh, refreshKnownHosts])
 
   // 指纹详情 / 记录列表覆盖层的 Esc 关闭（S5）：确认对话框打开时不接管
-  // （Esc 归 ConfirmDialog 取消，避免同时关闭下层覆盖层）。
+  // （Esc 归 ConfirmDialog 取消，避免同时关闭下层覆盖层）；系统级更新提示
+  // 打开时同样让出（Esc 归 UpdateDialog，不关闭下层覆盖层）。
   useEffect(() => {
     if (fingerprintDetail === null && overlay?.type !== 'knownHosts') return
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
+      if (updatePromptOpen) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
       if (fingerprintDetail !== null) {
         setFingerprintDetail(null)
@@ -613,7 +615,7 @@ function AppShell() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [fingerprintDetail, overlay])
+  }, [fingerprintDetail, overlay, updatePromptOpen])
 
   // —— 会话流（App 层统一簿记会话 id；workspace store 只记账状态） ——
 
