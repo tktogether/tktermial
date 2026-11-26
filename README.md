@@ -8,4 +8,4 @@
 
 ## 许可
 
-源码公开、可审计；禁止二次分发。详见 [LICENSE](LICENSE)。
+采用 TKtermial Source-Available License 1.0：源码可见、可审计；使用、复制与分发范围以仓库 LICENSE 为准；按现状提供，不附带担保。详见 [LICENSE](LICENSE)。

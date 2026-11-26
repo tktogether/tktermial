@@ -1,44 +1,55 @@
 TKtermial Source-Available License
-(Draft 0.1 — 2026-11-21)
+Version 1.0 — 2026-11-26
 
 Copyright (c) 2026 TKtermial authors. All rights reserved.
 
-STATUS NOTICE
-
-  This is the working license draft of TKtermial. The final binding text
-  will be published before milestone M2 (see the project design document,
-  Section 8). Until then, this draft governs use of the source code and
-  will not change the permissions or restrictions stated below without a
-  visible commit history.
-
 1. DEFINITIONS
 
-  "Software"        The TKtermial source code, assets, and build scripts
-                    published in this repository.
+  "Software"        The TKtermial source code, assets, build scripts, and the
+                    official installers and update packages published by the
+                    copyright holders on the project's official release page.
+
   "You"             Any individual or organization that obtains the Software.
+
   "Internal Build"  A copy of the Software compiled or modified by You and
                     kept for Your own use only.
 
+  "Internal Use"    Use by You and Your employees or contractors on devices
+                    controlled by You, solely for Your own personal or
+                    internal business purposes, and not for providing the
+                    Software to third parties.
+
 2. GRANTED PERMISSIONS
 
-  You may, free of charge:
+  Subject to this license, You may, free of charge:
 
   2.1  View and audit the Software and its source code.
+
   2.2  Modify the Software for Your own purposes.
-  2.3  Compile and run the Software, including Internal Builds, on Your own
-       devices for personal or internal use.
+
+  2.3  Compile and run the Software, including Internal Builds, for Internal
+       Use.
+
+  2.4  Install and run official release installers and update packages for
+       Internal Use.
 
 3. RESTRICTIONS
 
   You may NOT:
 
   3.1  Redistribute the Software or any Internal Build in source or binary
-       form, in whole or in part, whether for a fee or free of charge.
+       form, in whole or in part, whether for a fee or free of charge,
+       including mirroring, repackaging, or bundling it with other products.
+
   3.2  Publish, sublicense, or otherwise transfer any rights in the Software.
-  3.3  Offer the Software or any Internal Build as a hosted or online
-       service to third parties.
+
+  3.3  Offer the Software or any Internal Build as a hosted or online service
+       to third parties.
+
   3.4  Use the Software, its name, or its branding to imply endorsement or
        affiliation.
+
+  3.5  Remove or alter copyright, license, or attribution notices.
 
 4. NO WARRANTY
 
@@ -56,4 +67,19 @@ STATUS NOTICE
 6. TERMINATION
 
   Any use of the Software outside the permissions above terminates all
-  permissions granted under this license automatically.
+  permissions granted under this license automatically. Upon termination,
+  You must stop using the Software and delete all copies in Your possession
+  or control.
+
+7. CONTRIBUTIONS
+
+  If You submit a contribution to the Software, You grant the copyright
+  holders a perpetual, worldwide, royalty-free, irrevocable license to use,
+  modify, and distribute the contribution as part of the Software under this
+  license or other terms.
+
+8. MISCELLANEOUS
+
+  This license is the entire agreement concerning the Software. If any
+  provision is held unenforceable, the remaining provisions remain in
+  effect. No waiver of any provision is a waiver of any other provision.

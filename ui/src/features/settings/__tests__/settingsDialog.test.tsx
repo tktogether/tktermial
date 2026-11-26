@@ -349,7 +349,7 @@ describe('默认渲染与分区范围', () => {
       expect(content.getByTestId('settings-version').textContent).toBe('0.1.0'),
     )
     expect(
-      content.getByText('TKtermial Source-Available License (Draft 0.1)'),
+      content.getByText('TKtermial Source-Available License 1.0'),
     ).toBeTruthy()
   })
 
