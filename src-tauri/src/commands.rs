@@ -50,7 +50,7 @@ use tk_core::ssh::{
     SshConfig, SshError, SshSession, TransferFingerprint,
 };
 use tk_core::model::{Bookmark, Group};
-use tk_core::store::{BookmarkStore, GroupStore};
+use tk_core::store::{BookmarkStore, GroupStore, StoreError};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -118,6 +118,8 @@ pub enum VaultErrorCode {
     Corrupt,
     /// 文件读写失败。
     Io,
+    /// 重建清引用失败且旧库恢复也失败：磁盘可能已是新空库，需外部恢复。
+    RecoveryIncomplete,
     /// 库已存在（创建被拒绝）。
     AlreadyExists,
     /// 旧空口令库需显式迁移，解锁未写盘。
@@ -144,6 +146,7 @@ impl VaultErrorCode {
             Self::WeakPassphrase => "weak_passphrase",
             Self::Corrupt => "corrupt",
             Self::Io => "io",
+            Self::RecoveryIncomplete => "recovery_incomplete",
             Self::AlreadyExists => "already_exists",
             Self::LegacyMigrationRequired => "legacy_migration_required",
             Self::InvalidState => "invalid_state",
@@ -374,6 +377,8 @@ pub struct AppState {
     /// 元数据。`session_hostkey_respond` 取出发送答复；reporter 的 Drop 守卫
     /// 在答复/失败/确认期限路径清理，不遗留悬挂 sender。
     hostkey_pending: Arc<Mutex<HashMap<String, PendingHostKey>>>,
+    /// 启动时因损坏被隔离的书签备份（G2-01）；未发生隔离时为 None。
+    bookmarks_recovery: Option<BookmarksRecoveryNotice>,
 }
 
 /// `CredError` → 命令层存储错误（Display 原文透传，前端按文案分类，
@@ -395,13 +400,32 @@ pub(crate) fn vault_locked_error() -> AppError {
 impl AppState {
     /// 以应用数据目录装配状态：书签/分组库必载；凭证库只探测存在性
     /// （口令交互随前端覆盖层进行，不再以空口令占位）。
+    ///
+    /// G2-01：`bookmarks.json` 损坏时先原样重命名隔离为
+    /// `bookmarks.json.bak-<unix_ms>`（不覆盖既有备份），再以空书签/分组
+    /// 继续启动，保证用户仍能进入解锁与备份恢复入口；重命名失败则启动失败。
     pub fn init(data_dir: &Path) -> Result<Self, AppError> {
         std::fs::create_dir_all(data_dir)?;
-        let bookmarks = Arc::new(
-            BookmarkStore::load(&data_dir.join("bookmarks.json")).map_err(store_error)?,
-        );
-        let groups =
-            Arc::new(GroupStore::load(&data_dir.join("bookmarks.json")).map_err(store_error)?);
+        let bookmarks_path = data_dir.join("bookmarks.json");
+        let (bookmarks, bookmarks_recovery) = match BookmarkStore::load(&bookmarks_path) {
+            Ok(store) => (Arc::new(store), None),
+            Err(StoreError::Corrupt(_)) => {
+                let backup_file = isolate_corrupt_bookmarks(data_dir, &bookmarks_path)?;
+                // 日志只记备份文件名，不记完整路径/内容。
+                log::warn!("bookmarks_recovery status=isolated backup={backup_file}");
+                let store = BookmarkStore::load(&bookmarks_path).map_err(store_error)?;
+                let backup_path = data_dir.join(&backup_file).to_string_lossy().into_owned();
+                (
+                    Arc::new(store),
+                    Some(BookmarksRecoveryNotice {
+                        backup_file,
+                        backup_path,
+                    }),
+                )
+            }
+            Err(e) => return Err(store_error(e)),
+        };
+        let groups = Arc::new(GroupStore::load(&bookmarks_path).map_err(store_error)?);
         let vault = if data_dir.join("vault.json").exists() {
             VaultSlot::Locked
         } else {
@@ -418,7 +442,13 @@ impl AppState {
             transfers: RwLock::new(None),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
+            bookmarks_recovery,
         })
+    }
+
+    /// 启动恢复通知（G2-01）：损坏书签被隔离时返回备份文件名/路径；否则 None。
+    pub fn bookmarks_recovery_notice(&self) -> Option<BookmarksRecoveryNotice> {
+        self.bookmarks_recovery.clone()
     }
 
     /// 装配会话服务（凭证库就绪后调用一次）。
@@ -766,6 +796,9 @@ impl AppState {
     ///
     /// 不删除主机/分组/known_hosts/传输历史；不自动清理旧备份；日志只记
     /// 备份文件名与数量，不记口令/完整路径。
+    ///
+    /// 应用内不提供“从备份恢复”动作（发布 runbook：把备份文件复制回
+    /// `vault.json` / `bookmarks.json` 后重启）；备份列表只用于定位与删除。
     pub fn vault_rebuild(&self, new_password: &str) -> Result<VaultRebuildResult, VaultError> {
         // 1. 口令策略先于槽位判定。
         if Self::validate_new_master(new_password).is_err() {
@@ -876,28 +909,49 @@ impl AppState {
             return Err(mapped);
         }
         // 6. 清空全部书签引用（一次原子写）；文件缺失则跳过；失败从备份恢复旧库。
+        // 恢复成功 → io（旧库已恢复，可重试）；恢复失败 → recovery_incomplete
+        //（磁盘可能已是新空库，用户必须按备份名走外部恢复）。两条路径槽位均保持 Locked。
         let cleared_bookmarks = if bookmarks_bytes.is_some() {
             match self.bookmarks.clear_all_credential_references() {
                 Ok(cleared) => cleared,
                 Err(e) => {
-                    let restored = match restore_vault_from_backup(&vault_backup_path, &vault_path)
-                    {
-                        Ok(()) => true,
+                    let restore = if injected_restore_failure() {
+                        Err(std::io::Error::other("injected restore failure"))
+                    } else {
+                        restore_vault_from_backup(&vault_backup_path, &vault_path)
+                    };
+                    match restore {
+                        Ok(()) => {
+                            log::warn!(
+                                "vault_rebuild status=io step=bookmarks_write cleared=0 \
+                                 restored=true backup={vault_backup_name}"
+                            );
+                            return Err(VaultError::new(
+                                VaultErrorCode::Io,
+                                format!(
+                                    "failed to clear bookmark references; the old credential \
+                                     vault was restored from backup {vault_backup_name}; \
+                                     retry is safe: {e}"
+                                ),
+                            ));
+                        }
                         Err(restore_err) => {
                             log::warn!(
-                                "vault_rebuild restore_failed kind={:?}",
-                                restore_err.kind()
+                                "vault_rebuild status=recovery_incomplete \
+                                 step=bookmarks_write backup={vault_backup_name}"
                             );
-                            false
+                            return Err(VaultError::new(
+                                VaultErrorCode::RecoveryIncomplete,
+                                format!(
+                                    "failed to clear bookmark references and to restore the \
+                                     old vault; backup {vault_backup_name} is preserved; the \
+                                     credential vault on disk may now be the new empty vault; \
+                                     use the backup list or restore the backup externally: \
+                                     {e}; restore error: {restore_err}"
+                                ),
+                            ));
                         }
-                    };
-                    log::warn!(
-                        "vault_rebuild status=io step=bookmarks_write cleared=0 restored={restored}"
-                    );
-                    return Err(VaultError::new(
-                        VaultErrorCode::Io,
-                        format!("failed to clear bookmark references: {e}"),
-                    ));
+                    }
                 }
             }
         } else {
@@ -1590,6 +1644,16 @@ pub struct VaultStatus {
     pub status: &'static str,
 }
 
+/// 启动时隔离损坏书签的恢复通知（G2-01）：前端展示备份位置，不自动删除。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarksRecoveryNotice {
+    /// 数据目录下的备份文件名。
+    pub backup_file: String,
+    /// 备份文件完整路径（供“在资源管理器中显示”）。
+    pub backup_path: String,
+}
+
 /// 重建凭证库的结果（G2）：只返回备份文件名（不含完整路径）与解除引用数。
 #[derive(Debug, Serialize)]
 pub struct VaultRebuildResult {
@@ -1680,6 +1744,15 @@ pub fn vault_delete_backup(
     state: State<'_, AppState>,
 ) -> Result<(), VaultError> {
     state.vault_delete_backup(&name)
+}
+
+/// 启动恢复通知（G2-01）：损坏书签被隔离时返回 `{ backupFile, backupPath }`，
+/// 否则返回 null；只读，不删除备份。
+#[tauri::command]
+pub fn bookmarks_recovery_notice(
+    state: State<'_, AppState>,
+) -> Option<BookmarksRecoveryNotice> {
+    state.bookmarks_recovery_notice()
 }
 
 // —— 主机指纹记录（S5：展示/清除/损坏文件重建） ——
@@ -1977,18 +2050,96 @@ fn unique_backup_suffix(dir: &Path, unix_ms: u128) -> String {
     }
 }
 
-/// 新建备份文件（`create_new`：绝不覆盖既有文件）；失败清理本次写入。
+/// 新建备份文件：先以 `create_new` 写同目录唯一临时文件并刷盘，再 rename 到
+/// 最终名；最终名已存在时拒绝（绝不覆盖既有备份）。任何失败都尽力清理本次
+/// 创建的临时文件，目录不留 `.tmp` 残留（进程崩溃最多留下临时文件，不会留下
+/// 名称合法的半截备份）。
 fn write_backup_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // G2 故障注入（仅测试构建；生产恒为 false）。
+    if injected_backup_failure() {
+        return Err(std::io::Error::other("injected backup write failure"));
+    }
+    let tmp = unique_tmp_path(path)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        .open(&tmp)?;
+    let mut result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
+    if result.is_ok() {
+        if path_exists_no_follow(path) {
+            result = Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "backup target already exists",
+            ));
+        } else {
+            result = std::fs::rename(&tmp, path);
+        }
+    }
     if result.is_err() {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// 隔离损坏的 `bookmarks.json`：原样重命名为 `bookmarks.json.bak-<unix_ms>`
+///（冲突追加 `-<n>`，不覆盖既有备份）；返回备份文件名。重命名失败即启动失败。
+fn isolate_corrupt_bookmarks(dir: &Path, path: &Path) -> std::io::Result<String> {
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let mut suffix = unix_ms.to_string();
+    let mut attempt = 0u32;
+    let name = loop {
+        let candidate = format!("{BOOKMARKS_BACKUP_PREFIX}{suffix}");
+        if !path_exists_no_follow(&dir.join(&candidate)) {
+            break candidate;
+        }
+        attempt += 1;
+        suffix = format!("{unix_ms}-{attempt}");
+    };
+    std::fs::rename(path, dir.join(&name))?;
+    Ok(name)
+}
+
+// —— G2 故障注入（仅测试构建；线程局部，避免并行测试互相影响） ——
+
+#[cfg(test)]
+thread_local! {
+    /// 备份写入第 N 次调用失败（0 = 关闭；递减到 1 时返回 true）。
+    static INJECT_BACKUP_FAIL_ON_CALL: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    /// 置位时模拟“书签清理失败后从 vault 备份恢复旧库失败”。
+    static INJECT_RESTORE_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn injected_backup_failure() -> bool {
+    INJECT_BACKUP_FAIL_ON_CALL.with(|cell| {
+        let remaining = cell.get();
+        if remaining == 0 {
+            return false;
+        }
+        cell.set(remaining - 1);
+        remaining == 1
+    })
+}
+
+#[cfg(not(test))]
+fn injected_backup_failure() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn injected_restore_failure() -> bool {
+    INJECT_RESTORE_FAILURE.with(|cell| cell.get())
+}
+
+#[cfg(not(test))]
+fn injected_restore_failure() -> bool {
+    false
 }
 
 /// 文件修改时间的 UNIX 毫秒（读取失败按 0，排序仍稳定）。
@@ -7458,6 +7609,10 @@ mod unlock_tests {
             (VaultErrorCode::WeakPassphrase, "weak_passphrase"),
             (VaultErrorCode::Corrupt, "corrupt"),
             (VaultErrorCode::Io, "io"),
+            (
+                VaultErrorCode::RecoveryIncomplete,
+                "recovery_incomplete",
+            ),
             (VaultErrorCode::AlreadyExists, "already_exists"),
             (
                 VaultErrorCode::LegacyMigrationRequired,
@@ -8073,6 +8228,113 @@ mod unlock_tests {
         (credential, 2)
     }
 
+    // —— G2-01：损坏书签启动隔离与恢复通知 ——
+
+    /// 真实启动路径：损坏 bookmarks.json 不阻塞启动；原文件原样重命名隔离，
+    /// 空书签/分组继续运行，notice 返回备份文件名/路径，备份不被自动删除。
+    #[test]
+    fn corrupt_bookmarks_are_isolated_on_startup_and_notice_reported() {
+        let dir = temp_dir("bookmarks-corrupt-startup");
+        let path = dir.join("bookmarks.json");
+        let corrupt = b"{\"bookmarks\":[".to_vec();
+        std::fs::write(&path, &corrupt).expect("seed corrupt bookmarks");
+
+        let state = AppState::init(&dir).expect("corrupt bookmarks must not block startup");
+        assert!(
+            state.bookmarks.list().is_empty(),
+            "隔离后以空书签继续启动"
+        );
+        assert!(state.groups.list().is_empty(), "隔离后以空分组继续启动");
+        let notice = state
+            .bookmarks_recovery_notice()
+            .expect("recovery notice for isolated file");
+        assert!(
+            notice.backup_file.starts_with("bookmarks.json.bak-"),
+            "backup name uses the backup namespace: {}",
+            notice.backup_file
+        );
+        assert_eq!(
+            Path::new(&notice.backup_path),
+            dir.join(&notice.backup_file),
+            "notice path points at the isolated backup"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(&notice.backup_file)).expect("read isolated backup"),
+            corrupt,
+            "isolated backup keeps the original bytes"
+        );
+        assert!(!path.exists(), "corrupt file moved aside");
+        let listed = state.vault_list_backups().expect("list backups");
+        assert!(
+            listed.iter().any(|b| b.name == notice.backup_file
+                && matches!(b.kind, VaultBackupKind::Bookmarks)),
+            "isolated backup appears in the backup list as bookmarks kind"
+        );
+        drop(state);
+        assert!(
+            dir.join(&notice.backup_file).exists(),
+            "isolation backup must not be auto-deleted"
+        );
+
+        // 第二次启动：书签文件缺失（空库），不再产生通知。
+        let reopened = AppState::init(&dir).expect("reinit after isolation");
+        assert!(reopened.bookmarks_recovery_notice().is_none());
+        assert!(reopened.bookmarks.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 正常书签文件不触发恢复通知，也不产生隔离备份。
+    #[test]
+    fn valid_bookmarks_do_not_trigger_recovery_notice() {
+        let dir = temp_dir("bookmarks-valid-startup");
+        std::fs::write(
+            dir.join("bookmarks.json"),
+            br#"{"bookmarks":[],"groups":[]}"#,
+        )
+        .expect("seed valid bookmarks");
+        let state = AppState::init(&dir).expect("init");
+        assert!(state.bookmarks_recovery_notice().is_none());
+        assert!(state.bookmarks.list().is_empty());
+        assert!(backup_names(&dir, "bookmarks.json.bak-").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 隔离重命名失败：启动返回错误，损坏文件保持原位、不创建备份。
+    /// Windows 上以“无 FILE_SHARE_DELETE 的打开句柄”重现重命名共享冲突。
+    #[cfg(windows)]
+    #[test]
+    fn corrupt_bookmarks_isolation_rename_failure_blocks_startup() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = temp_dir("bookmarks-corrupt-rename-fail");
+        let path = dir.join("bookmarks.json");
+        let corrupt = b"{\"bookmarks\":[".to_vec();
+        std::fs::write(&path, &corrupt).expect("seed corrupt bookmarks");
+        // 允许读取/写入共享，但不允许删除/重命名。
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .expect("open without share-delete");
+
+        let err = match AppState::init(&dir) {
+            Ok(_) => panic!("rename failure must fail startup"),
+            Err(err) => err,
+        };
+        drop(lock);
+        assert!(err.to_string().contains("io error"), "got {err}");
+        assert_eq!(
+            std::fs::read(&path).expect("corrupt file intact"),
+            corrupt,
+            "rename failure leaves the corrupt file in place"
+        );
+        assert!(
+            backup_names(&dir, "bookmarks.json.bak-").is_empty(),
+            "no backup is created when rename fails"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 成功：旧库/书签备份存在且可用旧口令打开；新库只接受新口令；全部书签
     /// 引用解除并落盘；返回备份文件名（同一次重建后缀一致）与解除数量。
     #[test]
@@ -8257,6 +8519,18 @@ mod unlock_tests {
             .vault_rebuild(REBUILT_MASTER)
             .expect_err("read-only bookmarks fails reference cleanup");
         assert_vault_code(&err, VaultErrorCode::Io);
+        let vault_backups = backup_names(&dir, "vault.json.bak-");
+        assert_eq!(vault_backups.len(), 1, "vault backup preserved");
+        assert!(
+            err.message.contains(&vault_backups[0]),
+            "恢复成功时 message 必须指明备份文件名: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("restored") && err.message.contains("retry"),
+            "恢复成功时 message 必须说明旧库已恢复且可重试: {}",
+            err.message
+        );
         assert!(matches!(
             &*state.vault.lock().expect("vault slot"),
             VaultSlot::Locked
@@ -8287,6 +8561,147 @@ mod unlock_tests {
                 .all(|b| b.credential_id.is_some() || b.name == "bare"),
             "内存引用已由 clear_all 回滚"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 清引用失败 + 恢复旧库失败（故障注入）：返回 recovery_incomplete，
+    /// message 含备份文件名与“磁盘可能已是新空库”，槽位保持 Locked，
+    /// 备份保留且可用旧口令打开（供外部恢复）。
+    #[test]
+    fn vault_rebuild_restore_failure_reports_recovery_incomplete() {
+        let dir = temp_dir("rebuild-restore-fail");
+        seed_vault_with_references(&dir);
+        let bookmarks_before =
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks");
+        let original = set_readonly(&dir.join("bookmarks.json"));
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        INJECT_RESTORE_FAILURE.with(|cell| cell.set(true));
+        let err = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect_err("injected restore failure");
+        INJECT_RESTORE_FAILURE.with(|cell| cell.set(false));
+        assert_vault_code(&err, VaultErrorCode::RecoveryIncomplete);
+        assert!(matches!(
+            &*state.vault.lock().expect("vault slot"),
+            VaultSlot::Locked
+        ));
+        restore_permissions(&dir.join("bookmarks.json"), original);
+
+        let vault_backups = backup_names(&dir, "vault.json.bak-");
+        assert_eq!(vault_backups.len(), 1, "vault backup preserved");
+        let backup_name = &vault_backups[0];
+        assert!(
+            err.message.contains(backup_name),
+            "recovery_incomplete message 必须含备份文件名: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("new empty vault"),
+            "recovery_incomplete message 必须提示磁盘可能已是新空库: {}",
+            err.message
+        );
+        // 恢复未执行：磁盘上是新空库；备份仍是旧库（旧口令可开）。
+        let new_store = CredentialStore::open(&dir.join("vault.json"), REBUILT_MASTER)
+            .expect("new empty vault remains on disk");
+        assert!(new_store.all().is_empty());
+        assert!(matches!(
+            CredentialStore::open(&dir.join("vault.json"), MASTER),
+            Err(CredError::BadPassword)
+        ));
+        let old_store = CredentialStore::open(&dir.join(backup_name), MASTER)
+            .expect("backup keeps the old passphrase");
+        assert_eq!(old_store.all().len(), 1);
+        // 书签文件与内存引用均未变（clear_all 原子写失败已回滚）。
+        assert_eq!(
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks"),
+            bookmarks_before
+        );
+        assert!(
+            state
+                .bookmarks
+                .list()
+                .iter()
+                .all(|b| b.credential_id.is_some() || b.name == "bare"),
+            "内存引用已由 clear_all 回滚"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第 1 次备份写入失败（故障注入）：第 3 步中止，vault/书签字节不变、
+    /// 无备份残留（含 .tmp）、槽位保持 Locked。
+    #[test]
+    fn vault_rebuild_vault_backup_failure_aborts_without_touching_files() {
+        let dir = temp_dir("rebuild-backup-fail-vault");
+        seed_vault_with_references(&dir);
+        let vault_before = std::fs::read(dir.join("vault.json")).expect("read vault");
+        let bookmarks_before =
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks");
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(1));
+        let err = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect_err("injected vault backup failure");
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(0));
+        assert_vault_code(&err, VaultErrorCode::Io);
+        assert!(matches!(
+            &*state.vault.lock().expect("vault slot"),
+            VaultSlot::Locked
+        ));
+        assert_eq!(
+            std::fs::read(dir.join("vault.json")).expect("read vault"),
+            vault_before
+        );
+        assert_eq!(
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks"),
+            bookmarks_before
+        );
+        assert!(backup_names(&dir, "vault.json.bak-").is_empty());
+        assert!(backup_names(&dir, "bookmarks.json.bak-").is_empty());
+        assert!(tmp_entries(&dir).is_empty(), "失败不遗留 .tmp");
+        CredentialStore::open(&dir.join("vault.json"), MASTER)
+            .expect("old passphrase still opens the untouched vault");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第 2 次备份写入失败（书签备份）：移除刚建的 vault 备份后中止，
+    /// 原文件不变、槽位保持 Locked、无 .tmp 残留。
+    #[test]
+    fn vault_rebuild_bookmarks_backup_failure_removes_partial_vault_backup() {
+        let dir = temp_dir("rebuild-backup-fail-bookmarks");
+        seed_vault_with_references(&dir);
+        let vault_before = std::fs::read(dir.join("vault.json")).expect("read vault");
+        let bookmarks_before =
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks");
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(2));
+        let err = state
+            .vault_rebuild(REBUILT_MASTER)
+            .expect_err("injected bookmarks backup failure");
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(0));
+        assert_vault_code(&err, VaultErrorCode::Io);
+        assert!(matches!(
+            &*state.vault.lock().expect("vault slot"),
+            VaultSlot::Locked
+        ));
+        assert!(
+            backup_names(&dir, "vault.json.bak-").is_empty(),
+            "刚建的 vault 备份已清理"
+        );
+        assert!(backup_names(&dir, "bookmarks.json.bak-").is_empty());
+        assert!(tmp_entries(&dir).is_empty(), "失败不遗留 .tmp");
+        assert_eq!(
+            std::fs::read(dir.join("vault.json")).expect("read vault"),
+            vault_before
+        );
+        assert_eq!(
+            std::fs::read(dir.join("bookmarks.json")).expect("read bookmarks"),
+            bookmarks_before
+        );
+        CredentialStore::open(&dir.join("vault.json"), MASTER)
+            .expect("old passphrase still opens the untouched vault");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8396,6 +8811,40 @@ mod unlock_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 备份后缀冲突：既有 vault 或 bookmarks 备份名都触发追加 `-<n>`，
+    /// 且不覆盖既有备份内容。
+    #[test]
+    fn unique_backup_suffix_avoids_existing_names_without_overwrite() {
+        let dir = temp_dir("backup-suffix-conflict");
+        let ms = 1_700_000_000_123u128;
+        let existing_vault = dir.join(format!("vault.json.bak-{ms}"));
+        std::fs::write(&existing_vault, b"old-vault").expect("seed existing vault backup");
+        assert_eq!(
+            unique_backup_suffix(&dir, ms),
+            format!("{ms}-1"),
+            "vault 备份名冲突追加 -1"
+        );
+
+        let colliding_bookmarks = dir.join(format!("bookmarks.json.bak-{ms}-1"));
+        std::fs::write(&colliding_bookmarks, b"old-bookmarks")
+            .expect("seed colliding bookmarks backup");
+        assert_eq!(
+            unique_backup_suffix(&dir, ms),
+            format!("{ms}-2"),
+            "bookmarks 备份名冲突继续追加 -2"
+        );
+        assert_eq!(
+            std::fs::read(&existing_vault).expect("read existing vault backup"),
+            b"old-vault",
+            "既有备份内容未被覆盖"
+        );
+        assert_eq!(
+            std::fs::read(&colliding_bookmarks).expect("read colliding backup"),
+            b"old-bookmarks"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 删除备份：合法普通文件可删；路径穿越/子目录/目录/非前缀/符号链接拒绝。
     #[test]
     fn vault_delete_backup_only_removes_regular_matching_files() {
@@ -8479,8 +8928,23 @@ mod unlock_tests {
         std::fs::create_dir(dir.join("vault.json.bak-dir")).expect("seed directory");
         std::fs::create_dir(dir.join("bookmarks.json.bak-dir")).expect("seed directory");
 
+        // 符号链接（平台允许创建时）：不跟随、不返回。
+        let link_target = dir.join("link-target.txt");
+        std::fs::write(&link_target, b"target").expect("seed symlink target");
+        let link = dir.join("vault.json.bak-link");
+        #[cfg(windows)]
+        let _link_result = std::os::windows::fs::symlink_file(&link_target, &link);
+        #[cfg(unix)]
+        let _link_result = std::os::unix::fs::symlink(&link_target, &link);
+        #[cfg(not(any(windows, unix)))]
+        let _link_result: std::io::Result<()> = Err(std::io::Error::other("unsupported platform"));
+
         let listed = state.vault_list_backups().expect("list backups");
         assert_eq!(listed.len(), 2, "只列普通备份文件: {listed:?}");
+        assert!(
+            listed.iter().all(|b| b.name != "vault.json.bak-link"),
+            "符号链接不出现在备份列表"
+        );
         let alpha = listed
             .iter()
             .find(|b| b.name == "vault.json.bak-alpha")

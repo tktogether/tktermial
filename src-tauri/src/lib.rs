@@ -84,6 +84,8 @@ pub fn run() {
       commands::vault_rebuild,
       commands::vault_list_backups,
       commands::vault_delete_backup,
+      // 启动书签损坏隔离恢复通知（G2-01）
+      commands::bookmarks_recovery_notice,
       // 主机指纹记录（S5 展示/清除/损坏文件重建）
       commands::known_hosts_list,
       commands::known_hosts_forget,

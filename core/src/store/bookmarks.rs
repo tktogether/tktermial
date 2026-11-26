@@ -232,10 +232,23 @@ mod clear_all_credential_references_tests {
         store.upsert(b).expect("seed bookmark");
         let before = std::fs::read(&path).expect("read before");
 
+        // 目标设为只读：若实现尝试写盘会失败；随后返回 Ok(0) 即证明无引用时
+        // 完全不发起写盘（而非“写了但内容相同”）。
+        #[cfg(windows)]
+        let original_permissions = {
+            let original = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions();
+            let mut readonly = original.clone();
+            readonly.set_readonly(true);
+            std::fs::set_permissions(&path, readonly).expect("make bookmarks read-only");
+            original
+        };
+
         assert_eq!(
             store
                 .clear_all_credential_references()
-                .expect("noop succeeds"),
+                .expect("noop succeeds without writing"),
             0
         );
         assert_eq!(store.list().len(), 1);
@@ -244,6 +257,8 @@ mod clear_all_credential_references_tests {
             before,
             "无引用不触发写盘"
         );
+        #[cfg(windows)]
+        std::fs::set_permissions(&path, original_permissions).expect("restore permissions");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
