@@ -167,8 +167,50 @@ describe('check：错误与并发', () => {
     const state = useUpdateStore.getState()
     expect(state.phase).toBe('error')
     expect(state.error).toEqual({ code: 'http', message: 'status 404' })
+    expect(state.info).toBeNull()
     expect(state.promptOpen).toBe(true)
     expect(state.manual).toBe(true)
+  })
+
+  it('检查挂起后超时 reject → error 并记录时间', async () => {
+    let rejectCheck: (reason: unknown) => void = () => {}
+    checkForUpdateMock.mockReturnValue(
+      new Promise<PendingUpdate | null>((_resolve, reject) => {
+        rejectCheck = reject
+      }),
+    )
+
+    const run = useUpdateStore.getState().check(false)
+    expect(useUpdateStore.getState().phase).toBe('checking')
+
+    rejectCheck(new UpdateClientError('update check timed out', 'network'))
+    await run
+
+    const state = useUpdateStore.getState()
+    expect(state.phase).toBe('error')
+    expect(state.error).toEqual({
+      code: 'network',
+      message: 'update check timed out',
+    })
+    expect(state.info).toBeNull()
+    expect(state.promptOpen).toBe(false)
+    expect(state.lastCheckedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+  })
+
+  it('已有 available 后检查失败 → 关闭并清空旧 info', async () => {
+    const old = makePendingUpdate('1.2.3')
+    checkForUpdateMock.mockResolvedValue(old.info)
+    await useUpdateStore.getState().check(false)
+    expect(useUpdateStore.getState().info).toBe(old.info)
+
+    checkForUpdateMock.mockRejectedValue(new Error('network error'))
+    await useUpdateStore.getState().check(false)
+
+    const state = useUpdateStore.getState()
+    expect(state.phase).toBe('error')
+    expect(state.info).toBeNull()
+    expect(state.error?.code).toBe('network')
+    expect(old.close).toHaveBeenCalledTimes(1)
   })
 
   it('检查进行中再次 check 为 no-op，不改变 manual', async () => {
@@ -203,6 +245,24 @@ describe('check：错误与并发', () => {
     expect(old.close).toHaveBeenCalledTimes(1)
     expect(next.close).not.toHaveBeenCalled()
     expect(useUpdateStore.getState().info).toBe(next.info)
+  })
+
+  it('download 或 install 阶段 check 为 no-op', async () => {
+    const fixture = makePendingUpdate()
+    for (const phase of ['downloading', 'installing'] as const) {
+      useUpdateStore.setState({
+        phase,
+        info: fixture.info,
+        progress: { received: 1, total: 2 },
+        promptOpen: true,
+      })
+      await useUpdateStore.getState().check(false)
+      expect(checkForUpdateMock).not.toHaveBeenCalled()
+      const state = useUpdateStore.getState()
+      expect(state.phase).toBe(phase)
+      expect(state.info).toBe(fixture.info)
+      expect(fixture.close).not.toHaveBeenCalled()
+    }
   })
 })
 
@@ -359,6 +419,33 @@ describe('dismiss 与 skip', () => {
     expect(fixture.close).toHaveBeenCalledTimes(1)
   })
 
+  it('下载中 dismiss 不改变 phase、不释放资源', async () => {
+    const fixture = makePendingUpdate()
+    let resolveDownload: () => void = () => {}
+    fixture.download.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDownload = resolve
+        }),
+    )
+    checkForUpdateMock.mockResolvedValue(fixture.info)
+    await useUpdateStore.getState().check(false)
+
+    const run = useUpdateStore.getState().downloadAndInstall()
+    expect(useUpdateStore.getState().phase).toBe('downloading')
+
+    useUpdateStore.getState().dismiss()
+
+    const state = useUpdateStore.getState()
+    expect(state.phase).toBe('downloading')
+    expect(state.info).toBe(fixture.info)
+    expect(state.promptOpen).toBe(true)
+    expect(fixture.close).not.toHaveBeenCalled()
+
+    resolveDownload()
+    await run
+  })
+
   it('dismiss 可清除无 info 的检查错误提示', async () => {
     checkForUpdateMock.mockRejectedValue(new Error('network error'))
     await useUpdateStore.getState().check(true)
@@ -369,6 +456,23 @@ describe('dismiss 与 skip', () => {
     expect(state.phase).toBe('idle')
     expect(state.error).toBeNull()
     expect(state.promptOpen).toBe(false)
+  })
+
+  it('close() reject 被静默，dismiss 仍完成状态复位', async () => {
+    const fixture = makePendingUpdate()
+    fixture.close.mockRejectedValue(new Error('close failed'))
+    checkForUpdateMock.mockResolvedValue(fixture.info)
+    await useUpdateStore.getState().check(false)
+
+    expect(() => useUpdateStore.getState().dismiss()).not.toThrow()
+    expect(fixture.close).toHaveBeenCalledTimes(1)
+
+    const state = useUpdateStore.getState()
+    expect(state.phase).toBe('idle')
+    expect(state.info).toBeNull()
+    expect(state.error).toBeNull()
+    // 让 close 的 reject 走完 catch，避免测试结束时留下未处理拒绝。
+    await Promise.resolve()
   })
 
   it('skip 持久化跳过版本、释放更新并回到 idle', async () => {

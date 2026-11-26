@@ -9,7 +9,7 @@
 //! - 坏 JSON/非对象载荷回退默认值；逐字段回退，合法字段保留；
 //! - setter 保留另一字段并写盘，非法输入无操作。
 
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_UPDATE_SETTINGS,
   UPDATE_SETTINGS_STORAGE_KEY,
@@ -196,5 +196,23 @@ describe('useUpdateSettings', () => {
 
     useUpdateSettings.getState().clearSkippedVersion()
     expect(stored()).toEqual({ autoCheck: false, skippedVersion: null })
+  })
+
+  it('写盘失败静默，本会话内存值仍生效', () => {
+    const setItem = vi
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(() => {
+        throw new Error('quota exceeded')
+      })
+    try {
+      useUpdateSettings.getState().setAutoCheck(false)
+      useUpdateSettings.getState().skipVersion('1.2.3')
+      expect(useUpdateSettings.getState()).toMatchObject({
+        autoCheck: false,
+        skippedVersion: '1.2.3',
+      })
+    } finally {
+      setItem.mockRestore()
+    }
   })
 })

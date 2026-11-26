@@ -6,8 +6,8 @@
 //! - `check(true)`：忽略跳过版本，始终打开提示；
 //! - 自动检查失败静默（`promptOpen=false`），手动失败打开提示；
 //! - 检查/下载/安装进行中并发调用 no-op；
-//! - `downloadAndInstall()` 先 `download` 累积进度，再 `install`；失败进入
-//!   `error` 并保留 `info` 供重试；安装阶段不可关闭；
+//! - `downloadAndInstall()` 先 `download` 累积进度，再 `install`；下载/安装
+//!   失败进入 `error` 并保留 `info` 供重试；下载与安装阶段不可关闭；
 //! - `dismiss`/`skip` 对未安装的 `PendingUpdate` 调用 `close()`；安装成功
 //!   后不调用 `close`（Windows 上安装已退出进程）。
 //!
@@ -54,7 +54,7 @@ export interface UpdateStoreState {
   check(manual: boolean): Promise<void>
   /** 下载并安装当前可用更新；失败保留 `info` 供重试。 */
   downloadAndInstall(): Promise<void>
-  /** 关闭提示并释放未安装的更新；安装阶段 no-op。 */
+  /** 关闭提示并释放未安装的更新；下载/安装阶段 no-op。 */
   dismiss(): void
   /** 跳过当前版本、释放未安装的更新并关闭提示。 */
   skip(): void
@@ -126,8 +126,13 @@ export const useUpdateStore = create<UpdateStoreState>()((set, get) => ({
     try {
       next = await checkForUpdate()
     } catch (error) {
+      // 检查失败后不得保留旧版本：错误态重试只能针对本次下载/安装失败，
+      // 避免用户安装一个已无法确认仍适用的旧更新。
+      closePending(get().info)
       set({
         phase: 'error',
+        info: null,
+        progress: null,
         error: toStoreError(error),
         lastCheckedAt: nowIso(),
         manual,
@@ -212,7 +217,8 @@ export const useUpdateStore = create<UpdateStoreState>()((set, get) => ({
 
   dismiss() {
     const state = get()
-    if (state.phase === 'installing') return
+    // 下载/安装进行中不可关闭：close 会释放后端资源，使进行中的流程失败。
+    if (state.phase === 'downloading' || state.phase === 'installing') return
     closePending(state.info)
     set({ ...IDLE_STATE })
   },

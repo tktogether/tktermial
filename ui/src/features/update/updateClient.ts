@@ -7,9 +7,11 @@
 //!   `{received, total}`；
 //! - 所有插件异常包装为 `UpdateClientError`，`code` 由
 //!   [`classifyUpdateError`] 从错误字符串稳定分类；
+//! - `check()` 只传检查超时，不限制下载；
 //! - 已安装 `@tauri-apps/plugin-updater` 的 `InstallOptions` 只有
-//!   `restartAfterInstall`，没有 `restart`：按简报 `install()` 不传选项，
-//!   成功后调用 `relaunchApp()`。不得传 `allowDowngrades`。
+//!   `restartAfterInstall`：显式传 `true`；随后仍调用 `relaunchApp()`，
+//!   该路径在 Windows 上因 installer 已退出进程不可达，仅 macOS/Linux 生效。
+//!   不得传 `allowDowngrades`。
 //!
 //! 纪律：store 与设置模块不得 import 本模块之外的任何 Tauri 插件；分类
 //! 只读错误字符串，不记录、不打印秘密。
@@ -17,6 +19,9 @@
 import { relaunch } from '@tauri-apps/plugin-process'
 import { check } from '@tauri-apps/plugin-updater'
 import type { DownloadEvent, Update as PluginUpdate } from '@tauri-apps/plugin-updater'
+
+/** 检查更新的超时（毫秒）；只作用于检查，不限制下载。 */
+export const UPDATE_CHECK_TIMEOUT_MS = 30_000
 
 /** 可用更新的纯数据部分。 */
 export interface UpdateInfo {
@@ -50,13 +55,12 @@ export class UpdateClientError extends Error {
   }
 }
 
-/** 签名/校验类错误（优先于其他分类）。 */
+/** 签名/校验类错误（仅限签名语境，优先于其他分类）。 */
 const SIGNATURE_PATTERNS: readonly RegExp[] = [
   /signature/i,
   /minisign/i,
-  /verif(?:y|ication|ying)/i,
-  /checksum|digest mismatch/i,
-  /\bpublic key\b|\bpubkey\b/i,
+  /signed\s+(?:for|by)/i,
+  /checksum mismatch|digest mismatch/i,
   /签名|校验/,
 ]
 
@@ -68,6 +72,8 @@ const IO_PATTERNS: readonly RegExp[] = [
   /no space|space left/i,
   /permission denied|access denied/i,
   /read[- ]only/i,
+  /\btemporary director(?:y|ies)\b/i,
+  /\bupdater binary\b|binary format/i,
   /\bremove\b|\brename\b/i,
 ]
 
@@ -165,7 +171,7 @@ export interface PendingUpdate extends UpdateInfo {
 export async function checkForUpdate(): Promise<PendingUpdate | null> {
   let update: PluginUpdate | null
   try {
-    update = await check()
+    update = await check({ timeout: UPDATE_CHECK_TIMEOUT_MS })
   } catch (error) {
     throw toUpdateClientError(error)
   }
@@ -203,8 +209,9 @@ export async function checkForUpdate(): Promise<PendingUpdate | null> {
 
     async install() {
       try {
-        // 已安装版本的 InstallOptions 无 `restart`：不传选项，安装后重启。
-        await update.install()
+        // Windows installer 成功后自行退出进程，下方 relaunch 不可达；
+        // macOS/Linux 不回退安装器退出流程，需要在 install 后重启。
+        await update.install({ restartAfterInstall: true })
         await relaunchApp()
       } catch (error) {
         throw toUpdateClientError(error)

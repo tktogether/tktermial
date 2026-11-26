@@ -15,6 +15,7 @@ import type { DownloadEvent, Update } from '@tauri-apps/plugin-updater'
 import { check } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
 import {
+  UPDATE_CHECK_TIMEOUT_MS,
   UpdateClientError,
   checkForUpdate,
   classifyUpdateError,
@@ -75,10 +76,20 @@ describe('UpdateClientError 与错误分类', () => {
       new Error('signature verification failed'),
       'invalid update signature',
       'failed to verify signature: minisign error',
+      'signed for version 1.2.3',
       'checksum mismatch',
       '签名校验失败',
     ]) {
       expect(classifyUpdateError(value)).toBe('signature')
+    }
+  })
+
+  it('非签名语境的 verify/response 文本不误判为 signature', () => {
+    for (const value of [
+      'error decoding response body',
+      'verification of download failed',
+    ]) {
+      expect(classifyUpdateError(value)).toBe('unknown')
     }
   })
 
@@ -93,6 +104,8 @@ describe('UpdateClientError 与错误分类', () => {
       'dns lookup failed',
       'connection refused',
       'socket hang up',
+      'tls handshake failed',
+      'certificate verify failed',
     ]) {
       expect(classifyUpdateError(value)).toBe('network')
     }
@@ -117,6 +130,8 @@ describe('UpdateClientError 与错误分类', () => {
       'permission denied',
       'failed to install update: os error 112',
       'read-only file system',
+      'failed to create temporary directory',
+      'invalid updater binary format',
     ]) {
       expect(classifyUpdateError(value)).toBe('io')
     }
@@ -126,6 +141,7 @@ describe('UpdateClientError 与错误分类', () => {
     for (const value of [
       new Error('unexpected updater failure'),
       'update to version 1.4.20 failed',
+      'error decoding response body',
       '',
       null,
       null,
@@ -145,9 +161,13 @@ describe('UpdateClientError 与错误分类', () => {
 })
 
 describe('checkForUpdate', () => {
-  it('插件无可用更新时返回 null', async () => {
+  it('检查只传 30 秒超时，插件无可用更新时返回 null', async () => {
     checkMock.mockResolvedValue(null)
     await expect(checkForUpdate()).resolves.toBeNull()
+    expect(UPDATE_CHECK_TIMEOUT_MS).toBe(30_000)
+    expect(checkMock).toHaveBeenCalledWith({
+      timeout: UPDATE_CHECK_TIMEOUT_MS,
+    })
   })
 
   it('映射 version/body/date 为 UpdateInfo', async () => {
@@ -257,14 +277,18 @@ describe('PendingUpdate 代理', () => {
     expect(plugin.close).toHaveBeenCalledTimes(1)
   })
 
-  it('install 不传选项，安装后调用 relaunch', async () => {
+  it('install 传 restartAfterInstall: true；relaunch 仅 macOS/Linux 路径', async () => {
     const plugin = makePluginUpdate()
     checkMock.mockResolvedValue(asPluginUpdate(plugin))
     const pending = await checkForUpdate()
 
     await pending?.install()
     expect(plugin.install).toHaveBeenCalledTimes(1)
-    expect(plugin.install).toHaveBeenCalledWith()
+    expect(plugin.install).toHaveBeenCalledWith({
+      restartAfterInstall: true,
+    })
+    // Windows installer 成功后会退出进程，下方 relaunch 不可达；
+    // 这里的 mock 断言对应 macOS/Linux 路径。
     expect(relaunchMock).toHaveBeenCalledTimes(1)
     expect(plugin.install.mock.invocationCallOrder[0]).toBeLessThan(
       relaunchMock.mock.invocationCallOrder[0],
