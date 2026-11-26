@@ -14,7 +14,7 @@ Windows 安装包发布在 [Releases](https://github.com/tktogether/tktermial/re
 
 ## 构建
 
-需要 Node.js 24、pnpm 10.22、Rust stable（含 rustfmt 与 clippy）以及 WebView2 运行时。
+需要 Node.js 24、pnpm 10.22、Rust stable 以及 WebView2 运行时。
 
 ```powershell
 pnpm install --frozen-lockfile

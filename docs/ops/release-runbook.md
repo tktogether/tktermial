@@ -8,13 +8,15 @@
 
 更新包使用 minisign 签名，私钥由构建环境在打包时使用，公钥写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
 
-在受控的本地环境执行：
+在仓库根目录直接调用本地 Tauri CLI：
 
 ```powershell
-pnpm tauri signer generate -w <私钥文件路径>
+./node_modules/.bin/tauri signer generate -w <私钥文件路径>
 ```
 
 按提示设置非空口令。命令会生成私钥文件与同名的 `.pub` 公钥文件。将 `.pub` 文件的完整内容写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，随应用一起发布。
+
+不要通过 `pnpm tauri ...` 传递私钥、口令等敏感参数：pnpm 会把完整命令行回显到终端和日志。`signer generate` 通过交互提示读取口令，不要把口令放到命令行参数中。
 
 注意：
 
@@ -25,14 +27,24 @@ pnpm tauri signer generate -w <私钥文件路径>
 
 - 私钥原文至少保存两份，放在不同的离线或加密介质中。
 - 口令单独存入密码管理器，不与私钥放在同一位置。
-- 定期做恢复演练：在临时目录用备份私钥对测试文件签名，确认备份与口令可用。可通过环境变量传入口令，避免出现在命令历史中：
+- 定期做恢复演练：在临时目录用备份私钥对测试文件签名，确认备份与口令可用。
+
+恢复演练使用 `Read-Host -AsSecureString` 读取口令，直接调用本地 Tauri 可执行文件，避免口令出现在命令行、`-p` 参数或 shell 历史中：
 
 ```powershell
-$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw <私钥文件路径>
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = '<从密码管理器读取>'
-pnpm tauri signer sign --app-version 0.1.0 <测试文件路径>
-Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+$env:TAURI_SIGNING_PRIVATE_KEY_PATH = '<私钥文件路径>'
+$secure = Read-Host -AsSecureString -Prompt '签名私钥口令'
+$bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+try {
+    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    ./node_modules/.bin/tauri signer sign --app-version 0.1.0 <测试文件路径>
+} finally {
+    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PATH, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+}
 ```
+
+口令只写入当前 PowerShell 进程的环境变量，脚本结束前清理；不要使用 `pnpm tauri`，因为它会回显完整参数。若改用口令文件注入，应把文件 ACL 限制为仅当前用户可读，读取后立即删除文件并在用完后清理环境变量。签名完成后删除测试文件及其 `.sig`。
 
 ### 1.3 配置 GitHub Actions Secrets
 
@@ -45,6 +57,34 @@ Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWOR
 
 工作流仅通过 `${{ secrets.* }}` 引用这两个值，并在构建前检查其非空，不会输出内容。`GITHUB_TOKEN` 由 Actions 自动提供，发布工作流声明的 `contents: write` 权限即可满足创建草稿、编辑说明与上传附件的需要。
 
+工作流只检查 Secrets 是否存在，不校验私钥与公钥是否匹配；该匹配校验必须在每次配置或轮换 Secrets 后按 1.4 手动执行。
+
+### 1.4 校验私钥与 pubkey 匹配
+
+按 1.2 的方法用待配置的私钥对临时文件完成一次签名，然后比较签名与 `src-tauri/tauri.conf.json` 中 `plugins.updater.pubkey` 的 minisign key id：
+
+```powershell
+function Get-KeyId([string]$value) {
+    $bytes = [Convert]::FromBase64String($value.Trim())
+    return (-join ($bytes[2..9] | ForEach-Object { $_.ToString('X2') }))
+}
+
+$config = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+$pubText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($config.plugins.updater.pubkey))
+$pubKeyId = Get-KeyId (($pubText -split "`r?`n")[1])
+
+$sigRaw = Get-Content -Raw <测试文件路径>.sig
+$sigText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($sigRaw.Trim()))
+$sigKeyId = Get-KeyId (($sigText -split "`r?`n")[1])
+
+if ($pubKeyId -ne $sigKeyId) {
+    throw '私钥与 tauri.conf 的 updater pubkey 不匹配'
+}
+Write-Host "私钥与 pubkey 匹配: $pubKeyId"
+```
+
+校验通过后删除临时测试文件与 `.sig`。该检查核对 key id；更新包最终仍由应用内 minisign 验证。
+
 ## 2. 标签发布
 
 ### 2.1 发布前检查
@@ -56,8 +96,8 @@ Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWOR
    node scripts/check-release-version.mjs v0.1.0
    ```
 
-3. `docs/releases/v0.1.0.md` 已存在，内容包含版本、主要能力、安装步骤、已知限制与校验和获取方式。
-4. 更新签名私钥与口令已配置到仓库 Secrets。
+3. `docs/releases/v0.1.0.md` 已存在，内容包含版本、主要能力、安装步骤、已知限制与校验和获取方式；发布日期在实际发布时更新。
+4. 更新签名私钥与口令已配置到仓库 Secrets，并按 1.4 完成私钥与 pubkey 匹配校验。
 
 ### 2.2 创建标签并触发发布
 
@@ -97,10 +137,16 @@ git push origin v0.1.0
    Get-FileHash .\<安装包文件名> -Algorithm SHA256
    ```
 
-3. 确认 `.sig` 的 trusted comment 含正确版本（工作流已自动检查，可人工复核）：
+3. 人工复核 `.sig` 的 trusted comment。`.sig` 文件本身是 Base64 文本，必须先解码再匹配；不要对原始 Base64 直接使用 `Select-String`：
 
    ```powershell
-   Select-String -Path .\target\release\bundle\nsis\*.sig -Pattern 'trusted comment:.*version:0.1.0'
+   $sigRaw = Get-Content -Raw .\target\release\bundle\nsis\<更新包文件名>.sig
+   $sigText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($sigRaw.Trim()))
+   $trusted = $sigText -split "`r?`n" | Where-Object { $_ -like 'trusted comment:*' }
+   if (-not ($trusted -match 'version:0\.1\.0')) {
+       throw '签名版本不匹配'
+   }
+   $trusted
    ```
 
 4. 在干净的 Windows 环境安装：启动应用、建立 SSH 连接、打开 SFTP、创建凭证库并重新解锁。
@@ -117,6 +163,12 @@ git push origin v0.1.0
 gh release edit v0.1.0 --notes-file docs/releases/v0.1.0.md
 ```
 
+Windows 工作流使用 PowerShell 写入 `SHA256SUMS` 与 Release 说明输出，行尾为 CRLF。GitHub 渲染发布说明以及 `Get-FileHash` 人工比对不受影响；若使用 GNU `sha256sum -c` 校验，先转换为 LF：
+
+```powershell
+(Get-Content -Raw SHA256SUMS) -replace "`r`n", "`n" | Set-Content -NoNewline -Encoding ascii SHA256SUMS
+```
+
 ## 4. 回滚与重发
 
 ### 4.1 草稿阶段发现问题
@@ -126,10 +178,11 @@ gh release edit v0.1.0 --notes-file docs/releases/v0.1.0.md
 ```powershell
 gh release delete v0.1.0 --yes --cleanup-tag
 git tag -d v0.1.0
-git push origin :refs/tags/v0.1.0
 ```
 
-修复后重新执行发布前检查并重打标签。
+`--cleanup-tag` 会同时删除远端标签，无需再单独删除远端标签。修复后重新执行发布前检查并重打标签。
+
+若发布工作流在 `Verify updater signature version` 步骤失败，草稿已经创建但说明未更新、`SHA256SUMS` 未上传。值班人员必须按本节命令删除草稿与标签后再重试；不要直接发布该草稿。
 
 ### 4.2 已发布版本发现问题
 
@@ -140,31 +193,35 @@ git push origin :refs/tags/v0.1.0
    ```powershell
    gh release delete v0.1.0 --yes --cleanup-tag
    git tag -d v0.1.0
-   git push origin :refs/tags/v0.1.0
    ```
 
 2. 修复问题，递增补丁版本（例如 `v0.1.1`），更新三处版本号与 `docs/releases/v0.1.1.md`。
 3. 按第 2 节重新发布。已安装用户通过新版本的自动更新升级；不应依赖同版本重发，因为版本号未变化时更新检查不会再次提示。
 
-注意：删除 Release 后，仍在旧版本上的用户访问更新端点会失败；已经下载问题版本的用户需要手动卸载或安装修复版本。
+注意：
+
+- 自动更新只支持升级到更高版本，不提供自动降级。删除 Release 或发布较低版本不会让已升级的客户端回退；如需回退，用户必须手动卸载并安装目标版本。
+- 删除 Release 后，仍在旧版本上的用户访问更新端点会失败；已经下载问题版本的用户需要手动卸载或安装修复版本。
 
 ## 5. 私钥丢失或泄露
 
 ### 5.1 私钥丢失
 
-后果：无法再用现有公钥对应的私钥为更新包签名，现有用户无法自动更新到新构建。
+处理顺序：
 
-处置：
-
-1. 生成新的密钥对，设置新口令并做好备份。
-2. 将新公钥写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
-3. 发布一个递增版本的新版本。旧版本内置的是旧公钥，无法验证新密钥签名的更新包，用户需要从 Release 页面手动下载安装一次；从该版本起恢复自动更新。
+1. 先检查 1.2 的离线备份：查找私钥副本及其口令，恢复私钥文件。
+2. 用恢复的私钥执行 1.2 的签名演练和 1.4 的 key id 校验。若签名成功且 key id 与 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey` 一致，说明备份可用；只需重新配置 Secrets 或恢复本地文件，不要生成新密钥。
+3. 仅当所有备份均丢失、损坏或无法解密时，才生成新的密钥对并更换信任根：
+   - 设置新口令并做好离线备份。
+   - 将新 `.pub` 文件内容写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
+   - 发布一个递增版本的新版本。旧版本内置的是旧公钥，无法验证新密钥签名的更新包，用户需要从 Release 页面手动下载安装一次；从该版本起恢复自动更新。
+   - 不要复用旧标签发布更换信任根后的构建。
 
 ### 5.2 私钥或口令泄露
 
 1. 立即在 GitHub 仓库 Secrets 中删除并重建 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
 2. 视为旧密钥已失效：删除尚未发布的草稿，停止使用旧密钥构建。
-3. 生成新密钥对，更新 `plugins.updater.pubkey`，发布递增版本并通知用户手动安装。
+3. 生成新密钥对，按 1.4 校验新私钥与更新后的 `plugins.updater.pubkey` 匹配，发布递增版本并通知用户手动安装。
 4. 旧版本会继续信任泄露的公钥，直到用户完成手动升级；在通知中说明该风险，并建议从官方 Release 页面下载。
 
 不得在仓库、文档、Issue、构建日志或聊天中记录任何真实私钥、口令或令牌。
