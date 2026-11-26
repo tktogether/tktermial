@@ -44,7 +44,9 @@ try {
 }
 ```
 
-口令只写入当前 PowerShell 进程的环境变量，脚本结束前清理；不要使用 `pnpm tauri`，因为它会回显完整参数。若改用口令文件注入，应把文件 ACL 限制为仅当前用户可读，读取后立即删除文件并在用完后清理环境变量。签名完成后删除测试文件及其 `.sig`。
+口令只写入当前 PowerShell 进程的环境变量，脚本结束前清理；不要使用 `pnpm tauri`，因为它会回显完整参数。若改用口令文件注入，应把文件 ACL 限制为仅当前用户可读，读取后立即删除文件并在用完后清理环境变量。`--app-version 0.1.0` 中的版本号为示例，按当前标签去掉 `v` 前缀替换。签名完成后保留测试文件及其 `.sig`，待 1.4 校验通过后再删除。
+
+以上及 1.4、3 中的 PowerShell 代码块包含中文字符串。若另存为 `.ps1` 文件在 Windows PowerShell 5.1 下执行，应保存为 UTF-8 with BOM，或把提示与异常消息改为英文；否则中文可能按 ANSI 解析并导致语法错误。直接粘贴到 PowerShell 7 控制台执行不受此影响。
 
 ### 1.3 配置 GitHub Actions Secrets
 
@@ -61,7 +63,7 @@ try {
 
 ### 1.4 校验私钥与 pubkey 匹配
 
-按 1.2 的方法用待配置的私钥对临时文件完成一次签名，然后比较签名与 `src-tauri/tauri.conf.json` 中 `plugins.updater.pubkey` 的 minisign key id：
+按 1.2 的方法用待配置的私钥对临时文件完成一次签名，然后比较签名与 `src-tauri/tauri.conf.json` 中 `plugins.updater.pubkey` 的 minisign key id。`--app-version` 按当前标签去掉 `v` 前缀填写：
 
 ```powershell
 function Get-KeyId([string]$value) {
@@ -83,7 +85,7 @@ if ($pubKeyId -ne $sigKeyId) {
 Write-Host "私钥与 pubkey 匹配: $pubKeyId"
 ```
 
-校验通过后删除临时测试文件与 `.sig`。该检查核对 key id；更新包最终仍由应用内 minisign 验证。
+校验通过后再删除临时测试文件与 `.sig`（不要提前删除）。该检查核对 key id；更新包最终仍由应用内 minisign 验证。
 
 ## 2. 标签发布
 
@@ -149,6 +151,8 @@ git push origin v0.1.0
    $trusted
    ```
 
+   示例中的 `version:0.1.0` 按当前发布标签去掉 `v` 前缀替换（例如标签 `v0.1.1` 对应 `version:0.1.1`）。该代码块含中文异常消息，另存为 `.ps1` 执行时的编码要求见 1.2。
+
 4. 在干净的 Windows 环境安装：启动应用、建立 SSH 连接、打开 SFTP、创建凭证库并重新解锁。
 5. 检查 `latest.json` 的版本、说明与平台签名是否与本版本一致。
 6. 上述检查通过后发布草稿：
@@ -211,18 +215,23 @@ git tag -d v0.1.0
 
 1. 先检查 1.2 的离线备份：查找私钥副本及其口令，恢复私钥文件。
 2. 用恢复的私钥执行 1.2 的签名演练和 1.4 的 key id 校验。若签名成功且 key id 与 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey` 一致，说明备份可用；只需重新配置 Secrets 或恢复本地文件，不要生成新密钥。
-3. 仅当所有备份均丢失、损坏或无法解密时，才生成新的密钥对并更换信任根：
-   - 设置新口令并做好离线备份。
-   - 将新 `.pub` 文件内容写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
-   - 发布一个递增版本的新版本。旧版本内置的是旧公钥，无法验证新密钥签名的更新包，用户需要从 Release 页面手动下载安装一次；从该版本起恢复自动更新。
-   - 不要复用旧标签发布更换信任根后的构建。
+3. 仅当所有备份均丢失、损坏或无法解密时，才更换信任根。必须按以下顺序完成，且全部在发布前执行：
+   1. 生成新的密钥对并设置新口令；将新私钥与新口令分别做离线备份（至少两份，口令与私钥分开存放）。
+   2. 将新 `.pub` 文件的完整内容写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
+   3. 将新私钥文件的完整内容写入 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`，将新口令写入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；两个 Secret 都必须替换为本次新密钥的值。
+   4. 按 1.4 用新私钥重新校验 key id，确认签名 key id 与更新后的 `plugins.updater.pubkey` 一致。
+   5. 以上步骤完成后再发布递增版本。旧版本内置的是旧公钥，无法验证新密钥签名的更新包，用户需要从 Release 页面手动下载安装一次；从该版本起恢复自动更新。不要复用旧标签发布更换信任根后的构建。
+
+   顺序不可颠倒：若只更新 `plugins.updater.pubkey` 而未替换 Secrets，工作流仍会用旧私钥签名，产物签名将与新 pubkey 不匹配。
 
 ### 5.2 私钥或口令泄露
 
-1. 立即在 GitHub 仓库 Secrets 中删除并重建 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
-2. 视为旧密钥已失效：删除尚未发布的草稿，停止使用旧密钥构建。
-3. 生成新密钥对，按 1.4 校验新私钥与更新后的 `plugins.updater.pubkey` 匹配，发布递增版本并通知用户手动安装。
-4. 旧版本会继续信任泄露的公钥，直到用户完成手动升级；在通知中说明该风险，并建议从官方 Release 页面下载。
+1. 立即在 GitHub 仓库 Secrets 中删除 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，停止使用旧密钥构建；删除尚未发布的草稿，视为旧密钥已失效。
+2. 生成新的密钥对并设置新口令，完成新私钥与新口令的离线备份（至少两份，口令与私钥分开存放）。
+3. 将新 `.pub` 文件的完整内容写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
+4. 将新私钥文件的完整内容写入 `TAURI_SIGNING_PRIVATE_KEY`，将新口令写入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，替换旧 Secret 的值。
+5. 按 1.4 重新校验 key id，确认签名与更新后的 `plugins.updater.pubkey` 匹配。
+6. 发布递增版本并通知用户手动安装；说明旧版本会继续信任泄露的公钥，直到用户完成手动升级，建议从官方 Release 页面下载。
 
 不得在仓库、文档、Issue、构建日志或聊天中记录任何真实私钥、口令或令牌。
 
