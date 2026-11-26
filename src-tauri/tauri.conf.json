@@ -55,6 +55,7 @@
       "endpoints": [
         "https://github.com/tktogether/tktermial/releases/latest/download/latest.json"
       ],
+      "requireSignedVersion": true,
       "windows": {
         "installMode": "passive"
       }
