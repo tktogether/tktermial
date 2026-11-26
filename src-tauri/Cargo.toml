@@ -38,6 +38,12 @@ thiserror = "2"
 age = "0.11"
 zeroize = { version = "1", features = ["serde"] }
 
+# 发布工程 Task 2：自动更新检查/下载/安装与安装后重启进程。
+# 仅桌面端依赖（官方建议），避免 Android/iOS 构建解析到不支持的平台实现。
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+
 # 本地 PTY 会话的 Windows Job Object 围栏（见 src/pty_job.rs）：把 shell
 # 子进程与 ConPTY conhost 收入 kill-on-close 围栏，避免孤儿 conhost 空转。
 [target.'cfg(windows)'.dependencies]

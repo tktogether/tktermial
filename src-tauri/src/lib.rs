@@ -10,8 +10,13 @@ pub mod transfers;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  tauri::Builder::default()
-    .plugin(tauri_plugin_clipboard_manager::init())
+  let builder = tauri::Builder::default().plugin(tauri_plugin_clipboard_manager::init());
+  // 发布工程 Task 2：自动更新与安装后重启，仅桌面端注册。
+  #[cfg(desktop)]
+  let builder = builder
+    .plugin(tauri_plugin_updater::Builder::new().build())
+    .plugin(tauri_plugin_process::init());
+  builder
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
