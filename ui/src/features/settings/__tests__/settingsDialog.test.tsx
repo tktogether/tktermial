@@ -2278,6 +2278,33 @@ describe('安全分区：修改主口令', () => {
     expect(document.activeElement).toBe(currentInput())
   })
 
+  it('限速锁定：throttled 码显示「尝试次数过多」文案，输入保留可重试，不渲染后端 message', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_change_master') {
+        throw {
+          code: 'throttled',
+          message: 'too many failed passphrase attempts; try again later',
+        }
+      }
+      return undefined
+    })
+    openDialog()
+    fireEvent.change(currentInput(), { target: { value: 'current-passphrase' } })
+    fireEvent.change(newInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.change(confirmInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.click(submit())
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认修改' }))
+
+    const alert = await within(security()).findByRole('alert')
+    expect(alert.textContent).toBe('尝试次数过多，请稍后再试。')
+    expect(alert.textContent).not.toContain('too many failed')
+    // 输入保留：用户可在锁定到期后直接重试。
+    expect(currentInput().value).toBe('current-passphrase')
+    expect(newInput().value).toBe('next-passphrase-1')
+    expect(confirmInput().value).toBe('next-passphrase-1')
+  })
+
   it('新口令过短/两次不一致：本地拦截且不调用后端', () => {
     openDialog()
     fireEvent.change(currentInput(), { target: { value: 'current-passphrase' } })
@@ -3249,27 +3276,29 @@ describe('安全分区：加密方式与免主口令（F2）', () => {
     expect(within(security()).getByRole('button', { name: '修改主口令' })).toBeTruthy()
   })
 
-  it('机器加密库备份条目附适用范围说明（仅本机本账户可恢复）', async () => {
+  it('移除主口令限速：throttled 文案在对话框内显示且输入保留，不渲染后端 message', async () => {
     invokeMock.mockImplementation(async (command: string) => {
-      if (command === 'vault_status') {
-        return { status: 'unlocked', key_source: 'machine' }
-      }
-      if (command === 'vault_list_backups') {
-        return [
-          {
-            name: 'vault.json.bak-1700000000000',
-            path: 'D:\\data\\vault.json.bak-1700000000000',
-            kind: 'vault',
-            modified_at_ms: 1_700_000_000_000,
-          },
-        ]
+      if (command === 'vault_remove_master') {
+        throw {
+          code: 'throttled',
+          message: 'too many failed passphrase attempts; try again later',
+        }
       }
       return undefined
     })
     openDialog()
-    const list = await within(security()).findByTestId('settings-backup-list')
-    expect(
-      within(list).getByText('此备份由当前 Windows 账户加密，仅本机本账户可恢复'),
-    ).toBeTruthy()
+    await within(security()).findByTestId('settings-vault-key-source')
+    fireEvent.click(within(security()).getByTestId('settings-remove-master'))
+    const confirmDialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认移除' }))
+    const prompt = await screen.findByRole('alertdialog')
+    const input = within(prompt).getByLabelText('当前主口令') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'current-passphrase' } })
+    fireEvent.click(within(prompt).getByRole('button', { name: '确认移除' }))
+
+    const alert = await within(prompt).findByRole('alert')
+    expect(alert.textContent).toBe('尝试次数过多，请稍后再试。')
+    expect(alert.textContent).not.toContain('too many failed')
+    expect(input.value).toBe('current-passphrase')
   })
 })

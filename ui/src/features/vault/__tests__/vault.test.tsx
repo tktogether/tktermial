@@ -710,6 +710,16 @@ describe('vault.ts 结构化错误与命令契约（G3）', () => {
     )
   })
 
+  it('throttled 错误码（T3-M2）映射为限速文案键', () => {
+    expect(vaultErrorMessageKey('throttled')).toBe('vault.throttled')
+    expect(
+      parseVaultError({
+        code: 'throttled',
+        message: 'too many failed passphrase attempts; try again later',
+      }).code,
+    ).toBe('throttled')
+  })
+
   it('listVaultBackups 按 snake_case 读取并容忍非数组应答', async () => {
     invokeMock.mockResolvedValueOnce([
       { name: 'vault.json.bak-1', path: 'D:\\vault.json.bak-1', kind: 'vault', modified_at_ms: 1 },

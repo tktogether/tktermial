@@ -1304,6 +1304,76 @@ fn machine_envelope_field_failures_are_corrupt() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// T2-M2 反向测试：信封含未知字段 → Corrupt 且消息为固定短语
+/// `vault envelope parse failed`，不回显文件中的字段名（serde 错误文本会把
+/// 文件内容带进日志/错误面，构造文件可借此注入）。
+#[test]
+fn machine_envelope_unknown_field_reports_fixed_phrase() {
+    let dir = temp_dir("machine-envelope-fixed-phrase");
+    let path = dir.join("envelope-unknown-field.json");
+    fs::write(
+        &path,
+        br#"{"format":"tktermial-vault","schema_version":2,"key_source":"dpapi","blob":"AAAA","extra_injected":1}"#,
+    )
+    .expect("write envelope with unknown field");
+
+    let open_err = CredentialStore::open(&path, MASTER)
+        .err()
+        .unwrap_or_else(|| panic!("open must reject"));
+    let machine_err = CredentialStore::open_machine(&path)
+        .err()
+        .unwrap_or_else(|| panic!("open_machine must reject"));
+    for open_err in [open_err, machine_err] {
+        match open_err {
+            CredError::Corrupt(message) => {
+                assert_eq!(
+                    message,
+                    tk_core::credentials::ENVELOPE_PARSE_FAILED,
+                    "corrupt message must be the fixed envelope phrase"
+                );
+                assert!(
+                    !message.contains("extra_injected"),
+                    "message must not echo file field names: {message}"
+                );
+            }
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// T2-M2 反向测试（载荷路径）：age 口令库载荷含未知顶层字段 → Corrupt 且
+/// 消息为固定短语 `vault payload parse failed`，不回显字段名。
+#[test]
+fn vault_payload_unknown_field_reports_fixed_phrase() {
+    let dir = temp_dir("vault-payload-fixed-phrase");
+    let path = dir.join("vault.age");
+    write_age_doc(
+        &path,
+        MASTER,
+        &serde_json::json!({ "credentials": [], "future_field": 1 }),
+    );
+
+    let err = CredentialStore::open(&path, MASTER)
+        .err()
+        .expect("unknown payload field must be rejected");
+    match err {
+        CredError::Corrupt(message) => {
+            assert_eq!(
+                message,
+                tk_core::credentials::PAYLOAD_PARSE_FAILED,
+                "corrupt message must be the fixed payload phrase"
+            );
+            assert!(
+                !message.contains("future_field"),
+                "message must not echo file field names: {message}"
+            );
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// set_master（机器 → 口令）：转换后旧“无口令打开”不再适用（age 文件需口令、
 /// open_machine 拒绝），新口令可开、数据一致；后续保存保持口令库形态；
 /// 口令库上调 set_master 明确拒绝。

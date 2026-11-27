@@ -42,6 +42,16 @@ use zeroize::Zeroizing;
 /// 当前凭证库文档格式版本；读到更高版本即拒绝（避免旧客户端静默丢字段）。
 const VAULT_SCHEMA_VERSION: u32 = 1;
 
+/// 机器信封 JSON 解析失败的固定短语（T2-M2）：serde 错误文本会回显文件中的
+/// 字段名（构造文件可借错误信息向日志/UI 注入内容），故解析失败一律以此
+/// 固定短语进入 [`CredError::Corrupt`]，不回显任何文件内容。
+pub const ENVELOPE_PARSE_FAILED: &str = "vault envelope parse failed";
+
+/// 解密后载荷 JSON 解析失败的固定短语：明文同样源自文件内容，解析失败的
+/// serde 文本（未知字段名/位置）不得回显，一律以此固定短语进入
+/// [`CredError::Corrupt`]。
+pub const PAYLOAD_PARSE_FAILED: &str = "vault payload parse failed";
+
 fn default_schema_version() -> u32 {
     VAULT_SCHEMA_VERSION
 }
@@ -262,7 +272,10 @@ fn looks_like_machine_envelope(bytes: &[u8]) -> bool {
 /// DPAPI 解密失败（复制自他机/账户、配置损坏、平台不支持）
 /// → [`CredError::MachineKeyUnavailable`]。返回的明文 JSON 缓冲丢弃时清零。
 fn decode_machine_envelope(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredError> {
-    let envelope: MachineEnvelope = serde_json::from_slice(bytes)?;
+    // 信封 JSON 解析失败（语法错误/缺字段/未知字段）→ 固定短语，不回显文件
+    // 内容（serde 错误文本会带出文件中的未知字段名，见 [`ENVELOPE_PARSE_FAILED`]）。
+    let envelope: MachineEnvelope = serde_json::from_slice(bytes)
+        .map_err(|_| CredError::Corrupt(String::from(ENVELOPE_PARSE_FAILED)))?;
     // format/key_source 不回显文件内容（固定短语，防构造文件向日志注入字符串）。
     if envelope.format != MACHINE_ENVELOPE_FORMAT {
         return Err(CredError::Corrupt(String::from(
@@ -554,11 +567,13 @@ impl CredentialStore {
 
     /// 共用解析尾段：JSON 解析 + 文档版本校验 + 按给定密钥状态构造 store。
     fn parse_vault_doc(path: &Path, plaintext: &[u8], key: VaultKey) -> Result<Self, CredError> {
+        // 载荷解析失败 → 固定短语（明文源自文件内容，serde 文本会回显未知字段名）。
         let VaultDoc {
             schema_version,
             credentials,
             host_bindings,
-        } = serde_json::from_slice(plaintext)?;
+        } = serde_json::from_slice(plaintext)
+            .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
         ensure_supported_schema_version(schema_version)?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -1000,7 +1015,8 @@ impl CredentialStore {
     fn read_machine_disk_doc(&self) -> Result<VaultDoc, CredError> {
         let bytes = std::fs::read(&self.path)?;
         let plaintext = decode_machine_envelope(&bytes)?;
-        let doc: VaultDoc = serde_json::from_slice(&plaintext)?;
+        let doc: VaultDoc = serde_json::from_slice(&plaintext)
+            .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
         ensure_supported_schema_version(doc.schema_version)?;
         Ok(doc)
     }
@@ -1014,7 +1030,8 @@ impl CredentialStore {
             &ciphertext,
         )
         .map_err(map_decrypt_error)?);
-        let doc: VaultDoc = serde_json::from_slice(&plaintext)?;
+        let doc: VaultDoc = serde_json::from_slice(&plaintext)
+            .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
         ensure_supported_schema_version(doc.schema_version)?;
         Ok(doc)
     }

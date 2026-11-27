@@ -49,7 +49,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
-use tk_core::credentials::{CredError, Credential, CredentialKind, CredentialStore};
+use tk_core::credentials::{CredError, Credential, CredentialKind, CredentialStore, PAYLOAD_PARSE_FAILED};
 use tk_core::ssh::{
     BandwidthLimiter, HostKeyConfirm, KnownHostEntry, KnownHosts, RemoteEntry, SftpSession, SshAuth,
     SshConfig, SshError, SshSession, TransferFingerprint,
@@ -132,8 +132,11 @@ pub enum VaultErrorCode {
     /// 机器绑定密钥不可用（DPAPI 解密失败：复制自他机/账户、配置损坏；或平台
     /// 不支持 DPAPI）。文件未被改动，重试安全。
     MachineKeyUnavailable,
-    /// 槽位状态不允许该操作（未解锁/未创建/失败限速）。
+    /// 槽位状态不允许该操作（未解锁/未创建）。
     InvalidState,
+    /// 口令尝试限速锁定中（修改/移除主口令连续失败后 60 秒窗口）；输入保留
+    /// 可重试，锁定到期后恢复。
+    Throttled,
     /// 未分类的内部错误（兜底，前端按通用失败显示）。
     Internal,
 }
@@ -159,6 +162,7 @@ impl VaultErrorCode {
             Self::LegacyMigrationRequired => "legacy_migration_required",
             Self::MachineKeyUnavailable => "machine_key_unavailable",
             Self::InvalidState => "invalid_state",
+            Self::Throttled => "throttled",
             Self::Internal => "internal",
         }
     }
@@ -220,11 +224,12 @@ struct MasterRotationThrottle {
 }
 
 impl MasterRotationThrottle {
-    /// 是否允许尝试：锁定未到期 → 拒绝；到期 → 清零重计。
+    /// 是否允许尝试：锁定未到期 → 拒绝（专用 `throttled` 码，T3-M2）；到期 → 清零重计。
     fn check(&mut self, now: Instant) -> Result<(), VaultError> {
         if let Some(until) = self.locked_until {
             if now < until {
-                return Err(VaultError::invalid_state(
+                return Err(VaultError::new(
+                    VaultErrorCode::Throttled,
                     "too many failed passphrase attempts; try again later",
                 ));
             }
@@ -762,7 +767,7 @@ impl AppState {
     /// 修改主口令：槽位必须已解锁；新口令满足策略且不等于旧口令；当前口令
     /// 以**磁盘 `vault.json` 的 age 解密**验证（真实 KDF，不得只比较内存字符串）。
     ///
-    /// 连续 5 次当前口令错误后锁定 60 秒（返回 `invalid_state`，提示稍后再试）；
+    /// 连续 5 次当前口令错误后锁定 60 秒（返回 `throttled`，提示稍后再试）；
     /// 成功或重新解锁后清零。成功/失败均写结构化安全日志（不含口令/路径）。
     pub fn vault_change_master(
         &self,
@@ -874,9 +879,10 @@ impl AppState {
             VaultSlot::Locked => {}
         }
         let path = self.data_dir.join("vault.json");
-        // 口令库文件（嗅探首字节非 `{`）：明确的 invalid_state，不消耗 DPAPI。
-        // 嗅探读盘失败则交给 open_machine 报 io（保留既有 corrupt/io 语义）。
-        if sniff_vault_key_source(&path) != "machine" {
+        // 口令库文件（嗅探首字节存在且非 `{`）：明确的 invalid_state，不消耗 DPAPI。
+        // 嗅探读盘失败（含空文件）按 T3-O2 交给 open_machine 报 io（保留既有
+        // corrupt/io 语义）：open_machine 自行重读并给出准确错误分类。
+        if let Ok(false) = sniff_vault_envelope(&path) {
             log::info!("vault_unlock_machine status=invalid_state reason=passphrase_vault");
             return Err(VaultError::invalid_state(
                 "credential vault is not machine-encrypted",
@@ -1893,18 +1899,22 @@ pub struct VaultStatus {
     pub key_source: &'static str,
 }
 
+/// 首字节嗅探原语：`Ok(true)`=机器信封（首字节 `{`）；`Ok(false)`=口令库
+/// （首字节存在且非 `{`）；`Err`=读盘失败（open/read 失败，含空文件的
+/// UnexpectedEof）。由 status 呈现、机器解锁门禁与备份加密形态共用。
+fn sniff_vault_envelope(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut first = [0u8; 1];
+    file.read_exact(&mut first)?;
+    Ok(first[0] == b'{')
+}
+
 /// Locked 槽位的密钥来源嗅探：首字节 `{` → 机器信封；否则按口令库呈现。
 /// 读盘失败/空文件 → passphrase（解锁尝试返回 corrupt/io，既有损坏语义）。
 fn sniff_vault_key_source(path: &Path) -> &'static str {
-    match std::fs::File::open(path) {
-        Ok(mut file) => {
-            let mut first = [0u8; 1];
-            match file.read_exact(&mut first) {
-                Ok(()) if first[0] == b'{' => "machine",
-                _ => "passphrase",
-            }
-        }
-        Err(_) => "passphrase",
+    match sniff_vault_envelope(path) {
+        Ok(true) => "machine",
+        _ => "passphrase",
     }
 }
 
@@ -2153,7 +2163,9 @@ fn decrypt_vault_doc(path: &Path, password: &str) -> Result<VaultFileDoc, CredEr
     let plaintext = Zeroizing::new(
         age::decrypt(&scrypt_identity(password), &ciphertext).map_err(map_age_decrypt_error)?,
     );
-    let doc: VaultFileDoc = serde_json::from_slice(&plaintext)?;
+    // 载荷解析失败 → 固定短语（明文源自文件内容，serde 文本会回显未知字段名）。
+    let doc: VaultFileDoc = serde_json::from_slice(&plaintext)
+        .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
     ensure_supported_schema(&doc)?;
     Ok(doc)
 }
@@ -2194,7 +2206,9 @@ fn legacy_vault_doc(path: &Path) -> Result<Option<VaultFileDoc>, CredError> {
         Some(value) if value.is_object() => {}
         Some(_) => return Ok(None),
     }
-    let mut doc: VaultFileDoc = serde_json::from_slice(&plaintext)?;
+    // 严格反序列化失败（未知顶层字段）→ 固定短语，不回显文件内容。
+    let mut doc: VaultFileDoc = serde_json::from_slice(&plaintext)
+        .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
     ensure_supported_schema(&doc)?;
     // 旧文档缺字段（默认 1）统一按当前版本重包写盘。
     doc.schema_version = VAULT_SCHEMA_VERSION;
@@ -7944,11 +7958,12 @@ mod unlock_tests {
                 .expect_err("wrong current passphrase");
             assert_vault_code(&err, VaultErrorCode::BadPassphrase);
         }
-        // 第 5 次失败后进入锁定：正确口令也被拒绝，提示稍后再试。
+        // 第 5 次失败后进入锁定：正确口令也被拒绝，专用 throttled 码（T3-M2），
+        // 提示稍后再试。
         let err = state
             .vault_change_master(MASTER, NEW_MASTER)
             .expect_err("locked out after five failures");
-        assert_vault_code(&err, VaultErrorCode::InvalidState);
+        assert_vault_code(&err, VaultErrorCode::Throttled);
         assert!(
             err.message.contains("try again"),
             "rate limit message must hint retry later: {}",
@@ -8169,6 +8184,7 @@ mod unlock_tests {
                 "legacy_migration_required",
             ),
             (VaultErrorCode::InvalidState, "invalid_state"),
+            (VaultErrorCode::Throttled, "throttled"),
             (VaultErrorCode::Internal, "internal"),
         ];
         for (code, expected) in cases {
@@ -8560,7 +8576,7 @@ mod unlock_tests {
             let err = state
                 .vault_change_master(MASTER, NEW_MASTER)
                 .expect_err("locked out");
-            assert_vault_code(&err, VaultErrorCode::InvalidState);
+            assert_vault_code(&err, VaultErrorCode::Throttled);
         }
 
         let state = AppState::init(&dir).expect("reinit");
@@ -9642,6 +9658,52 @@ mod unlock_tests {
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
+    /// T3-O2 反向测试：嗅探读盘失败（vault.json 为目录，open/read 必失败）时
+    /// unlock_machine 不再误报 invalid_state，而是走 open_machine 路径返回 io
+    /// 语义（前端 io 文案可用）。
+    #[test]
+    fn vault_unlock_machine_sniff_io_reports_io() {
+        let dir = temp_dir("machine-unlock-sniff-io");
+        // 目录满足 `vault.json 存在`（槽位 Locked），但 File::open/read 必失败。
+        std::fs::create_dir(dir.join("vault.json")).expect("seed directory as vault.json");
+        let state = AppState::init(&dir).expect("init with directory as vault.json");
+        expect_status(&state, "locked", "passphrase");
+        let err = state
+            .vault_unlock_machine()
+            .expect_err("unreadable vault must surface io");
+        assert_eq!(err.code, VaultErrorCode::Io);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T2-M2 反向测试：机器信封含未知字段 → Corrupt，且消息为固定短语
+    /// `vault envelope parse failed`，不回显文件中的字段名（防日志/错误注入）。
+    #[test]
+    fn vault_unlock_machine_envelope_unknown_field_reports_fixed_phrase() {
+        let dir = temp_dir("machine-unlock-unknown-field");
+        std::fs::write(
+            dir.join("vault.json"),
+            br#"{"format":"tktermial-vault","schema_version":2,"key_source":"dpapi","blob":"AAAA","extra_injected":1}"#,
+        )
+        .expect("seed envelope with unknown field");
+        let state = AppState::init(&dir).expect("init");
+        let err = state
+            .vault_unlock_machine()
+            .expect_err("unknown envelope field must fail");
+        assert_eq!(err.code, VaultErrorCode::Corrupt);
+        // 线上消息为固定短语（经 Display 包装），不回显文件中的字段名。
+        assert!(
+            err.message.contains(tk_core::credentials::ENVELOPE_PARSE_FAILED),
+            "message must be the fixed envelope phrase: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("extra_injected"),
+            "message must not echo file field names: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 设置主口令（机器 → 口令）：弱口令拒绝且仍是机器库；成功后槽位仍
     /// Unlocked、key_source 变 passphrase；重启后机器解锁不再适用、新口令可用；
     /// Locked 槽位拒绝。
@@ -9755,8 +9817,8 @@ mod unlock_tests {
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
-    /// 移除主口令的失败限速：连续 5 次口令错误后 60 秒锁定（invalid_state）；
-    /// 文件未变，重新解锁可用旧口令（清零限速）。
+    /// 移除主口令的失败限速：连续 5 次口令错误后 60 秒锁定（专用 throttled 码，
+    /// T3-M2）；文件未变，重新解锁可用旧口令（清零限速）。
     #[test]
     fn vault_remove_master_throttles_repeated_wrong_password() {
         let dir = temp_dir("remove-master-throttle");
@@ -9771,7 +9833,12 @@ mod unlock_tests {
         let err = state
             .vault_remove_master(MASTER)
             .expect_err("locked out after 5 failures");
-        assert_eq!(err.code, VaultErrorCode::InvalidState);
+        assert_eq!(err.code, VaultErrorCode::Throttled);
+        assert!(
+            err.message.contains("try again"),
+            "throttle message must hint retry later: {}",
+            err.message
+        );
         drop(state);
 
         // 文件未变：旧口令仍可解锁（解锁清零限速）。

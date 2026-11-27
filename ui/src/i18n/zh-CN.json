@@ -268,6 +268,7 @@
     "recoveryIncomplete": "重建失败，旧库可能已被替换；请使用备份列表恢复。",
     "alreadyExists": "凭证库已存在，请重新检查状态或重启应用。",
     "invalidState": "凭证库状态异常，请重启应用。",
+    "throttled": "尝试次数过多，请稍后再试。",
     "internal": "操作失败，请稍后重试。",
     "recoverAction": "无法解锁？备份并重建凭证库",
     "migrateTitle": "迁移旧版凭证库",

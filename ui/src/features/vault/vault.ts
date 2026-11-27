@@ -35,6 +35,7 @@ export type VaultErrorCode =
   | 'legacy_migration_required'
   | 'machine_key_unavailable'
   | 'invalid_state'
+  | 'throttled'
   | 'internal'
 
 /** 凭证库命令错误载荷（后端 VaultError 序列化字段）。 */
@@ -53,6 +54,7 @@ const VAULT_ERROR_CODES: readonly VaultErrorCode[] = [
   'legacy_migration_required',
   'machine_key_unavailable',
   'invalid_state',
+  'throttled',
   'internal',
 ]
 
@@ -131,6 +133,8 @@ export function vaultErrorMessageKey(code: VaultErrorCode): string {
       return 'vault.machineKeyUnavailable'
     case 'invalid_state':
       return 'vault.invalidState'
+    case 'throttled':
+      return 'vault.throttled'
     case 'legacy_migration_required':
     case 'internal':
       return 'vault.internal'
