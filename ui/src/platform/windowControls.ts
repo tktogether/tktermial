@@ -47,6 +47,38 @@ export async function closeWindow(): Promise<void> {
   await win.close().catch(() => {})
 }
 
+/** 隐藏窗口（F3 tray 模式：关闭拦截后 hide，进程与终端会话保留）。 */
+export async function hideWindow(): Promise<void> {
+  const win = await currentTauriWindow()
+  if (win === null) return
+  await win.hide().catch(() => {})
+}
+
+/**
+ * 销毁窗口（F3 询问对话框选「退出」：跳过 onCloseRequested 直接销毁，不
+ * 再触发关闭询问）。权限依赖 capabilities 的 `core:window:allow-destroy`；
+ * 非 Tauri 环境无操作。
+ */
+export async function destroyWindow(): Promise<void> {
+  const win = await currentTauriWindow()
+  if (win === null) return
+  await win.destroy().catch(() => {})
+}
+
+/**
+ * 托盘常驻开关（F3）：`true` 创建托盘、`false` 移除；后端幂等。非 Tauri
+ * 环境（jsdom/浏览器）无操作；调用失败不阻断 UI（托盘是增强能力）。
+ */
+export async function setTrayEnabled(enabled: boolean): Promise<void> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke('tray_set_enabled', { enabled })
+  } catch {
+    // 后端不可用/命令失败不阻断前端设置生效（下次变更或重启再同步）。
+  }
+}
+
 /** 最大化状态（供标题栏最大化/还原图标切换）：启动查询 + onResized 重查。 */
 export function useWindowMaximized(): boolean {
   const [maximized, setMaximized] = useState(false)

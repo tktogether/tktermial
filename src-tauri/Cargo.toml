@@ -21,7 +21,9 @@ tauri-build = { version = "2.7.6", features = [] }
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
-tauri = { version = "2.12.7", features = [] }
+# F3：托盘常驻（tray-icon 特性；图标经 include_image! 编译期内嵌 PNG，
+# PNG 解码在 tauri-codegen 构建依赖内完成，无需 image-png 运行时特性）。
+tauri = { version = "2.12.7", features = ["tray-icon"] }
 tauri-plugin-log = "2"
 # Round 4：终端右键/Ctrl+V 粘贴——WebView2 的 navigator.clipboard.readText
 # 权限策略不可靠，走官方 clipboard-manager 插件（前端 API 见 ui 侧封装）。

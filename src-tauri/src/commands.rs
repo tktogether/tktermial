@@ -10827,3 +10827,31 @@ mod local_check_writable_dir_tests {
         assert_eq!(local_writable_error_code(&generic), "probe-failed");
     }
 }
+
+// —— F3：托盘常驻开关（关闭后台常驻） ——
+
+/// 托盘常驻开关：`enabled=true` 创建托盘（已存在则幂等 no-op），`false` 移除
+/// （不存在则幂等 no-op）。前端在挂载与「关闭主窗口时」设置变更时同步调用；
+/// 语义与菜单文案见 [`crate::tray`] 模块注释。
+///
+/// 必须是 async 命令：sync 命令在 Windows 上随 IPC 在主线程执行，而托盘/
+/// 菜单构建内部要派发到主线程并阻塞等待结果，会互相死锁（tray.rs）。
+#[tauri::command]
+pub async fn tray_set_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
+  crate::tray::sync_tray(&app, enabled)
+}
+
+#[cfg(test)]
+mod tray_command_tests {
+  use crate::tray::{TrayAction, tray_action};
+
+  /// 命令即决策核心的薄封装：幂等语义由 tray_action 保证（托盘实际创建/
+  /// 移除需要真实 AppHandle，由真实窗口验收 G1 覆盖）。
+  #[test]
+  fn tray_sync_semantics_are_idempotent() {
+    assert_eq!(tray_action(false, true), TrayAction::Create);
+    assert_eq!(tray_action(true, false), TrayAction::Remove);
+    assert_eq!(tray_action(true, true), TrayAction::Noop);
+    assert_eq!(tray_action(false, false), TrayAction::Noop);
+  }
+}

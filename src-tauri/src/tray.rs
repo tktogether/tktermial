@@ -1,0 +1,162 @@
+//! 系统托盘常驻（F3：关闭后台常驻）。
+//!
+//! 行为：
+//! - 默认不创建托盘；`tray_set_enabled(true)`（前端「最小化到系统托盘」模式
+//!   时调用）按需创建，`false` 移除；重复调用幂等（见 [`tray_action`]）。
+//! - 左键单击（释放）= 显示并聚焦主窗，与单实例回调一致：unminimize →
+//!   show → set_focus（`show_menu_on_left_click(false)` 使左键不弹菜单，
+//!   右键弹菜单为 muda 平台默认）。
+//! - 右键菜单：「打开主窗口」同左键；「退出 TKtermial」先移除托盘再
+//!   `app.exit(0)`——不留幽灵托盘图标，且退出即销毁全部窗口（连带
+//!   popout），与主窗 Destroyed 路径语义一致。
+//!
+//! 实现决策：
+//! - 图标：`include_image!` 在编译期把 `icons/32x32.png` 解码为 RGBA 内嵌进
+//!   二进制（PNG 解码由构建依赖 tauri-codegen 完成，运行时零文件 IO、不
+//!   依赖安装目录，比运行时按路径加载更可靠）。
+//! - 菜单文案：应用当前仅提供 zh-CN（前端语言由 localStorage 偏好驱动，
+//!   托盘属于系统 UI 无法读取前端语言状态），故使用 Rust 常量；未来支持
+//!   多语言时可改为命令传参。
+//! - 线程语义：菜单/托盘构建内部把实际创建派发到主线程并阻塞等待
+//!   （run_main_thread!），因此 `tray_set_enabled` 必须是 async 命令——
+//!   async 命令跑在 tokio 工作线程；sync 命令在 Windows 上随 IPC 在主线程
+//!   执行，会与主线程派发互相等待造成死锁。
+
+use tauri::{
+  AppHandle, Manager, Runtime,
+  menu::{Menu, MenuItem},
+  tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+/// 托盘标识（create/remove 按 id 幂等）。
+pub const TRAY_ID: &str = "tktermial-tray";
+
+/// 菜单项 id。
+const MENU_OPEN_ID: &str = "open-main";
+const MENU_EXIT_ID: &str = "exit-app";
+
+/// 右键菜单文案（zh-CN 常量，见模块注释）。
+pub const MENU_OPEN_LABEL: &str = "打开主窗口";
+pub const MENU_EXIT_LABEL: &str = "退出 TKtermial";
+
+/// 托盘悬浮提示。
+const TRAY_TOOLTIP: &str = "TKtermial";
+
+/// 当前托盘状态与请求合并后的动作（[`sync_tray`] 的可测决策核心）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+  /// 当前无托盘且请求启用 → 创建。
+  Create,
+  /// 当前有托盘且请求停用 → 移除。
+  Remove,
+  /// 状态一致 → 无操作（重复调用幂等，不重建）。
+  Noop,
+}
+
+/// 由当前状态与请求状态计算动作。
+pub fn tray_action(currently_enabled: bool, requested: bool) -> TrayAction {
+  match (currently_enabled, requested) {
+    (false, true) => TrayAction::Create,
+    (true, false) => TrayAction::Remove,
+    (true, true) | (false, false) => TrayAction::Noop,
+  }
+}
+
+/// 按请求开关同步托盘：创建/移除/幂等 no-op。
+pub fn sync_tray(app: &AppHandle, enabled: bool) -> Result<(), String> {
+  let exists = app.tray_by_id(TRAY_ID).is_some();
+  match tray_action(exists, enabled) {
+    TrayAction::Create => build_tray(app).map_err(|error| error.to_string()),
+    TrayAction::Remove => {
+      remove_tray(app);
+      Ok(())
+    }
+    TrayAction::Noop => Ok(()),
+  }
+}
+
+/// 显示并聚焦主窗（托盘左键与「打开主窗口」共用；与单实例回调一致）。
+pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+  if let Some(main) = app.get_webview_window("main") {
+    // 与弹出窗口聚焦流程一致：先还原最小化，再显示并聚焦。
+    let _ = main.unminimize();
+    let _ = main.show();
+    let _ = main.set_focus();
+  }
+}
+
+/// 「退出 TKtermial」菜单路径：先移除托盘再退出进程，不留幽灵图标。
+pub fn exit_from_tray<R: Runtime>(app: &AppHandle<R>) {
+  remove_tray(app);
+  app.exit(0);
+}
+
+/// 移除托盘（存在才移除；释放返回的 TrayIcon 即销毁系统托盘图标）。
+fn remove_tray<R: Runtime>(app: &AppHandle<R>) {
+  if let Some(tray) = app.remove_tray_by_id(TRAY_ID) {
+    drop(tray);
+  }
+}
+
+/// 创建托盘（图标/菜单/事件绑定；调用方已保证当前无同 id 托盘）。
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+  let open_item = MenuItem::with_id(app, MENU_OPEN_ID, MENU_OPEN_LABEL, true, None::<&str>)?;
+  let exit_item = MenuItem::with_id(app, MENU_EXIT_ID, MENU_EXIT_LABEL, true, None::<&str>)?;
+  let menu = Menu::with_items(app, &[&open_item, &exit_item])?;
+  TrayIconBuilder::with_id(TRAY_ID)
+    .icon(tauri::include_image!("icons/32x32.png"))
+    .tooltip(TRAY_TOOLTIP)
+    .menu(&menu)
+    // 左键单击用于还原主窗，不弹菜单；右键菜单为平台默认行为。
+    .show_menu_on_left_click(false)
+    .on_menu_event(|app, event| match event.id().as_ref() {
+      MENU_OPEN_ID => show_main_window(app),
+      MENU_EXIT_ID => exit_from_tray(app),
+      _ => {}
+    })
+    .on_tray_icon_event(|tray, event| {
+      // 左键释放 = 显示并聚焦主窗（与单实例回调一致）。
+      if let TrayIconEvent::Click {
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Up,
+        ..
+      } = event
+      {
+        show_main_window(tray.app_handle());
+      }
+    })
+    .build(app)?;
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{MENU_EXIT_LABEL, MENU_OPEN_LABEL, TRAY_ID, TrayAction, tray_action};
+
+  /// 四象限矩阵：请求与当前状态一致时不动作（幂等），不一致时创建/移除。
+  #[test]
+  fn tray_action_matrix_is_idempotent_for_repeated_calls() {
+    assert_eq!(tray_action(false, true), TrayAction::Create);
+    assert_eq!(tray_action(true, false), TrayAction::Remove);
+    // 重复启用/停用：不重建、不重复移除。
+    assert_eq!(tray_action(true, true), TrayAction::Noop);
+    assert_eq!(tray_action(false, false), TrayAction::Noop);
+  }
+
+  /// 重建路径：停用（Remove）之后再次启用必须回到 Create。
+  #[test]
+  fn tray_action_recreates_after_remove() {
+    let disabled = tray_action(true, false);
+    assert_eq!(disabled, TrayAction::Remove);
+    let re_enabled = tray_action(false, true);
+    assert_eq!(re_enabled, TrayAction::Create);
+  }
+
+  /// 菜单文案契约（design F3）：zh-CN 固定两项目，防止被误改。
+  #[test]
+  fn tray_menu_labels_follow_design() {
+    assert_eq!(MENU_OPEN_LABEL, "打开主窗口");
+    assert_eq!(MENU_EXIT_LABEL, "退出 TKtermial");
+    assert!(!TRAY_ID.is_empty());
+  }
+}

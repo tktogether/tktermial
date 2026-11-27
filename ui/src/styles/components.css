@@ -312,6 +312,22 @@ select.input {
  * 不压按钮自身 1px 边框。 */
 .confirm-dialog .btn:focus { outline: 1px solid var(--focus-ring); outline-offset: 2px; }
 
+/* 关闭询问对话框（F3）：confirm-dialog 同族窄面板；标题行右侧 X = Esc 之外
+ * 的可见取消路径；「记住」复选框与安装中说明沿用弱化文案语法。 */
+.close-ask-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.close-ask-cancel { flex-shrink: 0; }
+.close-ask-remember { font-size: 12px; color: var(--note-text); }
+.close-ask-remember input[type='checkbox'] { margin-top: 0; }
+
+/* 「关闭主窗口时」三选项（F3）：无固定宽度按内容自适应（选项多于二选一组），
+ * 选项内边距与主题/闪烁组保持同一呼吸感。 */
+.settings-close-group .settings-choice { padding: 0 14px; }
+
 /* ===== 应用骨架（§3 布局） ===== */
 
 .app-root { display: flex; flex-direction: column; height: 100vh; }

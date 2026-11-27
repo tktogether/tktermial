@@ -111,6 +111,11 @@ import SettingsDialog from './features/settings/SettingsDialog'
 import UpdateAutoCheck from './features/update/UpdateAutoCheck'
 import UpdateDialog from './features/update/UpdateDialog'
 import { useUpdateStore } from './features/update/updateStore'
+import CloseAskDialog from './features/window/CloseAskDialog'
+import {
+  applyWindowCloseRequest,
+  useWindowCloseSettings,
+} from './features/window/closeSettings'
 import {
   applyTransferBandwidth,
   applyTransferConcurrency,
@@ -152,7 +157,10 @@ import { installBrowserChrome } from './platform/browserChrome'
 import { useRestoreRepaint } from './platform/terminalRestore'
 import {
   closeWindow,
+  destroyWindow,
+  hideWindow,
   minimizeWindow,
+  setTrayEnabled,
   toggleMaximizeWindow,
   useWindowMaximized,
 } from './platform/windowControls'
@@ -257,9 +265,97 @@ function App() {
       ) : bootstrap.kind === 'invalid' ? (
         <SftpPopoutInvalid />
       ) : (
-        <AppShell />
+        <>
+          {/* 关闭拦截与托盘常驻（F3）：主窗专属，且不依赖解锁状态——凭证库
+           * 覆盖层/加载态期间关闭窗口同样按设置走三态。popout 窗口不挂载。 */}
+          <WindowCloseController />
+          <AppShell />
+        </>
       )}
     </ThemeProvider>
+  )
+}
+
+/** 关闭拦截与托盘常驻（F3）：
+ * - 注册 `onCloseRequested`（挂载一次；回调内经 store `getState()` 读最新
+ *   模式，不随设置变更重挂监听）：`"exit"` 不拦截（JS 层放行 destroy →
+ *   Rust Destroyed → 退出）、`"tray"` 拦截并隐藏窗口、`"ask"` 拦截并打开
+ *   询问对话框（更新提示打开时同样询问，对话框层级在提示层之上）；
+ * - 「关闭主窗口时」模式变化时同步 `tray_set_enabled`（后端幂等；tray 模式
+ *   创建托盘，其余移除）；
+ * - 非 Tauri 环境（jsdom/浏览器）守卫为无操作，组件安全挂载。
+ * 导出供 App 级测试直接挂载（不渲染 AppShell 即可验证拦截/托盘同步）。 */
+export function WindowCloseController() {
+  const [closeAskOpen, setCloseAskOpen] = useState(false)
+  // 更新安装中：询问对话框禁用「最小化到系统托盘」并说明（安装即将退出
+  // 进程，托盘无意义）；「退出」不受限。
+  const updatePhase = useUpdateStore((s) => s.phase)
+  // 模式订阅仅为触发托盘同步 effect；关闭回调读 getState() 保证最新值。
+  const closeMode = useWindowCloseSettings((s) => s.mode)
+  const setCloseMode = useWindowCloseSettings((s) => s.setMode)
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null
+    let disposed = false
+    void (async () => {
+      if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window')
+        const win = getCurrentWindow()
+        const un = await win.onCloseRequested((event) => {
+          applyWindowCloseRequest(event, {
+            hide: () => hideWindow(),
+            onAsk: () => setCloseAskOpen(true),
+          })
+        })
+        if (disposed) un()
+        else unlisten = un
+      } catch {
+        // 非 Tauri 环境/监听注册失败守卫（无关闭拦截时窗口按系统默认关闭）。
+      }
+    })()
+    return () => {
+      disposed = true
+      if (unlisten !== null) unlisten()
+    }
+  }, [])
+
+  // 挂载（读档恢复）与模式变更同步托盘：仅 tray 模式常驻；重复调用幂等。
+  useEffect(() => {
+    void setTrayEnabled(closeMode === 'tray')
+  }, [closeMode])
+
+  const handleCloseAskTray = useCallback(
+    (remember: boolean) => {
+      if (remember) setCloseMode('tray')
+      setCloseAskOpen(false)
+      void hideWindow()
+    },
+    [setCloseMode],
+  )
+  const handleCloseAskExit = useCallback(
+    (remember: boolean) => {
+      if (remember) setCloseMode('exit')
+      setCloseAskOpen(false)
+      // 先移除托盘再销毁窗口：不留幽灵托盘图标；destroy 不再触发关闭询问，
+      // Rust Destroyed → 应用退出（连带 popout）。
+      void (async () => {
+        await setTrayEnabled(false)
+        await destroyWindow()
+      })()
+    },
+    [setCloseMode],
+  )
+  const handleCloseAskCancel = useCallback(() => setCloseAskOpen(false), [])
+
+  return (
+    <CloseAskDialog
+      open={closeAskOpen}
+      installing={updatePhase === 'installing'}
+      onTray={handleCloseAskTray}
+      onExit={handleCloseAskExit}
+      onCancel={handleCloseAskCancel}
+    />
   )
 }
 

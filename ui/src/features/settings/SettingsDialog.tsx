@@ -1,7 +1,7 @@
 //! 应用内设置覆盖层（F5 Task 5-1b；设计方向变体 A：单列参数表）。
 //!
 //! 结构：标题行 56px（左“设置”h2 + 右 44px 关闭）→ 内容滚动区（role=region，
-//! 可聚焦，键盘翻页）→ 外观 → 终端 → 传输 → 下载 → 历史 → 安全 → 关于。面板固定
+//! 可聚焦，键盘翻页）→ 外观 → 终端 → 传输 → 窗口 → 下载 → 历史 → 安全 → 关于。面板固定
 //! 尺寸 `min(640px, calc(100vw - 48px))` × `min(640px, calc(100vh - 96px))`，
 //! 0 圆角、1px 线、44px 控件；不参与主布局，不改变文件栏/终端尺寸。
 //!
@@ -85,6 +85,10 @@ import {
   useTransferHistoryStore,
 } from '../sftp/transferHistory'
 import { detectPathPlatform, isAbsoluteDirectoryPath } from './pathCheck'
+import {
+  useWindowCloseSettings,
+  type WindowCloseMode,
+} from '../window/closeSettings'
 import { useUpdateStore } from '../update/updateStore'
 import { useUpdateSettings } from '../update/updateSettings'
 import type { UpdateErrorCode } from '../update/updateClient'
@@ -95,6 +99,14 @@ export interface SettingsDialogProps {
   /** 关闭请求（关闭按钮/Esc/背板）。 */
   onClose: () => void
 }
+
+/** 「关闭主窗口时」三选项（F3）：顺序=每次询问 → 最小化到系统托盘 → 直接
+ * 退出（与存档值 ask/tray/exit 一一对应）。 */
+const WINDOW_CLOSE_OPTIONS: readonly { value: WindowCloseMode; labelKey: string }[] = [
+  { value: 'ask', labelKey: 'settings.windowCloseAsk' },
+  { value: 'tray', labelKey: 'settings.windowCloseTray' },
+  { value: 'exit', labelKey: 'settings.windowCloseExit' },
+]
 
 /** 设置覆盖层：关闭即卸载，避免草稿/异步状态跨会话残留。 */
 export default function SettingsDialog({ open, onClose }: SettingsDialogProps) {
@@ -328,6 +340,37 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     setCursorBlink(next)
     const target = next ? blinkOnRef : blinkOffRef
     target.current?.focus()
+  }
+
+  // —— 窗口（F3：关闭主窗口时） ——
+
+  const closeMode = useWindowCloseSettings((state) => state.mode)
+  const setCloseMode = useWindowCloseSettings((state) => state.setMode)
+  const closeLabelId = `${idSeed}-window-close-label`
+  const closeRadioName = `${idSeed}-window-close`
+  const closeRadioRefs = useRef<(HTMLInputElement | null)[]>([])
+
+  /** 三选项方向键：左右/上下在 ask→tray→exit 顺序中循环，焦点随选中移动。 */
+  const onCloseModeKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ): void => {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'ArrowUp' &&
+      event.key !== 'ArrowDown'
+    ) {
+      return
+    }
+    event.preventDefault()
+    const index = WINDOW_CLOSE_OPTIONS.findIndex(
+      (option) => option.value === closeMode,
+    )
+    const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1
+    const nextIndex =
+      (index + step + WINDOW_CLOSE_OPTIONS.length) % WINDOW_CLOSE_OPTIONS.length
+    setCloseMode(WINDOW_CLOSE_OPTIONS[nextIndex].value)
+    closeRadioRefs.current[nextIndex]?.focus()
   }
 
   // —— 传输 ——
@@ -1649,6 +1692,54 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                 {verifyError}
               </p>
             )}
+          </SettingsSection>
+
+          {/* —— 窗口（F3）：关闭主窗口时三选项。独立分区而非外观顶部：
+           * 关闭行为属于窗口生命周期（外观保持主题单一语义），并置于数据类
+           * 分区（下载/历史）之前，行为设置与数据设置分界清晰。 */}
+          <SettingsSection
+            id="window"
+            title={t('settings.windowTitle')}
+            effect={t('settings.effectImmediate')}
+          >
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-label" id={closeLabelId}>
+                  {t('settings.windowClose')}
+                </span>
+                <p className="settings-description">
+                  {t('settings.windowCloseHint')}
+                </p>
+              </div>
+              <div
+                role="radiogroup"
+                aria-labelledby={closeLabelId}
+                className="settings-choice-group settings-close-group"
+                onKeyDown={onCloseModeKeyDown}
+              >
+                {WINDOW_CLOSE_OPTIONS.map((option, index) => (
+                  <label
+                    key={option.value}
+                    className={`settings-choice${closeMode === option.value ? ' selected' : ''}`}
+                  >
+                    <input
+                      ref={(element) => {
+                        closeRadioRefs.current[index] = element
+                      }}
+                      type="radio"
+                      name={closeRadioName}
+                      value={option.value}
+                      className="settings-radio-input"
+                      checked={closeMode === option.value}
+                      tabIndex={closeMode === option.value ? 0 : -1}
+                      onChange={() => setCloseMode(option.value)}
+                      data-testid={`settings-window-close-${option.value}`}
+                    />
+                    <span>{t(option.labelKey)}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
           </SettingsSection>
 
           <SettingsSection

@@ -1,0 +1,240 @@
+//! WindowCloseController（F3）App 级接线测试：
+//! - 挂载即按当前模式同步 `tray_set_enabled`（tray=true，其余 false）；
+//! - 模式变更时再次同步（幂等由后端保证，前端只透传布尔）；
+//! - 三态 onCloseRequested：exit 不拦截（@tauri-apps/api 包装层放行 → destroy）；
+//!   tray preventDefault + hide；ask preventDefault + 打开询问对话框
+//!   （Esc 取消后窗口保留，可再次询问）；
+//! - 非 Tauri 环境（无 __TAURI_INTERNALS__）不注册监听、不调托盘开关。
+//!
+//! `@tauri-apps/api/window`（动态 import）与 windowControls 窗口动作全部
+//! mock，不触碰真实 Tauri IPC；App.tsx 其余依赖按仓库 App 级测试惯例桩化
+//! （参照 connections appHostFilter）。
+
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { WindowCloseController } from '../../../App'
+import {
+  WINDOW_CLOSE_STORAGE_KEY,
+  useWindowCloseSettings,
+} from '../closeSettings'
+import { useUpdateStore } from '../../update/updateStore'
+import '../../../i18n'
+
+const { destroyWindowApiMock, onCloseRequestedMock } = vi.hoisted(() => ({
+  destroyWindowApiMock: vi.fn(async () => {}),
+  onCloseRequestedMock: vi.fn(),
+}))
+
+/** onCloseRequested 注册记录：handler 供测试按三态驱动。 */
+type CloseRequestedHandler = (event: { preventDefault(): void }) => void
+const registeredHandlers: CloseRequestedHandler[] = []
+
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({
+    onCloseRequested: onCloseRequestedMock,
+    // @tauri-apps/api 包装层语义：handler 未 preventDefault 时由它调 destroy。
+    destroy: destroyWindowApiMock,
+    hide: vi.fn(async () => {}),
+  }),
+}))
+
+vi.mock('../../../platform/windowControls', () => ({
+  closeWindow: vi.fn(async () => {}),
+  minimizeWindow: vi.fn(async () => {}),
+  toggleMaximizeWindow: vi.fn(async () => null),
+  useWindowMaximized: vi.fn(() => false),
+  hideWindow: vi.fn(async () => {}),
+  destroyWindow: vi.fn(async () => {}),
+  setTrayEnabled: vi.fn(async () => {}),
+}))
+
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+vi.mock('@tauri-apps/api/path', () => ({
+  downloadDir: vi.fn(),
+  homeDir: vi.fn().mockResolvedValue('/home/user'),
+}))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown> = {}
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class {
+    onContextLoss = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+
+import { destroyWindow, hideWindow, setTrayEnabled } from '../../../platform/windowControls'
+
+const setTrayEnabledMock = vi.mocked(setTrayEnabled)
+const hideWindowMock = vi.mocked(hideWindow)
+const destroyWindowMock = vi.mocked(destroyWindow)
+
+/**
+ * 按 @tauri-apps/api 包装层语义驱动一次关闭请求：执行注册的 handler；
+ * 未 preventDefault 时调 window.destroy（Rust Destroyed → 退出）。
+ * handler 内含 setState（打开对话框），经 act 包裹保证提交。
+ */
+async function fireCloseRequest(): Promise<{ preventDefault: ReturnType<typeof vi.fn> }> {
+  const preventDefault = vi.fn()
+  const handler = registeredHandlers[registeredHandlers.length - 1]
+  await act(async () => {
+    await handler({ preventDefault })
+    if (preventDefault.mock.calls.length === 0) {
+      await destroyWindowApiMock()
+    }
+  })
+  return { preventDefault }
+}
+
+beforeEach(() => {
+  registeredHandlers.length = 0
+  // WindowCloseController 以 __TAURI_INTERNALS__ 判别 Tauri 环境；jsdom 测试
+  // 显式注入（非 Tauri 用例自行删除）。
+  ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
+  onCloseRequestedMock.mockImplementation(async (handler: CloseRequestedHandler) => {
+    registeredHandlers.push(handler)
+    return () => {}
+  })
+  window.localStorage.clear()
+  useWindowCloseSettings.setState({ mode: 'ask' })
+  useUpdateStore.setState({
+    phase: 'idle',
+    promptOpen: false,
+    info: null,
+    progress: null,
+    error: null,
+  })
+  setTrayEnabledMock.mockClear()
+  hideWindowMock.mockClear()
+  destroyWindowMock.mockClear()
+  destroyWindowApiMock.mockClear()
+  onCloseRequestedMock.mockClear()
+})
+
+afterEach(() => {
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+  cleanup()
+})
+
+describe('WindowCloseController 关闭拦截与托盘同步', () => {
+  it('挂载（ask 默认）不启用托盘；切到 tray 同步 true；切到 exit/ask 同步 false', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    await waitFor(() => expect(setTrayEnabledMock).toHaveBeenCalledWith(false))
+    expect(setTrayEnabledMock).toHaveBeenCalledTimes(1)
+
+    act(() => useWindowCloseSettings.getState().setMode('tray'))
+    await waitFor(() => expect(setTrayEnabledMock).toHaveBeenLastCalledWith(true))
+    expect(setTrayEnabledMock).toHaveBeenCalledTimes(2)
+
+    act(() => useWindowCloseSettings.getState().setMode('exit'))
+    await waitFor(() => expect(setTrayEnabledMock).toHaveBeenLastCalledWith(false))
+
+    act(() => useWindowCloseSettings.getState().setMode('ask'))
+    await waitFor(() => expect(setTrayEnabledMock).toHaveBeenLastCalledWith(false))
+    expect(setTrayEnabledMock).toHaveBeenCalledTimes(4)
+  })
+
+  it('exit 模式：不拦截，包装层放行走 destroy（→ Rust Destroyed 退出）', async () => {
+    act(() => useWindowCloseSettings.getState().setMode('exit'))
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    const { preventDefault } = await fireCloseRequest()
+    expect(preventDefault).not.toHaveBeenCalled()
+    expect(destroyWindowApiMock).toHaveBeenCalledTimes(1)
+    expect(hideWindowMock).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('tray 模式：preventDefault + hide；不打开对话框、不销毁窗口', async () => {
+    act(() => useWindowCloseSettings.getState().setMode('tray'))
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    const { preventDefault } = await fireCloseRequest()
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(hideWindowMock).toHaveBeenCalledTimes(1)
+    expect(destroyWindowApiMock).not.toHaveBeenCalled()
+    expect(destroyWindowMock).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('ask 模式：preventDefault + 打开询问对话框；Esc 取消后窗口保留可再问', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    const { preventDefault } = await fireCloseRequest()
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(hideWindowMock).not.toHaveBeenCalled()
+    expect(destroyWindowApiMock).not.toHaveBeenCalled()
+    expect(screen.getByRole('alertdialog')).toBeTruthy()
+
+    // Esc = 取消本次关闭：对话框关闭，窗口保留，未 hide/destroy。
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(hideWindowMock).not.toHaveBeenCalled()
+    expect(destroyWindowApiMock).not.toHaveBeenCalled()
+
+    // 再次关闭 → 再次询问（未勾选「记住」不落档）。
+    await fireCloseRequest()
+    expect(screen.getByRole('alertdialog')).toBeTruthy()
+    expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBeNull()
+  })
+
+  it('ask 模式对话框选「最小化到系统托盘」：hide 且（未勾选记住）不改设置', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    await fireCloseRequest()
+    fireEvent.click(screen.getByRole('button', { name: '最小化到系统托盘' }))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(hideWindowMock).toHaveBeenCalledTimes(1)
+    expect(useWindowCloseSettings.getState().mode).toBe('ask')
+    expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBeNull()
+  })
+
+  it('ask 模式对话框勾选记住选「退出」：写 exit 设置、关托盘并销毁窗口', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    await fireCloseRequest()
+    fireEvent.click(screen.getByTestId('close-ask-remember'))
+    fireEvent.click(screen.getByRole('button', { name: '退出 TKtermial' }))
+    await waitFor(() => expect(destroyWindowMock).toHaveBeenCalledTimes(1))
+    expect(useWindowCloseSettings.getState().mode).toBe('exit')
+    expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBe('exit')
+    // 先关托盘再销毁（避免幽灵托盘图标）。
+    expect(setTrayEnabledMock).toHaveBeenLastCalledWith(false)
+    expect(hideWindowMock).not.toHaveBeenCalled()
+    expect(destroyWindowApiMock).not.toHaveBeenCalled()
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+  })
+
+  it('非 Tauri 环境（无 __TAURI_INTERNALS__）：不注册关闭监听（托盘开关守卫另测）', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+    render(<WindowCloseController />)
+    // 等待一轮微任务，确认动态 import 守卫直接返回。
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(registeredHandlers).toHaveLength(0)
+    // 注：windowControls 已整体 mock（不含环境守卫），tray 开关的环境守卫
+    // 在 windowControls.test.ts 以真实模块覆盖。
+  })
+})

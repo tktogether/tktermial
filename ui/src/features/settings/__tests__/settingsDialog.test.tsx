@@ -340,7 +340,7 @@ describe('默认渲染与分区范围', () => {
     const headings = content
       .getAllByRole('heading', { level: 3 })
       .map((heading) => heading.textContent)
-    expect(headings).toEqual(['外观', '终端', '传输', '下载', '历史', '安全', '关于'])
+    expect(headings).toEqual(['外观', '终端', '传输', '窗口', '下载', '历史', '安全', '关于'])
     expect(dialog().getAttribute('role')).toBe('dialog')
     expect(dialog().getAttribute('aria-modal')).toBe('true')
     expect(dialog().getAttribute('aria-labelledby')).toBeTruthy()

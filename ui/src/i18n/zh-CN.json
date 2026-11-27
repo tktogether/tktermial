@@ -64,6 +64,12 @@
     "transferVerifyOn": "开",
     "transferVerifyOff": "关",
     "transferVerifyError": "完成校验设置未生效，请重试",
+    "windowTitle": "窗口",
+    "windowClose": "关闭主窗口时",
+    "windowCloseHint": "决定关闭主窗口后的行为；终端会话在应用运行期间保持。",
+    "windowCloseAsk": "每次询问",
+    "windowCloseTray": "最小化到系统托盘",
+    "windowCloseExit": "直接退出",
     "downloadTitle": "下载",
     "downloadDir": "下载目录",
     "downloadDirHint": "留空使用系统下载目录；填写时必须为存在且可写的绝对路径。保存只影响之后的下载任务。",
@@ -170,6 +176,15 @@
     "errorHttp": "更新服务返回错误，请稍后重试。",
     "errorIo": "写入更新包失败，请检查磁盘空间后重试。",
     "errorUnknown": "更新失败，请稍后重试。"
+  },
+  "closeAsk": {
+    "title": "关闭主窗口",
+    "message": "最小化到系统托盘后终端会话保持连接。",
+    "remember": "记住我的选择，不再询问",
+    "tray": "最小化到系统托盘",
+    "exit": "退出 TKtermial",
+    "cancelClose": "取消关闭",
+    "installHint": "正在安装更新，应用即将退出，本次不能最小化到系统托盘。"
   },
   "confirm": {
     "deleteTitle": "删除确认",

@@ -7,6 +7,7 @@ pub mod pty_job;
 pub mod session;
 pub mod store_commands;
 pub mod transfers;
+pub mod tray;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -49,16 +50,16 @@ pub fn run() {
       app.manage(commands::SftpPopoutSlot::default());
       Ok(())
     })
-    // 生命周期（F1 Task 2）：主窗口关闭 → 应用退出并连带关闭弹出窗口，
-    // 不留下孤立 popout；弹出窗口关闭不触发退出（主会话不受影响）。
+    // 生命周期（F1 Task 2；F3 调整）：主窗口销毁 → 应用退出并连带关闭弹出
+    // 窗口，不留下孤立 popout；弹出窗口关闭不触发退出（主会话不受影响）。
+    // F3：CloseRequested 不再在此退出——前端注册了 onCloseRequested 监听时
+    // 核心会自动阻止默认关闭，由前端按「关闭主窗口时」设置决定 hide（托盘
+    // 常驻）、询问或放行（放行走 JS destroy → 本处 Destroyed → 退出）。
     .on_window_event(|window, event| {
       if window.label() != "main" {
         return;
       }
-      if matches!(
-        event,
-        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-      ) {
+      if matches!(event, tauri::WindowEvent::Destroyed) {
         window.app_handle().exit(0);
       }
     })
@@ -125,6 +126,8 @@ pub fn run() {
       commands::local_create_dir,
       // 下载目录可写探测（F5 Task 5-1a）
       commands::local_check_writable_dir,
+      // 托盘常驻开关（F3：关闭后台常驻）
+      commands::tray_set_enabled,
       // 本地只读属性切换（F5 Task 4：Windows 文件属性；链接拒绝）
       commands::local_set_readonly,
       // 临时文件（.part）扫描与受保护删除（F2b Task 1）
