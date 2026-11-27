@@ -8,6 +8,8 @@
 //! 台账为纯展示组件：数据操作经回调上抛（IPC 由 App 层处理），测试无需桩
 //! Tauri invoke；i18n 渲染 zh-CN 值。
 
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
@@ -368,6 +370,28 @@ describe('Round 9：双击连接 + 上次连接时间', () => {
     expect(lastCell.textContent!.trim()).toMatch(/^\d{2}:\d{2}$/)
     const b2Row = screen.getByTestId('ledger-b2')
     expect((b2Row.querySelectorAll('td')[3] as HTMLElement).textContent!.trim()).toBe('—')
+  })
+})
+
+describe('F1：双击连接禁选文字', () => {
+  it('台账行位于 .ledger-table tbody 禁选作用域且双击连接保留；行内复制地址入口仍在', () => {
+    const onConnect = vi.fn()
+    render(<Harness onConnect={onConnect} />)
+    const row = screen.getByTestId('ledger-b1')
+    // 数据行位于 .ledger-table 的 tbody（components.css：
+    // .ledger-table tbody tr user-select:none；表头不受影响）。
+    expect(row.tagName).toBe('TR')
+    expect(row.closest('tbody')).not.toBeNull()
+    expect(row.closest('table')!.getAttribute('class')).toContain('ledger-table')
+    // 双击连接手势保留（Round 9 行为不回归）。
+    fireEvent.doubleClick(row)
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0].id).toBe('b1')
+    // 地址复制入口仍在（禁选后复制走行内按钮/右键菜单，不受影响）。
+    expect(within(row).getByRole('button', { name: '复制地址' })).toBeTruthy()
+    // jsdom 不解析 CSS：components.css 内容断言禁选规则落位。
+    const css = readFileSync(join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'), 'utf-8')
+    expect(css).toMatch(/\.ledger-table tbody tr\s*\{[^}]*user-select:\s*none/)
   })
 })
 

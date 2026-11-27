@@ -427,6 +427,9 @@ select.input {
   text-overflow: ellipsis;
   flex-shrink: 1;
 }
+/* 主机行（F1）：双击=连接手势，禁用文字选择避免双击反选；需复制文本
+ * 走右键菜单/编辑对话框。仅作用于主机行，分组行/虚拟行保持可选。 */
+.tree-bookmark { user-select: none; }
 .tree-bookmark .tree-name { min-width: 72px; }
 /* 树行（Round 5 方案 A）：纯名称行——地址全量信息由台账承载（title tooltip
  * = 名称 · 主机:端口）；状态点右对齐（行尾垂直居中，fb-5 对齐复核）。 */
@@ -617,7 +620,9 @@ tr:hover .host-cell .copy-btn,
   white-space: nowrap;
 }
 .star-btn { color: var(--dim-strong); }
-.ledger-table tbody tr { cursor: pointer; }
+/* 台账数据行（F1）：双击=连接手势，禁用文字选择避免双击反选；地址复制
+ * 走行内"复制地址"，其余文本走右键菜单/编辑对话框。表头保持可选。 */
+.ledger-table tbody tr { cursor: pointer; user-select: none; }
 .ledger-table tbody tr:hover { background: var(--sel); }
 .ledger-table tbody tr:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .ledger-table tbody tr.selected { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
@@ -2147,7 +2152,10 @@ tr:hover .host-cell .copy-btn,
   font: 13px/1.4 var(--font-ui);
   white-space: nowrap;
 }
-.sftp-row.dir { cursor: pointer; }
+/* 远端文件行（F1，同类双击交互）：直下模式下双击=下载手势，禁用文字
+ * 选择避免双击反选；文件名复制走重命名对话框。仅限远端浏览器直下模式
+ * 的文件行——目录行无双击手势、本地浏览器行保持可选。 */
+.remote-browser.direct-download .sftp-row:not(.dir) { user-select: none; }
 .sftp-row:hover { background: var(--sel); }
 .sftp-icon { color: var(--dim-strong); }
 /* 名称格：单行 flex（名称文本 + 链接/权限/只读标记）；窄栏由文本格省略号

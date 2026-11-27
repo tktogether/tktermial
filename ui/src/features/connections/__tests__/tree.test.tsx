@@ -574,6 +574,39 @@ describe('Round 9：树行双击连接', () => {
   })
 })
 
+describe('F1：双击连接禁选文字', () => {
+  it('主机行挂 tree-bookmark 禁选类且双击连接保留；分组行不挂禁选类（保持可选）', () => {
+    const onConnectBookmark = vi.fn()
+    renderTree({ onConnectBookmark })
+    const row = screen.getByTestId('bookmark-b1')
+    // 禁选样式类挂载（components.css：.tree-bookmark user-select:none）。
+    expect(row.className).toContain('tree-bookmark')
+    // 双击连接手势保留（Round 9 行为不回归）。
+    fireEvent.doubleClick(row)
+    expect(onConnectBookmark).toHaveBeenCalledTimes(1)
+    expect(onConnectBookmark.mock.calls[0][0].id).toBe('b1')
+    // 分组行不是双击连接目标，不挂禁选类。
+    const groupRow = screen.getByTestId('group-g1').querySelector('.tree-row') as HTMLElement
+    expect(groupRow.className).not.toContain('tree-bookmark')
+    // jsdom 不解析 CSS：components.css 内容断言禁选规则落位。
+    const css = readFileSync(join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'), 'utf-8')
+    expect(css).toMatch(/\.tree-bookmark\s*\{[^}]*user-select:\s*none/)
+  })
+
+  it('主机行右键菜单保留（禁选不影响右键路径）', () => {
+    renderTree()
+    const row = screen.getByTestId('bookmark-b1')
+    fireEvent.contextMenu(row)
+    const menu = screen.getByRole('menu', { name: '主机操作' })
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '连接',
+      '编辑',
+      '收藏',
+      '删除',
+    ])
+  })
+})
+
 describe('H1：目录空白菜单', () => {
   it('空白菜单含新建主机/新建分组/显示全部主机；按当前真实分组预置，键盘可达', () => {
     const onNewBookmark = vi.fn()

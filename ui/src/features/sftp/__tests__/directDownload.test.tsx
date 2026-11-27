@@ -378,6 +378,38 @@ describe('单栏浏览态行内下载入口', () => {
   })
 })
 
+describe('F1：双击下载禁选文字', () => {
+  it('直下模式文件行挂禁选作用域且双击下载保留；右键菜单仍可用', async () => {
+    remoteListMock.mockResolvedValue([remoteFile('a.txt')])
+    renderDirect()
+
+    const fileRow = await screen.findByTestId('remote-entry-a.txt')
+    // 行位于 .remote-browser.direct-download 容器（禁选作用域）。
+    const browser = screen.getByTestId('remote-browser')
+    expect(browser.getAttribute('class')).toContain('direct-download')
+
+    // 双击下载手势保留。
+    fireEvent.doubleClick(fileRow)
+    await waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(1))
+    expect(enqueueMock.mock.calls[0]?.[0]).toMatchObject({
+      direction: 'download',
+      local_path: `${HOME}/a.txt`,
+      remote_path: '/a.txt',
+    })
+    await screen.findByTestId('remote-batch-notice')
+
+    // 右键菜单仍可用（文件名复制走重命名等菜单路径，不依赖文字选择）。
+    fireEvent.contextMenu(fileRow, { clientX: 20, clientY: 20 })
+    expect(screen.getByRole('menuitem', { name: '重命名' })).toBeTruthy()
+
+    // jsdom 不解析 CSS：components.css 内容断言禁选规则落位（仅文件行，
+    // 目录行与本地浏览器行不在禁选范围）。
+    expect(css()).toMatch(
+      /\.remote-browser\.direct-download \.sftp-row:not\(\.dir\)\s*\{[^}]*user-select:\s*none/,
+    )
+  })
+})
+
 describe('单栏直接下载禁用态', () => {
   it('下载目录不可用：行内/右键禁用并说明原因，双击不发起任务', async () => {
     remoteListMock.mockResolvedValue([remoteFile('a.txt')])
