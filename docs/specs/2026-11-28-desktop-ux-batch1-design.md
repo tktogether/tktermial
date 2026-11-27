@@ -96,8 +96,8 @@
 
 ## F5 终端网址识别与 Ctrl+点击打开
 
-- 依赖：`@xterm/addon-web-links`（版本与 `@xterm/xterm@6.0.0` 兼容），主窗与弹窗终端统一挂载。
-- 交互：识别 http/https（含 www. 前缀）；按住 Ctrl + 左键点击打开；悬停显示 pointer 光标（hover/leave 回调切换容器类，不改变文本内容）。
+- 依赖：`@xterm/addon-web-links@0.12.0`（与 xterm 6 同批发布），主窗与弹窗终端统一挂载。Ctrl 门控在 handler 内实现（0.12.0 link provider 机制无 activator 选项）；裸 `www.` 域受 addon 公共能力约束不识别（设计修订 2026-11-28，原「含 www. 前缀」不可达）。
+- 交互：识别显式 http/https URL；按住 Ctrl + 左键点击打开；悬停显示 pointer 光标（hover/leave 回调切换容器类，不改变文本内容）。
 - 打开通道：新增命令 `open_external(url)`——后端校验：仅 `http://`/`https://` 前缀（大小写不敏感）、长度 ≤2048、无控制字符；通过后 `ShellExecuteW("open")`；非法输入返回错误（不回显 URL 内容之外的信息）。不引入 opener/shell 插件与新增 capability。
 - 安全：CSP 不变；URL 不进日志；scheme 白名单硬失败不降级。
 
