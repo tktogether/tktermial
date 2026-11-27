@@ -5,11 +5,17 @@
 //! - 更新安装中：托盘按钮禁用 + 说明可见，初始焦点退到 X（Enter=取消，
 //!   不误触退出）；退出按钮不受限；
 //! - 键盘：IME 组合态 Enter 不提交（preventDefault + 不触发回调）；
-//!   Tab 在面板内循环（焦点陷阱）；非顶层不响应 Esc。
+//!   Tab 在面板内循环（焦点陷阱）；非顶层不响应 Esc；
+//! - 层级（评审 I-1）：背板 z = 60+栈序，高于 vault 覆盖层(50)与更新提示/
+//!   总览层（.overlay-backdrop 40 系）；CSS 源码断言防既有层 z 漂移。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import type { ReactElement } from 'react'
 import CloseAskDialog from '../CloseAskDialog'
+import { useAlertDialogLayer } from '../../../components/alertDialogStack'
 import '../../../i18n'
 
 function renderDialog(
@@ -177,5 +183,53 @@ describe('CloseAskDialog 关闭询问对话框', () => {
     dialog.dispatchEvent(second)
     window.removeEventListener('keydown', windowHandler)
     expect(windowHandler).not.toHaveBeenCalled()
+  })
+
+  it('背板 z = 60+栈序：登记栈序与 z 抬升相互独立，始终高于 vault(50)/更新层(40 系)', () => {
+    // 真登记栈 probe：与 CloseAskDialog 同用 useAlertDialogLayer。
+    function ProbeLayer(): ReactElement {
+      const { zIndex } = useAlertDialogLayer(true)
+      return (
+        <div role="alertdialog" aria-modal="true" className="overlay-backdrop" style={{ zIndex }}>
+          probe
+        </div>
+      )
+    }
+    // 本对话框先登记（栈序 0 → 60）；probe 后登记（栈序 1 → 41）。
+    const first = renderDialog()
+    const backdrops = () => document.querySelectorAll('.overlay-backdrop')
+    expect(backdrops()[0]!.getAttribute('style')).toContain('z-index: 60')
+    const { unmount: unmountProbe } = render(<ProbeLayer />)
+    expect(backdrops()[0]!.getAttribute('style')).toContain('z-index: 60')
+    expect(backdrops()[1]!.getAttribute('style')).toContain('z-index: 41')
+    unmountProbe()
+    first.unmount()
+    cleanup()
+    // 反向：本对话框后登记（栈序 1 → 61），仍高于 vault(50) 与 probe(40)。
+    const probe = render(<ProbeLayer />)
+    const dialog = renderDialog()
+    expect(backdrops()[0]!.getAttribute('style')).toContain('z-index: 40')
+    expect(backdrops()[1]!.getAttribute('style')).toContain('z-index: 61')
+    dialog.unmount()
+    probe.unmount()
+  })
+
+  it('CSS 数值关系防漂移：.vault-overlay=50、.overlay-backdrop=40 均低于 60 基准', () => {
+    const css = readFileSync(
+      join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
+      'utf-8',
+    ).replace(/\/\*[\s\S]*?\*\//g, '')
+    const ruleBody = (selector: string): string => {
+      for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        const selectors = match[1].split(',').map((entry) => entry.trim())
+        if (selectors.includes(selector)) return match[2]
+      }
+      throw new Error(`CSS rule not found: ${selector}`)
+    }
+    expect(ruleBody('.vault-overlay')).toContain('z-index: 50')
+    expect(ruleBody('.overlay-backdrop')).toContain('z-index: 40')
+    // 本对话框基准（60）在组件内为常量，此处锁定与上述值的序关系。
+    expect(60).toBeGreaterThan(50)
+    expect(60).toBeGreaterThan(40)
   })
 })

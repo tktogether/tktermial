@@ -280,7 +280,8 @@ function App() {
  * - 注册 `onCloseRequested`（挂载一次；回调内经 store `getState()` 读最新
  *   模式，不随设置变更重挂监听）：`"exit"` 不拦截（JS 层放行 destroy →
  *   Rust Destroyed → 退出）、`"tray"` 拦截并隐藏窗口、`"ask"` 拦截并打开
- *   询问对话框（更新提示打开时同样询问，对话框层级在提示层之上）；
+ *   询问对话框（更新提示打开时同样询问；对话框背板 z = 60+栈序，高于
+ *   vault 覆盖层(50)与更新提示/总览层(40 系)，见 CloseAskDialog.tsx）；
  * - 「关闭主窗口时」模式变化时同步 `tray_set_enabled`（后端幂等；tray 模式
  *   创建托盘，其余移除）；
  * - 非 Tauri 环境（jsdom/浏览器）守卫为无操作，组件安全挂载。

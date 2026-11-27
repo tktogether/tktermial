@@ -18,6 +18,7 @@ import {
   useWindowCloseSettings,
 } from '../closeSettings'
 import { useUpdateStore } from '../../update/updateStore'
+import type { PendingUpdate } from '../../update/updateClient'
 import '../../../i18n'
 
 const { destroyWindowApiMock, onCloseRequestedMock } = vi.hoisted(() => ({
@@ -224,6 +225,66 @@ describe('WindowCloseController 关闭拦截与托盘同步', () => {
     expect(hideWindowMock).not.toHaveBeenCalled()
     expect(destroyWindowApiMock).not.toHaveBeenCalled()
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+  })
+
+  it('共存（评审 I-1）：vault 覆盖层打开时询问仍打开可交互，且 z(60+栈序) 高于 vault(50)', async () => {
+    // App 真实结构中 Controller 挂载于 AppShell 之外，vault 早退分支仍渲染；
+    // 此处以 DOM 前置的 vault 覆盖层（真实类名 + CSS z=50 内联模拟）共存。
+    render(
+      <>
+        <div className="vault-overlay" style={{ zIndex: 50 }} />
+        <WindowCloseController />
+      </>,
+    )
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    await fireCloseRequest()
+    expect(screen.getByRole('alertdialog')).toBeTruthy()
+    // 背板 z 高于 vault 覆盖层：60+栈序 > 50（jsdom 不做视觉堆叠，断言数值）。
+    const backdropZ = Number(
+      (document.querySelector('.overlay-backdrop') as HTMLElement).style.zIndex,
+    )
+    expect(backdropZ).toBeGreaterThanOrEqual(60)
+    expect(backdropZ).toBeGreaterThan(50)
+    // 共存状态下两按钮与复选框可交互：选「最小化到系统托盘」正常生效。
+    fireEvent.click(screen.getByTestId('close-ask-remember'))
+    fireEvent.click(screen.getByRole('button', { name: '最小化到系统托盘' }))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(hideWindowMock).toHaveBeenCalledTimes(1)
+    expect(useWindowCloseSettings.getState().mode).toBe('tray')
+    expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBe('tray')
+  })
+
+  it('共存（评审 I-1）：更新提示打开时关闭仍走询问，对话框可交互、Esc 归询问对话框', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    // 更新提示层打开（available + promptOpen）。
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        promptOpen: true,
+        info: {
+          version: '0.2.0',
+          currentVersion: '0.1.0',
+          notes: '',
+          date: null,
+          close: vi.fn(async () => {}),
+        } as unknown as PendingUpdate,
+      })
+    })
+    await fireCloseRequest()
+    expect(screen.getByRole('alertdialog')).toBeTruthy()
+    const backdropZ = Number(
+      (document.querySelector('.overlay-backdrop') as HTMLElement).style.zIndex,
+    )
+    expect(backdropZ).toBeGreaterThanOrEqual(60)
+    expect(backdropZ).toBeGreaterThan(40)
+    // 提示层打开期间对话框按钮可点；Esc 只取消询问对话框（窗口保留），
+    // 不改更新 store 状态。
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(useUpdateStore.getState().promptOpen).toBe(true)
+    expect(useUpdateStore.getState().phase).toBe('available')
+    expect(hideWindowMock).not.toHaveBeenCalled()
   })
 
   it('非 Tauri 环境（无 __TAURI_INTERNALS__）：不注册关闭监听（托盘开关守卫另测）', async () => {

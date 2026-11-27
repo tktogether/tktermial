@@ -2,9 +2,11 @@
 //!
 //! 复用 ConfirmDialog 家族模式（design-spec §6 控件语法）：
 //! - `role="alertdialog"` + 登记栈仲裁（useAlertDialogLayer）：只有顶层处理
-//!   Esc/键盘动作/初始焦点，层级映射背板 z-index——打开时位于更新提示层
-//!   （role=dialog）之上，更新提示的 Esc 监听因 `[role="alertdialog"]`
+//!   Esc/键盘动作/初始焦点；更新提示/设置页的 Esc 监听因 `[role="alertdialog"]`
 //!   存在而让出；
+//! - 层级：背板 z = 60 + 栈序（独立基准，高于 .vault-overlay(50) 与更新提示/
+//!   总览层（.overlay-backdrop 40 系）），保证 vault 覆盖层或更新提示打开时
+//!   本对话框可见可交互；不调低任何既有层 z 值；
 //! - 背板不关闭（mousedown 阻断焦点转移，防误关）；取消路径 = Esc / 标题行
 //!   X 按钮——取消本次关闭，窗口保留，下次关闭再询问；
 //! - 键盘：面板内阻断 Enter/组合键冒泡（全局快捷键不穿透）；按住 Enter 的
@@ -37,6 +39,15 @@ export interface CloseAskDialogProps {
 /** 面板内可聚焦控件（与 useModalFocusTrap 同一语法；禁用项不参与循环）。 */
 const CLOSE_ASK_FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+/**
+ * 背板 z 抬升（评审 I-1）：useAlertDialogLayer 以 .overlay-backdrop(40) 为
+ * 基准，而本对话框必须压住 vault 覆盖层(50)与更新提示/总览层（40 系、DOM
+ * 靠后）——在栈序之上整体 +20（60+index），不调低任何既有层；.ctx-menu 同
+ * 为 60 但右键菜单与模态对话框不并存。Esc/键盘顶层仲裁仍走同一登记栈，
+ * 不受偏移影响。
+ */
+const CLOSE_ASK_Z_OFFSET = 20
 
 export default function CloseAskDialog({
   open,
@@ -92,7 +103,7 @@ export default function CloseAskDialog({
     onExit(remember)
   }
 
-  /** 面板内 Tab 循环（焦点陷阱）；顺序 = X → 托盘 → 退出 → 复选框（DOM 序）。 */
+  /** 面板内 Tab 循环（焦点陷阱）；顺序 = X → 复选框 → 托盘 → 退出（DOM 序）。 */
   const cycleFocus = (backwards: boolean): void => {
     const panel = panelRef.current
     if (panel === null) return
@@ -145,7 +156,7 @@ export default function CloseAskDialog({
   return (
     <div
       className="overlay-backdrop"
-      style={{ zIndex }}
+      style={{ zIndex: zIndex + CLOSE_ASK_Z_OFFSET }}
       // 点击背板不转移焦点（焦点保持在对话框按钮上，Enter 语义稳定），
       // 背板点击不关闭（显式按钮/Esc/X 三条路径）。
       onMouseDown={(e) => e.preventDefault()}
