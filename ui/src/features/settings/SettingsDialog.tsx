@@ -89,6 +89,7 @@ import {
   useWindowCloseSettings,
   type WindowCloseMode,
 } from '../window/closeSettings'
+import { useCursorHighlightSettings } from '../cursor/cursorHighlightSettings'
 import { useUpdateStore } from '../update/updateStore'
 import { useUpdateSettings } from '../update/updateSettings'
 import type { UpdateErrorCode } from '../update/updateClient'
@@ -303,6 +304,40 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     const next = theme === 'dark' ? 'light' : 'dark'
     setTheme(next)
     const target = next === 'dark' ? darkRadioRef : lightRadioRef
+    target.current?.focus()
+  }
+
+  // —— 外观：晃动鼠标高亮指针（F4） ——
+  // 开关即时生效：写共享 store（CursorBeacon 订阅即时挂载/移除监听），
+  // 变更即保存（cursorHighlightSettings 落盘）。
+
+  const cursorHighlight = useCursorHighlightSettings(
+    (state) => state.enabled,
+  )
+  const setCursorHighlight = useCursorHighlightSettings(
+    (state) => state.setEnabled,
+  )
+  const cursorHighlightLabelId = `${idSeed}-cursor-highlight-label`
+  const cursorHighlightRadioName = `${idSeed}-cursor-highlight`
+  const cursorHighlightOnRef = useRef<HTMLInputElement>(null)
+  const cursorHighlightOffRef = useRef<HTMLInputElement>(null)
+
+  /** 高亮开关二选一：任意方向键切到另一项，焦点随之移动。 */
+  const onCursorHighlightKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ): void => {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'ArrowUp' &&
+      event.key !== 'ArrowDown'
+    ) {
+      return
+    }
+    event.preventDefault()
+    const next = !cursorHighlight
+    setCursorHighlight(next)
+    const target = next ? cursorHighlightOnRef : cursorHighlightOffRef
     target.current?.focus()
   }
 
@@ -1368,6 +1403,55 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                     aria-hidden="true"
                   />
                   <span>{t('settings.appearanceLight')}</span>
+                </label>
+              </div>
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-label" id={cursorHighlightLabelId}>
+                  {t('settings.cursorHighlight')}
+                </span>
+                <p className="settings-description">
+                  {t('settings.cursorHighlightHint')}
+                </p>
+              </div>
+              <div
+                role="radiogroup"
+                aria-labelledby={cursorHighlightLabelId}
+                className="settings-choice-group settings-blink-group"
+                onKeyDown={onCursorHighlightKeyDown}
+              >
+                <label
+                  className={`settings-choice${cursorHighlight ? ' selected' : ''}`}
+                >
+                  <input
+                    ref={cursorHighlightOnRef}
+                    type="radio"
+                    name={cursorHighlightRadioName}
+                    value="on"
+                    className="settings-radio-input"
+                    checked={cursorHighlight}
+                    tabIndex={cursorHighlight ? 0 : -1}
+                    onChange={() => setCursorHighlight(true)}
+                    data-testid="settings-cursor-highlight-on"
+                  />
+                  <span>{t('settings.cursorHighlightOn')}</span>
+                </label>
+                <label
+                  className={`settings-choice${cursorHighlight ? '' : ' selected'}`}
+                >
+                  <input
+                    ref={cursorHighlightOffRef}
+                    type="radio"
+                    name={cursorHighlightRadioName}
+                    value="off"
+                    className="settings-radio-input"
+                    checked={!cursorHighlight}
+                    tabIndex={cursorHighlight ? -1 : 0}
+                    onChange={() => setCursorHighlight(false)}
+                    data-testid="settings-cursor-highlight-off"
+                  />
+                  <span>{t('settings.cursorHighlightOff')}</span>
                 </label>
               </div>
             </div>

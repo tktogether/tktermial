@@ -3631,3 +3631,53 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   outline: 1px solid var(--focus-ring);
   outline-offset: 2px;
 }
+
+/* ===== 鼠标晃动高亮信标（F4） =====
+ * 全局单例浮层（App 主窗分支挂载，覆盖层之外）：fixed 定位天然独立于文档
+ * 流，不创建层叠上下文问题。z-index 30 的层级决策：高于终端/布局内容
+ * （布局层 z≤2）与应用内弹出层，低于全部对话框栈——.overlay-backdrop=40、
+ * vault 覆盖层=50、关闭询问对话框=60+。信标是纯视觉提示
+ * （pointer-events:none、aria-hidden，不拦截任何输入），必须让位于一切
+ * 模态交互，故压在所有覆盖层之下。深浅主题随 token。 */
+.cursor-beacon-layer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 30;
+  pointer-events: none;
+}
+.cursor-beacon-ring {
+  position: fixed;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  width: 44px;
+  height: 44px;
+  box-sizing: border-box;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+  /* accent 8% 填充（design F4）：token 派生，随主题强调色走。 */
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: 0 2px 8px var(--shadow-color);
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+.cursor-beacon-ring.is-active { opacity: 1; }
+.cursor-beacon-hint {
+  position: fixed;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  width: 220px;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  background: var(--cell);
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 12px var(--shadow-color);
+  color: var(--note-text);
+  font: 12px/1.5 var(--font-ui);
+  text-align: center;
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+.cursor-beacon-hint.is-visible { opacity: 1; }

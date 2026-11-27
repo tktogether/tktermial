@@ -37,6 +37,10 @@
     "appearanceThemeHint": "与文件头主题按钮共用同一设置。",
     "appearanceDark": "暗色",
     "appearanceLight": "浅色",
+    "cursorHighlight": "晃动鼠标高亮指针",
+    "cursorHighlightHint": "快速左右晃动鼠标时，指针位置将临时高亮，便于在多屏或终端中定位鼠标。",
+    "cursorHighlightOn": "开",
+    "cursorHighlightOff": "关",
     "terminalTitle": "终端",
     "terminalFontSize": "字号",
     "terminalFontSizeHint": "范围 12–18，步进 1；已打开会话保留回放与滚动位置。",
@@ -185,6 +189,9 @@
     "exit": "退出 TKtermial",
     "cancelClose": "取消关闭",
     "installHint": "正在安装更新，应用即将退出，本次不能最小化到系统托盘。"
+  },
+  "cursorBeacon": {
+    "hint": "连续晃动鼠标可高亮指针位置"
   },
   "confirm": {
     "deleteTitle": "删除确认",

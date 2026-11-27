@@ -116,6 +116,7 @@ import {
   applyWindowCloseRequest,
   useWindowCloseSettings,
 } from './features/window/closeSettings'
+import CursorBeacon from './features/cursor/CursorBeacon'
 import {
   applyTransferBandwidth,
   applyTransferConcurrency,
@@ -269,6 +270,11 @@ function App() {
           {/* 关闭拦截与托盘常驻（F3）：主窗专属，且不依赖解锁状态——凭证库
            * 覆盖层/加载态期间关闭窗口同样按设置走三态。popout 窗口不挂载。 */}
           <WindowCloseController />
+          {/* 鼠标晃动高亮信标（F4）：与 WindowCloseController 同层——主窗
+           * 分支、覆盖层之外，vault 覆盖层/设置页/终端任何界面均生效；
+           * 组件自身 pointer-events:none、aria-hidden，z-index 30 让位于
+           * 全部对话框栈（层级决策见 CursorBeacon.tsx 头注）。 */}
+          <CursorBeacon />
           <AppShell />
         </>
       )}
