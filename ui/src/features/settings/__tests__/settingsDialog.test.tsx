@@ -58,6 +58,11 @@ import {
   useTransferHistoryStore,
   type TransferHistoryRecord,
 } from '../../sftp/transferHistory'
+import {
+  CURSOR_HIGHLIGHT_STORAGE_KEY,
+  DEFAULT_CURSOR_HIGHLIGHT,
+  useCursorHighlightSettings,
+} from '../../cursor/cursorHighlightSettings'
 import { useUpdateStore } from '../../update/updateStore'
 import type { UpdateStoreState } from '../../update/updateStore'
 import {
@@ -524,6 +529,55 @@ describe('外观分区', () => {
     fireEvent.keyDown(light, { key: 'ArrowUp' })
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
     expect(document.activeElement).toBe(dark)
+  })
+})
+
+describe('外观分区：晃动鼠标高亮指针（F4）', () => {
+  function highlightOn(): HTMLInputElement {
+    return screen.getByTestId('settings-cursor-highlight-on') as HTMLInputElement
+  }
+
+  function highlightOff(): HTMLInputElement {
+    return screen.getByTestId('settings-cursor-highlight-off') as HTMLInputElement
+  }
+
+  it('默认开启：渲染行说明，「开」选中且未写持久化', () => {
+    useCursorHighlightSettings.setState({ enabled: DEFAULT_CURSOR_HIGHLIGHT })
+    openDialog()
+    const appearance = section('appearance')
+    expect(within(appearance).getByText('晃动鼠标高亮指针')).toBeTruthy()
+    const hint = within(appearance).getByText(/快速左右晃动鼠标时/)
+    expect(hint.textContent).toContain('指针位置将临时高亮')
+    expect(highlightOn().checked).toBe(true)
+    expect(highlightOff().checked).toBe(false)
+    expect(useCursorHighlightSettings.getState().enabled).toBe(true)
+    // 默认值不产生持久化写入。
+    expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBeNull()
+  })
+
+  it('切换到关：off 选中、写入 tk-cursor-highlight=off 并更新 store，焦点随键盘切换移到新选中项', () => {
+    useCursorHighlightSettings.setState({ enabled: DEFAULT_CURSOR_HIGHLIGHT })
+    openDialog()
+    const on = highlightOn()
+    const off = highlightOff()
+    // 行内方向键协议切换（焦点由回调移到新选中项，对照完成校验关闭模式行先例）。
+    on.focus()
+    fireEvent.keyDown(on, { key: 'ArrowLeft' })
+
+    expect(off.checked).toBe(true)
+    expect(on.checked).toBe(false)
+    expect(useCursorHighlightSettings.getState().enabled).toBe(false)
+    expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBe('off')
+    expect(document.activeElement).toBe(off)
+    expect(off.tabIndex).toBe(0)
+    expect(on.tabIndex).toBe(-1)
+
+    // 点击切回开：持久化恢复 on，store 即时生效。
+    fireEvent.click(on)
+    expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBe('on')
+    expect(useCursorHighlightSettings.getState().enabled).toBe(true)
+    expect(on.checked).toBe(true)
+    expect(off.checked).toBe(false)
   })
 })
 
