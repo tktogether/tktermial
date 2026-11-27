@@ -9,12 +9,17 @@
 //! 监听注册——前端须在注册完事件监听后调用 [`session_attach`] 放行输出闸门，
 //! 此前的输出按序冲刷（详见 session.rs `forward_until_attach`）。
 //!
-//! 凭证库口令（Task 11，替换 M0 空口令占位）：
+//! 凭证库口令（Task 11，替换 M0 空口令占位；F2 机器绑定加密）：
 //! - 启动只探测 `vault.json` 是否存在（missing / locked），**不再**以空口令
 //!   打开或创建；口令交互经 vault_status / vault_unlock / vault_create 三命令：
 //!   missing → 前端"创建口令"覆盖层（两次输入确认）；locked → "解锁"覆盖层。
 //!   主口令只存在于前端表单状态与本命令参数（一次性上行），解锁后仅存于内存，
 //!   不落盘。
+//! - F2 免主口令（机器绑定加密）：库有两种磁盘形态——age 口令库与 DPAPI
+//!   机器信封（嗅探首字节 `{` 区分，见 core credentials）。vault_status 返回
+//!   key_source（none/passphrase/machine）；机器库经 vault_unlock_machine
+//!   免口令解锁（无爆破面，不适用口令限速）；vault_set_master/vault_remove_master
+//!   在两形态间显式转换（覆盖前先解密验证，失败保留旧格式）。
 //! - G1 结构化错误：vault_unlock/create/migrate_legacy/change_master 返回
 //!   `VaultError { code, message }`（code 为 snake_case 稳定集合），前端按 code
 //!   映射本地化文案；vault_status 保持原样。
@@ -34,7 +39,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,6 +129,9 @@ pub enum VaultErrorCode {
     AlreadyExists,
     /// 旧空口令库需显式迁移，解锁未写盘。
     LegacyMigrationRequired,
+    /// 机器绑定密钥不可用（DPAPI 解密失败：复制自他机/账户、配置损坏；或平台
+    /// 不支持 DPAPI）。文件未被改动，重试安全。
+    MachineKeyUnavailable,
     /// 槽位状态不允许该操作（未解锁/未创建/失败限速）。
     InvalidState,
     /// 未分类的内部错误（兜底，前端按通用失败显示）。
@@ -149,6 +157,7 @@ impl VaultErrorCode {
             Self::RecoveryIncomplete => "recovery_incomplete",
             Self::AlreadyExists => "already_exists",
             Self::LegacyMigrationRequired => "legacy_migration_required",
+            Self::MachineKeyUnavailable => "machine_key_unavailable",
             Self::InvalidState => "invalid_state",
             Self::Internal => "internal",
         }
@@ -187,6 +196,7 @@ impl From<CredError> for VaultError {
     fn from(e: CredError) -> Self {
         let code = match &e {
             CredError::BadPassword => VaultErrorCode::BadPassphrase,
+            CredError::MachineKeyUnavailable(_) => VaultErrorCode::MachineKeyUnavailable,
             CredError::Corrupt(_) => VaultErrorCode::Corrupt,
             CredError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
                 VaultErrorCode::AlreadyExists
@@ -494,6 +504,30 @@ impl AppState {
             .clone()
     }
 
+    /// 凭证库状态快照（vault_status 命令数据源）：status + key_source。
+    ///
+    /// key_source（F2）：missing → none；Unlocked 按 store 内存态；Locked 嗅探
+    /// 磁盘首字节（`{` → machine，否则 passphrase；读盘失败按 passphrase 呈现，
+    /// 解锁尝试返回 corrupt/io，保持既有损坏语义）。
+    pub fn vault_status_snapshot(&self) -> VaultStatus {
+        let slot = self.vault.lock().expect("vault slot poisoned");
+        let (status, key_source) = match &*slot {
+            VaultSlot::Missing => ("missing", "none"),
+            VaultSlot::Locked => (
+                "locked",
+                sniff_vault_key_source(&self.data_dir.join("vault.json")),
+            ),
+            VaultSlot::Unlocked { store, .. } => {
+                if store.is_machine_bound() {
+                    ("unlocked", "machine")
+                } else {
+                    ("unlocked", "passphrase")
+                }
+            }
+        };
+        VaultStatus { status, key_source }
+    }
+
     /// 新主口令策略（仅用于创建/迁移/重建/修改主口令；不对既有库解锁施加）：
     /// `chars().count()` 在 12–1024（含端点），允许空格/中文，不 trim。
     pub fn validate_new_master(password: &str) -> Result<(), AppError> {
@@ -629,6 +663,40 @@ impl AppState {
         Ok(())
     }
 
+    /// 首次启动创建机器绑定凭证库（F2 免主口令；vault.json 不存在时）。
+    ///
+    /// 无口令参数：不校验口令策略、不触碰口令限速（机器库无口令爆破面）。
+    /// 与 [`Self::vault_create`] 同款幂等/已存在语义；DPAPI 加密失败 → io，
+    /// 平台不支持 → machine_key_unavailable，均不写盘。
+    pub fn vault_create_machine(&self) -> Result<(), VaultError> {
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        match &*slot {
+            VaultSlot::Unlocked { .. } => return Ok(()), // 幂等
+            VaultSlot::Locked => {
+                log::info!("vault_create_machine status=already_exists");
+                return Err(VaultError::new(
+                    VaultErrorCode::AlreadyExists,
+                    "credential vault already exists",
+                ));
+            }
+            VaultSlot::Missing => {}
+        }
+        let store = Arc::new(
+            CredentialStore::create_machine(&self.data_dir.join("vault.json"))
+                .map_err(VaultError::from)?,
+        );
+        *self
+            .service
+            .write()
+            .expect("service lock poisoned") = Some(self.assemble_service(Arc::clone(&store)));
+        *slot = VaultSlot::Unlocked {
+            store,
+            index: Vec::new(),
+        };
+        log::info!("vault_create_machine status=ok");
+        Ok(())
+    }
+
     /// 旧空口令库显式迁移：仅空口令可解且载荷为本库文档时，按新口令重加密
     /// 原子落盘，并用**已解密文档直接构造 store**（不写后重开，避免“写成功
     /// 但重开失败”的部分成功状态）。
@@ -731,6 +799,13 @@ impl AppState {
                 return Err(VaultError::invalid_state("credential vault is locked"));
             }
         };
+        // 机器库无主口令可轮换：明确 invalid_state（应走 vault_set_master）。
+        if store.is_machine_bound() {
+            log::info!("vault_change_master status=invalid_state reason=machine_vault");
+            return Err(VaultError::invalid_state(
+                "change_master does not apply to machine-encrypted vaults; use vault_set_master",
+            ));
+        }
         // 磁盘解密验证（真实 KDF）：内存字符串一致但磁盘无法解密同样拒绝。
         let path = self.data_dir.join("vault.json");
         let disk_doc = match decrypt_vault_doc(&path, current_password) {
@@ -783,6 +858,149 @@ impl AppState {
         Ok(())
     }
 
+    /// 机器绑定库解锁（F2）：无口令参数，前端启动时对机器库自动调用。
+    ///
+    /// 幂等（已解锁 → Ok）；无口令爆破面，**不适用** 5 次/60s 口令限速，失败
+    /// 仅记录结构化日志（不含路径/内部细节）。口令库文件误调 → `invalid_state`
+    /// （应走 vault_unlock）；DPAPI 解密失败 → `machine_key_unavailable`
+    /// （文件未改动，重试安全）；损坏/IO → 既有语义。
+    pub fn vault_unlock_machine(&self) -> Result<(), VaultError> {
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        match &*slot {
+            VaultSlot::Unlocked { .. } => return Ok(()), // 幂等
+            VaultSlot::Missing => {
+                return Err(VaultError::invalid_state("credential vault does not exist"))
+            }
+            VaultSlot::Locked => {}
+        }
+        let path = self.data_dir.join("vault.json");
+        // 口令库文件（嗅探首字节非 `{`）：明确的 invalid_state，不消耗 DPAPI。
+        // 嗅探读盘失败则交给 open_machine 报 io（保留既有 corrupt/io 语义）。
+        if sniff_vault_key_source(&path) != "machine" {
+            log::info!("vault_unlock_machine status=invalid_state reason=passphrase_vault");
+            return Err(VaultError::invalid_state(
+                "credential vault is not machine-encrypted",
+            ));
+        }
+        let store = match CredentialStore::open_machine(&path) {
+            Ok(store) => store,
+            Err(e) => {
+                let mapped = VaultError::from(e);
+                log::info!(
+                    "vault_unlock_machine status={} error={mapped}",
+                    mapped.code.as_str()
+                );
+                return Err(mapped);
+            }
+        };
+        // 凭证索引：直接复用 store 内存集合（与 vault_unlock 同款，不重读盘）。
+        let index = store.all();
+        let store = Arc::new(store);
+        *self
+            .service
+            .write()
+            .expect("service lock poisoned") = Some(self.assemble_service(Arc::clone(&store)));
+        let credential_count = index.len();
+        *slot = VaultSlot::Unlocked { store, index };
+        log::info!("vault_unlock_machine status=ok credentials={credential_count}");
+        Ok(())
+    }
+
+    /// 设置主口令（F2：机器库 → 口令库）。仅机器库解锁态可调；新口令 ≥12 策略
+    /// 由本方法强制。core 侧先 DPAPI 解密磁盘成功且与内存一致才覆盖；写失败
+    /// 恢复机器状态（磁盘仍是机器库）。成功后槽位仍 Unlocked（同一 store，
+    /// 密钥状态已切换为口令）。
+    pub fn vault_set_master(&self, new_password: &str) -> Result<(), VaultError> {
+        if Self::validate_new_master(new_password).is_err() {
+            log::info!("vault_set_master status=weak_passphrase reason=policy");
+            return Err(VaultError::weak_passphrase());
+        }
+        // 全程持有槽位锁（与解锁/修改主口令同款串行化）。
+        let slot = self.vault.lock().expect("vault slot poisoned");
+        let store = match &*slot {
+            VaultSlot::Unlocked { store, .. } => Arc::clone(store),
+            _ => {
+                log::info!("vault_set_master status=invalid_state reason=locked");
+                return Err(VaultError::invalid_state("credential vault is locked"));
+            }
+        };
+        if !store.is_machine_bound() {
+            log::info!("vault_set_master status=invalid_state reason=passphrase_vault");
+            return Err(VaultError::invalid_state(
+                "set_master only applies to machine-encrypted vaults; use vault_change_master",
+            ));
+        }
+        store.set_master(new_password).map_err(|e| {
+            let mapped = VaultError::from(e);
+            log::warn!(
+                "vault_set_master status={} error={mapped}",
+                mapped.code.as_str()
+            );
+            mapped
+        })?;
+        log::info!("vault_set_master status=ok");
+        Ok(())
+    }
+
+    /// 移除主口令（F2：口令库 → 机器库）。仅口令库解锁态可调；当前口令先与
+    /// 内存比较、再以磁盘 age 解密验证（真实 KDF，core 侧完成）；连续失败
+    /// 限速与 [`Self::vault_change_master`] 同款（当前口令验证有爆破面）。
+    /// 成功后槽位仍 Unlocked（同一 store，密钥状态已切换为机器）。
+    pub fn vault_remove_master(&self, current_password: &str) -> Result<(), VaultError> {
+        // 失败限速：锁定期间拒绝（不消耗验证、不做 KDF）。
+        {
+            let mut throttle = self
+                .master_rotation
+                .lock()
+                .expect("master rotation lock poisoned");
+            throttle.check(Instant::now())?;
+        }
+        let slot = self.vault.lock().expect("vault slot poisoned");
+        let store = match &*slot {
+            VaultSlot::Unlocked { store, .. } => Arc::clone(store),
+            _ => {
+                log::info!("vault_remove_master status=invalid_state reason=locked");
+                return Err(VaultError::invalid_state("credential vault is locked"));
+            }
+        };
+        if store.is_machine_bound() {
+            log::info!("vault_remove_master status=invalid_state reason=machine_vault");
+            return Err(VaultError::invalid_state(
+                "remove_master only applies to passphrase-encrypted vaults",
+            ));
+        }
+        match store.remove_master(current_password) {
+            Ok(()) => {
+                self.master_rotation
+                    .lock()
+                    .expect("master rotation lock poisoned")
+                    .reset();
+                log::info!("vault_remove_master status=ok");
+                Ok(())
+            }
+            Err(CredError::BadPassword) => {
+                let failures = self
+                    .master_rotation
+                    .lock()
+                    .expect("master rotation lock poisoned")
+                    .record_failure(Instant::now());
+                log::warn!("vault_remove_master status=bad_passphrase failures={failures}");
+                Err(VaultError::new(
+                    VaultErrorCode::BadPassphrase,
+                    CredError::BadPassword.to_string(),
+                ))
+            }
+            Err(e) => {
+                let mapped = VaultError::from(e);
+                log::warn!(
+                    "vault_remove_master status={} error={mapped}",
+                    mapped.code.as_str()
+                );
+                Err(mapped)
+            }
+        }
+    }
+
     /// G2：备份并重建凭证库（口令丢失/库损坏后的显式恢复入口）。
     ///
     /// 顺序固定（失败回滚优先）：
@@ -800,11 +1018,33 @@ impl AppState {
     /// 应用内不提供“从备份恢复”动作（发布 runbook：把备份文件复制回
     /// `vault.json` / `bookmarks.json` 后重启）；备份列表只用于定位与删除。
     pub fn vault_rebuild(&self, new_password: &str) -> Result<VaultRebuildResult, VaultError> {
-        // 1. 口令策略先于槽位判定。
-        if Self::validate_new_master(new_password).is_err() {
-            log::info!("vault_rebuild status=weak_passphrase");
-            return Err(VaultError::weak_passphrase());
-        }
+        self.vault_rebuild_with_format(Some(new_password), false)
+    }
+
+    /// 备份并重建（F2 扩展）：`create_machine=true` 重建为 DPAPI 机器库
+    /// （无主口令，`new_password` 参数忽略）；否则为既有口令库（口令必填且
+    /// 满足策略）。其余顺序/回滚语义不变：备份原样复制（机器库备份仅本机
+    /// 本账户可恢复），新库按所选格式原子写，书签引用清理与恢复入口不变。
+    pub fn vault_rebuild_with_format(
+        &self,
+        new_password: Option<&str>,
+        create_machine: bool,
+    ) -> Result<VaultRebuildResult, VaultError> {
+        // 1. 口令策略先于槽位判定（仅口令格式需要口令；机器格式忽略口令参数，
+        //    不触碰口令限速——机器库无口令爆破面）。
+        let new_password = if create_machine {
+            None
+        } else {
+            let Some(password) = new_password else {
+                log::info!("vault_rebuild status=weak_passphrase reason=missing_passphrase");
+                return Err(VaultError::weak_passphrase());
+            };
+            if Self::validate_new_master(password).is_err() {
+                log::info!("vault_rebuild status=weak_passphrase");
+                return Err(VaultError::weak_passphrase());
+            }
+            Some(password)
+        };
         // 固定锁序 gate → vault（与删除/清理路径一致）：写锁阻止并发书签
         // upsert 在校验后把旧 credential_id 写回。
         let _gate = self
@@ -894,13 +1134,18 @@ impl AppState {
             }
             backup_bookmarks_file = Some(name);
         }
-        // 5. 新口令空库原子写；rename 前失败时旧库仍在。
-        let empty = VaultFileDoc {
-            schema_version: VAULT_SCHEMA_VERSION,
-            credentials: Vec::new(),
-            host_bindings: HashMap::new(),
-        };
-        if let Err(e) = write_vault_doc(&vault_path, &empty, new_password) {
+        // 5. 新格式空库原子写（store 构造不读盘；save 按所选格式写——口令库走
+        //    age，机器库走 DPAPI 信封；rename 前失败时旧库仍在）。
+        let store = Arc::new(match new_password {
+            Some(password) => CredentialStore::from_decrypted(
+                &vault_path,
+                password,
+                Vec::new(),
+                HashMap::new(),
+            ),
+            None => CredentialStore::from_decrypted_machine(&vault_path, Vec::new(), HashMap::new()),
+        });
+        if let Err(e) = store.save() {
             let mapped = VaultError::from(e);
             log::warn!(
                 "vault_rebuild status={} step=vault_write",
@@ -957,13 +1202,7 @@ impl AppState {
         } else {
             0
         };
-        // 7. 成功：新口令构造 store，槽位 Unlocked，装配服务。
-        let store = Arc::new(CredentialStore::from_decrypted(
-            &vault_path,
-            new_password,
-            Vec::new(),
-            HashMap::new(),
-        ));
+        // 7. 成功：store 已按所选格式构造并落盘，槽位 Unlocked，装配服务。
         *self
             .service
             .write()
@@ -972,10 +1211,14 @@ impl AppState {
             store,
             index: Vec::new(),
         };
-        self.master_rotation
-            .lock()
-            .expect("master rotation lock poisoned")
-            .reset();
+        // 限速仅在口令格式的重建中重置（成功重建意味着口令面已重置；机器格式
+        // 未触碰任何口令验证，不改变限速状态）。
+        if !create_machine {
+            self.master_rotation
+                .lock()
+                .expect("master rotation lock poisoned")
+                .reset();
+        }
         log::info!(
             "vault_rebuild status=ok vault_backup={vault_backup_name} bookmarks_backup={} cleared={cleared_bookmarks}",
             backup_bookmarks_file.as_deref().unwrap_or("none")
@@ -1642,6 +1885,27 @@ fn summary_of(credential: &Credential, owner: Option<uuid::Uuid>) -> CredentialS
 pub struct VaultStatus {
     /// "missing" | "locked" | "unlocked"。
     pub status: &'static str,
+    /// 密钥来源（F2）：`"none" | "passphrase" | "machine"`。
+    /// missing → none；口令库 → passphrase；机器信封 → machine；Unlocked 按
+    /// store 内存态。Locked 槽位嗅探磁盘首字节；嗅探读盘失败/空文件按
+    /// passphrase 呈现——解锁尝试返回 corrupt/io，保持既有损坏语义（不误导
+    /// 前端进入创建流）。
+    pub key_source: &'static str,
+}
+
+/// Locked 槽位的密钥来源嗅探：首字节 `{` → 机器信封；否则按口令库呈现。
+/// 读盘失败/空文件 → passphrase（解锁尝试返回 corrupt/io，既有损坏语义）。
+fn sniff_vault_key_source(path: &Path) -> &'static str {
+    match std::fs::File::open(path) {
+        Ok(mut file) => {
+            let mut first = [0u8; 1];
+            match file.read_exact(&mut first) {
+                Ok(()) if first[0] == b'{' => "machine",
+                _ => "passphrase",
+            }
+        }
+        Err(_) => "passphrase",
+    }
 }
 
 /// 启动时隔离损坏书签的恢复通知（G2-01）：前端展示备份位置，不自动删除。
@@ -1679,16 +1943,11 @@ pub struct VaultBackupInfo {
     pub modified_at_ms: u64,
 }
 
-/// 查询凭证库状态（前端据此渲染创建/解锁覆盖层或主界面）。
+/// 查询凭证库状态（前端据此渲染创建/解锁覆盖层或主界面；key_source 决定
+/// 解锁方式——machine 走 vault_unlock_machine，passphrase 走 vault_unlock）。
 #[tauri::command]
 pub fn vault_status(state: State<'_, AppState>) -> VaultStatus {
-    VaultStatus {
-        status: match &*state.vault.lock().expect("vault slot poisoned") {
-            VaultSlot::Missing => "missing",
-            VaultSlot::Locked => "locked",
-            VaultSlot::Unlocked { .. } => "unlocked",
-        },
-    }
+    state.vault_status_snapshot()
 }
 
 /// 解锁既有凭证库：结构化错误（口令错误/损坏/IO/需要显式迁移）。
@@ -1698,9 +1957,17 @@ pub fn vault_unlock(password: Zeroizing<String>, state: State<'_, AppState>) -> 
 }
 
 /// 首次启动创建凭证库（vault.json 不存在时；已存在则以错误拒绝）。
+/// `password` 为 null/缺省 → 机器绑定库（F2 免主口令，无口令策略/限速交互）；
+/// `Some(空/弱口令)` → 既有 weak_passphrase 拒绝路径。
 #[tauri::command]
-pub fn vault_create(password: Zeroizing<String>, state: State<'_, AppState>) -> Result<(), VaultError> {
-    state.vault_create(password.as_str())
+pub fn vault_create(
+    password: Option<Zeroizing<String>>,
+    state: State<'_, AppState>,
+) -> Result<(), VaultError> {
+    match password {
+        None => state.vault_create_machine(),
+        Some(password) => state.vault_create(password.as_str()),
+    }
 }
 
 /// 旧空口令库显式迁移：仅在用户确认后重加密写盘（解锁不再静默改写）。
@@ -1722,13 +1989,44 @@ pub fn vault_change_master(
     state.vault_change_master(current_password.as_str(), new_password.as_str())
 }
 
-/// 备份并重建凭证库（G2）：旧库/书签先备份，新口令写空库，书签引用全解除。
+/// 解锁机器绑定凭证库（F2）：无口令参数；失败 → machine_key_unavailable
+/// （不适用口令限速，后端仅记录日志）。
 #[tauri::command]
-pub fn vault_rebuild(
+pub fn vault_unlock_machine(state: State<'_, AppState>) -> Result<(), VaultError> {
+    state.vault_unlock_machine()
+}
+
+/// 设置主口令（F2：机器库 → 口令库）：新口令 ≥12 策略；仅机器库解锁态可调。
+#[tauri::command]
+pub fn vault_set_master(
     new_password: Zeroizing<String>,
     state: State<'_, AppState>,
+) -> Result<(), VaultError> {
+    state.vault_set_master(new_password.as_str())
+}
+
+/// 移除主口令（F2：口令库 → 机器库）：当前口令以磁盘解密验证；限速同 change_master。
+#[tauri::command]
+pub fn vault_remove_master(
+    current_password: Zeroizing<String>,
+    state: State<'_, AppState>,
+) -> Result<(), VaultError> {
+    state.vault_remove_master(current_password.as_str())
+}
+
+/// 备份并重建凭证库（G2）：旧库/书签先备份，新库按所选格式写，书签引用全解除。
+/// `create_machine`（缺省 false）= 重建为 DPAPI 机器库（newPassword 参数忽略）；
+/// 否则为口令库（newPassword 必填且满足策略）。
+#[tauri::command]
+pub fn vault_rebuild(
+    new_password: Option<Zeroizing<String>>,
+    create_machine: Option<bool>,
+    state: State<'_, AppState>,
 ) -> Result<VaultRebuildResult, VaultError> {
-    state.vault_rebuild(new_password.as_str())
+    state.vault_rebuild_with_format(
+        new_password.as_deref().map(String::as_str),
+        create_machine.unwrap_or(false),
+    )
 }
 
 /// 列出数据目录中的备份文件（普通文件，按修改时间降序）。
@@ -9007,6 +9305,314 @@ mod unlock_tests {
         assert_eq!(json["path"], "/data/bookmarks.json.bak-1");
         assert_eq!(json["kind"], "bookmarks");
         assert_eq!(json["modified_at_ms"], 1234);
+    }
+
+    // —— F2：机器绑定凭证库（免主口令） ——
+
+    /// 机器库升级主口令目标（≥12 字符）。
+    const MACHINE_SET_MASTER: &str = "cmd-test-machine-new-master";
+
+    /// vault_status 的 (status, key_source) 断言。
+    fn expect_status(state: &AppState, status: &str, key_source: &str) {
+        let snapshot = state.vault_status_snapshot();
+        assert_eq!(snapshot.status, status);
+        assert_eq!(snapshot.key_source, key_source);
+    }
+
+    /// 创建机器库 → 增删凭证 → 重启 → 自动解锁面：key_source 全程 machine；
+    /// Some(弱口令) 仍走既有拒绝路径；创建幂等。
+    #[test]
+    fn vault_create_machine_roundtrip_and_status() {
+        let dir = temp_dir("machine-create-status");
+        let state = AppState::init(&dir).expect("init");
+        expect_status(&state, "missing", "none");
+        // Some(弱口令) 走既有拒绝路径（不受 None 机器路径影响）。
+        let err = state.vault_create("short").expect_err("weak passphrase rejected");
+        assert_eq!(err.code, VaultErrorCode::WeakPassphrase);
+        state.vault_create_machine().expect("create machine vault");
+        expect_status(&state, "unlocked", "machine");
+        // 已解锁 → 幂等 Ok。
+        state.vault_create_machine().expect("idempotent create");
+        state.vault_add(sample(), None).expect("add credential");
+        drop(state);
+
+        // 重启：Locked + 嗅探信封 → machine。
+        let state = AppState::init(&dir).expect("reinit");
+        expect_status(&state, "locked", "machine");
+        state.vault_unlock_machine().expect("machine unlock");
+        expect_status(&state, "unlocked", "machine");
+        assert_eq!(state.vault_list().expect("list").len(), 1, "凭证保留");
+        let raw = std::fs::read(dir.join("vault.json")).expect("read vault");
+        assert_eq!(raw[0], b'{', "machine vault stays a JSON envelope");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// vault_unlock_machine 门禁：Missing/Locked 口令库 → invalid_state；
+    /// 损坏信封 → corrupt；已解锁 → 幂等 Ok。口令库 Locked 嗅探保持 passphrase。
+    #[test]
+    fn vault_unlock_machine_gates() {
+        let dir = temp_dir("machine-unlock-gates");
+        let state = AppState::init(&dir).expect("init");
+        let err = state
+            .vault_unlock_machine()
+            .expect_err("missing vault must fail");
+        assert_eq!(err.code, VaultErrorCode::InvalidState);
+        state.vault_create_machine().expect("create machine vault");
+        state.vault_unlock_machine().expect("idempotent unlock");
+        drop(state);
+
+        // 损坏信封（非法 base64）→ corrupt（文件未改动）。
+        std::fs::write(
+            dir.join("vault.json"),
+            br#"{"format":"tktermial-vault","schema_version":2,"key_source":"dpapi","blob":"!!"}"#,
+        )
+        .expect("seed corrupt envelope");
+        let state = AppState::init(&dir).expect("reinit");
+        let err = state
+            .vault_unlock_machine()
+            .expect_err("corrupt envelope must fail");
+        assert_eq!(err.code, VaultErrorCode::Corrupt);
+        drop(state);
+
+        // 口令库：Locked 嗅探 → passphrase；unlock_machine → invalid_state。
+        let dir2 = temp_dir("machine-unlock-on-passphrase");
+        let state2 = AppState::init(&dir2).expect("init 2");
+        state2.vault_create(MASTER).expect("create passphrase vault");
+        drop(state2);
+        let state2 = AppState::init(&dir2).expect("reinit 2");
+        expect_status(&state2, "locked", "passphrase");
+        let err = state2
+            .vault_unlock_machine()
+            .expect_err("passphrase vault must not machine-unlock");
+        assert_eq!(err.code, VaultErrorCode::InvalidState);
+        state2.vault_unlock(MASTER).expect("passphrase unlock works");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// 设置主口令（机器 → 口令）：弱口令拒绝且仍是机器库；成功后槽位仍
+    /// Unlocked、key_source 变 passphrase；重启后机器解锁不再适用、新口令可用；
+    /// Locked 槽位拒绝。
+    #[test]
+    fn vault_set_master_upgrades_machine_vault() {
+        let dir = temp_dir("machine-set-master-cmd");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create_machine().expect("create machine vault");
+        state.vault_add(sample(), None).expect("add credential");
+
+        // 弱口令拒绝且文件仍是机器库。
+        let err = state.vault_set_master("short").expect_err("weak rejected");
+        assert_eq!(err.code, VaultErrorCode::WeakPassphrase);
+        expect_status(&state, "unlocked", "machine");
+
+        // Locked 槽位拒绝（重开为 Locked 后调用）。
+        drop(state);
+        let state = AppState::init(&dir).expect("reinit locked");
+        let err = state
+            .vault_set_master(MACHINE_SET_MASTER)
+            .expect_err("locked slot must fail");
+        assert_eq!(err.code, VaultErrorCode::InvalidState);
+        state.vault_unlock_machine().expect("machine unlock");
+
+        // 成功转换：槽位仍 Unlocked、key_source passphrase、凭证保留。
+        state.vault_set_master(MACHINE_SET_MASTER).expect("set master");
+        expect_status(&state, "unlocked", "passphrase");
+        assert_eq!(state.vault_list().expect("list").len(), 1, "凭证保留");
+        drop(state);
+
+        // 重启：格式为口令库——机器解锁不再适用（invalid_state），新口令可开。
+        let state = AppState::init(&dir).expect("reinit after conversion");
+        expect_status(&state, "locked", "passphrase");
+        let err = state
+            .vault_unlock_machine()
+            .expect_err("machine unlock no longer applies");
+        assert_eq!(err.code, VaultErrorCode::InvalidState);
+        state.vault_unlock(MACHINE_SET_MASTER).expect("new passphrase unlocks");
+        assert_eq!(state.vault_list().expect("list").len(), 1);
+        let raw = std::fs::read(dir.join("vault.json")).expect("read vault");
+        assert_ne!(raw[0], b'{', "converted vault is an age file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 移除主口令（口令 → 机器）：口令错误拒绝且文件未变；成功后 key_source
+    /// 变 machine；重启后免口令直达、文件为信封。
+    #[test]
+    fn vault_remove_master_downgrades_to_machine_vault() {
+        let dir = temp_dir("remove-master-cmd");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create passphrase vault");
+        state.vault_add(sample(), None).expect("add credential");
+
+        // 口令错误：拒绝且文件未变（仍可用旧口令解锁）。
+        let before = std::fs::read(dir.join("vault.json")).expect("read before");
+        let err = state
+            .vault_remove_master("totally-wrong")
+            .expect_err("wrong current passphrase");
+        assert_eq!(err.code, VaultErrorCode::BadPassphrase);
+        assert_eq!(
+            std::fs::read(dir.join("vault.json")).expect("read after"),
+            before,
+            "失败不落盘"
+        );
+
+        // 成功：key_source 变 machine，槽位仍 Unlocked。
+        state.vault_remove_master(MASTER).expect("remove master");
+        expect_status(&state, "unlocked", "machine");
+        assert_eq!(state.vault_list().expect("list").len(), 1);
+        drop(state);
+
+        // 重启：免口令直达；文件为信封。
+        let state = AppState::init(&dir).expect("reinit");
+        expect_status(&state, "locked", "machine");
+        state.vault_unlock_machine().expect("machine unlock after removal");
+        assert_eq!(state.vault_list().expect("list").len(), 1);
+        let raw = std::fs::read(dir.join("vault.json")).expect("read vault");
+        assert_eq!(raw[0], b'{');
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 转换命令的状态门禁：口令库不可 set_master；机器库不可 remove_master /
+    /// change_master（均 invalid_state，不写盘）。
+    #[test]
+    fn vault_master_conversion_state_gates() {
+        // 口令库（解锁）：vault_set_master → invalid_state。
+        let dir = temp_dir("conversion-gates-passphrase");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create passphrase vault");
+        let err = state
+            .vault_set_master(MACHINE_SET_MASTER)
+            .expect_err("set_master on passphrase vault");
+        assert_eq!(err.code, VaultErrorCode::InvalidState);
+        expect_status(&state, "unlocked", "passphrase");
+        drop(state);
+
+        // 机器库（解锁）：vault_remove_master / vault_change_master → invalid_state。
+        let dir2 = temp_dir("conversion-gates-machine");
+        let state2 = AppState::init(&dir2).expect("init 2");
+        state2.vault_create_machine().expect("create machine vault");
+        let err = state2
+            .vault_remove_master(MASTER)
+            .expect_err("remove_master on machine vault");
+        assert_eq!(err.code, VaultErrorCode::InvalidState);
+        let err = state2
+            .vault_change_master(MASTER, MACHINE_SET_MASTER)
+            .expect_err("change_master on machine vault");
+        assert_eq!(err.code, VaultErrorCode::InvalidState);
+        expect_status(&state2, "unlocked", "machine");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// 移除主口令的失败限速：连续 5 次口令错误后 60 秒锁定（invalid_state）；
+    /// 文件未变，重新解锁可用旧口令（清零限速）。
+    #[test]
+    fn vault_remove_master_throttles_repeated_wrong_password() {
+        let dir = temp_dir("remove-master-throttle");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create passphrase vault");
+        for attempt in 1..=5 {
+            let err = state
+                .vault_remove_master("wrong-passphrase")
+                .expect_err("wrong password");
+            assert_eq!(err.code, VaultErrorCode::BadPassphrase, "attempt {attempt}");
+        }
+        let err = state
+            .vault_remove_master(MASTER)
+            .expect_err("locked out after 5 failures");
+        assert_eq!(err.code, VaultErrorCode::InvalidState);
+        drop(state);
+
+        // 文件未变：旧口令仍可解锁（解锁清零限速）。
+        let state = AppState::init(&dir).expect("reinit");
+        state.vault_unlock(MASTER).expect("old passphrase still unlocks");
+        expect_status(&state, "unlocked", "passphrase");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重建为机器格式：备份原样复制（口令库字节、旧口令可开）；新库为信封、
+    /// 免口令解锁、书签引用解除；newPassword 参数被忽略（弱口令值也忽略）。
+    #[test]
+    fn vault_rebuild_machine_format_backs_up_and_unlocks() {
+        let dir = temp_dir("rebuild-machine");
+        seed_vault_with_references(&dir);
+        let vault_before = std::fs::read(dir.join("vault.json")).expect("read seed vault");
+
+        let state = AppState::init(&dir).expect("reinit locked");
+        // newPassword 传弱口令值 + create_machine=true：参数被忽略，按机器格式重建。
+        let result = state
+            .vault_rebuild_with_format(Some("short"), true)
+            .expect("rebuild to machine vault");
+        let vault_backup = result.backup_vault_file.expect("vault backup name");
+        assert_eq!(result.cleared_bookmarks, 2, "引用解除计数");
+
+        // 备份是原文件字节副本（口令库形态），旧口令可开。
+        assert_eq!(
+            std::fs::read(dir.join(&vault_backup)).expect("read vault backup"),
+            vault_before,
+            "vault 备份为原文件副本"
+        );
+        let old_store = CredentialStore::open(&dir.join(&vault_backup), MASTER)
+            .expect("backup opens with the old passphrase");
+        assert_eq!(old_store.all().len(), 1, "旧凭证保留在备份中");
+
+        // 新库为机器信封：免口令解锁、空库、引用已解除。
+        let raw = std::fs::read(dir.join("vault.json")).expect("read new vault");
+        assert_eq!(raw[0], b'{', "rebuild with create_machine writes an envelope");
+        expect_status(&state, "unlocked", "machine");
+        assert!(state.vault_list().expect("list").is_empty());
+        assert!(
+            state
+                .bookmarks
+                .list()
+                .iter()
+                .all(|b| b.credential_id.is_none()),
+            "书签引用全部解除"
+        );
+        drop(state);
+
+        // 重启：机器格式直达。
+        let reopened = AppState::init(&dir).expect("reinit after rebuild");
+        expect_status(&reopened, "locked", "machine");
+        reopened.vault_unlock_machine().expect("machine unlock after rebuild");
+        assert!(reopened.vault_list().expect("list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 机器库重建为机器格式：备份保持信封形态且本机可解（旧凭证保留）；
+    /// 口令格式重建缺口令参数 → weak_passphrase 且不创建备份。
+    #[test]
+    fn vault_rebuild_machine_backup_restorable_and_missing_passphrase_rejected() {
+        let dir = temp_dir("rebuild-machine-backup");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create_machine().expect("create machine vault");
+        state.vault_add(sample(), None).expect("add credential");
+        drop(state);
+        let state = AppState::init(&dir).expect("reinit locked");
+        let result = state
+            .vault_rebuild_with_format(None, true)
+            .expect("rebuild machine → machine");
+        let backup = dir.join(result.backup_vault_file.expect("backup name"));
+        // 备份保持信封形态且本机可解（DPAPI 同机同账户）。
+        let raw = std::fs::read(&backup).expect("read backup");
+        assert_eq!(raw[0], b'{', "machine vault backup stays an envelope");
+        let restored = CredentialStore::open_machine(&backup)
+            .expect("backup restorable via DPAPI on this machine");
+        assert_eq!(restored.all().len(), 1, "旧凭证保留在备份中");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 口令格式重建缺口令参数：weak_passphrase，先于槽位判定（不创建备份）。
+        let dir2 = temp_dir("rebuild-missing-passphrase");
+        seed_vault_with_references(&dir2);
+        let state2 = AppState::init(&dir2).expect("reinit locked 2");
+        let err = state2
+            .vault_rebuild_with_format(None, false)
+            .expect_err("passphrase rebuild without passphrase must fail");
+        assert_eq!(err.code, VaultErrorCode::WeakPassphrase);
+        assert!(
+            backup_names(&dir2, "vault.json.bak-").is_empty(),
+            "拒绝时不创建备份"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
 

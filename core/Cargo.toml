@@ -12,6 +12,8 @@ name = "tk_core"
 
 [dependencies]
 age = "0.11"
+# F2 Task 2：机器信封 blob 的 base64 编解码（与 workspace 锁定的 0.23 对齐）。
+base64 = "0.23"
 log = "0.4"
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "3.0"
@@ -26,6 +28,14 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
+
+# F2 Task 2：DPAPI CryptProtectData/CryptUnprotectData（CurrentUser 机器绑定加密）。
+# 仅 Windows 目标；非 Windows 的机器库 API 在运行时返回明确错误。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+] }
 
 [dev-dependencies]
 # 限速器单测使用 tokio 虚拟时钟（start_paused/advance），不依赖 wall clock；

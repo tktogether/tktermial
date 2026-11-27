@@ -1103,3 +1103,467 @@ fn debug_output_never_contains_secret_bytes() {
         "Debug must redact key passphrase, got {rendered}"
     );
 }
+
+// —— F2 Task 2：机器绑定加密库（DPAPI 信封，免主口令） ——
+
+/// 机器信封的磁盘 JSON 读取（断言信封契约用；只含密文，无秘密）。
+fn read_envelope_json(path: &Path) -> serde_json::Value {
+    let raw = fs::read(path).expect("read machine vault");
+    serde_json::from_slice(&raw).expect("parse envelope JSON")
+}
+
+/// 机器库往返：create_machine → open（master 任意值）→ 增删凭证 → save →
+/// 重新 open 一致；磁盘为 JSON 信封且不含任何明文秘密。
+#[test]
+fn machine_vault_roundtrip_create_open_save() {
+    let dir = temp_dir("machine-roundtrip");
+    let path = dir.join("vault.json");
+
+    let store = CredentialStore::create_machine(&path).expect("create machine vault");
+    let password = sample_password(Uuid::new_v4());
+    let key = sample_key(Uuid::new_v4());
+    let password_id = store.add(password.clone()).expect("add password");
+    let key_id = store.add(key.clone()).expect("add key");
+    store.save().expect("save machine vault");
+
+    // 磁盘形态：首字节 `{`，信封字段契约，不含明文秘密（DPAPI blob 为密文）。
+    let raw = fs::read(&path).expect("read machine vault");
+    assert_eq!(raw[0], b'{', "machine vault must be a JSON envelope");
+    let envelope = read_envelope_json(&path);
+    assert_eq!(envelope["format"], "tktermial-vault");
+    assert_eq!(envelope["schema_version"], serde_json::json!(2));
+    assert_eq!(envelope["key_source"], "dpapi");
+    assert!(
+        envelope["blob"].as_str().map(|b| !b.is_empty()).unwrap_or(false),
+        "envelope must carry a DPAPI blob"
+    );
+
+    let (password_secret, key_pem, key_passphrase) = match (&password.kind, &key.kind) {
+        (
+            CredentialKind::Password { secret },
+            CredentialKind::Key {
+                pem,
+                passphrase: Some(pass),
+            },
+        ) => (secret.as_slice(), pem.as_slice(), pass.as_slice()),
+        _ => unreachable!("sample fixtures are a password and a passphrase-protected key"),
+    };
+    for (label, needle) in [
+        ("password secret", password_secret),
+        ("key pem", key_pem),
+        ("key passphrase", key_passphrase),
+    ] {
+        assert!(
+            !contains_subslice(&raw, needle),
+            "machine envelope must not contain plaintext {label} bytes"
+        );
+    }
+
+    // 重新打开：master 任意值均可（机器库忽略口令参数）。
+    let reopened =
+        CredentialStore::open(&path, "arbitrary-ignored").expect("open machine vault");
+    assert_eq!(reopened.all().len(), 2);
+    match reopened
+        .secret(password_id)
+        .expect("password credential present")
+    {
+        CredentialKind::Password { secret } => assert_eq!(
+            secret.as_slice(),
+            b"S3cret-P@ssw0rd-#5!",
+            "password secret survives the machine envelope roundtrip"
+        ),
+        other => panic!("expected Password kind, got {other:?}"),
+    }
+
+    // 增删凭证 → save → 再开一致。
+    assert!(reopened.delete(key_id).expect("delete key credential"));
+    reopened.save().expect("save after delete");
+    let again = CredentialStore::open(&path, "ignored-again").expect("reopen machine vault");
+    assert_eq!(again.all().len(), 1);
+    assert!(
+        again.secret(key_id).is_err(),
+        "deleted credential stays deleted across reopen"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 嗅探：口令库文件不被误判——open 走 age 路径（错误口令 → BadPassword），
+/// open_machine 对口令库明确拒绝。
+#[test]
+fn sniff_keeps_passphrase_vault_on_age_path() {
+    let dir = temp_dir("machine-sniff-age");
+    let path = dir.join("vault.json");
+    CredentialStore::create(&path, MASTER).expect("create passphrase vault");
+
+    let Some(err) = CredentialStore::open(&path, "wrong-passphrase").err() else {
+        panic!("wrong passphrase must fail");
+    };
+    assert!(
+        matches!(err, CredError::BadPassword),
+        "age file must keep the age path, got {err:?}"
+    );
+    CredentialStore::open(&path, MASTER).expect("correct passphrase opens");
+
+    let Some(err) = CredentialStore::open_machine(&path).err() else {
+        panic!("open_machine must reject a passphrase vault");
+    };
+    assert!(
+        matches!(&err, CredError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "open_machine must reject with InvalidInput, got {err:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 信封字段校验：缺字段 / 未知 key_source / 信封版本 3（或 0）/ 未知 format /
+/// 非法 base64 / 未知字段 → 一律 Corrupt（沿用既有损坏语义）。
+#[test]
+fn machine_envelope_field_failures_are_corrupt() {
+    let dir = temp_dir("machine-envelope-validation");
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "missing-blob",
+            serde_json::json!({
+                "format": "tktermial-vault",
+                "schema_version": 2,
+                "key_source": "dpapi"
+            }),
+        ),
+        (
+            "unknown-key-source",
+            serde_json::json!({
+                "format": "tktermial-vault",
+                "schema_version": 2,
+                "key_source": "hello",
+                "blob": "AAAA"
+            }),
+        ),
+        (
+            "envelope-version-3",
+            serde_json::json!({
+                "format": "tktermial-vault",
+                "schema_version": 3,
+                "key_source": "dpapi",
+                "blob": "AAAA"
+            }),
+        ),
+        (
+            "envelope-version-0",
+            serde_json::json!({
+                "format": "tktermial-vault",
+                "schema_version": 0,
+                "key_source": "dpapi",
+                "blob": "AAAA"
+            }),
+        ),
+        (
+            "wrong-format",
+            serde_json::json!({
+                "format": "other-app",
+                "schema_version": 2,
+                "key_source": "dpapi",
+                "blob": "AAAA"
+            }),
+        ),
+        (
+            "invalid-base64",
+            serde_json::json!({
+                "format": "tktermial-vault",
+                "schema_version": 2,
+                "key_source": "dpapi",
+                "blob": "!!not-base64!!"
+            }),
+        ),
+        (
+            "unknown-field",
+            serde_json::json!({
+                "format": "tktermial-vault",
+                "schema_version": 2,
+                "key_source": "dpapi",
+                "blob": "AAAA",
+                "extra": 1
+            }),
+        ),
+    ];
+    for (label, doc) in cases {
+        let path = dir.join(format!("{label}.json"));
+        fs::write(&path, serde_json::to_vec(&doc).expect("serialize envelope"))
+            .expect("write malformed envelope");
+
+        let err = CredentialStore::open(&path, MASTER)
+            .err()
+            .unwrap_or_else(|| panic!("{label} must be rejected via open"));
+        assert!(
+            matches!(err, CredError::Corrupt(_)),
+            "{label} must map to Corrupt, got {err:?}"
+        );
+        assert!(
+            CredentialStore::open_machine(&path).is_err(),
+            "{label} must be rejected via open_machine"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// set_master（机器 → 口令）：转换后旧“无口令打开”不再适用（age 文件需口令、
+/// open_machine 拒绝），新口令可开、数据一致；后续保存保持口令库形态；
+/// 口令库上调 set_master 明确拒绝。
+#[test]
+fn set_master_converts_machine_to_passphrase() {
+    let dir = temp_dir("machine-set-master");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create_machine(&path).expect("create machine vault");
+    let id = store.add(sample_password(Uuid::new_v4())).expect("add");
+    store.save().expect("save");
+
+    // 口令库上调 set_master：明确拒绝（应走 change_master）。
+    let passphrase_path = dir.join("pass.json");
+    let passphrase_store =
+        CredentialStore::create(&passphrase_path, MASTER).expect("create passphrase vault");
+    let err = passphrase_store
+        .set_master(ROTATED)
+        .expect_err("set_master on passphrase vault must fail");
+    assert!(
+        matches!(&err, CredError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "got {err:?}"
+    );
+
+    store
+        .set_master(ROTATED)
+        .expect("set master converts to passphrase vault");
+
+    // 文件不再是机器信封：open_machine 拒绝；age 文件需口令（错误口令 → BadPassword）。
+    let raw = fs::read(&path).expect("read converted vault");
+    assert_ne!(raw[0], b'{', "converted vault must be an age passphrase file");
+    let Some(err) = CredentialStore::open_machine(&path).err() else {
+        panic!("open_machine no longer applies");
+    };
+    assert!(
+        matches!(&err, CredError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "got {err:?}"
+    );
+    let err = CredentialStore::open(&path, "wrong-pass").err();
+    assert!(
+        matches!(err, Some(CredError::BadPassword)),
+        "converted vault requires the passphrase, got {err:?}"
+    );
+
+    // 新口令可开、凭证数据一致；继续保存仍为口令库。
+    let reopened = CredentialStore::open(&path, ROTATED).expect("new passphrase opens");
+    assert_eq!(reopened.all().len(), 1);
+    match reopened.secret(id).expect("credential present") {
+        CredentialKind::Password { secret } => assert_eq!(
+            secret.as_slice(),
+            b"S3cret-P@ssw0rd-#5!",
+            "secret survives the machine → passphrase conversion"
+        ),
+        other => panic!("expected Password kind, got {other:?}"),
+    }
+    reopened.save().expect("save keeps passphrase format");
+    let raw = fs::read(&path).expect("read after save");
+    assert_ne!(raw[0], b'{', "post-conversion save must stay an age file");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// remove_master（口令 → 机器）：口令错误拒绝且文件未变；成功后文件变信封、
+/// 免口令打开、数据一致；机器库上调 remove_master 明确拒绝。
+#[test]
+fn remove_master_converts_passphrase_to_machine() {
+    let dir = temp_dir("machine-remove-master");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create(&path, MASTER).expect("create passphrase vault");
+    let id = store.add(sample_password(Uuid::new_v4())).expect("add");
+    store.save().expect("save");
+
+    // 口令错误：拒绝且文件未变（仍是 age 口令库，旧口令可开）。
+    let before = fs::read(&path).expect("read before");
+    let err = store
+        .remove_master("wrong-current-pass")
+        .expect_err("wrong current passphrase must fail");
+    assert!(
+        matches!(err, CredError::BadPassword),
+        "wrong current → BadPassword, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(&path).expect("read after"),
+        before,
+        "failed removal must not touch the file"
+    );
+
+    store
+        .remove_master(MASTER)
+        .expect("remove master converts to machine vault");
+
+    // 文件变为信封：免口令打开（master 任意值）且 open_machine 入口可用；数据一致。
+    let raw = fs::read(&path).expect("read converted vault");
+    assert_eq!(raw[0], b'{', "converted vault must be a machine envelope");
+    let reopened =
+        CredentialStore::open(&path, "arbitrary-ignored").expect("opens without passphrase");
+    assert_eq!(reopened.all().len(), 1);
+    match reopened.secret(id).expect("credential present") {
+        CredentialKind::Password { secret } => assert_eq!(
+            secret.as_slice(),
+            b"S3cret-P@ssw0rd-#5!",
+            "secret survives the passphrase → machine conversion"
+        ),
+        other => panic!("expected Password kind, got {other:?}"),
+    }
+    let via_machine = CredentialStore::open_machine(&path).expect("open_machine entry works");
+    assert_eq!(via_machine.all().len(), 1);
+
+    // 机器库上调 remove_master：明确拒绝（应走 open_machine）。
+    let err = via_machine
+        .remove_master(MASTER)
+        .expect_err("remove_master on machine vault must fail");
+    assert!(
+        matches!(&err, CredError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "got {err:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 转换覆盖前验证（G1-04 同款语义）：磁盘被外部替换（同机器/同口令可解）时，
+/// set_master/remove_master 拒绝且替换文件未被改动。
+#[test]
+fn conversions_reject_externally_replaced_disk_vault() {
+    let dir = temp_dir("machine-external-replace");
+
+    // 机器库：内存打开后 vault.json 被替换为另一份机器信封 → set_master 拒绝。
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create_machine(&path).expect("create machine vault");
+    store.add(sample_password(Uuid::new_v4())).expect("add");
+    let other_path = dir.join("other.json");
+    CredentialStore::create_machine(&other_path).expect("create replacement machine vault");
+    let replaced = fs::read(&other_path).expect("read replacement");
+    fs::write(&path, &replaced).expect("externally replace vault.json");
+    let err = store
+        .set_master(ROTATED)
+        .expect_err("set_master must reject external replacement");
+    assert!(
+        err.to_string().contains("does not match the unlocked state"),
+        "got {err}"
+    );
+    assert_eq!(fs::read(&path).expect("read"), replaced, "替换文件未被改动");
+
+    // 口令库：vault.json 被替换为同口令、不同内容的 age 库 → remove_master 拒绝。
+    let p2 = dir.join("pass.json");
+    let pstore = CredentialStore::create(&p2, MASTER).expect("create passphrase vault");
+    pstore.add(sample_password(Uuid::new_v4())).expect("add");
+    pstore.save().expect("save");
+    let decoy_path = dir.join("decoy.json");
+    let decoy = CredentialStore::create(&decoy_path, MASTER).expect("create decoy vault");
+    decoy.save().expect("save decoy");
+    let decoy_bytes = fs::read(&decoy_path).expect("read decoy");
+    fs::write(&p2, &decoy_bytes).expect("replace passphrase vault.json");
+    let err = pstore
+        .remove_master(MASTER)
+        .expect_err("remove_master must reject external replacement");
+    assert!(
+        err.to_string().contains("does not match the unlocked state"),
+        "got {err}"
+    );
+    assert_eq!(fs::read(&p2).expect("read"), decoy_bytes, "替换文件未被改动");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// set_master 写失败（rename 共享冲突）：密钥状态恢复为机器、磁盘仍是机器库。
+/// 仅 Windows（rename 冲突注入依赖 Windows 共享模式；非 Windows 的失败路径
+/// 由 unsupported-platform 测试与既有 io 错误路径覆盖）。
+#[cfg(windows)]
+#[test]
+fn set_master_write_failure_restores_machine_vault() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dir = temp_dir("machine-set-master-fail");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create_machine(&path).expect("create machine vault");
+    store.add(sample_password(Uuid::new_v4())).expect("add");
+    store.save().expect("save");
+
+    // 锁住 vault.json（共享读写、不共享删除）：覆盖前验证（读盘）仍可用，
+    // rename 覆盖失败 → set_master 报错并恢复机器状态。
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .open(&path)
+        .expect("open without share-delete");
+
+    let err = store
+        .set_master(ROTATED)
+        .expect_err("rename must fail while the target is locked");
+    assert!(err.to_string().contains("io error"), "got {err}");
+    assert!(tmp_entries(&dir).is_empty(), "失败不得遗留 .tmp");
+    drop(lock);
+
+    // 密钥状态已恢复：save 仍按机器信封写，数据一致。
+    store.save().expect("save with restored machine key");
+    let raw = fs::read(&path).expect("read");
+    assert_eq!(raw[0], b'{', "机器库在转换失败后必须保留");
+    let reopened = CredentialStore::open_machine(&path).expect("machine vault still opens");
+    assert_eq!(reopened.all().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// remove_master 写失败（rename 共享冲突）：密钥状态恢复为口令、磁盘仍是口令库。
+#[cfg(windows)]
+#[test]
+fn remove_master_write_failure_restores_passphrase_vault() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dir = temp_dir("machine-remove-master-fail");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create(&path, MASTER).expect("create passphrase vault");
+    store.add(sample_password(Uuid::new_v4())).expect("add");
+    store.save().expect("save");
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .open(&path)
+        .expect("open without share-delete");
+
+    let err = store
+        .remove_master(MASTER)
+        .expect_err("rename must fail while the target is locked");
+    assert!(err.to_string().contains("io error"), "got {err}");
+    assert!(tmp_entries(&dir).is_empty(), "失败不得遗留 .tmp");
+    drop(lock);
+
+    // 密钥状态已恢复：save 仍按 age 口令库写，旧口令可开。
+    store.save().expect("save with restored passphrase key");
+    let raw = fs::read(&path).expect("read");
+    assert_ne!(raw[0], b'{', "口令库在转换失败后必须保留");
+    let reopened = CredentialStore::open(&path, MASTER).expect("passphrase vault still opens");
+    assert_eq!(reopened.all().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 非 Windows 目标：机器库 API 返回明确错误（MachineKeyUnavailable），不写盘。
+/// Windows 上 DPAPI 真实加解密由上方机器库往返测试覆盖；跨机器/跨账户解密
+/// 失败无法注入（环境限制，见设计 D7）。
+#[cfg(not(windows))]
+#[test]
+fn machine_vault_unsupported_platform_reports_clear_error() {
+    let dir = temp_dir("machine-unsupported");
+    let path = dir.join("vault.json");
+
+    let err = CredentialStore::create_machine(&path)
+        .expect_err("create_machine must fail without DPAPI");
+    assert!(
+        matches!(err, CredError::MachineKeyUnavailable(_)),
+        "got {err:?}"
+    );
+    assert!(!path.exists(), "unsupported platform must not write a vault");
+
+    fs::write(
+        &path,
+        b"{\"format\":\"tktermial-vault\",\"schema_version\":2,\"key_source\":\"dpapi\",\"blob\":\"AAAA\"}",
+    )
+    .expect("seed machine envelope");
+    let err = CredentialStore::open_machine(&path)
+        .expect_err("open_machine must fail without DPAPI");
+    assert!(
+        matches!(err, CredError::MachineKeyUnavailable(_)),
+        "got {err:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -7,6 +7,11 @@
 //!   `SecretString`（丢弃时清零）；加密前的 JSON 明文缓冲同样以 [`Zeroizing`] 包裹。
 //! - 错误语义：`open` 时口令错误 → [`CredError::BadPassword`]；文件损坏/截断/格式无效
 //!   → [`CredError::Corrupt`]；文件读写失败 → [`CredError::Io`]。
+//! - 机器绑定加密（F2 免主口令）：除口令库外支持 Windows DPAPI CurrentUser 机器库——
+//!   整库 JSON 经 `CryptProtectData`（固定应用熵）保护后以 JSON 信封落盘（首字节
+//!   `{`，凭此与 age 口令库嗅探区分）；打开免口令，文件复制到其他电脑/账户后
+//!   无法解密（[`CredError::MachineKeyUnavailable`]）。内部 `VaultDoc`（含
+//!   schema_version=1 契约）与口令库完全一致，仅外层信封不同。
 //! - 集合语义：`add` 按调用方给定 id 追加并返回该 id；`delete` 对不存在的 id 为无操作
 //!   并返回 `false`（实际删除返回 `true`；与 store 层语义一致）；`secret` 对不存在的 id 返回 [`CredError::Io`]
 //!   （`ErrorKind::NotFound`，如书签引用了已删除的凭证）；`update` 对不存在的 id
@@ -29,6 +34,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use age::secrecy::{ExposeSecret, SecretString};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -87,6 +94,11 @@ pub enum CredError {
     /// 凭证库文件损坏（截断、格式无效、载荷校验失败、JSON 解析失败）。
     #[error("credential vault is corrupt: {0}")]
     Corrupt(String),
+    /// 机器绑定密钥不可用：DPAPI 解密失败（库文件复制自其他电脑/账户、
+    /// 用户配置损坏）或当前平台不支持 DPAPI。文件未被改动，重试安全；
+    /// 文案为固定短语，不含 OS 错误码/路径等内部细节。
+    #[error("credential vault: machine key unavailable ({0})")]
+    MachineKeyUnavailable(String),
     /// 凭证库文件读写失败，或凭证 id 不存在。
     #[error("credential vault io error: {0}")]
     Io(#[from] std::io::Error),
@@ -215,6 +227,201 @@ fn unsupported_version(version: u32) -> CredError {
     CredError::Corrupt(format!("unsupported vault version {version}"))
 }
 
+// —— 机器绑定加密（F2 免主口令）：DPAPI 信封 ——
+
+/// 机器库 JSON 信封的格式标识（磁盘契约；发布后不可更改）。
+const MACHINE_ENVELOPE_FORMAT: &str = "tktermial-vault";
+/// 机器库信封版本：口令库内部 VaultDoc 仍是 schema_version=1，信封自身为 2；
+/// 读到更高版本（≥3）拒绝为损坏库（不支持降级使用，见设计 D5）。
+const MACHINE_ENVELOPE_SCHEMA_VERSION: u32 = 2;
+/// 机器库密钥来源标识；唯一取值（DPAPI CurrentUser）。
+const MACHINE_ENVELOPE_KEY_SOURCE: &str = "dpapi";
+
+/// 机器绑定加密库的磁盘信封（JSON；首字节 `{`，凭此与 age 口令库嗅探区分）。
+///
+/// `blob = base64(CryptProtectData(VaultDoc JSON, 应用熵))`：信封内只有 DPAPI
+/// 密文，不含明文秘密。`deny_unknown_fields` 与 `VaultDoc` 同款严格契约。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineEnvelope {
+    format: String,
+    schema_version: u32,
+    key_source: String,
+    blob: String,
+}
+
+/// 磁盘形态嗅探：首字节 `{` → 机器信封；其余（age 头为 ASCII 文本）按
+/// 口令库解析。空文件按口令库处理（open 报 Corrupt，既有语义）。
+fn looks_like_machine_envelope(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&b'{')
+}
+
+/// 校验机器信封字段并解出受保护载荷（base64 解码 + DPAPI 解密）。
+///
+/// 字段缺失/未知 format/key_source/信封版本 → [`CredError::Corrupt`]；
+/// DPAPI 解密失败（复制自他机/账户、配置损坏、平台不支持）
+/// → [`CredError::MachineKeyUnavailable`]。返回的明文 JSON 缓冲丢弃时清零。
+fn decode_machine_envelope(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredError> {
+    let envelope: MachineEnvelope = serde_json::from_slice(bytes)?;
+    // format/key_source 不回显文件内容（固定短语，防构造文件向日志注入字符串）。
+    if envelope.format != MACHINE_ENVELOPE_FORMAT {
+        return Err(CredError::Corrupt(String::from(
+            "unsupported vault envelope format",
+        )));
+    }
+    if envelope.key_source != MACHINE_ENVELOPE_KEY_SOURCE {
+        return Err(CredError::Corrupt(String::from(
+            "unsupported vault key source",
+        )));
+    }
+    if envelope.schema_version != MACHINE_ENVELOPE_SCHEMA_VERSION {
+        return Err(CredError::Corrupt(format!(
+            "unsupported vault envelope version {}",
+            envelope.schema_version
+        )));
+    }
+    let blob = STANDARD
+        .decode(envelope.blob.as_bytes())
+        .map_err(|e| CredError::Corrupt(format!("invalid machine envelope blob: {e}")))?;
+    dpapi::unprotect(&blob)
+}
+
+/// 把整库 JSON 文档按机器信封形态序列化（DPAPI 每次重新保护；密文无需清零）。
+fn encode_machine_envelope(json: &[u8]) -> Result<Vec<u8>, CredError> {
+    let envelope = MachineEnvelope {
+        format: MACHINE_ENVELOPE_FORMAT.to_owned(),
+        schema_version: MACHINE_ENVELOPE_SCHEMA_VERSION,
+        key_source: MACHINE_ENVELOPE_KEY_SOURCE.to_owned(),
+        blob: STANDARD.encode(dpapi::protect(json)?),
+    };
+    Ok(serde_json::to_vec(&envelope)?)
+}
+
+/// Windows 数据保护 API（DPAPI）封装：CurrentUser 作用域 + 固定应用熵。
+///
+/// - 应用熵是编译进二进制的常量字节（**非秘密**）：把本应用的 blob 与其他
+///   应用/用途的 blob 隔离；一经发布**不可更改**，否则既有机器库永久不可解密。
+/// - `protect` 失败 → [`CredError::Io`]（加密失败不改盘，旧文件保留，重试安全）；
+///   `unprotect` 失败 → [`CredError::MachineKeyUnavailable`]。两者均不携带
+///   OS 错误码等内部细节。
+/// - `CRYPTPROTECT_UI_FORBIDDEN` 全程禁止弹窗；不设 `LOCAL_MACHINE` 标志
+///   即 CurrentUser 作用域（同 Windows 账户才可解密）。
+#[cfg(windows)]
+mod dpapi {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    use super::CredError;
+    use zeroize::Zeroizing;
+
+    /// 固定应用熵（二进制常量，非秘密；发布后不可更改）。
+    const APP_ENTROPY: &[u8] = b"TKtermial/credential-vault/machine-binding/v2";
+
+    /// 应用熵 blob（`pbData` 指向常量数据，DPAPI 只读）。
+    fn entropy_blob() -> CRYPT_INTEGER_BLOB {
+        CRYPT_INTEGER_BLOB {
+            cbData: APP_ENTROPY.len() as u32,
+            pbData: APP_ENTROPY.as_ptr() as *mut u8,
+        }
+    }
+
+    /// DPAPI 保护（CurrentUser）：返回密文副本；DPAPI 输出缓冲按字节清零后释放。
+    pub(super) fn protect(plaintext: &[u8]) -> Result<Vec<u8>, CredError> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: plaintext.len() as u32,
+            pbData: plaintext.as_ptr() as *mut u8,
+        };
+        let entropy = entropy_blob();
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        // SAFETY：输入/熵缓冲在调用期间有效；UI 禁止标志避免任何提示弹窗；
+        // 失败时输出 blob 不分配。返回值 0 = 失败（BOOL）。
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                &entropy,
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::other("dpapi protect failed").into());
+        }
+        // SAFETY：成功后 output 由 DPAPI 以 LocalAlloc 分配，cbData/pbData 有效。
+        let copied =
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+        // 秘密纪律：DPAPI 输出缓冲按字节清零后再释放（可行清零）。
+        unsafe { ptr::write_bytes(output.pbData, 0, output.cbData as usize) };
+        unsafe { LocalFree(output.pbData.cast()) };
+        Ok(copied)
+    }
+
+    /// DPAPI 解密（CurrentUser + 应用熵）：明文副本以 [`Zeroizing`] 包裹；
+    /// DPAPI 输出缓冲按字节清零后释放。
+    pub(super) fn unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredError> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: blob.len() as u32,
+            pbData: blob.as_ptr() as *mut u8,
+        };
+        let entropy = entropy_blob();
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        // SAFETY：输入/熵缓冲只读；ppszdatadescr 传空（不取描述串）。
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                &entropy,
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            // 固定短语：不泄露 OS 错误码/路径等内部细节。
+            return Err(CredError::MachineKeyUnavailable(String::from(
+                "dpapi decrypt failed",
+            )));
+        }
+        // SAFETY：成功后 output 由 DPAPI 以 LocalAlloc 分配，cbData/pbData 有效。
+        let copied = Zeroizing::new(
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec(),
+        );
+        unsafe { ptr::write_bytes(output.pbData, 0, output.cbData as usize) };
+        unsafe { LocalFree(output.pbData.cast()) };
+        Ok(copied)
+    }
+}
+
+/// 非 Windows 目标：机器库创建/解锁/保存一律返回明确错误（无 DPAPI）。
+#[cfg(not(windows))]
+mod dpapi {
+    use super::CredError;
+    use zeroize::Zeroizing;
+
+    const UNSUPPORTED: &str = "machine-bound encryption requires Windows DPAPI";
+
+    pub(super) fn protect(_plaintext: &[u8]) -> Result<Vec<u8>, CredError> {
+        Err(CredError::MachineKeyUnavailable(UNSUPPORTED.to_owned()))
+    }
+
+    pub(super) fn unprotect(_blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredError> {
+        Err(CredError::MachineKeyUnavailable(UNSUPPORTED.to_owned()))
+    }
+}
+
 /// 进程内自增序号，保证同一次调用使用独占的临时文件名。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -254,13 +461,21 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// 口令加密的凭证库。秘密仅在内存存在，落盘永远是 age 密文。
+/// 库的密钥状态（内存态；决定 `save` 的落盘格式与打开方式）。
+enum VaultKey {
+    /// age 口令加密（既有格式，磁盘为 age 密文）。
+    Passphrase(SecretString),
+    /// DPAPI 机器绑定（F2 免主口令，磁盘为 JSON 信封；无主口令）。
+    Machine,
+}
+
+/// 口令加密的凭证库。秘密仅在内存存在，落盘永远是 age 密文或 DPAPI 信封。
 pub struct CredentialStore {
     /// 凭证库文件路径。
     path: PathBuf,
-    /// 主口令（`Mutex` 内部可变：`change_master` 需在 `&self` 上轮换）；
-    /// `SecretString` 丢弃时清零。
-    master: Mutex<SecretString>,
+    /// 密钥状态（`Mutex` 内部可变：`change_master`/`set_master`/`remove_master`
+    /// 需在 `&self` 上切换）；`SecretString` 丢弃时清零。
+    key: Mutex<VaultKey>,
     /// 保存/轮换主口令的串行化锁：`save` 与 `change_master` 互斥，
     /// 避免“轮换中途被并发保存写入旧口令密文”。
     write_lock: Mutex<()>,
@@ -285,21 +500,73 @@ impl CredentialStore {
         Ok(store)
     }
 
-    /// 打开既有凭证库：读盘 → age 口令解密 → JSON 解析 → 版本校验。
+    /// 在 `path` 创建新的空机器绑定凭证库（F2 免主口令）并立即落盘。
+    ///
+    /// 与 [`Self::create`] 同款拒绝已存在文件；落盘为 DPAPI 信封（唯一 tmp +
+    /// create_new + flush + rename）。非 Windows 平台返回
+    /// [`CredError::MachineKeyUnavailable`]（无 DPAPI），不写盘。
+    pub fn create_machine(path: &Path) -> Result<Self, CredError> {
+        if path.exists() {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "credential vault already exists",
+            )));
+        }
+        let store = Self::from_decrypted_machine(path, Vec::new(), HashMap::new());
+        store.save()?;
+        Ok(store)
+    }
+
+    /// 打开既有凭证库：读盘 → 首字节嗅探分派（`{` → 机器信封，忽略 `master`；
+    /// 否则 age 口令解密）→ JSON 解析 → 版本校验。
     pub fn open(path: &Path, master: &str) -> Result<Self, CredError> {
-        let ciphertext = std::fs::read(path)?;
+        let file_bytes = std::fs::read(path)?;
+        if looks_like_machine_envelope(&file_bytes) {
+            // 机器库无主口令：master 参数忽略（调用方传任意值均可）。
+            return Self::parse_machine_envelope(path, &file_bytes);
+        }
         let plaintext = Zeroizing::new(age::decrypt(
             &age::scrypt::Identity::new(SecretString::from(master.to_owned())),
-            &ciphertext,
+            &file_bytes,
         )
         .map_err(map_decrypt_error)?);
+        Self::parse_vault_doc(path, &plaintext, VaultKey::Passphrase(SecretString::from(master.to_owned())))
+    }
+
+    /// 打开机器绑定凭证库（F2）：无口令参数；文件不是机器信封时明确拒绝
+    /// （口令库应走 [`Self::open`]）。
+    pub fn open_machine(path: &Path) -> Result<Self, CredError> {
+        let file_bytes = std::fs::read(path)?;
+        if !looks_like_machine_envelope(&file_bytes) {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "credential vault is not machine-encrypted",
+            )));
+        }
+        Self::parse_machine_envelope(path, &file_bytes)
+    }
+
+    /// 解析机器信封：字段校验 + DPAPI 解密 + JSON 解析 + 版本校验。
+    fn parse_machine_envelope(path: &Path, bytes: &[u8]) -> Result<Self, CredError> {
+        let plaintext = decode_machine_envelope(bytes)?;
+        Self::parse_vault_doc(path, &plaintext, VaultKey::Machine)
+    }
+
+    /// 共用解析尾段：JSON 解析 + 文档版本校验 + 按给定密钥状态构造 store。
+    fn parse_vault_doc(path: &Path, plaintext: &[u8], key: VaultKey) -> Result<Self, CredError> {
         let VaultDoc {
             schema_version,
             credentials,
             host_bindings,
-        } = serde_json::from_slice(&plaintext)?;
+        } = serde_json::from_slice(plaintext)?;
         ensure_supported_schema_version(schema_version)?;
-        Ok(Self::from_decrypted(path, master, credentials, host_bindings))
+        Ok(Self {
+            path: path.to_path_buf(),
+            key: Mutex::new(key),
+            write_lock: Mutex::new(()),
+            vault: Mutex::new(credentials),
+            host_bindings: Mutex::new(host_bindings),
+        })
     }
 
     /// 由已解密文档直接构造 store（迁移路径）：不读盘、不重新做 KDF。
@@ -312,11 +579,36 @@ impl CredentialStore {
     ) -> Self {
         Self {
             path: path.to_path_buf(),
-            master: Mutex::new(SecretString::from(master.to_owned())),
+            key: Mutex::new(VaultKey::Passphrase(SecretString::from(master.to_owned()))),
             write_lock: Mutex::new(()),
             vault: Mutex::new(credentials),
             host_bindings: Mutex::new(host_bindings),
         }
+    }
+
+    /// 由已解密文档直接构造**机器绑定** store（重建按机器格式创建的入口）：
+    /// 不读盘；首次 [`Self::save`] 以 DPAPI 信封落盘（非 Windows 平台 save
+    /// 返回 [`CredError::MachineKeyUnavailable`]）。
+    pub fn from_decrypted_machine(
+        path: &Path,
+        credentials: Vec<Credential>,
+        host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
+    ) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            key: Mutex::new(VaultKey::Machine),
+            write_lock: Mutex::new(()),
+            vault: Mutex::new(credentials),
+            host_bindings: Mutex::new(host_bindings),
+        }
+    }
+
+    /// 当前库是否为机器绑定（无主口令）形态（命令层状态门禁/status 用）。
+    pub fn is_machine_bound(&self) -> bool {
+        matches!(
+            &*self.key.lock().expect("credential key poisoned"),
+            VaultKey::Machine
+        )
     }
 
     /// 追加共享凭证，返回其 id。
@@ -559,7 +851,10 @@ impl CredentialStore {
         self.save_locked()
     }
 
-    /// 已持有 `write_lock` 的保存实现：序列化整个文档 → age 加密 → 原子写。
+    /// 已持有 `write_lock` 的保存实现：序列化整个文档 → 按当前密钥状态加密 →
+    /// 原子写。口令库走 age；机器库走 DPAPI 信封——**每次保存重新保护**（不缓存
+    /// 受保护 blob：blob 与文档内容一一对应，缓存复用会在并发修改下写出与文档
+    /// 不一致的陈旧 blob，重新保护实现简单且无陈旧风险）。
     fn save_locked(&self) -> Result<(), CredError> {
         let (credentials, host_bindings) = {
             // 锁序固定：vault → host_bindings。
@@ -570,11 +865,6 @@ impl CredentialStore {
                 .expect("credential host bindings poisoned");
             (vault.clone(), bindings.clone())
         };
-        let master = self
-            .master
-            .lock()
-            .expect("credential master poisoned")
-            .clone();
         let doc = VaultDoc {
             schema_version: VAULT_SCHEMA_VERSION,
             credentials,
@@ -583,40 +873,191 @@ impl CredentialStore {
         // JSON 明文缓冲丢弃时清零；密文无需清零。
         let json = Zeroizing::new(serde_json::to_vec(&doc)?);
         drop(doc);
-        let encryptor = age::Encryptor::with_user_passphrase(master);
-        let mut ciphertext = Vec::with_capacity(json.len());
-        let mut writer = encryptor.wrap_output(&mut ciphertext)?;
-        writer.write_all(&json)?;
-        writer.finish()?;
-        write_atomic(&self.path, &ciphertext)?;
+        match &*self.key.lock().expect("credential key poisoned") {
+            VaultKey::Passphrase(master) => {
+                let encryptor = age::Encryptor::with_user_passphrase(master.clone());
+                let mut ciphertext = Vec::with_capacity(json.len());
+                let mut writer = encryptor.wrap_output(&mut ciphertext)?;
+                writer.write_all(&json)?;
+                writer.finish()?;
+                write_atomic(&self.path, &ciphertext)?;
+            }
+            VaultKey::Machine => {
+                let envelope = encode_machine_envelope(&json)?;
+                write_atomic(&self.path, &envelope)?;
+            }
+        }
         Ok(())
     }
 
     /// 轮换主口令：当前口令与内存 master 比较（错误 → [`CredError::BadPassword`]），
     /// 设置新 master 后整库以新口令重新加密落盘；保存失败恢复旧 master。
     ///
+    /// 仅口令库可调（机器库无主口令 → InvalidInput，应走 [`Self::set_master`]）。
     /// 新口令策略由调用方（命令层）校验；本方法只负责一致性。
     /// `&self`（store 被 `Arc` 与 `SessionService` 共享，不能要求独占借用）。
     pub fn change_master(&self, current: &str, new: &str) -> Result<(), CredError> {
         let _write = self.write_lock.lock().expect("credential write lock poisoned");
-        {
-            let master = self.master.lock().expect("credential master poisoned");
+        let previous = {
+            let mut key = self.key.lock().expect("credential key poisoned");
+            let VaultKey::Passphrase(master) = &*key else {
+                return Err(CredError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "credential vault is not passphrase-encrypted",
+                )));
+            };
             if !constant_time_eq(master.expose_secret().as_bytes(), current.as_bytes()) {
                 return Err(CredError::BadPassword);
             }
-        }
-        let previous = {
-            let mut master = self.master.lock().expect("credential master poisoned");
-            std::mem::replace(&mut *master, SecretString::from(new.to_owned()))
+            std::mem::replace(&mut *key, VaultKey::Passphrase(SecretString::from(new.to_owned())))
         };
         match self.save_locked() {
             Ok(()) => Ok(()),
             Err(e) => {
-                // 恢复旧 master（`previous` 在赋值处被丢弃并清零）。
-                *self.master.lock().expect("credential master poisoned") = previous;
+                // 恢复旧密钥状态（`previous` 内的旧口令在赋值处被丢弃并清零）。
+                *self.key.lock().expect("credential key poisoned") = previous;
                 Err(e)
             }
         }
+    }
+
+    /// 设置主口令（F2：机器库 → 口令库）。
+    ///
+    /// 顺序固定（覆盖前验证，失败不落盘）：
+    /// 1. 仅机器库可调（口令库 → InvalidInput，应走 [`Self::change_master`]）；
+    /// 2. 重新读取磁盘信封并 DPAPI 解密成功（环境仍可解密才允许覆盖）；
+    /// 3. 磁盘文档与内存集合/绑定一致（外部替换/修改拒绝，G1-04 同款语义）；
+    /// 4. 切换为口令状态并按 age 原子覆盖；写失败恢复机器状态（磁盘仍是机器库）。
+    ///
+    /// 新口令策略（≥12）由调用方（命令层）校验；本方法只负责一致性。
+    pub fn set_master(&self, new: &str) -> Result<(), CredError> {
+        let _write = self.write_lock.lock().expect("credential write lock poisoned");
+        if !matches!(
+            &*self.key.lock().expect("credential key poisoned"),
+            VaultKey::Machine
+        ) {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "credential vault is not machine-encrypted",
+            )));
+        }
+        // 覆盖前验证：DPAPI 解密磁盘成功 + 内容与内存一致。
+        let disk_doc = self.read_machine_disk_doc()?;
+        self.ensure_disk_matches_memory(&disk_doc)?;
+        // 切换密钥状态并按 age 落盘；失败恢复机器状态（磁盘信封未被改动）。
+        let previous = {
+            let mut key = self.key.lock().expect("credential key poisoned");
+            std::mem::replace(
+                &mut *key,
+                VaultKey::Passphrase(SecretString::from(new.to_owned())),
+            )
+        };
+        if let Err(e) = self.save_locked() {
+            *self.key.lock().expect("credential key poisoned") = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// 移除主口令（F2：口令库 → 机器库）。
+    ///
+    /// 顺序固定（覆盖前验证，失败不落盘）：
+    /// 1. 仅口令库可调（机器库 → InvalidInput，应走 [`Self::open_machine`]）；
+    /// 2. 当前口令先与内存 master 常数时间比较（快速失败）；
+    /// 3. 再以磁盘 age 解密验证（真实 KDF，不得只比较内存字符串）；
+    /// 4. 磁盘文档与内存一致（G1-04 同款语义）；
+    /// 5. 切换为机器状态并按 DPAPI 信封原子覆盖；写失败恢复口令状态（磁盘仍是口令库）。
+    pub fn remove_master(&self, current: &str) -> Result<(), CredError> {
+        let _write = self.write_lock.lock().expect("credential write lock poisoned");
+        {
+            let key = self.key.lock().expect("credential key poisoned");
+            let VaultKey::Passphrase(master) = &*key else {
+                return Err(CredError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "credential vault is not passphrase-encrypted",
+                )));
+            };
+            if !constant_time_eq(master.expose_secret().as_bytes(), current.as_bytes()) {
+                return Err(CredError::BadPassword);
+            }
+        }
+        // 覆盖前验证：磁盘口令解密成功 + 内容与内存一致。
+        let disk_doc = self.read_passphrase_disk_doc(current)?;
+        self.ensure_disk_matches_memory(&disk_doc)?;
+        // 切换密钥状态并按信封落盘；失败恢复口令状态（磁盘 age 文件未被改动）。
+        let previous = {
+            let mut key = self.key.lock().expect("credential key poisoned");
+            std::mem::replace(&mut *key, VaultKey::Machine)
+        };
+        if let Err(e) = self.save_locked() {
+            *self.key.lock().expect("credential key poisoned") = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// 重新读取并 DPAPI 解密磁盘机器信封（[`Self::set_master`] 覆盖前验证）。
+    fn read_machine_disk_doc(&self) -> Result<VaultDoc, CredError> {
+        let bytes = std::fs::read(&self.path)?;
+        let plaintext = decode_machine_envelope(&bytes)?;
+        let doc: VaultDoc = serde_json::from_slice(&plaintext)?;
+        ensure_supported_schema_version(doc.schema_version)?;
+        Ok(doc)
+    }
+
+    /// 重新读取并用当前口令解密磁盘口令库（[`Self::remove_master`] 覆盖前验证；
+    /// 真实 KDF）。
+    fn read_passphrase_disk_doc(&self, password: &str) -> Result<VaultDoc, CredError> {
+        let ciphertext = std::fs::read(&self.path)?;
+        let plaintext = Zeroizing::new(age::decrypt(
+            &age::scrypt::Identity::new(SecretString::from(password.to_owned())),
+            &ciphertext,
+        )
+        .map_err(map_decrypt_error)?);
+        let doc: VaultDoc = serde_json::from_slice(&plaintext)?;
+        ensure_supported_schema_version(doc.schema_version)?;
+        Ok(doc)
+    }
+
+    /// 磁盘文档与内存集合/绑定一致性（G1-04 同款语义，转换覆盖前必须一致）：
+    /// 凭证按 id 排序后序列化逐字节比较（不得只比数量）；绑定按
+    /// `(credential_id, owner)` 排序比较；序列化失败按不一致处理（fail closed）。
+    fn ensure_disk_matches_memory(&self, disk: &VaultDoc) -> Result<(), CredError> {
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        let bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let mut disk_credentials: Vec<&Credential> = disk.credentials.iter().collect();
+        let mut memory_credentials: Vec<&Credential> = vault.iter().collect();
+        disk_credentials.sort_by_key(|credential| credential.id);
+        memory_credentials.sort_by_key(|credential| credential.id);
+        let mut disk_bindings: Vec<(uuid::Uuid, uuid::Uuid)> = disk
+            .host_bindings
+            .iter()
+            .map(|(credential_id, owner)| (*credential_id, *owner))
+            .collect();
+        let mut memory_bindings: Vec<(uuid::Uuid, uuid::Uuid)> = bindings
+            .iter()
+            .map(|(credential_id, owner)| (*credential_id, *owner))
+            .collect();
+        disk_bindings.sort_unstable();
+        memory_bindings.sort_unstable();
+        let matches = disk_bindings == memory_bindings
+            && match (
+                serde_json::to_vec(&disk_credentials),
+                serde_json::to_vec(&memory_credentials),
+            ) {
+                (Ok(disk), Ok(memory)) => disk == memory,
+                _ => false,
+            };
+        if !matches {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "credential vault on disk does not match the unlocked state; unlock again",
+            )));
+        }
+        Ok(())
     }
 
     /// 以完整文档快照覆盖内存集合与绑定（保存失败的回滚入口；不落盘）。

@@ -75,12 +75,16 @@ pub fn run() {
       commands::shell_probe,
       // 当前会话弹出大窗口（F1 Task 2）
       commands::sftp_popout_open,
-      // 凭证库口令交互（Task 11；G1 结构化错误与显式迁移/主口令轮换）
+      // 凭证库口令交互（Task 11；G1 结构化错误与显式迁移/主口令轮换；
+      // F2：机器库解锁/设置主口令/移除主口令）
       commands::vault_status,
       commands::vault_unlock,
+      commands::vault_unlock_machine,
       commands::vault_create,
       commands::vault_migrate_legacy,
       commands::vault_change_master,
+      commands::vault_set_master,
+      commands::vault_remove_master,
       commands::vault_rebuild,
       commands::vault_list_backups,
       commands::vault_delete_backup,
