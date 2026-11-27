@@ -98,7 +98,7 @@ Write-Host "私钥与 pubkey 匹配: $pubKeyId"
    node scripts/check-release-version.mjs v0.1.0
    ```
 
-3. `docs/releases/v0.1.0.md` 已存在，内容包含版本、主要能力、安装步骤、已知限制与校验和获取方式；发布日期在实际发布时更新。
+3. `docs/releases/v0.1.0.md` 已存在，内容包含版本、主要能力、安装步骤、已知限制与校验和获取方式；发布日期必须在打标签前定稿。`latest.json` 的 `notes` 在构建时从该文件固化，打标签后再改日期会导致 `latest.json` 与 Release 正文不一致。
 4. 更新签名私钥与口令已配置到仓库 Secrets，并按 1.4 完成私钥与 pubkey 匹配校验。
 
 ### 2.2 创建标签并触发发布
@@ -131,7 +131,7 @@ git push origin v0.1.0
    gh release view v0.1.0
    ```
 
-   应包含：安装包（`*-setup.exe`）、更新包（`*.nsis.zip`）、对应 `*.sig`、`latest.json` 与 `SHA256SUMS`。
+   应包含：安装包（`*-setup.exe`）及其对应 `*.sig`、`latest.json` 与 `SHA256SUMS`。Tauri v2 的 NSIS 更新产物就是带签名的 `*-setup.exe`，不再单独生成 `*.nsis.zip`（仅 v1 兼容模式生成）。
 
 2. 下载附件并核对 `SHA256SUMS`：
 
@@ -154,7 +154,7 @@ git push origin v0.1.0
    示例中的 `version:0.1.0` 按当前发布标签去掉 `v` 前缀替换（例如标签 `v0.1.1` 对应 `version:0.1.1`）。该代码块含中文异常消息，另存为 `.ps1` 执行时的编码要求见 1.2。
 
 4. 在干净的 Windows 环境安装：启动应用、建立 SSH 连接、打开 SFTP、创建凭证库并重新解锁。
-5. 检查 `latest.json` 的版本、说明与平台签名是否与本版本一致。
+5. 检查 `latest.json` 的版本、说明与平台签名是否与本版本及 Release 正文一致；说明中的发布日期必须是定稿日期，不得保留占位文案。
 6. 上述检查通过后发布草稿：
 
    ```powershell
