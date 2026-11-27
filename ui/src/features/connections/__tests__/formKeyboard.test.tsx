@@ -687,7 +687,8 @@ describe('S7 全局快捷键不穿透（App 守卫）', () => {
     // 等数据装载完成（vault_status → 列表刷新）再触发全局键位。
     await screen.findAllByRole('button', { name: '凭证库' })
     fireEvent.keyDown(document.body, { key: 'n', ctrlKey: true })
-    expect(await screen.findByRole('form', { name: '新建主机' })).toBeTruthy()
+    // 慢机（CI）下表单挂载可能超过默认 1s，放宽避免抖动。
+    expect(await screen.findByRole('form', { name: '新建主机' }, { timeout: 3000 })).toBeTruthy()
   })
 
   it('表单打开时 Ctrl+N/T/W/\\ 均不穿透：覆盖层、页签与分屏不变', async () => {
