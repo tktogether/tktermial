@@ -101,7 +101,7 @@ Write-Host "私钥与 pubkey 匹配: $pubKeyId"
    ```
 
 3. `docs/releases/v0.1.0.md` 已存在，内容包含版本、主要能力、安装步骤、已知限制与校验和获取方式；发布日期必须在打标签前定稿。`latest.json` 的 `notes` 在构建时从该文件固化，打标签后再改日期会导致 `latest.json` 与 Release 正文不一致。
-4. 更新签名私钥与口令已配置到仓库 Secrets，并按 1.4 完成私钥与 pubkey 匹配校验。
+4. 更新签名私钥与口令已配置到仓库 Secrets，`TAURI_UPDATER_PUBLIC_KEY`/`TAURI_UPDATER_KEY_ID` 与配置一致，并按 1.4 完成私钥与 pubkey 匹配校验。
 
 ### 2.2 创建标签并触发发布
 
@@ -220,7 +220,7 @@ git tag -d v0.1.0
 3. 仅当所有备份均丢失、损坏或无法解密时，才更换信任根。必须按以下顺序完成，且全部在发布前执行：
    1. 生成新的密钥对并设置新口令；将新私钥与新口令分别做离线备份（至少两份，口令与私钥分开存放）。
    2. 将新 `.pub` 文件的完整内容写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
-   3. 将新私钥文件的完整内容写入 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`，将新口令写入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；两个 Secret 都必须替换为本次新密钥的值。
+   3. 将新私钥文件的完整内容写入 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`，将新口令写入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；同时把新 `plugins.updater.pubkey` 的 Base64 值写入 `TAURI_UPDATER_PUBLIC_KEY`，把其 key id 写入 `TAURI_UPDATER_KEY_ID`。四个 Secret 都必须替换为本次新密钥的值。
    4. 按 1.4 用新私钥重新校验 key id，确认签名 key id 与更新后的 `plugins.updater.pubkey` 一致。
    5. 以上步骤完成后再发布递增版本。旧版本内置的是旧公钥，无法验证新密钥签名的更新包，用户需要从 Release 页面手动下载安装一次；从该版本起恢复自动更新。不要复用旧标签发布更换信任根后的构建。
 
@@ -231,7 +231,7 @@ git tag -d v0.1.0
 1. 立即在 GitHub 仓库 Secrets 中删除 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，停止使用旧密钥构建；删除尚未发布的草稿，视为旧密钥已失效。
 2. 生成新的密钥对并设置新口令，完成新私钥与新口令的离线备份（至少两份，口令与私钥分开存放）。
 3. 将新 `.pub` 文件的完整内容写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
-4. 将新私钥文件的完整内容写入 `TAURI_SIGNING_PRIVATE_KEY`，将新口令写入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，替换旧 Secret 的值。
+4. 将新私钥文件的完整内容写入 `TAURI_SIGNING_PRIVATE_KEY`，将新口令写入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，并将新公钥与其 key id 分别写入 `TAURI_UPDATER_PUBLIC_KEY`、`TAURI_UPDATER_KEY_ID`，替换旧 Secret 的值。
 5. 按 1.4 重新校验 key id，确认签名与更新后的 `plugins.updater.pubkey` 匹配。
 6. 发布递增版本并通知用户手动安装；说明旧版本会继续信任泄露的公钥，直到用户完成手动升级，建议从官方 Release 页面下载。
 
