@@ -82,12 +82,15 @@ const BACKUP_VAULT = {
   path: 'D:\\data\\vault.json.bak-1700000000000',
   kind: 'vault' as const,
   modified_at_ms: 1_700_000_000_000,
+  // 逐条加密形态（T3-M1）：口令库备份按 false 呈现，机器信封备份在用例中覆盖为 true。
+  machine_encrypted: false,
 }
 const BACKUP_BOOKMARKS = {
   name: 'bookmarks.json.bak-1700000000000',
   path: 'D:\\data\\bookmarks.json.bak-1700000000000',
   kind: 'bookmarks' as const,
   modified_at_ms: 1_700_000_000_000,
+  machine_encrypted: false,
 }
 
 beforeEach(() => {
@@ -854,7 +857,7 @@ describe('VaultOverlay 免主口令（F2）', () => {
     expect(screen.queryByText('主口令至少 12 个字符。')).toBeNull()
   })
 
-  it('重建（机器库来源）：默认不设主口令，提交 vault_rebuild {newPassword:null, createMachine:true}；备份附机器说明', async () => {
+  it('重建（机器库来源）：默认不设主口令，提交 vault_rebuild {newPassword:null, createMachine:true}；machine_encrypted=true 的备份附机器说明', async () => {
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'vault_unlock_machine') {
         throw { code: 'machine_key_unavailable', message: 'dpapi decrypt failed' }
@@ -866,7 +869,10 @@ describe('VaultOverlay 免主口令（F2）', () => {
           cleared_bookmarks: 0,
         }
       }
-      if (command === 'vault_list_backups') return [BACKUP_VAULT]
+      if (command === 'vault_list_backups') {
+        // 后端逐条嗅探（T3-M1）：该备份为机器信封形态。
+        return [{ ...BACKUP_VAULT, machine_encrypted: true }]
+      }
       return undefined
     })
     render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} keySource="machine" />)
@@ -888,8 +894,9 @@ describe('VaultOverlay 免主口令（F2）', () => {
       }),
     )
     expect(await screen.findByText('已备份旧凭证库并创建新库。')).toBeTruthy()
+    // 标注按备份列表逐条字段（T3-M1）：随列表异步加载出现。
     expect(
-      screen.getByText('此备份由当前 Windows 账户加密，仅本机本账户可恢复'),
+      await screen.findByText('此备份由当前 Windows 账户加密，仅本机本账户可恢复'),
     ).toBeTruthy()
   })
 
@@ -938,10 +945,50 @@ describe('VaultOverlay 免主口令（F2）', () => {
         createMachine: true,
       }),
     )
-    // 被重建库为口令库：备份说明不出现（备份为口令加密形态）。
+    // 备份说明按逐条 machine_encrypted 字段（T3-M1）：口令库字节副本嗅探为
+    // false，不标注（与 keySource 无关）。
     expect(
       screen.queryByText('此备份由当前 Windows 账户加密，仅本机本账户可恢复'),
     ).toBeNull()
+  })
+
+  it('重建失败恢复面板：machine_encrypted=true 的备份附机器说明，false 不标注', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_rebuild') {
+        throw { code: 'recovery_incomplete', message: 'raw backend detail' }
+      }
+      if (command === 'vault_list_backups') {
+        return [BACKUP_VAULT, { ...BACKUP_VAULT, name: 'vault.json.bak-machine', machine_encrypted: true }]
+      }
+      return undefined
+    })
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }))
+    fireEvent.change(vaultInput(), { target: { value: 'new-master-passphrase' } })
+    fireEvent.change(confirmInput(), { target: { value: 'new-master-passphrase' } })
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: '我已了解：重建后所有凭证无法使用，需要重新录入。',
+      }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
+
+    const recovery = await screen.findByTestId('vault-recovery-backups')
+    // 等待备份列表加载完成，再逐条断言标注。
+    await within(recovery).findByText('vault.json.bak-machine')
+    // 逐条字段：仅机器信封备份带说明（口令库备份同列表不标注）。
+    const machineRow = within(recovery)
+      .getAllByRole('listitem')
+      .find((row) => row.textContent?.includes('vault.json.bak-machine'))
+    expect(machineRow?.textContent).toContain(
+      '此备份由当前 Windows 账户加密，仅本机本账户可恢复',
+    )
+    const passphraseRow = within(recovery)
+      .getAllByRole('listitem')
+      .find((row) => row.textContent?.includes(BACKUP_VAULT.name))
+    expect(passphraseRow?.textContent).not.toContain(
+      '此备份由当前 Windows 账户加密，仅本机本账户可恢复',
+    )
   })
 })
 

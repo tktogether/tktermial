@@ -210,6 +210,12 @@ export interface VaultBackupInfo {
   path: string
   kind: 'vault' | 'bookmarks'
   modified_at_ms: number
+  /**
+   * vault 类备份的加密形态（T3-M1，后端逐条嗅探）：true=机器信封（当前
+   * Windows 账户加密，仅本机本账户可恢复）；false/缺省=主口令库或
+   * bookmarks 备份（不适用）。仅在该字段为 true 时展示适用范围标注。
+   */
+  machine_encrypted?: boolean
 }
 
 /** 数据目录中的备份文件（按修改时间降序；非数组应答视为空列表）。 */

@@ -68,6 +68,8 @@ interface BackupRow {
   kind: 'vault' | 'bookmarks'
   name: string
   path: string | null
+  /** 后端逐条嗅探的加密形态（T3-M1）：true=机器信封备份（仅本机本账户可恢复）。 */
+  machineEncrypted: boolean
 }
 
 /** 无边框窗口的拖动区与最小化/退出按钮（覆盖层与 App 状态页共用）。 */
@@ -503,11 +505,16 @@ export default function VaultOverlay({
       .filter((entry): entry is { kind: 'vault' | 'bookmarks'; name: string } =>
         entry.name !== null && !removedBackups.includes(entry.name),
       )
-      .map((entry) => ({
-        kind: entry.kind,
-        name: entry.name,
-        path: rebuildBackups.find((backup) => backup.name === entry.name)?.path ?? null,
-      }))
+      .map((entry) => {
+        const listed = rebuildBackups.find((backup) => backup.name === entry.name)
+        return {
+          kind: entry.kind,
+          name: entry.name,
+          path: listed?.path ?? null,
+          // 逐条字段（T3-M1）：以备份列表嗅探结果标注，不按当前 keySource 近似。
+          machineEncrypted: listed?.machine_encrypted === true,
+        }
+      })
   }
 
   const successMode = rebuildResult !== null
@@ -591,7 +598,8 @@ export default function VaultOverlay({
                           : 'vault.backupBookmarks',
                       )}
                     </span>
-                    {row.kind === 'vault' && keySource === 'machine' && (
+                    {/* 机器加密备份仅本机本账户可恢复：按逐条嗅探字段标注（T3-M1）。 */}
+                    {row.kind === 'vault' && row.machineEncrypted && (
                       <span className="vault-backup-note">
                         {t('vault.backupMachineNote')}
                       </span>
@@ -864,7 +872,7 @@ export default function VaultOverlay({
                               : 'vault.backupBookmarks',
                           )}
                         </span>
-                        {backup.kind === 'vault' && keySource === 'machine' && (
+                        {backup.kind === 'vault' && backup.machine_encrypted === true && (
                           <span className="vault-backup-note">
                             {t('vault.backupMachineNote')}
                           </span>

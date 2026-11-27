@@ -1274,11 +1274,19 @@ impl AppState {
                 )
             })?;
             let path = self.data_dir.join(&name).to_string_lossy().into_owned();
+            // 加密形态（T3-M1）：vault 备份按首字节嗅探（与 vault_status 同规则）；
+            // 嗅探失败按 false（口令库）呈现并记日志，不影响列表可用性。
+            let machine_encrypted = if kind == VaultBackupKind::Vault {
+                sniff_backup_machine_encrypted(Path::new(&path), &name)
+            } else {
+                false
+            };
             backups.push(VaultBackupInfo {
                 name,
                 path,
                 kind,
                 modified_at_ms: modified_at_ms(&metadata),
+                machine_encrypted,
             });
         }
         // 稳定排序：修改时间降序，同时间按名称升序（两次调用顺序一致）。
@@ -1918,6 +1926,19 @@ fn sniff_vault_key_source(path: &Path) -> &'static str {
     }
 }
 
+/// vault 备份的加密形态嗅探（T3-M1，与 vault_status 首字节嗅探同规则）：
+/// 首字节 `{` → true（机器信封）；口令库/空文件/读盘失败 → false（按口令库
+/// 呈现），失败写结构化日志（只含备份名与错误，不阻断列表）。
+fn sniff_backup_machine_encrypted(path: &Path, name: &str) -> bool {
+    match sniff_vault_envelope(path) {
+        Ok(machine_encrypted) => machine_encrypted,
+        Err(e) => {
+            log::warn!("vault_list_backups sniff status=io name={name} error={e}");
+            false
+        }
+    }
+}
+
 /// 启动时隔离损坏书签的恢复通知（G2-01）：前端展示备份位置，不自动删除。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1944,13 +1965,18 @@ pub enum VaultBackupKind {
     Bookmarks,
 }
 
-/// 备份列表项：名称、数据目录下的完整路径、类别与修改时间（毫秒）。
+/// 备份列表项：名称、数据目录下的完整路径、类别、修改时间（毫秒）与加密形态
+/// （T3-M1，供前端逐条标注恢复适用范围）。
 #[derive(Debug, Serialize)]
 pub struct VaultBackupInfo {
     pub name: String,
     pub path: String,
     pub kind: VaultBackupKind,
     pub modified_at_ms: u64,
+    /// vault 类备份的加密形态：true=机器信封（当前 Windows 账户加密，仅本机
+    /// 本账户可恢复）；false=主口令库。按备份文件首字节嗅探（与 vault_status
+    /// 嗅探同规则），嗅探失败按 false 并记日志；bookmarks 备份不适用，恒 false。
+    pub machine_encrypted: bool,
 }
 
 /// 查询凭证库状态（前端据此渲染创建/解锁覆盖层或主界面；key_source 决定
@@ -9544,6 +9570,62 @@ mod unlock_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// T3-M1 反向测试：备份加密形态逐条嗅探——机器信封备份（首字节 `{`）→
+    /// machine_encrypted=true；口令库备份（age 形态）→ false；空文件（嗅探
+    /// 失败，UnexpectedEof）→ false；bookmarks 备份不适用，恒 false。
+    #[test]
+    fn vault_list_backups_reports_machine_encrypted_per_entry() {
+        let dir = temp_dir("backup-list-encryption");
+        let state = AppState::init(&dir).expect("init");
+
+        // 机器信封备份：真实 DPAPI 信封字节（首字节 `{`）。
+        let machine_src = dir.join("machine-src.json");
+        let machine_store = CredentialStore::create_machine(&machine_src)
+            .expect("create machine envelope file");
+        drop(machine_store);
+        std::fs::copy(&machine_src, dir.join("vault.json.bak-machine"))
+            .expect("seed machine backup");
+
+        // 口令库备份：真实 age 形态字节。
+        let pass_src = dir.join("pass-src.json");
+        let pass_store = CredentialStore::create(&pass_src, MASTER).expect("create passphrase vault");
+        drop(pass_store);
+        std::fs::copy(&pass_src, dir.join("vault.json.bak-passphrase"))
+            .expect("seed passphrase backup");
+
+        // 空文件 vault 备份：嗅探 read 失败（UnexpectedEof）→ false。
+        std::fs::write(dir.join("vault.json.bak-empty"), b"").expect("seed empty backup");
+        // bookmarks 备份：字段不适用，恒 false。
+        std::fs::write(dir.join("bookmarks.json.bak-bookmarks"), b"bookmarks")
+            .expect("seed bookmarks backup");
+
+        let listed = state.vault_list_backups().expect("list backups");
+        let encrypted_of = |name: &str| {
+            listed
+                .iter()
+                .find(|b| b.name == name)
+                .unwrap_or_else(|| panic!("{name} must be listed"))
+                .machine_encrypted
+        };
+        assert!(
+            encrypted_of("vault.json.bak-machine"),
+            "机器信封备份应标记 machine_encrypted=true"
+        );
+        assert!(
+            !encrypted_of("vault.json.bak-passphrase"),
+            "口令库备份应标记 machine_encrypted=false"
+        );
+        assert!(
+            !encrypted_of("vault.json.bak-empty"),
+            "嗅探失败的空备份应按 false 呈现"
+        );
+        assert!(
+            !encrypted_of("bookmarks.json.bak-bookmarks"),
+            "bookmarks 备份不适用加密形态，恒 false"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// IPC 线上契约：重建结果字段与备份 kind 词（前端 G3 按此渲染）。
     #[test]
     fn vault_rebuild_and_backup_info_wire_contract() {
@@ -9567,12 +9649,15 @@ mod unlock_tests {
             path: String::from("/data/bookmarks.json.bak-1"),
             kind: VaultBackupKind::Bookmarks,
             modified_at_ms: 1234,
+            machine_encrypted: false,
         };
         let json = serde_json::to_value(&info).expect("serialize backup info");
         assert_eq!(json["name"], "bookmarks.json.bak-1");
         assert_eq!(json["path"], "/data/bookmarks.json.bak-1");
         assert_eq!(json["kind"], "bookmarks");
         assert_eq!(json["modified_at_ms"], 1234);
+        // T3-M1：加密形态字段逐条上报（snake_case 契约，前端按此标注）。
+        assert_eq!(json["machine_encrypted"], false);
     }
 
     // —— F2：机器绑定凭证库（免主口令） ——

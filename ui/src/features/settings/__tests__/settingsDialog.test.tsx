@@ -3301,4 +3301,76 @@ describe('安全分区：加密方式与免主口令（F2）', () => {
     expect(alert.textContent).not.toContain('too many failed')
     expect(input.value).toBe('current-passphrase')
   })
+
+  it('备份适用范围说明按逐条 machine_encrypted 字段标注（不再按当前 keySource 近似）', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        // 当前库为口令库：keySource 不参与标注判定（T3-M1）。
+        return { status: 'unlocked', key_source: 'passphrase' }
+      }
+      if (command === 'vault_list_backups') {
+        return [
+          {
+            name: 'vault.json.bak-machine',
+            path: 'D:\\data\\vault.json.bak-machine',
+            kind: 'vault',
+            modified_at_ms: 1_700_000_000_000,
+            machine_encrypted: true,
+          },
+          {
+            name: 'vault.json.bak-passphrase',
+            path: 'D:\\data\\vault.json.bak-passphrase',
+            kind: 'vault',
+            modified_at_ms: 1_699_999_000_000,
+            machine_encrypted: false,
+          },
+          {
+            name: 'bookmarks.json.bak-1',
+            path: 'D:\\data\\bookmarks.json.bak-1',
+            kind: 'bookmarks',
+            modified_at_ms: 1_699_998_000_000,
+            machine_encrypted: false,
+          },
+        ]
+      }
+      return undefined
+    })
+    openDialog()
+    const list = await within(security()).findByTestId('settings-backup-list')
+    const noteText = '此备份由当前 Windows 账户加密，仅本机本账户可恢复'
+    // 机器信封备份：标注出现。
+    expect(
+      within(list).getByTestId('settings-backup-vault.json.bak-machine').textContent,
+    ).toContain(noteText)
+    // 口令库备份与 bookmarks 备份：不标注。
+    expect(
+      within(list).getByTestId('settings-backup-vault.json.bak-passphrase').textContent,
+    ).not.toContain(noteText)
+    expect(
+      within(list).getByTestId('settings-backup-bookmarks.json.bak-1').textContent,
+    ).not.toContain(noteText)
+  })
+
+  it('旧应答缺 machine_encrypted 字段时不标注（字段可选，兼容旧调用点）', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        return { status: 'unlocked', key_source: 'machine' }
+      }
+      if (command === 'vault_list_backups') {
+        return [
+          {
+            name: 'vault.json.bak-legacy',
+            path: 'D:\\data\\vault.json.bak-legacy',
+            kind: 'vault',
+            modified_at_ms: 1_700_000_000_000,
+          },
+        ]
+      }
+      return undefined
+    })
+    openDialog()
+    const list = await within(security()).findByTestId('settings-backup-list')
+    expect(list.textContent).toContain('vault.json.bak-legacy')
+    expect(list.textContent).not.toContain('此备份由当前 Windows 账户加密')
+  })
 })

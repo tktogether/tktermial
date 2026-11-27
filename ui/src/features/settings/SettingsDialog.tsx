@@ -2337,8 +2337,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                         {' · '}
                         {formatBackupTime(backup.modified_at_ms)}
                       </span>
-                      {/* 机器加密库的备份仅本机本账户可恢复（F2）：随条目注明。 */}
-                      {backup.kind === 'vault' && keySource === 'machine' && (
+                      {/* 机器加密备份仅本机本账户可恢复（F2/T3-M1）：按后端逐条
+                       * 嗅探字段标注，不再按当前 keySource 近似推断。 */}
+                      {backup.kind === 'vault' && backup.machine_encrypted === true && (
                         <span className="settings-backup-note">
                           {t('vault.backupMachineNote')}
                         </span>
