@@ -11,6 +11,19 @@ import { invoke } from '@tauri-apps/api/core'
 /** 凭证库状态：missing=未创建（首次启动）/ locked=已落盘待解锁 / unlocked=已解锁。 */
 export type VaultStatus = 'missing' | 'locked' | 'unlocked'
 
+/**
+ * 密钥来源（F2，与后端 vault_status.key_source 一致）：
+ * none=未创建 / passphrase=主口令库 / machine=Windows 账户（DPAPI）库。
+ * 未知/缺失值按 passphrase 呈现（保持既有口令解锁流，不误导进入机器流）。
+ */
+export type VaultKeySource = 'none' | 'passphrase' | 'machine'
+
+/** vault_status 快照：状态 + 密钥来源（F2）。 */
+export interface VaultStatusSnapshot {
+  status: VaultStatus
+  keySource: VaultKeySource
+}
+
 /** 凭证库命令的结构化错误码（与后端 serde snake_case 一致）。 */
 export type VaultErrorCode =
   | 'bad_passphrase'
@@ -20,6 +33,7 @@ export type VaultErrorCode =
   | 'recovery_incomplete'
   | 'already_exists'
   | 'legacy_migration_required'
+  | 'machine_key_unavailable'
   | 'invalid_state'
   | 'internal'
 
@@ -37,6 +51,7 @@ const VAULT_ERROR_CODES: readonly VaultErrorCode[] = [
   'recovery_incomplete',
   'already_exists',
   'legacy_migration_required',
+  'machine_key_unavailable',
   'invalid_state',
   'internal',
 ]
@@ -112,6 +127,8 @@ export function vaultErrorMessageKey(code: VaultErrorCode): string {
       return 'vault.recoveryIncomplete'
     case 'already_exists':
       return 'vault.alreadyExists'
+    case 'machine_key_unavailable':
+      return 'vault.machineKeyUnavailable'
     case 'invalid_state':
       return 'vault.invalidState'
     case 'legacy_migration_required':
@@ -120,9 +137,19 @@ export function vaultErrorMessageKey(code: VaultErrorCode): string {
   }
 }
 
-export async function fetchVaultStatus(): Promise<VaultStatus> {
-  const result = await invoke<{ status: string }>('vault_status')
-  return result.status as VaultStatus
+/** key_source 反序列化：未知/缺失值按 passphrase 呈现（既有口令解锁流兜底）。 */
+function parseVaultKeySource(value: unknown): VaultKeySource {
+  if (value === 'machine' || value === 'none') return value
+  return 'passphrase'
+}
+
+/** 读取凭证库状态快照（F2）：status + keySource；失败由调用方分类处理。 */
+export async function fetchVaultStatus(): Promise<VaultStatusSnapshot> {
+  const result = await invoke<{ status: string; key_source?: string }>('vault_status')
+  return {
+    status: result.status as VaultStatus,
+    keySource: parseVaultKeySource(result.key_source),
+  }
 }
 
 /** 解锁既有凭证库；口令错误/损坏/IO/需要显式迁移以 VaultErrorPayload 拒绝。 */
@@ -130,8 +157,19 @@ export function unlockVault(password: string): Promise<void> {
   return invoke('vault_unlock', { password }).then(() => undefined)
 }
 
-/** 创建凭证库（文件已存在时后端拒绝；首次启动缺库场景专用）。 */
-export function createVault(password: string): Promise<void> {
+/**
+ * 解锁机器绑定凭证库（F2）：无口令参数，后端幂等；DPAPI 解密失败以
+ * machine_key_unavailable 拒绝（不适用口令限速）。
+ */
+export function unlockMachineVault(): Promise<void> {
+  return invoke('vault_unlock_machine').then(() => undefined)
+}
+
+/**
+ * 创建凭证库（文件已存在时后端拒绝；首次启动缺库场景专用）。
+ * `password` 为 null → 机器绑定库（F2 免主口令，无口令策略交互）。
+ */
+export function createVault(password: string | null): Promise<void> {
   return invoke('vault_create', { password }).then(() => undefined)
 }
 
@@ -147,9 +185,19 @@ export interface VaultRebuildResult {
   cleared_bookmarks: number
 }
 
-/** 备份并重建凭证库（旧库/书签先备份，新口令写空库，引用全解除）。 */
-export function rebuildVault(newPassword: string): Promise<VaultRebuildResult> {
-  return invoke<VaultRebuildResult>('vault_rebuild', { newPassword })
+/**
+ * 备份并重建凭证库（旧库/书签先备份，引用全解除；F2 扩展加密方式）：
+ * `createMachine=true` 重建为机器绑定库（后端忽略 newPassword，传 null）；
+ * 否则为既有口令库（newPassword 必填且满足 ≥12 策略）。
+ */
+export function rebuildVault(input: {
+  newPassword: string | null
+  createMachine: boolean
+}): Promise<VaultRebuildResult> {
+  return invoke<VaultRebuildResult>('vault_rebuild', {
+    newPassword: input.newPassword,
+    createMachine: input.createMachine,
+  })
 }
 
 /** 备份列表项（Rust VaultBackupInfo 无 rename_all，按 snake_case 读取）。 */
@@ -180,6 +228,16 @@ export function changeMasterPassphrase(
   return invoke('vault_change_master', { currentPassword, newPassword }).then(
     () => undefined,
   )
+}
+
+/** 设置主口令（F2：机器库 → 口令库）；≥12 策略由后端强制。 */
+export function setMasterPassphrase(newPassword: string): Promise<void> {
+  return invoke('vault_set_master', { newPassword }).then(() => undefined)
+}
+
+/** 移除主口令（F2：口令库 → 机器库）；当前口令经后端验证，限速同修改主口令。 */
+export function removeMasterPassphrase(currentPassword: string): Promise<void> {
+  return invoke('vault_remove_master', { currentPassword }).then(() => undefined)
 }
 
 /** 启动时损坏主机目录文件被隔离后的恢复通知（G2-01）。 */

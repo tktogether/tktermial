@@ -40,15 +40,20 @@ import { Minus, Plus, X } from 'lucide-react'
 import brandMark from '../../assets/brand-mark.svg'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import ConfirmDialog from '../../components/ConfirmDialog'
+import { useAlertDialogLayer } from '../../components/alertDialogStack'
 import { useModalFocusTrap } from '../../components/useModalFocusTrap'
 import { useTheme } from '../../theme/theme-utils'
 import {
   changeMasterPassphrase,
   deleteVaultBackup,
+  fetchVaultStatus,
   listVaultBackups,
   parseVaultError,
+  removeMasterPassphrase,
+  setMasterPassphrase,
   vaultErrorMessageKey,
   type VaultBackupInfo,
+  type VaultKeySource,
 } from '../vault/vault'
 import {
   TERMINAL_FONT_SIZE_MAX,
@@ -866,7 +871,40 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     }
   })
 
-  // —— 安全：修改主口令 + 备份列表（G3） ——
+  // —— 安全：加密方式 + 修改/设置/移除主口令 + 备份列表（G3/F2） ——
+
+  // 加密方式状态行（F2）：打开设置时读取 vault_status；读取失败按口令库呈现
+  // （既有安全区不变，不误导进入机器库分支）。
+  const [keySource, setKeySource] = useState<VaultKeySource>('passphrase')
+  useEffect(() => {
+    let active = true
+    void fetchVaultStatus().then(
+      (snapshot) => {
+        if (active) setKeySource(snapshot.keySource)
+      },
+      () => {},
+    )
+    return () => {
+      active = false
+    }
+  }, [])
+
+  // 设置/移除主口令后的状态行刷新（F2）：转换成功后 key_source 随之变化。
+  const refreshKeySource = useCallback(async (): Promise<void> => {
+    try {
+      const snapshot = await fetchVaultStatus()
+      if (!aliveRef.current) return
+      setKeySource(snapshot.keySource)
+    } catch {
+      // 读取失败保持当前呈现（转换已成功，下次打开设置会重新读取）。
+    }
+  }, [])
+
+  // F2 主口令对话框：set=机器库设置主口令；removeConfirm=移除确认；
+  // removePrompt=当前口令验证。共用 masterBusy/masterError 记账。
+  const [masterDialog, setMasterDialog] = useState<
+    'set' | 'removeConfirm' | 'removePrompt' | null
+  >(null)
 
   const [currentPassphrase, setCurrentPassphrase] = useState('')
   const [newPassphrase, setNewPassphrase] = useState('')
@@ -1005,6 +1043,71 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
         } else if (code === 'weak_passphrase') {
           newPassphraseRef.current?.focus()
         }
+      },
+    )
+  }
+
+  /** 设置主口令（F2：机器库 → 口令库）：本地策略校验通过后调用后端；成功后
+   * 状态行随 key_source 刷新为「主口令加密」。失败保留对话框输入与错误。 */
+  const performSetMaster = (input: { next: string }): void => {
+    masterBusyRef.current = true
+    setMasterBusy(true)
+    setMasterError(null)
+    void setMasterPassphrase(input.next).then(
+      () => {
+        masterBusyRef.current = false
+        if (!aliveRef.current) return
+        setMasterBusy(false)
+        setMasterDialog(null)
+        setCurrentPassphrase('')
+        setNewPassphrase('')
+        setConfirmNewPassphrase('')
+        setMasterSuccess(t('settings.setMasterSuccess'))
+        void refreshKeySource()
+      },
+      (raw: unknown) => {
+        masterBusyRef.current = false
+        if (!aliveRef.current) return
+        setMasterBusy(false)
+        const code = parseVaultError(raw).code
+        setMasterSuccess(null)
+        setMasterError({
+          text: t(vaultErrorMessageKey(code)),
+          field: code === 'weak_passphrase' ? 'new' : null,
+        })
+      },
+    )
+  }
+
+  /** 移除主口令（F2：口令库 → 机器库）：当前口令经后端验证（限速同修改主口令）；
+   * 成功后状态行随 key_source 刷新为「Windows 账户加密（无主口令）」。失败保留
+   * 对话框输入，bad_passphrase 归属当前口令字段。 */
+  const performRemoveMaster = (input: { current: string }): void => {
+    masterBusyRef.current = true
+    setMasterBusy(true)
+    setMasterError(null)
+    void removeMasterPassphrase(input.current).then(
+      () => {
+        masterBusyRef.current = false
+        if (!aliveRef.current) return
+        setMasterBusy(false)
+        setMasterDialog(null)
+        setCurrentPassphrase('')
+        setNewPassphrase('')
+        setConfirmNewPassphrase('')
+        setMasterSuccess(t('settings.removeMasterSuccess'))
+        void refreshKeySource()
+      },
+      (raw: unknown) => {
+        masterBusyRef.current = false
+        if (!aliveRef.current) return
+        setMasterBusy(false)
+        const code = parseVaultError(raw).code
+        setMasterSuccess(null)
+        setMasterError({
+          text: t(vaultErrorMessageKey(code)),
+          field: code === 'bad_passphrase' ? 'current' : null,
+        })
       },
     )
   }
@@ -1801,136 +1904,202 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
             title={t('settings.securityTitle')}
             effect={t('settings.securityEffect')}
           >
-            <form
-              className="settings-block-form settings-security-form"
-              noValidate
-              onSubmit={submitMasterPassphrase}
-              onKeyDown={onFormKeyDown}
-              aria-busy={masterBusy ? true : undefined}
+            {/* 加密方式状态行（F2）：主口令加密 / Windows 账户加密（无主口令）。 */}
+            <div
+              className="settings-row settings-row-block"
+              data-testid="settings-vault-key-source"
             >
-              <div className="settings-row settings-row-block">
-                <div className="settings-row-text">
-                  <span className="settings-label">{t('settings.changeMaster')}</span>
-                  <p className="settings-description" id={masterHintId}>
-                    {t('settings.changeMasterHint')}
-                  </p>
-                </div>
-                <div className="settings-security-fields">
-                  <div className="settings-security-field settings-security-field-current">
-                    <label className="settings-history-label" htmlFor={currentPassphraseId}>
-                      {t('settings.currentPassphrase')}
-                    </label>
-                    <input
-                      ref={currentPassphraseRef}
-                      id={currentPassphraseId}
-                      className="input settings-security-input"
-                      type="password"
-                      autoComplete="current-password"
-                      value={currentPassphrase}
-                      readOnly={masterBusy}
-                      aria-invalid={
-                        masterError?.field === 'current' ? true : undefined
-                      }
-                      aria-describedby={
-                        masterError?.field === 'current'
-                          ? `${masterHintId} ${masterErrorId}`
-                          : masterHintId
-                      }
-                      onChange={(event) => {
-                        setCurrentPassphrase(event.target.value)
-                        setMasterError(null)
-                        setMasterSuccess(null)
-                      }}
-                    />
-                  </div>
-                  <div className="settings-security-field">
-                    <label className="settings-history-label" htmlFor={newPassphraseId}>
-                      {t('settings.newPassphrase')}
-                    </label>
-                    <input
-                      ref={newPassphraseRef}
-                      id={newPassphraseId}
-                      className="input settings-security-input"
-                      type="password"
-                      autoComplete="new-password"
-                      value={newPassphrase}
-                      readOnly={masterBusy}
-                      aria-invalid={masterError?.field === 'new' ? true : undefined}
-                      aria-describedby={
-                        masterError?.field === 'new'
-                          ? `${masterHintId} ${masterErrorId}`
-                          : masterHintId
-                      }
-                      onChange={(event) => {
-                        setNewPassphrase(event.target.value)
-                        setMasterError(null)
-                        setMasterSuccess(null)
-                      }}
-                    />
-                  </div>
-                  <div className="settings-security-field">
-                    <label
-                      className="settings-history-label"
-                      htmlFor={confirmNewPassphraseId}
-                    >
-                      {t('settings.confirmNewPassphrase')}
-                    </label>
-                    <input
-                      ref={confirmNewPassphraseRef}
-                      id={confirmNewPassphraseId}
-                      className="input settings-security-input"
-                      type="password"
-                      autoComplete="new-password"
-                      value={confirmNewPassphrase}
-                      readOnly={masterBusy}
-                      aria-invalid={
-                        masterError?.field === 'confirm' ? true : undefined
-                      }
-                      aria-describedby={
-                        masterError?.field === 'confirm'
-                          ? `${masterHintId} ${masterErrorId}`
-                          : masterHintId
-                      }
-                      onChange={(event) => {
-                        setConfirmNewPassphrase(event.target.value)
-                        setMasterError(null)
-                        setMasterSuccess(null)
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-              {masterError !== null && (
-                <p
-                  className="settings-field-error"
-                  id={masterErrorId}
-                  role="alert"
-                  data-testid="settings-change-master-error"
-                >
-                  {masterError.text}
+              <div className="settings-row-text">
+                <span className="settings-label">{t('settings.encryptionMode')}</span>
+                <p className="settings-description">
+                  {keySource === 'machine'
+                    ? t('settings.keySourceMachine')
+                    : t('settings.keySourcePassphrase')}
                 </p>
-              )}
-              <div className="settings-action-row">
-                <span
-                  className="settings-action-status"
-                  role="status"
-                  data-testid="settings-change-master-status"
-                >
-                  {masterSuccess ?? ''}
-                </span>
-                <button
-                  type="submit"
-                  className="btn btn-primary settings-action-primary"
-                  data-testid="settings-change-master"
-                  disabled={masterBusy}
-                  aria-disabled={masterBusy ? true : undefined}
-                >
-                  {masterBusy
-                    ? t('settings.changeMasterBusy')
-                    : t('settings.changeMaster')}
-                </button>
               </div>
+            </div>
+            {keySource === 'machine' ? (
+              /* 机器库（F2）：无既有口令表单；入口为「设置主口令」升级对话框。 */
+              <div className="settings-block-form">
+                <div className="settings-row settings-row-block">
+                  <div className="settings-row-text">
+                    <span className="settings-label">{t('settings.masterPassphrase')}</span>
+                    <p className="settings-description">
+                      {t('settings.machineVaultHint')}
+                    </p>
+                  </div>
+                </div>
+                <div className="settings-action-row">
+                  <span
+                    className="settings-action-status"
+                    role="status"
+                    data-testid="settings-change-master-status"
+                  >
+                    {masterSuccess ?? ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary settings-action-primary"
+                    data-testid="settings-set-master"
+                    disabled={masterBusy}
+                    aria-disabled={masterBusy ? true : undefined}
+                    onClick={() => {
+                      setMasterError(null)
+                      setMasterSuccess(null)
+                      setMasterDialog('set')
+                    }}
+                  >
+                    {t('settings.setMaster')}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form
+                className="settings-block-form settings-security-form"
+                noValidate
+                onSubmit={submitMasterPassphrase}
+                onKeyDown={onFormKeyDown}
+                aria-busy={masterBusy ? true : undefined}
+              >
+                <div className="settings-row settings-row-block">
+                  <div className="settings-row-text">
+                    <span className="settings-label">{t('settings.changeMaster')}</span>
+                    <p className="settings-description" id={masterHintId}>
+                      {t('settings.changeMasterHint')}
+                    </p>
+                  </div>
+                  <div className="settings-security-fields">
+                    <div className="settings-security-field settings-security-field-current">
+                      <label className="settings-history-label" htmlFor={currentPassphraseId}>
+                        {t('settings.currentPassphrase')}
+                      </label>
+                      <input
+                        ref={currentPassphraseRef}
+                        id={currentPassphraseId}
+                        className="input settings-security-input"
+                        type="password"
+                        autoComplete="current-password"
+                        value={currentPassphrase}
+                        readOnly={masterBusy}
+                        aria-invalid={
+                          masterError?.field === 'current' ? true : undefined
+                        }
+                        aria-describedby={
+                          masterError?.field === 'current'
+                            ? `${masterHintId} ${masterErrorId}`
+                            : masterHintId
+                        }
+                        onChange={(event) => {
+                          setCurrentPassphrase(event.target.value)
+                          setMasterError(null)
+                          setMasterSuccess(null)
+                        }}
+                      />
+                    </div>
+                    <div className="settings-security-field">
+                      <label className="settings-history-label" htmlFor={newPassphraseId}>
+                        {t('settings.newPassphrase')}
+                      </label>
+                      <input
+                        ref={newPassphraseRef}
+                        id={newPassphraseId}
+                        className="input settings-security-input"
+                        type="password"
+                        autoComplete="new-password"
+                        value={newPassphrase}
+                        readOnly={masterBusy}
+                        aria-invalid={masterError?.field === 'new' ? true : undefined}
+                        aria-describedby={
+                          masterError?.field === 'new'
+                            ? `${masterHintId} ${masterErrorId}`
+                            : masterHintId
+                        }
+                        onChange={(event) => {
+                          setNewPassphrase(event.target.value)
+                          setMasterError(null)
+                          setMasterSuccess(null)
+                        }}
+                      />
+                    </div>
+                    <div className="settings-security-field">
+                      <label
+                        className="settings-history-label"
+                        htmlFor={confirmNewPassphraseId}
+                      >
+                        {t('settings.confirmNewPassphrase')}
+                      </label>
+                      <input
+                        ref={confirmNewPassphraseRef}
+                        id={confirmNewPassphraseId}
+                        className="input settings-security-input"
+                        type="password"
+                        autoComplete="new-password"
+                        value={confirmNewPassphrase}
+                        readOnly={masterBusy}
+                        aria-invalid={
+                          masterError?.field === 'confirm' ? true : undefined
+                        }
+                        aria-describedby={
+                          masterError?.field === 'confirm'
+                            ? `${masterHintId} ${masterErrorId}`
+                            : masterHintId
+                        }
+                        onChange={(event) => {
+                          setConfirmNewPassphrase(event.target.value)
+                          setMasterError(null)
+                          setMasterSuccess(null)
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+                {masterError !== null && masterDialog === null && (
+                  <p
+                    className="settings-field-error"
+                    id={masterErrorId}
+                    role="alert"
+                    data-testid="settings-change-master-error"
+                  >
+                    {masterError.text}
+                  </p>
+                )}
+                <div className="settings-action-row">
+                  <span
+                    className="settings-action-status"
+                    role="status"
+                    data-testid="settings-change-master-status"
+                  >
+                    {masterSuccess ?? ''}
+                  </span>
+                  {/* 移除主口令（F2）：确认对话框照设计文案，确认后输入当前口令验证。 */}
+                  <button
+                    type="button"
+                    className="btn settings-action-secondary"
+                    data-testid="settings-remove-master"
+                    disabled={masterBusy}
+                    aria-disabled={masterBusy ? true : undefined}
+                    onClick={() => {
+                      setMasterError(null)
+                      setMasterSuccess(null)
+                      setMasterDialog('removeConfirm')
+                    }}
+                  >
+                    {t('settings.removeMaster')}
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-primary settings-action-primary"
+                    data-testid="settings-change-master"
+                    disabled={masterBusy}
+                    aria-disabled={masterBusy ? true : undefined}
+                  >
+                    {masterBusy
+                      ? t('settings.changeMasterBusy')
+                      : t('settings.changeMaster')}
+                  </button>
+                </div>
             </form>
+            )}
 
             <div className="settings-backups-head">
               <span className="settings-label">{t('settings.backupsTitle')}</span>
@@ -1993,6 +2162,12 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                         {' · '}
                         {formatBackupTime(backup.modified_at_ms)}
                       </span>
+                      {/* 机器加密库的备份仅本机本账户可恢复（F2）：随条目注明。 */}
+                      {backup.kind === 'vault' && keySource === 'machine' && (
+                        <span className="settings-backup-note">
+                          {t('vault.backupMachineNote')}
+                        </span>
+                      )}
                     </div>
                     <div className="settings-backup-actions">
                       <button
@@ -2162,6 +2337,34 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
         onCancel={() => setPendingMasterChange(null)}
         onConfirm={performMasterChange}
       />
+      {/* 移除主口令确认（F2）：文案照设计；确认后进入当前口令验证对话框。 */}
+      <ConfirmDialog
+        open={masterDialog === 'removeConfirm'}
+        title={t('settings.removeMaster')}
+        message={t('settings.removeMasterConfirm')}
+        confirmLabel={t('settings.removeMasterConfirmAction')}
+        onCancel={() => setMasterDialog(null)}
+        onConfirm={() => setMasterDialog('removePrompt')}
+      />
+      {/* 设置/移除主口令输入对话框（F2）：busy 期间不可关闭；失败保留输入与
+       * 错误，成功后关闭并刷新加密方式状态行。 */}
+      {(masterDialog === 'set' || masterDialog === 'removePrompt') && (
+        <MasterPassphraseDialog
+          kind={masterDialog === 'set' ? 'set' : 'remove'}
+          busy={masterBusy}
+          error={masterError}
+          onSubmit={(input) => {
+            if (input.kind === 'set') performSetMaster(input)
+            else performRemoveMaster(input)
+          }}
+          onEdit={() => setMasterError(null)}
+          onCancel={() => {
+            if (masterBusyRef.current) return
+            setMasterDialog(null)
+            setMasterError(null)
+          }}
+        />
+      )}
       {/* 备份删除确认（应用内，无原生弹窗）；只删除列表中的文件名。 */}
       <ConfirmDialog
         open={pendingBackupDelete !== null}
@@ -2174,5 +2377,225 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
         }}
       />
     </OverlayBackdrop>
+  )
+}
+
+/**
+ * F2 主口令对话框：set=机器库设置主口令（新口令 + 确认 + ≥12 提示）；
+ * remove=移除主口令前的当前口令验证（后端以磁盘解密校验，限速同修改主口令）。
+ * 与 ConfirmDialog 同族（alertdialog 栈仲裁、Esc=取消、背板不关闭、阻断全局
+ * 快捷键冒泡）；busy 期间不可关闭；后端错误由调用方经 error 下发，字段编辑
+ * 即清除。口令仅存在于本组件表单状态，提交一次性上行。
+ */
+type MasterDialogError = {
+  text: string
+  field: 'current' | 'new' | 'confirm' | null
+} | null
+
+function MasterPassphraseDialog({
+  kind,
+  busy,
+  error,
+  onSubmit,
+  onEdit,
+  onCancel,
+}: {
+  kind: 'set' | 'remove'
+  busy: boolean
+  error: MasterDialogError
+  onSubmit: (input: { kind: 'set'; next: string } | { kind: 'remove'; current: string }) => void
+  onEdit: () => void
+  onCancel: () => void
+}) {
+  const { t } = useTranslation()
+  const { isTop, zIndex } = useAlertDialogLayer(true)
+  const currentRef = useRef<HTMLInputElement>(null)
+  const newRef = useRef<HTMLInputElement>(null)
+  const confirmRef = useRef<HTMLInputElement>(null)
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [localError, setLocalError] = useState<MasterDialogError>(null)
+  const shownError = localError ?? error
+  const cancelRef = useRef(onCancel)
+  useEffect(() => {
+    cancelRef.current = onCancel
+  })
+
+  // 初始焦点落第一个输入框；仅顶层处理 Esc（与 ConfirmDialog 同纪律）。
+  useEffect(() => {
+    if (!isTop) return
+    currentRef.current?.focus()
+    newRef.current?.focus()
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.isComposing) return
+      cancelRef.current()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [isTop])
+
+  const edit = (
+    setter: (value: string) => void,
+  ): React.ChangeEventHandler<HTMLInputElement> =>
+    (event) => {
+      setter(event.target.value)
+      setLocalError(null)
+      onEdit()
+    }
+
+  const submit = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    if (busy) return
+    if (kind === 'set') {
+      if (next === '') {
+        setLocalError({ text: t('vault.passwordEmpty'), field: 'new' })
+        newRef.current?.focus()
+        return
+      }
+      if (Array.from(next).length < 12) {
+        setLocalError({ text: t('vault.weakPassphrase'), field: 'new' })
+        newRef.current?.focus()
+        return
+      }
+      if (next !== confirm) {
+        setLocalError({ text: t('vault.confirmMismatch'), field: 'confirm' })
+        confirmRef.current?.focus()
+        return
+      }
+      onSubmit({ kind: 'set', next })
+      return
+    }
+    if (current === '') {
+      setLocalError({ text: t('vault.passwordEmpty'), field: 'current' })
+      currentRef.current?.focus()
+      return
+    }
+    onSubmit({ kind: 'remove', current })
+  }
+
+  const fieldInvalid = (field: 'current' | 'new' | 'confirm'): boolean =>
+    shownError !== null && shownError.field === field
+
+  const describedBy = (field: 'current' | 'new' | 'confirm'): string | undefined =>
+    fieldInvalid(field) ? 'master-dialog-error' : undefined
+
+  return (
+    <div
+      className="overlay-backdrop"
+      style={{ zIndex }}
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      <form
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={kind === 'set' ? t('settings.setMaster') : t('settings.removeMaster')}
+        className="overlay-panel confirm-dialog master-dialog"
+        noValidate
+        onSubmit={submit}
+        onKeyDown={(e) => {
+          // 阻断全局快捷键冒泡（App Enter/Ctrl+N 等不在对话框内接管）；
+          // 输入法组合态 Enter 交给输入法（不提交）。
+          if (e.key === 'Enter' && e.nativeEvent.isComposing) {
+            e.preventDefault()
+            return
+          }
+          if (e.key === 'Enter' || e.ctrlKey || e.metaKey || e.altKey) {
+            e.stopPropagation()
+          }
+        }}
+      >
+        <h2 className="overlay-title">
+          {kind === 'set' ? t('settings.setMaster') : t('settings.removeMaster')}
+        </h2>
+        {kind === 'set' && (
+          <p className="overlay-hint">{t('vault.passphrasePolicy')}</p>
+        )}
+        {kind === 'remove' && (
+          <p className="overlay-hint">{t('settings.removeMasterPromptHint')}</p>
+        )}
+        {kind === 'remove' && (
+          <div className="field">
+            <label className="field-label" htmlFor="master-dialog-current">
+              {t('settings.currentPassphrase')}
+            </label>
+            <input
+              ref={currentRef}
+              id="master-dialog-current"
+              className="input"
+              type="password"
+              autoComplete="current-password"
+              value={current}
+              readOnly={busy}
+              aria-invalid={fieldInvalid('current') ? true : undefined}
+              aria-describedby={describedBy('current')}
+              onChange={edit(setCurrent)}
+            />
+          </div>
+        )}
+        {kind === 'set' && (
+          <>
+            <div className="field">
+              <label className="field-label" htmlFor="master-dialog-new">
+                {t('settings.newPassphrase')}
+              </label>
+              <input
+                ref={newRef}
+                id="master-dialog-new"
+                className="input"
+                type="password"
+                autoComplete="new-password"
+                value={next}
+                readOnly={busy}
+                aria-invalid={fieldInvalid('new') ? true : undefined}
+                aria-describedby={describedBy('new')}
+                onChange={edit(setNext)}
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="master-dialog-confirm">
+                {t('settings.confirmNewPassphrase')}
+              </label>
+              <input
+                ref={confirmRef}
+                id="master-dialog-confirm"
+                className="input"
+                type="password"
+                autoComplete="new-password"
+                value={confirm}
+                readOnly={busy}
+                aria-invalid={fieldInvalid('confirm') ? true : undefined}
+                aria-describedby={describedBy('confirm')}
+                onChange={edit(setConfirm)}
+              />
+            </div>
+          </>
+        )}
+        {shownError !== null && (
+          <p className="field-error" id="master-dialog-error" role="alert">
+            {shownError.text}
+          </p>
+        )}
+        <div className="overlay-actions">
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={onCancel}
+          >
+            {t('confirm.cancel')}
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={busy}>
+            {busy
+              ? kind === 'set'
+                ? t('settings.setMasterBusy')
+                : t('settings.removeMasterBusy')
+              : kind === 'set'
+                ? t('settings.setMaster')
+                : t('settings.removeMasterConfirmAction')}
+          </button>
+        </div>
+      </form>
+    </div>
   )
 }

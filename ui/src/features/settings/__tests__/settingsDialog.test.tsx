@@ -3075,3 +3075,201 @@ describe('CSS 规格', () => {
     expect(contrastRatio(lightNote, lightCell)).toBeGreaterThanOrEqual(8)
   })
 })
+
+describe('安全分区：加密方式与免主口令（F2）', () => {
+  function security(): HTMLElement {
+    return section('security')
+  }
+
+  function keySourceRow(): HTMLElement {
+    return within(security()).getByTestId('settings-vault-key-source')
+  }
+
+  it('口令库（快照缺失按口令库兜底）：状态行「主口令加密」+ 修改/移除两个入口', async () => {
+    openDialog()
+    const row = await within(security()).findByTestId('settings-vault-key-source')
+    expect(row.textContent).toContain('加密方式')
+    expect(row.textContent).toContain('主口令加密')
+    expect(within(security()).getByRole('button', { name: '修改主口令' })).toBeTruthy()
+    expect(within(security()).getByTestId('settings-remove-master')).toBeTruthy()
+    expect(within(security()).queryByTestId('settings-set-master')).toBeNull()
+  })
+
+  it('机器库：状态行「Windows 账户加密（无主口令）」，仅显示「设置主口令」，不渲染口令表单', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        return { status: 'unlocked', key_source: 'machine' }
+      }
+      return undefined
+    })
+    openDialog()
+    await waitFor(() =>
+      expect(keySourceRow().textContent).toContain('Windows 账户加密（无主口令）'),
+    )
+    expect(within(security()).getByTestId('settings-set-master')).toBeTruthy()
+    expect(within(security()).queryByRole('button', { name: '修改主口令' })).toBeNull()
+    expect(within(security()).queryByTestId('settings-remove-master')).toBeNull()
+    expect(within(security()).queryByLabelText('当前主口令')).toBeNull()
+  })
+
+  it('机器库设置主口令：对话框新口令+确认+≥12 提示；成功后状态行更新为「主口令加密」', async () => {
+    let statusCalls = 0
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        statusCalls += 1
+        // 打开设置时为机器库；设置主口令成功后的刷新返回口令库。
+        return {
+          status: 'unlocked',
+          key_source: statusCalls > 1 ? 'passphrase' : 'machine',
+        }
+      }
+      return undefined
+    })
+    openDialog()
+    await waitFor(() =>
+      expect(keySourceRow().textContent).toContain('Windows 账户加密（无主口令）'),
+    )
+    fireEvent.click(within(security()).getByTestId('settings-set-master'))
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('设置主口令')
+    expect(dialog.textContent).toContain('主口令至少 12 个字符。')
+
+    // 弱口令本地拦截：不调用后端
+    fireEvent.change(within(dialog).getByLabelText('新主口令'), {
+      target: { value: 'short-pass1' },
+    })
+    fireEvent.change(within(dialog).getByLabelText('确认新主口令'), {
+      target: { value: 'short-pass1' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: '设置主口令' }))
+    expect(within(dialog).getByRole('alert').textContent).toBe('主口令至少 12 个字符。')
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'vault_set_master'),
+    ).toBe(false)
+
+    // 合法提交 → vault_set_master {newPassword}（camelCase）
+    fireEvent.change(within(dialog).getByLabelText('新主口令'), {
+      target: { value: 'next-passphrase-1' },
+    })
+    fireEvent.change(within(dialog).getByLabelText('确认新主口令'), {
+      target: { value: 'next-passphrase-1' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: '设置主口令' }))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_set_master', {
+        newPassword: 'next-passphrase-1',
+      }),
+    )
+    await waitFor(() =>
+      expect(keySourceRow().textContent).toContain('主口令加密'),
+    )
+    expect(
+      within(security()).getByTestId('settings-change-master-status').textContent,
+    ).toBe('主口令已设置，下次打开应用需输入主口令。')
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('口令库移除主口令：确认文案照设计 → 当前口令验证 → vault_remove_master {currentPassword}；成功后状态行更新', async () => {
+    let statusCalls = 0
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        statusCalls += 1
+        // 打开设置时为口令库；移除主口令成功后的刷新返回机器库。
+        return {
+          status: 'unlocked',
+          key_source: statusCalls > 1 ? 'machine' : 'passphrase',
+        }
+      }
+      return undefined
+    })
+    openDialog()
+    await within(security()).findByTestId('settings-vault-key-source')
+    fireEvent.click(within(security()).getByTestId('settings-remove-master'))
+
+    const confirmDialog = await screen.findByRole('alertdialog')
+    expect(confirmDialog.textContent).toContain(
+      '移除主口令后，凭证库改用当前 Windows 账户加密，无需口令即可打开；文件复制到其他电脑或其他账户将无法解密。确认移除？',
+    )
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认移除' }))
+
+    // 当前口令验证对话框；空口令本地拦截
+    const prompt = await screen.findByRole('alertdialog')
+    expect(within(prompt).getByLabelText('当前主口令')).toBeTruthy()
+    fireEvent.click(within(prompt).getByRole('button', { name: '确认移除' }))
+    expect(within(prompt).getByRole('alert').textContent).toBe('口令不能为空')
+    expect(
+      invokeMock.mock.calls.some(([command]) => command === 'vault_remove_master'),
+    ).toBe(false)
+
+    fireEvent.change(within(prompt).getByLabelText('当前主口令'), {
+      target: { value: 'current-passphrase' },
+    })
+    fireEvent.click(within(prompt).getByRole('button', { name: '确认移除' }))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_remove_master', {
+        currentPassword: 'current-passphrase',
+      }),
+    )
+    await waitFor(() =>
+      expect(keySourceRow().textContent).toContain('Windows 账户加密（无主口令）'),
+    )
+    expect(
+      within(security()).getByTestId('settings-change-master-status').textContent,
+    ).toBe('主口令已移除，打开应用无需口令。')
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('移除主口令当前口令错误：bad_passphrase 文案在对话框内显示且输入保留，不渲染后端 message', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_remove_master') {
+        throw { code: 'bad_passphrase', message: 'credential vault: bad passphrase' }
+      }
+      return undefined
+    })
+    openDialog()
+    await within(security()).findByTestId('settings-vault-key-source')
+    fireEvent.click(within(security()).getByTestId('settings-remove-master'))
+    const confirmDialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认移除' }))
+    const prompt = await screen.findByRole('alertdialog')
+    const input = within(prompt).getByLabelText('当前主口令') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'wrong-passphrase' } })
+    fireEvent.click(within(prompt).getByRole('button', { name: '确认移除' }))
+
+    const alert = await within(prompt).findByRole('alert')
+    expect(alert.textContent).toBe('主口令错误，请重试。')
+    expect(alert.textContent).not.toContain('credential vault')
+    expect(input.value).toBe('wrong-passphrase')
+    // 对话框打开期间内联表单不重复渲染错误
+    expect(within(security()).queryByRole('alert')).toBeNull()
+    // 取消关闭对话框：错误随之消失，表单可用
+    fireEvent.click(within(prompt).getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(within(security()).getByRole('button', { name: '修改主口令' })).toBeTruthy()
+  })
+
+  it('机器加密库备份条目附适用范围说明（仅本机本账户可恢复）', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        return { status: 'unlocked', key_source: 'machine' }
+      }
+      if (command === 'vault_list_backups') {
+        return [
+          {
+            name: 'vault.json.bak-1700000000000',
+            path: 'D:\\data\\vault.json.bak-1700000000000',
+            kind: 'vault',
+            modified_at_ms: 1_700_000_000_000,
+          },
+        ]
+      }
+      return undefined
+    })
+    openDialog()
+    const list = await within(security()).findByTestId('settings-backup-list')
+    expect(
+      within(list).getByText('此备份由当前 Windows 账户加密，仅本机本账户可恢复'),
+    ).toBeTruthy()
+  })
+})

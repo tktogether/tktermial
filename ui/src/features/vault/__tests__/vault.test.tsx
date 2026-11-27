@@ -25,12 +25,18 @@ import { useWorkspace, type Pane, type Tab } from '../../../stores/workspace'
 import { failureForCode } from '../../terminal/session'
 import {
   changeMasterPassphrase,
+  createVault,
   deleteVaultBackup,
   fetchBookmarksRecoveryNotice,
+  fetchVaultStatus,
   listVaultBackups,
   migrateLegacyVault,
   parseVaultError,
   rebuildVault,
+  removeMasterPassphrase,
+  setMasterPassphrase,
+  unlockMachineVault,
+  vaultErrorMessageKey,
 } from '../vault'
 import '../../../i18n'
 
@@ -613,13 +619,16 @@ describe('vault.ts 结构化错误与命令契约（G3）', () => {
       backup_bookmarks_file: null,
       cleared_bookmarks: 3,
     })
-    await expect(rebuildVault('new-master-passphrase')).resolves.toEqual({
+    await expect(
+      rebuildVault({ newPassword: 'new-master-passphrase', createMachine: false }),
+    ).resolves.toEqual({
       backup_vault_file: 'vault.json.bak-1',
       backup_bookmarks_file: null,
       cleared_bookmarks: 3,
     })
     expect(invokeMock).toHaveBeenCalledWith('vault_rebuild', {
       newPassword: 'new-master-passphrase',
+      createMachine: false,
     })
 
     await deleteVaultBackup('vault.json.bak-1')
@@ -632,6 +641,73 @@ describe('vault.ts 结构化错误与命令契约（G3）', () => {
       currentPassword: 'current-passphrase',
       newPassword: 'next-passphrase',
     })
+  })
+
+  it('F2 免主口令命令契约：vault_create(null)/unlock_machine/set_master/remove_master/rebuild(机器)', async () => {
+    await createVault(null)
+    expect(invokeMock).toHaveBeenCalledWith('vault_create', { password: null })
+
+    await unlockMachineVault()
+    expect(invokeMock).toHaveBeenCalledWith('vault_unlock_machine')
+
+    await setMasterPassphrase('next-passphrase')
+    expect(invokeMock).toHaveBeenCalledWith('vault_set_master', {
+      newPassword: 'next-passphrase',
+    })
+
+    await removeMasterPassphrase('current-passphrase')
+    expect(invokeMock).toHaveBeenCalledWith('vault_remove_master', {
+      currentPassword: 'current-passphrase',
+    })
+
+    invokeMock.mockResolvedValueOnce({
+      backup_vault_file: 'vault.json.bak-2',
+      backup_bookmarks_file: null,
+      cleared_bookmarks: 0,
+    })
+    await expect(
+      rebuildVault({ newPassword: null, createMachine: true }),
+    ).resolves.toEqual({
+      backup_vault_file: 'vault.json.bak-2',
+      backup_bookmarks_file: null,
+      cleared_bookmarks: 0,
+    })
+    expect(invokeMock).toHaveBeenCalledWith('vault_rebuild', {
+      newPassword: null,
+      createMachine: true,
+    })
+  })
+
+  it('F2 vault_status 快照：key_source 反序列化，缺失/未知按 passphrase 兜底', async () => {
+    invokeMock.mockResolvedValueOnce({ status: 'locked', key_source: 'machine' })
+    await expect(fetchVaultStatus()).resolves.toEqual({
+      status: 'locked',
+      keySource: 'machine',
+    })
+    invokeMock.mockResolvedValueOnce({ status: 'missing', key_source: 'none' })
+    await expect(fetchVaultStatus()).resolves.toEqual({
+      status: 'missing',
+      keySource: 'none',
+    })
+    invokeMock.mockResolvedValueOnce({ status: 'unlocked' })
+    await expect(fetchVaultStatus()).resolves.toEqual({
+      status: 'unlocked',
+      keySource: 'passphrase',
+    })
+    invokeMock.mockResolvedValueOnce({ status: 'locked', key_source: 'unexpected' })
+    await expect(fetchVaultStatus()).resolves.toEqual({
+      status: 'locked',
+      keySource: 'passphrase',
+    })
+  })
+
+  it('machine_key_unavailable 错误码映射为固定文案键', () => {
+    expect(vaultErrorMessageKey('machine_key_unavailable')).toBe(
+      'vault.machineKeyUnavailable',
+    )
+    expect(parseVaultError({ code: 'machine_key_unavailable', message: 'x' }).code).toBe(
+      'machine_key_unavailable',
+    )
   })
 
   it('listVaultBackups 按 snake_case 读取并容忍非数组应答', async () => {

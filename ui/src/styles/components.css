@@ -2827,6 +2827,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   overflow-wrap: anywhere;
 }
 .vault-backup-kind { font: 12px/1.5 var(--font-ui); color: var(--note-text); }
+/* 机器加密库备份的适用范围说明（F2）：与类别行同字号，弱化为说明文字。 */
+.vault-backup-note { font: 12px/1.5 var(--font-ui); color: var(--note-text); }
 .vault-backup-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .vault-backup-action {
   min-height: 32px;
@@ -3387,6 +3389,11 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   overflow-wrap: anywhere;
 }
 .settings-backup-meta {
+  font: 12px/1.5 var(--font-ui);
+  color: var(--note-text);
+}
+/* 机器加密库备份的适用范围说明（F2）：随条目弱化呈现。 */
+.settings-backup-note {
   font: 12px/1.5 var(--font-ui);
   color: var(--note-text);
 }

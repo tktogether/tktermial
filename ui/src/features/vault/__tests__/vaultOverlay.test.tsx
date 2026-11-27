@@ -320,7 +320,11 @@ describe('VaultOverlay 重建恢复与备份重试', () => {
     fireEvent.click(screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }))
     fireEvent.change(vaultInput(), { target: { value: 'new-master-passphrase' } })
     fireEvent.change(confirmInput(), { target: { value: 'new-master-passphrase' } })
-    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: '我已了解：重建后所有凭证无法使用，需要重新录入。',
+      }),
+    )
     fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
 
     const alert = await screen.findByRole('alert')
@@ -361,7 +365,11 @@ describe('VaultOverlay 重建恢复与备份重试', () => {
     fireEvent.click(screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }))
     fireEvent.change(vaultInput(), { target: { value: 'new-master-passphrase' } })
     fireEvent.change(confirmInput(), { target: { value: 'new-master-passphrase' } })
-    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: '我已了解：重建后所有凭证无法使用，需要重新录入。',
+      }),
+    )
     fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
 
     expect(
@@ -417,6 +425,13 @@ describe('VaultOverlay 备份并重建', () => {
     fireEvent.click(screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }))
   }
 
+  /** 重建确认复选框（F2 起重建页有两个复选框：加密方式 + 后果确认）。 */
+  function rebuildConfirmBox(): HTMLInputElement {
+    return screen.getByRole('checkbox', {
+      name: '我已了解：重建后所有凭证无法使用，需要重新录入。',
+    }) as HTMLInputElement
+  }
+
   it('重建页：提示文案与必选确认复选框，未勾选时提交禁用', () => {
     enterRebuild()
     expect(screen.getByRole('heading', { name: '备份并重建凭证库' })).toBeTruthy()
@@ -434,7 +449,7 @@ describe('VaultOverlay 备份并重建', () => {
     ).toBe(false)
   })
 
-  it('勾选后调用 vault_rebuild {newPassword}；成功展示备份名称、显示/删除与进入应用', async () => {
+  it('勾选后调用 vault_rebuild {newPassword, createMachine:false}；成功展示备份名称、显示/删除与进入应用', async () => {
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'vault_rebuild') {
         return {
@@ -449,9 +464,15 @@ describe('VaultOverlay 备份并重建', () => {
     enterRebuild()
     fireEvent.change(vaultInput(), { target: { value: 'new-master-passphrase' } })
     fireEvent.change(confirmInput(), { target: { value: 'new-master-passphrase' } })
-    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(rebuildConfirmBox())
     fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
 
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_rebuild', {
+        newPassword: 'new-master-passphrase',
+        createMachine: false,
+      }),
+    )
     expect(
       await screen.findByText('已备份旧凭证库并创建新库。'),
     ).toBeTruthy()
@@ -479,7 +500,7 @@ describe('VaultOverlay 备份并重建', () => {
     enterRebuild()
     fireEvent.change(vaultInput(), { target: { value: 'new-master-passphrase' } })
     fireEvent.change(confirmInput(), { target: { value: 'new-master-passphrase' } })
-    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(rebuildConfirmBox())
     fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
     expect(await screen.findByText('已备份旧凭证库并创建新库。')).toBeTruthy()
     const show = screen.getByRole('button', { name: '在资源管理器中显示备份' })
@@ -505,7 +526,7 @@ describe('VaultOverlay 备份并重建', () => {
     enterRebuild()
     fireEvent.change(vaultInput(), { target: { value: 'short-pass1' } })
     fireEvent.change(confirmInput(), { target: { value: 'short-pass1' } })
-    fireEvent.click(screen.getByRole('checkbox'))
+    fireEvent.click(rebuildConfirmBox())
     fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
     expect(screen.getByRole('alert').textContent).toBe('主口令至少 12 个字符。')
     expect(
@@ -715,5 +736,279 @@ describe('App 凭证库状态探测', () => {
     const notice = await screen.findByTestId('recovery-notice')
     expect(notice.textContent).toContain('bookmarks.json.bak-42')
     expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy()
+  })
+})
+
+describe('VaultOverlay 免主口令（F2）', () => {
+  function noMasterBox(): HTMLInputElement {
+    return screen.getByTestId('vault-create-no-master')
+      .querySelector('input') as HTMLInputElement
+  }
+
+  function rebuildSetMasterBox(): HTMLInputElement {
+    return screen.getByTestId('vault-rebuild-set-master')
+      .querySelector('input') as HTMLInputElement
+  }
+
+  it('创建页勾选「不设置主口令」：隐藏口令/确认输入并显示说明，提交 vault_create {password:null}', async () => {
+    const onUnlocked = vi.fn()
+    render(<VaultOverlay mode="create" onUnlocked={onUnlocked} />)
+    expect(screen.getByLabelText('主口令')).toBeTruthy()
+    expect(noMasterBox().checked).toBe(false)
+    fireEvent.click(noMasterBox())
+    expect(screen.queryByLabelText('主口令')).toBeNull()
+    expect(screen.queryByLabelText('确认口令')).toBeNull()
+    expect(screen.getByTestId('vault-no-master-hint').textContent).toBe(
+      '不设置主口令：凭证库使用当前 Windows 账户加密，打开应用直接进入；凭证库文件复制到其他电脑或其他账户将无法解密。以后可在设置中设置主口令。',
+    )
+    fireEvent.click(screen.getByRole('button', { name: '创建' }))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_create', { password: null }),
+    )
+    await waitFor(() => expect(onUnlocked).toHaveBeenCalledTimes(1))
+  })
+
+  it('创建页勾选态跳过口令校验（空口令不报「口令不能为空」）', async () => {
+    render(<VaultOverlay mode="create" onUnlocked={vi.fn()} />)
+    fireEvent.click(noMasterBox())
+    fireEvent.click(screen.getByRole('button', { name: '创建' }))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_create', { password: null }),
+    )
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('创建页取消勾选：恢复口令/确认输入与既有校验流程', async () => {
+    const onUnlocked = vi.fn()
+    render(<VaultOverlay mode="create" onUnlocked={onUnlocked} />)
+    fireEvent.click(noMasterBox())
+    expect(screen.queryByLabelText('主口令')).toBeNull()
+    fireEvent.click(noMasterBox())
+    expect(screen.getByLabelText('主口令')).toBeTruthy()
+    expect(screen.getByLabelText('确认口令')).toBeTruthy()
+    expect(screen.queryByTestId('vault-no-master-hint')).toBeNull()
+    fireEvent.change(vaultInput(), { target: { value: 'correct-passphrase' } })
+    fireEvent.change(confirmInput(), { target: { value: 'correct-passphrase' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建' }))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_create', {
+        password: 'correct-passphrase',
+      }),
+    )
+    await waitFor(() => expect(onUnlocked).toHaveBeenCalledTimes(1))
+  })
+
+  it('机器库解锁：不渲染口令输入，挂载即自动 vault_unlock_machine（加载态沿用 loading 文案）', async () => {
+    const pending = deferred<void>()
+    const onUnlocked = vi.fn()
+    invokeMock.mockImplementation((command: string) =>
+      command === 'vault_unlock_machine' ? pending.promise : Promise.resolve(undefined),
+    )
+    render(<VaultOverlay mode="unlock" onUnlocked={onUnlocked} keySource="machine" />)
+    expect(screen.queryByLabelText('主口令')).toBeNull()
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_unlock_machine'),
+    )
+    expect(screen.getByText('正在读取凭证库…')).toBeTruthy()
+    await act(async () => {
+      pending.resolve(undefined)
+      await pending.promise
+    })
+    await waitFor(() => expect(onUnlocked).toHaveBeenCalledTimes(1))
+  })
+
+  it('机器库解锁失败 machine_key_unavailable：错误文案 + 重试成功进入应用，不渲染后端 message', async () => {
+    invokeMock.mockRejectedValueOnce({
+      code: 'machine_key_unavailable',
+      message: 'dpapi decrypt failed',
+    })
+    const onUnlocked = vi.fn()
+    render(<VaultOverlay mode="unlock" onUnlocked={onUnlocked} keySource="machine" />)
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe(
+      '此凭证库由当前 Windows 账户加密，无法在当前环境解密（可能被复制自其他电脑或账户）。',
+    )
+    expect(screen.queryByText(/dpapi decrypt failed/)).toBeNull()
+    expect(screen.queryByLabelText('主口令')).toBeNull()
+    expect(screen.getByTestId('vault-machine-retry')).toBeTruthy()
+    expect(
+      screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }),
+    ).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId('vault-machine-retry'))
+    await waitFor(() => expect(onUnlocked).toHaveBeenCalledTimes(1))
+  })
+
+  it('机器库解锁失败 corrupt：既有损坏文案与重建入口；重建默认机器加密（免口令）', async () => {
+    invokeMock.mockRejectedValueOnce({ code: 'corrupt', message: 'vault corrupt' })
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} keySource="machine" />)
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      '凭证库文件损坏或无法读取。',
+    )
+    fireEvent.click(
+      screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }),
+    )
+    expect(screen.getByRole('heading', { name: '备份并重建凭证库' })).toBeTruthy()
+    expect(rebuildSetMasterBox().checked).toBe(false)
+    expect(screen.queryByLabelText('主口令')).toBeNull()
+    expect(screen.queryByText('主口令至少 12 个字符。')).toBeNull()
+  })
+
+  it('重建（机器库来源）：默认不设主口令，提交 vault_rebuild {newPassword:null, createMachine:true}；备份附机器说明', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_unlock_machine') {
+        throw { code: 'machine_key_unavailable', message: 'dpapi decrypt failed' }
+      }
+      if (command === 'vault_rebuild') {
+        return {
+          backup_vault_file: BACKUP_VAULT.name,
+          backup_bookmarks_file: null,
+          cleared_bookmarks: 0,
+        }
+      }
+      if (command === 'vault_list_backups') return [BACKUP_VAULT]
+      return undefined
+    })
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} keySource="machine" />)
+    await screen.findByRole('alert')
+    fireEvent.click(
+      screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }),
+    )
+    expect(rebuildSetMasterBox().checked).toBe(false)
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: '我已了解：重建后所有凭证无法使用，需要重新录入。',
+      }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_rebuild', {
+        newPassword: null,
+        createMachine: true,
+      }),
+    )
+    expect(await screen.findByText('已备份旧凭证库并创建新库。')).toBeTruthy()
+    expect(
+      screen.getByText('此备份由当前 Windows 账户加密，仅本机本账户可恢复'),
+    ).toBeTruthy()
+  })
+
+  it('重建（口令库来源）：默认勾选设置主口令，切换可改机器加密并隐藏口令输入', () => {
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} />)
+    fireEvent.click(
+      screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }),
+    )
+    expect(rebuildSetMasterBox().checked).toBe(true)
+    expect(screen.getByText('主口令至少 12 个字符。')).toBeTruthy()
+    expect(screen.getByLabelText('主口令')).toBeTruthy()
+    fireEvent.click(rebuildSetMasterBox())
+    expect(screen.queryByLabelText('主口令')).toBeNull()
+    expect(screen.queryByLabelText('确认口令')).toBeNull()
+    expect(screen.queryByText('主口令至少 12 个字符。')).toBeNull()
+    fireEvent.click(rebuildSetMasterBox())
+    expect(screen.getByLabelText('主口令')).toBeTruthy()
+  })
+
+  it('重建（口令库来源）勾选切换为机器加密：提交 vault_rebuild {newPassword:null, createMachine:true}', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_rebuild') {
+        return {
+          backup_vault_file: BACKUP_VAULT.name,
+          backup_bookmarks_file: null,
+          cleared_bookmarks: 0,
+        }
+      }
+      if (command === 'vault_list_backups') return [BACKUP_VAULT]
+      return undefined
+    })
+    render(<VaultOverlay mode="unlock" onUnlocked={vi.fn()} />)
+    fireEvent.click(
+      screen.getByRole('button', { name: '无法解锁？备份并重建凭证库' }),
+    )
+    fireEvent.click(rebuildSetMasterBox())
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: '我已了解：重建后所有凭证无法使用，需要重新录入。',
+      }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: '备份并重建' }))
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_rebuild', {
+        newPassword: null,
+        createMachine: true,
+      }),
+    )
+    // 被重建库为口令库：备份说明不出现（备份为口令加密形态）。
+    expect(
+      screen.queryByText('此备份由当前 Windows 账户加密，仅本机本账户可恢复'),
+    ).toBeNull()
+  })
+})
+
+describe('App 凭证库机器解锁（F2）', () => {
+  function backendMainUi(): void {
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'vault_status':
+          return { status: 'locked', key_source: 'machine' }
+        case 'bookmarks_list':
+        case 'groups_list':
+        case 'credentials_list':
+        case 'known_hosts_list':
+        case 'transfer_list':
+          return []
+        case 'shell_probe':
+          return 'pwsh'
+        default:
+          return undefined
+      }
+    })
+  }
+
+  it('locked+machine 自动调 vault_unlock_machine 成功后直接进入主界面，不显示口令输入', async () => {
+    backendMainUi()
+    render(<App />)
+    expect(await screen.findByTestId('vault-machine-unlock')).toBeTruthy()
+    expect(screen.queryByLabelText('主口令')).toBeNull()
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('vault_unlock_machine'),
+    )
+    expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: '解锁凭证库' })).toBeNull()
+  })
+
+  it('自动解锁失败 machine_key_unavailable：错误文案与重试，重试成功进入主界面', async () => {
+    let unlockCalls = 0
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'vault_status':
+          return { status: 'locked', key_source: 'machine' }
+        case 'vault_unlock_machine':
+          unlockCalls += 1
+          if (unlockCalls === 1) {
+            throw { code: 'machine_key_unavailable', message: 'dpapi decrypt failed' }
+          }
+          return undefined
+        case 'bookmarks_list':
+        case 'groups_list':
+        case 'credentials_list':
+        case 'known_hosts_list':
+        case 'transfer_list':
+          return []
+        case 'shell_probe':
+          return 'pwsh'
+        default:
+          return undefined
+      }
+    })
+    render(<App />)
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe(
+      '此凭证库由当前 Windows 账户加密，无法在当前环境解密（可能被复制自其他电脑或账户）。',
+    )
+    expect(screen.queryByLabelText('主口令')).toBeNull()
+    fireEvent.click(screen.getByTestId('vault-machine-retry'))
+    expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy()
+    expect(unlockCalls).toBe(2)
   })
 })

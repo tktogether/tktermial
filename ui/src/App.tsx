@@ -126,6 +126,7 @@ import {
   fetchBookmarksRecoveryNotice,
   fetchVaultStatus,
   type BookmarksRecoveryNotice,
+  type VaultKeySource,
   type VaultStatus,
 } from './features/vault/vault'
 import { writeClipboardText } from './features/terminal/clipboard'
@@ -273,6 +274,9 @@ function AppShell() {
   const [vaultStatus, setVaultStatus] = useState<'loading' | 'status-error' | VaultStatus>(
     'loading',
   )
+  // 密钥来源（F2）：machine 时解锁覆盖层走免口令自动解锁流；快照读取失败按
+  // 口令库呈现（既有解锁流兜底）。
+  const [vaultKeySource, setVaultKeySource] = useState<VaultKeySource>('passphrase')
   // 启动时主机目录损坏隔离通知（G2-01）：可关闭，不阻塞解锁/主流程。
   const [recoveryNotice, setRecoveryNotice] = useState<BookmarksRecoveryNotice | null>(
     null,
@@ -512,7 +516,10 @@ function AppShell() {
   const checkVaultStatus = useCallback((): void => {
     setVaultStatus('loading')
     void fetchVaultStatus().then(
-      (status) => setVaultStatus(status),
+      ({ status, keySource }) => {
+        setVaultKeySource(keySource)
+        setVaultStatus(status)
+      },
       () => setVaultStatus('status-error'),
     )
   }, [])
@@ -2021,6 +2028,7 @@ function AppShell() {
       <VaultOverlay
         mode={vaultStatus === 'missing' ? 'create' : 'unlock'}
         onUnlocked={() => setVaultStatus('unlocked')}
+        keySource={vaultKeySource}
         recoveryNotice={visibleRecoveryNotice}
         onDismissRecoveryNotice={dismissRecoveryNotice}
       />
