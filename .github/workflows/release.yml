@@ -71,6 +71,8 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBLIC_KEY: ${{ secrets.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_UPDATER_KEY_ID: ${{ secrets.TAURI_UPDATER_KEY_ID }}
         run: |
           if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY)) {
             throw '未配置 Secrets: TAURI_SIGNING_PRIVATE_KEY'
@@ -78,7 +80,25 @@ jobs:
           if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
             throw '未配置 Secrets: TAURI_SIGNING_PRIVATE_KEY_PASSWORD'
           }
-          Write-Host '签名密钥配置检查通过（未输出密钥内容）'
+          if ([string]::IsNullOrEmpty($env:TAURI_UPDATER_PUBLIC_KEY)) {
+            throw '未配置 Secrets: TAURI_UPDATER_PUBLIC_KEY'
+          }
+          if ([string]::IsNullOrEmpty($env:TAURI_UPDATER_KEY_ID)) {
+            throw '未配置 Secrets: TAURI_UPDATER_KEY_ID'
+          }
+          $config = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+          $expectedPublicKey = $config.plugins.updater.pubkey.Trim()
+          if ($env:TAURI_UPDATER_PUBLIC_KEY.Trim() -ne $expectedPublicKey) {
+            throw 'Secrets 中的 TAURI_UPDATER_PUBLIC_KEY 与 tauri.conf.json 的 updater pubkey 不一致'
+          }
+          $pubText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($expectedPublicKey))
+          $pubLine = (@(($pubText -split "`r?`n") | Where-Object { $_ -and $_ -notlike 'untrusted comment:*' })[0]).Trim()
+          $pubBytes = [Convert]::FromBase64String($pubLine)
+          $expectedKeyId = (-join ($pubBytes[2..9] | ForEach-Object { $_.ToString('X2') }))
+          if ($env:TAURI_UPDATER_KEY_ID.Trim().ToUpperInvariant() -ne $expectedKeyId) {
+            throw 'Secrets 中的 TAURI_UPDATER_KEY_ID 与 tauri.conf.json 的 updater pubkey 不一致'
+          }
+          Write-Host "签名密钥配置检查通过（未输出密钥内容；updater key id $expectedKeyId）"
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4

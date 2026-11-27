@@ -56,10 +56,12 @@ try {
 | --- | --- |
 | `TAURI_SIGNING_PRIVATE_KEY` | 私钥文件完整内容 |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥口令 |
+| `TAURI_UPDATER_PUBLIC_KEY` | `src-tauri/tauri.conf.json` 中 `plugins.updater.pubkey` 的完整 Base64 值 |
+| `TAURI_UPDATER_KEY_ID` | 公钥 key id，大写十六进制（当前为 `317704CB9C89AA8D`） |
 
-工作流仅通过 `${{ secrets.* }}` 引用这两个值，并在构建前检查其非空，不会输出内容。`GITHUB_TOKEN` 由 Actions 自动提供，发布工作流声明的 `contents: write` 权限即可满足创建草稿、编辑说明与上传附件的需要。
+工作流通过 `${{ secrets.* }}` 引用上述值，并在构建前检查非空、`TAURI_UPDATER_PUBLIC_KEY` 与配置逐字一致、`TAURI_UPDATER_KEY_ID` 与配置公钥解析结果一致；失败即中止发布。日志只输出 key id，不输出私钥、口令或完整公钥。`GITHUB_TOKEN` 由 Actions 自动提供，发布工作流声明的 `contents: write` 权限即可满足创建草稿、编辑说明与上传附件的需要。
 
-工作流只检查 Secrets 是否存在，不校验私钥与公钥是否匹配；该匹配校验必须在每次配置或轮换 Secrets 后按 1.4 手动执行。
+注意：GitHub Actions Secrets 为只写，创建后无法在页面或 API 读回，不能替代离线备份。公钥与 key id 同时保留在版本库配置与发布运行手册中；私钥与口令必须另有仓库外离线备份。工作流不校验私钥与公钥是否匹配；该匹配校验必须在每次配置或轮换 Secrets 后按 1.4 手动执行。
 
 ### 1.4 校验私钥与 pubkey 匹配
 
