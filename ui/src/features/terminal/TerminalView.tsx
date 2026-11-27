@@ -30,6 +30,7 @@ import { useTranslation } from 'react-i18next'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
+import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
 import {
   bindSession,
@@ -43,6 +44,7 @@ import {
   type TerminalSessionBinding,
 } from './session'
 import { pickRenderer } from './renderer'
+import { handleLinkActivation, setTerminalLinkHover } from './terminalLinks'
 import { isUpdatePromptOpen } from '../update/updateStore'
 import {
   pasteToSession,
@@ -265,6 +267,19 @@ export default function TerminalView({
       }
     }
 
+    // 链接识别与 Ctrl+点击打开（F5）：addon 内置 matcher 识别显式
+    // http(s)://（裸 www. 域为其已查证边界，见 terminalLinks.ts）；打开
+    // 门控（仅 Ctrl+左键）在 handler 内判定（0.12 起 provider 机制无
+    // activator 选项，xterm 6 核心把 MouseEvent 直接交给 handler）；
+    // hover/leave 只切容器指针类，不改文本、不叠加下划线。主窗与弹窗
+    // 终端共用本组件路径（SFTP 弹出窗无终端），一处挂载即全覆盖。
+    // 生命周期与 FitAddon 相同：loadAddon 挂载，term.dispose() 统一释放。
+    const webLinksAddon = new WebLinksAddon(handleLinkActivation, {
+      hover: () => setTerminalLinkHover(host, true),
+      leave: () => setTerminalLinkHover(host, false),
+    })
+    term.loadAddon(webLinksAddon)
+
     let disposed = false
     let binding: TerminalSessionBinding | null = null
     let resizeObserver: ResizeObserver | null = null
@@ -333,6 +348,9 @@ export default function TerminalView({
       resizeObserver = null
       binding?.dispose()
       binding = null
+      // F5：清悬停容器类（leave 回调不保证触发——如鼠标正悬停链接时卸载；
+      // addon 本体随 term.dispose() 释放）。
+      setTerminalLinkHover(host, false)
       host.removeEventListener('contextmenu', onContextMenu)
       host.removeEventListener('auxclick', onAuxClick)
       window.removeEventListener('resize', onWindowResize)

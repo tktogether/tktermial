@@ -74,6 +74,8 @@ pub fn run() {
       commands::session_hostkey_respond,
       // 本机 shell 探测（Round 10 D）
       commands::shell_probe,
+      // 外部链接打开（F5：终端 Ctrl+点击 URL，校验后 ShellExecuteW）
+      commands::open_external,
       // 当前会话弹出大窗口（F1 Task 2）
       commands::sftp_popout_open,
       // 凭证库口令交互（Task 11；G1 结构化错误与显式迁移/主口令轮换；

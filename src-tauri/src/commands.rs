@@ -4622,6 +4622,258 @@ mod local_probe_tests {
     }
 }
 
+// —— 外部链接打开（F5 终端链接识别与 Ctrl+点击） ——
+//
+// 终端内 Ctrl+点击 http(s) 链接的系统打开通道。校验与打开分离：
+// [`validate_open_external_url`] 为纯函数（命令层与单测共用，无 IO）；
+// [`open_url_in_shell`] 为 cfg(windows) 薄封装（单测不真实调用）。
+// URL 不写日志、错误不回显 URL 全文（最多含稳定短语与数字错误码）。
+
+/// 单个待打开 URL 的字符上限（F5）：浏览器/Shell 实践上限之内，防异常
+/// 超长输入直接进 Shell。
+pub const MAX_OPEN_EXTERNAL_URL_CHARS: usize = 2048;
+
+/// 校验待打开的外部 URL（F5）。返回 trim 后的 URL；错误为稳定短语，不含
+/// URL 全文。规则（决策：前后空白 trim 后合法即通过，以 trim 后的值打开）：
+/// - trim 后非空；
+/// - 不以反斜杠开头（UNC `\\server\share` 及任意反斜杠开头输入先于 scheme
+///   判定拒绝——合法 web URL 不会以反斜杠开头）；
+/// - 仅接受 `http://` 或 `https://` 前缀（ASCII 大小写不敏感）；裸 `www.`
+///   域不接受（前端 addon matcher 亦只匹配显式 scheme）；
+/// - 字符数 ≤ [`MAX_OPEN_EXTERNAL_URL_CHARS`]；
+/// - 不含 < 0x20 的控制字符与 0x7f（trim 只去掉首尾空白，串内控制字符在此
+///   拒绝，防换行/参数拆分注入）；其余字符不做白名单（URL 由系统 Shell 处理）。
+pub fn validate_open_external_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("invalid-url: empty"));
+    }
+    if trimmed.starts_with('\\') {
+        return Err(String::from("invalid-url: unc"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(String::from("invalid-url: scheme"));
+    }
+    if trimmed.chars().count() > MAX_OPEN_EXTERNAL_URL_CHARS {
+        return Err(String::from("invalid-url: too-long"));
+    }
+    if trimmed.chars().any(|c| c < ' ' || c == '\x7f') {
+        return Err(String::from("invalid-url: control-char"));
+    }
+    Ok(String::from(trimmed))
+}
+
+/// 用系统 Shell 打开 URL（F5，Windows 薄封装）：`ShellExecuteW(None, "open",
+/// <UTF-16 零结尾 URL>, None, None, SW_SHOWNORMAL)`。返回值 ≤ 32 视为失败
+/// （Shell 约定），错误只含短语与数字码（SE_ERR），不含 URL 内容。单测不
+/// 真实调用本函数；调用方（[`open_external`]）已先完成校验。
+#[cfg(windows)]
+fn open_url_in_shell(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // URL → UTF-16 零结尾（ShellExecuteW 要求宽字符串）。
+    let mut wide: Vec<u16> = url.encode_utf16().collect();
+    wide.push(0);
+    let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(), // hwnd：无父窗口
+            operation.as_ptr(),   // lpOperation: "open"
+            wide.as_ptr(),        // lpFile: URL
+            std::ptr::null(),     // lpParameters：无参数
+            std::ptr::null(),     // lpDirectory：无工作目录
+            SW_SHOWNORMAL,        // nShowCmd：正常显示
+        )
+    };
+    // HINSTANCE 为指针类型：Shell 约定返回值 > 32 为成功，≤ 32 为 SE_ERR 码。
+    let code = result as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("open-failed: se_err={code}"))
+    }
+}
+
+/// 非 Windows：明确不支持（不伪造平台能力），与本地路径打开入口语义一致。
+#[cfg(not(windows))]
+fn open_url_in_shell(_url: &str) -> Result<(), String> {
+    Err(String::from("unsupported-platform"))
+}
+
+/// 打开外部链接（F5）：终端 Ctrl+点击 URL 的系统打开通道。
+///
+/// 校验（[`validate_open_external_url`]）通过后经 ShellExecuteW 打开（见
+/// [`open_url_in_shell`]）；非 Windows 返回 `unsupported-platform`。失败为
+/// 固定短语（不含 URL 全文）；URL 不写日志。`app` 参数当前不使用
+/// （ShellExecuteW 无需应用句柄），保留以维持既定命令形态；异步 +
+/// `spawn_blocking` + 超时：Shell 首次调度的 COM 编组可能短暂阻塞，与本地
+/// IO 命令同纪律不占用命令线程。失败不做前端提示（决策：链接打开失败属
+/// 罕见环境问题，终端内无 toast 通道，不为此引入新 UI 面）。
+#[tauri::command]
+pub async fn open_external(_app: AppHandle, url: String) -> Result<(), String> {
+    let target = validate_open_external_url(&url)?;
+    match tokio::time::timeout(
+        LOCAL_LIST_TIMEOUT,
+        tokio::task::spawn_blocking(move || open_url_in_shell(&target)),
+    )
+    .await
+    {
+        Err(_) => Err(String::from("open-failed: timed out")),
+        Ok(Err(_)) => Err(String::from("open-failed: task failed")),
+        Ok(Ok(result)) => result,
+    }
+}
+
+#[cfg(test)]
+mod open_external_tests {
+    use super::{validate_open_external_url, MAX_OPEN_EXTERNAL_URL_CHARS};
+
+    /// 构造 `https://example.com/<重复 a>` 形态的 URL（长度可控）。
+    fn long_url(chars: usize) -> String {
+        // 前缀 "https://example.com/" 恰 20 字符。
+        format!("https://example.com/{}", "a".repeat(chars.saturating_sub(20)))
+    }
+
+    #[test]
+    fn accepts_http_and_https() {
+        assert_eq!(
+            validate_open_external_url("http://example.com"),
+            Ok(String::from("http://example.com"))
+        );
+        assert_eq!(
+            validate_open_external_url("https://example.com/a?b=c#d"),
+            Ok(String::from("https://example.com/a?b=c#d"))
+        );
+    }
+
+    #[test]
+    fn accepts_ascii_case_insensitive_scheme_and_keeps_original_case() {
+        assert_eq!(
+            validate_open_external_url("HTTP://EXAMPLE.COM/PATH"),
+            Ok(String::from("HTTP://EXAMPLE.COM/PATH"))
+        );
+        assert_eq!(
+            validate_open_external_url("Https://Example.com"),
+            Ok(String::from("Https://Example.com"))
+        );
+    }
+
+    #[test]
+    fn trims_surrounding_whitespace_and_returns_trimmed_value() {
+        assert_eq!(
+            validate_open_external_url("  https://example.com  "),
+            Ok(String::from("https://example.com"))
+        );
+        assert_eq!(
+            validate_open_external_url("\thttp://example.com\n"),
+            Ok(String::from("http://example.com"))
+        );
+    }
+
+    #[test]
+    fn rejects_non_http_schemes_and_bare_hosts() {
+        for input in [
+            "ftp://example.com",
+            "file:///C:/Windows",
+            "javascript:alert(1)",
+            "mailto:user@example.com",
+            "example.com",
+            "www.example.com",
+            "http:example.com",
+            "//example.com",
+        ] {
+            assert_eq!(
+                validate_open_external_url(input),
+                Err(String::from("invalid-url: scheme")),
+                "input should be rejected as bad scheme: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unc_and_leading_backslash() {
+        // 源码字面量对应运行时字符串：\\server\share、\\evil.com\c$。
+        for input in ["\\\\server\\share", "\\\\evil.com\\c$", "\\x"] {
+            assert_eq!(
+                validate_open_external_url(input),
+                Err(String::from("invalid-url: unc")),
+                "input should be rejected as unc: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_whitespace_only() {
+        assert_eq!(
+            validate_open_external_url(""),
+            Err(String::from("invalid-url: empty"))
+        );
+        assert_eq!(
+            validate_open_external_url("   \t\r\n"),
+            Err(String::from("invalid-url: empty"))
+        );
+    }
+
+    #[test]
+    fn rejects_overlong_url() {
+        assert_eq!(
+            validate_open_external_url(&long_url(MAX_OPEN_EXTERNAL_URL_CHARS)),
+            Ok(long_url(MAX_OPEN_EXTERNAL_URL_CHARS))
+        );
+        assert_eq!(
+            validate_open_external_url(&long_url(MAX_OPEN_EXTERNAL_URL_CHARS + 1)),
+            Err(String::from("invalid-url: too-long"))
+        );
+    }
+
+    #[test]
+    fn rejects_control_characters_inside_url() {
+        assert_eq!(
+            validate_open_external_url("https://example.com/\u{01}x"),
+            Err(String::from("invalid-url: control-char"))
+        );
+        assert_eq!(
+            validate_open_external_url("https://exa\nmple.com"),
+            Err(String::from("invalid-url: control-char"))
+        );
+        assert_eq!(
+            validate_open_external_url("https://example.com/\u{7f}"),
+            Err(String::from("invalid-url: control-char"))
+        );
+    }
+
+    #[test]
+    fn length_limit_counts_characters_not_bytes() {
+        // 2047 个双字节字符 + 前缀：字节超 2048 但字符数仍 ≤ 上限，应通过。
+        let prefix = "https://example.com/";
+        let body = "曲".repeat(MAX_OPEN_EXTERNAL_URL_CHARS - prefix.chars().count() - 1);
+        assert_eq!(
+            validate_open_external_url(&format!("{prefix}{body}")),
+            Ok(format!("{prefix}{body}"))
+        );
+    }
+
+    #[test]
+    fn error_phrases_never_contain_url_body() {
+        let overlong = long_url(MAX_OPEN_EXTERNAL_URL_CHARS + 1);
+        for (input, expected) in [
+            ("ftp://secret-host.example/leak", "invalid-url: scheme"),
+            ("\\\\secret-host\\share", "invalid-url: unc"),
+            (overlong.as_str(), "invalid-url: too-long"),
+            ("https://secret/\u{01}", "invalid-url: control-char"),
+        ] {
+            if let Err(message) = validate_open_external_url(input) {
+                assert_eq!(message, expected);
+                assert!(!message.contains("secret"), "error must not echo url: {message}");
+            } else {
+                panic!("input should be rejected: {input}");
+            }
+        }
+    }
+}
+
 // —— 临时文件（.part）扫描与受保护删除（F2b Task 1） ——
 //
 // 传输临时文件命名为 `{目标路径}.{transferId}.part`（见 [`part_path_for`]）。

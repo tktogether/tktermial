@@ -819,6 +819,10 @@ tr:hover .host-cell .copy-btn,
 }
 .terminal-host .xterm .xterm-viewport,
 .terminal-host .xterm .xterm-screen { background: var(--bg); }
+/* 终端链接悬停（F5）：WebLinksAddon hover/leave 回调切换的容器类——只切
+ * 指针光标；不改文本内容、不叠加下划线（下划线属终端渲染语义，应用层不
+ * 叠加 text-decoration 样式）。 */
+.terminal-host.tk-link-hover { cursor: pointer; }
 .split-divider {
   background: var(--line-strong);
   cursor: col-resize;
