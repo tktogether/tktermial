@@ -3425,6 +3425,17 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .settings-backup-delete { color: var(--danger-text); }
 .settings-backup-delete:hover { border-color: var(--danger-text); }
+/* 删除进行中（aria-disabled）保持可聚焦：文字回禁用 token，去掉悬停/按下
+ * 反馈；原 .btn:disabled 与其他 disabled 语义不受影响。 */
+.settings-backup-action[aria-disabled='true'] {
+  color: var(--disabled-text);
+  cursor: default;
+}
+.settings-backup-action[aria-disabled='true']:hover,
+.settings-backup-action[aria-disabled='true']:active {
+  background: var(--panel);
+  border-color: var(--line-strong);
+}
 .settings-backup-error-row {
   display: flex;
   align-items: center;
@@ -3541,16 +3552,17 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   gap: 4px;
 }
 .settings-update-check { min-width: 88px; height: 44px; }
-/* 检查进行中（aria-disabled）保持可聚焦：沿用全局禁用面/文字 token，仅去掉
- * 悬停/按下反馈，不改变主按钮自身 token（恢复后仍为 accent 面）。 */
-.settings-update-check[aria-disabled='true'] {
+/* 设置页主动作按钮忙碌或无改动（aria-disabled）时保持可聚焦：沿用全局
+ * 禁用面/文字 token，仅去掉悬停/按下反馈，不改变按钮自身 token（恢复后
+ * 仍为 accent 面）。 */
+.settings-dialog .settings-action-primary[aria-disabled='true'] {
   background: var(--disabled-surface);
   border-color: var(--line);
   color: var(--disabled-text);
   cursor: default;
 }
-.settings-update-check[aria-disabled='true']:hover,
-.settings-update-check[aria-disabled='true']:active {
+.settings-dialog .settings-action-primary[aria-disabled='true']:hover,
+.settings-dialog .settings-action-primary[aria-disabled='true']:active {
   background: var(--disabled-surface);
   border-color: var(--line);
 }

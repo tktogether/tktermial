@@ -501,6 +501,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
    */
   const applyBandwidth = (): void => {
     if (bandwidthBusyRef.current) return
+    if (bandwidthApplyDisabled) return
     const kbps = parseBandwidthInput(bandwidthDraft)
     if (kbps === null) {
       setBandwidthApplied(false)
@@ -527,9 +528,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
           setBandwidthDraft(String(kbps))
           setBandwidthApplied(true)
         }
-        // 应用成功后输入等于已生效值，按钮随即禁用；先把焦点移回输入，
-        // 避免焦点随禁用按钮落到面板/关闭键。
-        bandwidthInputRef.current?.focus()
+        // 按钮保持 aria-disabled 可聚焦：不回移焦点，避免设置内容滚动。
       },
       (error: unknown) => {
         bandwidthBusyRef.current = false
@@ -764,6 +763,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const submitDownload = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     if (downloadSaving) return
+    // 无改动（或已保存目录探测失败恢复后仍无改动）时按钮为 aria-disabled：
+    // 保持可聚焦，但不重复保存。
+    if (downloadSaveDisabled) return
     const trimmed = dirDraft.trim()
     if (trimmed === '') {
       if (downloadDir === null) return
@@ -774,7 +776,6 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
       setDownloadErrorDetail(null)
       setSavedProbeError(null)
       setDownloadSaved(true)
-      downloadInputRef.current?.focus()
       return
     }
     const platform = detectPathPlatform(navigator.userAgent)
@@ -803,7 +804,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
         setDirDraft(trimmed)
         setDownloadSaved(true)
         setSavedProbeError(null)
-        downloadInputRef.current?.focus()
+        // 按钮保持 aria-disabled 可聚焦：不回移焦点，避免设置内容滚动。
       },
       (error: unknown) => {
         if (!aliveRef.current) return
@@ -861,6 +862,8 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
 
   const submitHistory = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
+    // 无改动时按钮为 aria-disabled：保持可聚焦，但不重复保存。
+    if (historySaveDisabled) return
     const days = parseRetentionInput(
       daysDraft,
       RETENTION_DAYS_MIN,
@@ -884,9 +887,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
       setHistorySaved(false)
       return
     }
-    // 先把焦点移出保存按钮，再更新 store（按钮随即变为禁用），
-    // 不把焦点留给 body/关闭按钮。
-    daysInputRef.current?.focus()
+    // 保存按钮保持 aria-disabled 可聚焦：不预先移出焦点，避免设置内容滚动。
     useTransferHistoryStore.getState().setSettings({
       retentionDays: days,
       retentionCount: count,
@@ -1682,8 +1683,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   type="button"
                   className="btn btn-primary settings-action-primary settings-bandwidth-apply"
                   data-testid="settings-bandwidth-apply"
-                  disabled={bandwidthApplyDisabled}
-                  aria-disabled={bandwidthBusy ? true : undefined}
+                  aria-disabled={
+                    bandwidthBusy || bandwidthApplyDisabled || undefined
+                  }
                   onClick={applyBandwidth}
                 >
                   {t('settings.transferBandwidthApply')}
@@ -1892,8 +1894,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   type="submit"
                   className="btn btn-primary settings-action-primary"
                   data-testid="settings-download-save"
-                  disabled={downloadSaveDisabled}
-                  aria-disabled={downloadSaving ? true : undefined}
+                  aria-disabled={
+                    downloadSaving || downloadSaveDisabled || undefined
+                  }
                 >
                   {downloadSaving
                     ? t('settings.downloadSaving')
@@ -2039,7 +2042,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   type="submit"
                   className="btn btn-primary settings-action-primary"
                   data-testid="settings-history-save"
-                  disabled={historySaveDisabled}
+                  aria-disabled={historySaveDisabled || undefined}
                 >
                   {t('settings.save')}
                 </button>
@@ -2349,16 +2352,24 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                       <button
                         type="button"
                         className="btn settings-backup-action"
-                        disabled={deletingBackup === backup.name}
-                        onClick={() => revealBackup(backup.path)}
+                        aria-disabled={
+                          deletingBackup === backup.name || undefined
+                        }
+                        onClick={() => {
+                          if (deletingBackup === backup.name) return
+                          revealBackup(backup.path)
+                        }}
                       >
                         {t('vault.showBackup')}
                       </button>
                       <button
                         type="button"
                         className="btn settings-backup-action settings-backup-delete"
-                        disabled={deletingBackup === backup.name}
+                        aria-disabled={
+                          deletingBackup === backup.name || undefined
+                        }
                         onClick={() => {
+                          if (deletingBackup === backup.name) return
                           setBackupStatus(null)
                           setPendingBackupDelete(backup)
                         }}

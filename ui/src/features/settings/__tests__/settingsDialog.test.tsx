@@ -450,8 +450,12 @@ describe('默认渲染与分区范围', () => {
     )
     expect(
       (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
+        .getAttribute('aria-disabled'),
+    ).toBe('true')
+    expect(
+      (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
         .disabled,
-    ).toBe(true)
+    ).toBe(false)
     expect(
       (
         within(download).getByRole('button', {
@@ -877,7 +881,8 @@ describe('带宽限制', () => {
     expect(bandwidthInput().getAttribute('inputmode')).toBe('numeric')
     expect(within(transfer).getByText('KB/s')).toBeTruthy()
     expect(applyButton().textContent).toBe('应用')
-    expect(applyButton().disabled).toBe(true)
+    expect(applyButton().disabled).toBe(false)
+    expect(applyButton().getAttribute('aria-disabled')).toBe('true')
   })
 
   it('状态位于应用按钮左侧，应用按钮是控件行末项（右缘与参数列对齐）', () => {
@@ -934,7 +939,8 @@ describe('带宽限制', () => {
       verifySha256: false,
     })
     expect(bandwidthInput().value).toBe('512')
-    expect(applyButton().disabled).toBe(true)
+    expect(applyButton().disabled).toBe(false)
+    expect(applyButton().getAttribute('aria-disabled')).toBe('true')
   })
 
   it('后端失败：保持旧值与草稿，错误 role=alert，详情入 title', async () => {
@@ -963,6 +969,7 @@ describe('带宽限制', () => {
     expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toBeNull()
     expect(bandwidthInput().value).toBe('512')
     expect(applyButton().disabled).toBe(false)
+    expect(applyButton().getAttribute('aria-disabled')).toBeNull()
   })
 
   it('应用期间 aria-disabled 保留焦点并防重复，完成后恢复可用', async () => {
@@ -996,21 +1003,27 @@ describe('带宽限制', () => {
         screen.getByTestId('settings-bandwidth-applied').textContent,
       ).toBe('已应用'),
     )
-    expect(applyButton().getAttribute('aria-disabled')).toBeNull()
-    // 成功后按钮因“无改动”禁用，焦点先回到输入，避免落到面板/关闭键。
-    expect(document.activeElement).toBe(bandwidthInput())
+    expect(applyButton().getAttribute('aria-disabled')).toBe('true')
+    // 成功后按钮因“无改动”为 aria-disabled，但保持可聚焦，焦点不回移。
+    expect(applyButton().disabled).toBe(false)
+    expect(document.activeElement).toBe(applyButton())
     expect(useTransferSettingsStore.getState().settings.bandwidthKBps).toBe(1024)
   })
 
-  it('输入等于当前 store 且无错误时按钮禁用，改动后可用，改回再禁用', () => {
+  it('输入等于当前 store 且无错误时 aria-disabled，改动后可用，改回再标记', () => {
     setBandwidth(512)
     openDialog()
     expect(bandwidthInput().value).toBe('512')
-    expect(applyButton().disabled).toBe(true)
+    expect(applyButton().disabled).toBe(false)
+    expect(applyButton().getAttribute('aria-disabled')).toBe('true')
+    fireEvent.click(applyButton())
+    expect(bandwidthCalls()).toHaveLength(0)
     fireEvent.change(bandwidthInput(), { target: { value: '513' } })
     expect(applyButton().disabled).toBe(false)
+    expect(applyButton().getAttribute('aria-disabled')).toBeNull()
     fireEvent.change(bandwidthInput(), { target: { value: '512' } })
-    expect(applyButton().disabled).toBe(true)
+    expect(applyButton().disabled).toBe(false)
+    expect(applyButton().getAttribute('aria-disabled')).toBe('true')
   })
 
   it('与并发步进器互不影响，写盘保留全部字段', async () => {
@@ -1369,7 +1382,9 @@ describe('下载分区', () => {
     expect(storedJson('tk-download-settings')).toEqual({
       downloadDir: 'D:\\下载',
     })
-    expect(document.activeElement).toBe(input)
+    // 成功后按钮为 aria-disabled（无改动），但焦点仍留在按钮上，不滚动到顶部。
+    expect(document.activeElement).toBe(save)
+    expect(save.getAttribute('aria-disabled')).toBe('true')
 
     // 下一次修改清除“已保存”并回到“未保存”。
     fireEvent.change(input, { target: { value: 'D:\\另一个' } })
@@ -1444,7 +1459,8 @@ describe('下载分区', () => {
       name: '保存',
     }) as HTMLButtonElement
     expect(save.disabled).toBe(false)
-    // I1：保存可用时焦点落保存按钮（不落 body/关闭按钮）。
+    expect(save.getAttribute('aria-disabled')).toBeNull()
+    // 保存可用时焦点落保存按钮（不落 body/关闭按钮）。
     expect(document.activeElement).toBe(save)
   })
 
@@ -1461,9 +1477,22 @@ describe('下载分区', () => {
     expect(input.value).toBe('')
     expect(
       (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
+        .getAttribute('aria-disabled'),
+    ).toBe('true')
+    expect(
+      (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
         .disabled,
-    ).toBe(true)
+    ).toBe(false)
     expect(document.activeElement).toBe(input)
+    // 无改动时再次提交（按钮 aria-disabled 可聚焦）不触发目录探测。
+    fireEvent.click(
+      within(download).getByRole('button', { name: '保存' }),
+    )
+    expect(
+      invokeMock.mock.calls.filter(
+        ([command]) => command === 'local_check_writable_dir',
+      ),
+    ).toHaveLength(0)
   })
 
   it('清空输入保存回到系统默认，不把解析路径写入 store', async () => {
@@ -1518,8 +1547,8 @@ describe('下载分区', () => {
     )
     expect(
       (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(false)
+        .getAttribute('aria-disabled'),
+    ).toBeNull()
     expect(invokeMock).toHaveBeenCalledWith('local_check_writable_dir', {
       path: 'D:\\失效',
     })
@@ -1694,7 +1723,15 @@ describe('历史分区', () => {
     expect(days.getAttribute('aria-describedby')).toBe(hint.id)
     fireEvent.change(days, { target: { value: '10' } })
     fireEvent.change(count, { target: { value: '50' } })
-    fireEvent.click(within(history).getByRole('button', { name: '保存' }))
+    const save = within(history).getByRole('button', {
+      name: '保存',
+    }) as HTMLButtonElement
+    const setSettingsSpy = vi.spyOn(
+      useTransferHistoryStore.getState(),
+      'setSettings',
+    )
+    save.focus()
+    fireEvent.click(save)
 
     expect(useTransferHistoryStore.getState().settings).toEqual({
       retentionDays: 10,
@@ -1713,8 +1750,14 @@ describe('历史分区', () => {
     expect(
       within(history).getByTestId('settings-history-saved').textContent,
     ).toBe('已保存')
-    // I1：保存按钮随 store 更新变为禁用，焦点已在保留天数输入上。
-    expect(document.activeElement).toBe(days)
+    // 保存后按钮为 aria-disabled（无改动），但保持可聚焦，焦点不滚动到顶部。
+    expect(save.disabled).toBe(false)
+    expect(save.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(save)
+    // 无改动时再次点击不再写入 store。
+    fireEvent.click(save)
+    expect(setSettingsSpy).toHaveBeenCalledTimes(1)
+    setSettingsSpy.mockRestore()
     // M8：分区说明不同时显示“已保存”。
     expect(history.querySelector('.settings-section-effect')?.textContent).toBe(
       '保存后生效',
@@ -1760,7 +1803,8 @@ describe('历史分区', () => {
       name: '保存',
     }) as HTMLButtonElement
     expect(save.disabled).toBe(false)
-    // I1：保存可用时焦点落保存按钮。
+    expect(save.getAttribute('aria-disabled')).toBeNull()
+    // 保存可用时焦点落保存按钮。
     expect(document.activeElement).toBe(save)
 
     fireEvent.change(days, { target: { value: '30' } })
@@ -1776,10 +1820,11 @@ describe('历史分区', () => {
       within(history).getByRole('button', { name: '恢复默认值' }),
     )
     expect(days.value).toBe('30')
-    expect(
-      (within(history).getByRole('button', { name: '保存' }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(true)
+    const save = within(history).getByRole('button', {
+      name: '保存',
+    }) as HTMLButtonElement
+    expect(save.disabled).toBe(false)
+    expect(save.getAttribute('aria-disabled')).toBe('true')
     expect(document.activeElement).toBe(days)
   })
 
@@ -2625,7 +2670,7 @@ describe('安全分区：备份列表', () => {
     ).toBe('已删除备份。')
   })
 
-  it('删除请求进行中：行级按钮显示删除中并禁用', async () => {
+  it('删除请求进行中：行级按钮显示删除中并保留焦点', async () => {
     const pending = deferred<undefined>()
     invokeMock.mockImplementation((command: string) => {
       if (command === 'vault_list_backups') return Promise.resolve([vaultBackup])
@@ -2636,14 +2681,37 @@ describe('安全分区：备份列表', () => {
     const row = await within(security()).findByTestId(
       `settings-backup-${vaultBackup.name}`,
     )
-    fireEvent.click(within(row).getByRole('button', { name: '删除备份' }))
+    const deleteButton = within(row).getByRole('button', {
+      name: '删除备份',
+    }) as HTMLButtonElement
+    deleteButton.focus()
+    fireEvent.click(deleteButton)
     const dialog = await screen.findByRole('alertdialog')
     fireEvent.click(within(dialog).getByRole('button', { name: '删除备份' }))
 
-    const deleting = await within(security()).findByRole('button', {
+    const deleting = (await within(security()).findByRole('button', {
       name: '删除中…',
-    })
-    expect((deleting as HTMLButtonElement).disabled).toBe(true)
+    })) as HTMLButtonElement
+    // 不用 disabled：确认框关闭后焦点回到该行删除按钮（aria-disabled 可聚焦）。
+    expect(deleting.disabled).toBe(false)
+    expect(deleting.hasAttribute('disabled')).toBe(false)
+    expect(deleting.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(deleting)
+
+    // 删除中同一行的“显示备份”不打开 reveal，删除也不重复确认。
+    const show = within(row).getByRole('button', {
+      name: '在资源管理器中显示备份',
+    }) as HTMLButtonElement
+    expect(show.getAttribute('aria-disabled')).toBe('true')
+    fireEvent.click(show)
+    expect(
+      invokeMock.mock.calls.filter(
+        ([command]) => command === 'local_reveal_path',
+      ),
+    ).toHaveLength(0)
+    fireEvent.click(deleting)
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+
     await act(async () => {
       pending.resolve(undefined)
       await pending.promise
@@ -3205,16 +3273,31 @@ describe('CSS 规格', () => {
     ).toContain('outline: 1px solid var(--focus-ring)')
     expect(cssRule('.settings-update-check')).toContain('height: 44px')
     // 忙碌态沿用全局禁用面/文字 token，且不提供悬停/按下反馈。
-    const busy = cssRule(".settings-update-check[aria-disabled='true']")
+    const busy = cssRule(
+      ".settings-dialog .settings-action-primary[aria-disabled='true']",
+    )
     expect(busy).toContain('background: var(--disabled-surface)')
     expect(busy).toContain('color: var(--disabled-text)')
     expect(busy).toContain('cursor: default')
     expect(
-      cssRule(".settings-update-check[aria-disabled='true']:hover"),
+      cssRule(
+        ".settings-dialog .settings-action-primary[aria-disabled='true']:hover",
+      ),
     ).toContain('background: var(--disabled-surface)')
     expect(
-      cssRule(".settings-update-check[aria-disabled='true']:active"),
+      cssRule(
+        ".settings-dialog .settings-action-primary[aria-disabled='true']:active",
+      ),
     ).toContain('background: var(--disabled-surface)')
+    // 备份行内按钮（删除中）同样保持可聚焦，去掉悬停/按下反馈。
+    const backupBusy = cssRule(
+      ".settings-backup-action[aria-disabled='true']",
+    )
+    expect(backupBusy).toContain('color: var(--disabled-text)')
+    expect(backupBusy).toContain('cursor: default')
+    expect(
+      cssRule(".settings-backup-action[aria-disabled='true']:hover"),
+    ).toContain('background: var(--panel)')
   })
 
   it('说明色对 cell/panel 的对比度 ≥4.5:1（浅色 ≥8:1）', () => {
