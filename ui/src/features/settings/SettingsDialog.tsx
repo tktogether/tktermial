@@ -1015,6 +1015,8 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const [backupError, setBackupError] = useState<string | null>(null)
   const [backupStatus, setBackupStatus] = useState<string | null>(null)
   const [deletingBackup, setDeletingBackup] = useState<string | null>(null)
+  // 删除成功后行会卸载：状态行作为安全分区内的稳定回焦目标（tabIndex=-1）。
+  const backupStatusRef = useRef<HTMLSpanElement>(null)
   const [pendingBackupDelete, setPendingBackupDelete] = useState<VaultBackupInfo | null>(
     null,
   )
@@ -1211,6 +1213,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
     try {
       await deleteVaultBackup(target.name)
       if (!aliveRef.current) return
+      // 成功行即将卸载：先把焦点移到分区内稳定状态行，避免焦点陷阱回顶部；
+      // preventScroll 不让聚焦本身改变滚动位置。失败路径行保留，焦点不动。
+      backupStatusRef.current?.focus({ preventScroll: true })
       setBackups((previous) => previous.filter((item) => item.name !== target.name))
       setBackupStatus(t('settings.backupDeleted'))
     } catch (raw) {
@@ -2395,6 +2400,8 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
               </p>
             )}
             <span
+              ref={backupStatusRef}
+              tabIndex={-1}
               className="settings-action-status"
               role="status"
               data-testid="settings-backup-status"

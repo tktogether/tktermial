@@ -12,7 +12,7 @@
 //! 可聚焦查询排除禁用控件、`tabindex="-1"` 控件与 roving tabindex 的非当前
 //! 项（`element.tabIndex < 0`），避免隐藏单选破坏循环边界。
 
-import { useEffect, type RefObject } from 'react'
+import { useEffect, useRef, type RefObject } from 'react'
 
 /** 面板内可聚焦控件（与 TransferOverview 同一语法）。 */
 export const MODAL_FOCUSABLE_SELECTOR =
@@ -33,6 +33,9 @@ export function useModalFocusTrap({
   panelRef,
   initialFocusRef,
 }: ModalFocusTrapOptions): void {
+  // 最后焦点元素跨 effect 重跑保留（如更新提示打开→关闭）：重跑时优先归还
+  // 该元素而不是回初始焦点，避免滚动位置跳回顶部。alertdialog 回焦复用同一值。
+  const lastFocusedRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
     if (!open) return
     const opener =
@@ -57,7 +60,6 @@ export function useModalFocusTrap({
       document.querySelector('[role="alertdialog"]') !== null
 
     // alertdialog 关闭后的回焦目标：设置页内最后一个实际获得焦点的元素。
-    let lastFocused: HTMLElement | null = null
     let alertDialogSeen = hasAlertDialog()
     const isUsableInsidePanel = (
       element: HTMLElement | null,
@@ -75,8 +77,8 @@ export function useModalFocusTrap({
     const restoreAfterAlertDialog = (): void => {
       const panel = panelRef.current
       if (panel === null) return
-      const target = isUsableInsidePanel(lastFocused)
-        ? lastFocused
+      const target = isUsableInsidePanel(lastFocusedRef.current)
+        ? lastFocusedRef.current
         : (initialFocusRef?.current ?? focusableElements()[0] ?? panel)
       target?.focus()
     }
@@ -91,7 +93,7 @@ export function useModalFocusTrap({
       const panel = panelRef.current
       const target = event.target
       if (panel !== null && target instanceof HTMLElement && panel.contains(target)) {
-        lastFocused = target
+        lastFocusedRef.current = target
         return
       }
       if (panel !== null && target instanceof Node && !panel.contains(target)) {
@@ -153,8 +155,17 @@ export function useModalFocusTrap({
       attributes: true,
       attributeFilter: ['role'],
     })
-    // 已有 alertdialog（如异步指纹提示先到）时不得抢其初始焦点。
-    if (!hasAlertDialog()) focusFirst()
+    // 已有 alertdialog（如异步指纹提示先到）时不得抢其初始焦点。open 从
+    // false→true 重跑时优先归还最后焦点（如关闭更新提示后回「检查更新」），
+    // 首次打开无记录才落初始焦点。preventScroll 避免聚焦本身改变滚动位置。
+    if (!hasAlertDialog()) {
+      const remembered = lastFocusedRef.current
+      if (isUsableInsidePanel(remembered)) {
+        remembered.focus({ preventScroll: true })
+      } else {
+        focusFirst()
+      }
+    }
 
     return () => {
       active = false

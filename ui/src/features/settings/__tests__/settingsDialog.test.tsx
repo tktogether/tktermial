@@ -65,6 +65,7 @@ import {
 } from '../../cursor/cursorHighlightSettings'
 import { useUpdateStore } from '../../update/updateStore'
 import type { UpdateStoreState } from '../../update/updateStore'
+import UpdateDialog from '../../update/UpdateDialog'
 import {
   UPDATE_SETTINGS_STORAGE_KEY,
   useUpdateSettings,
@@ -2107,6 +2108,43 @@ describe('关于分区：更新控件', () => {
     expect(useUpdateStore.getState().phase).toBe('up-to-date')
   })
 
+  it('手动检查发现新版本后关闭更新提示，焦点回到检查更新按钮', async () => {
+    checkForUpdateMock.mockResolvedValue(makePending('1.4.0'))
+    render(
+      <ThemeProvider>
+        <Harness onClose={() => {}} />
+        <UpdateDialog />
+      </ThemeProvider>,
+    )
+    const opener = screen.getByTestId('settings-opener') as HTMLButtonElement
+    opener.focus()
+    fireEvent.click(opener)
+
+    const check = within(section('about')).getByRole('button', {
+      name: '检查更新',
+    }) as HTMLButtonElement
+    check.focus()
+    fireEvent.click(check)
+
+    const updateDialog = await screen.findByRole('dialog', {
+      name: '软件更新',
+    })
+    expect(
+      within(updateDialog)
+        .getByRole('button', { name: '下载并安装' }),
+    ).toBe(document.activeElement)
+    fireEvent.click(within(updateDialog).getByRole('button', { name: '稍后' }))
+
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '软件更新' })).toBeNull(),
+    )
+    // 焦点陷阱 open 重跑不得回顶部主题单选：优先归还最后焦点。
+    expect(document.activeElement).toBe(check)
+    expect(document.activeElement).not.toBe(
+      within(section('appearance')).getByRole('radio', { name: '暗色' }),
+    )
+  })
+
   it('检查失败后按钮移除 aria-disabled，可再次操作', async () => {
     checkForUpdateMock.mockRejectedValue(
       new UpdateClientError('network request failed', 'network'),
@@ -2133,15 +2171,18 @@ describe('关于分区：更新控件', () => {
     openDialog()
     expect(statusLine().textContent).toBe('尚未检查')
 
-    setUpdateState({ phase: 'checking' })
-    expect(statusLine().textContent).toBe('检查中…')
     const checkingButton = within(section('about')).getByRole('button', {
       name: '检查更新',
     }) as HTMLButtonElement
+    // 先显式聚焦，再进入检查中：aria-disabled 不得导致失焦。
+    checkingButton.focus()
+    setUpdateState({ phase: 'checking' })
+    expect(statusLine().textContent).toBe('检查中…')
     // 不用 disabled：被禁用的聚焦按钮会失焦，焦点陷阱把内容滚回顶部。
     expect(checkingButton.disabled).toBe(false)
     expect(checkingButton.hasAttribute('disabled')).toBe(false)
     expect(checkingButton.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(checkingButton)
 
     setUpdateState({
       phase: 'available',
@@ -2733,7 +2774,11 @@ describe('安全分区：备份列表', () => {
       const element = within(security()).getByTestId(`settings-backup-${vaultBackup.name}`)
       return element
     })
-    fireEvent.click(within(row).getByRole('button', { name: '删除备份' }))
+    const deleteButton = within(row).getByRole('button', {
+      name: '删除备份',
+    }) as HTMLButtonElement
+    deleteButton.focus()
+    fireEvent.click(deleteButton)
 
     const dialog = await screen.findByRole('alertdialog')
     expect(dialog.textContent).toContain('删除备份后无法恢复旧凭证库。确定删除？')
@@ -2755,6 +2800,11 @@ describe('安全分区：备份列表', () => {
     expect(
       within(security()).getByTestId('settings-backup-status').textContent,
     ).toBe('已删除备份。')
+    // 行卸载不能把焦点交给 body/主题单选：稳定回焦到备份状态行。
+    const status = within(security()).getByTestId('settings-backup-status')
+    expect(status.getAttribute('tabindex')).toBe('-1')
+    expect(document.activeElement).toBe(status)
+    expect(document.activeElement).not.toBe(document.body)
   })
 
   it('删除失败：显示映射错误且备份保留可重试', async () => {
