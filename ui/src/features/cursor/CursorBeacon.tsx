@@ -8,14 +8,17 @@
 //! 不拦截任何输入），必须让位于一切模态交互，故压在所有覆盖层之下。
 //!
 //! 晃动判定（design F4 参数，常量导出供测试）：
-//! - 500ms 窗口内水平方向反转 ≥4 次；
-//! - 存在单段位移速度 >1.5px/ms 且幅度 >8px 的段；
-//! - 样本缓冲 ≤12 个（超出丢弃最旧）。
+//! - 500ms 窗口内水平方向反转 ≥3 次；
+//! - 存在单段位移速度 >0.8px/ms 且幅度 >15px 的段；
+//! - 样本缓冲 ≤40 个（覆盖 60Hz 下 >600ms，超出丢弃最旧）。
 //! `detectShake` 为模块内纯函数，便于单测；反转按水平轴（dx 符号）统计，
 //! 与「快速左右晃动鼠标」的交互语义一致（上下拖动不误触发）。
 //!
-//! 生命周期：`window.pointermove`（passive，不阻止默认行为）→ rAF 节流
-//! （最多每帧处理一次）；触发后激活态保持——继续晃动刷新 1200ms 计时，
+//! 生命周期：`window.pointermove` 在捕获阶段监听（passive，不阻止默认
+//! 行为）→ rAF 节流（最多每帧处理一次）。捕获阶段监听保证终端区也能收到
+//! 指针移动：xterm.js 在终端元素上处理鼠标事件时可能 `stopPropagation()`，
+//! 冒泡阶段监听会被阻断，捕获阶段不受影响。触发后激活态保持——继续晃动
+//! 刷新 1200ms 计时，
 //! 停止晃动 1200ms 后经 200ms CSS opacity 过渡淡出（元素常驻 DOM，仅切
 //! 类，不做 display 切换，避免布局抖动）。组件卸载移除监听与 rAF、清空
 //! 定时器。
@@ -41,17 +44,17 @@ import {
 /** 晃动判定窗口（ms，design F4）：反转计数与单段速度只在窗口内累计。 */
 export const SHAKE_WINDOW_MS = 500
 
-/** 窗口内水平方向反转次数下限（≥4 判定晃动，design F4）。 */
-export const SHAKE_MIN_REVERSALS = 4
+/** 窗口内水平方向反转次数下限（≥3 判定晃动，design F4）。 */
+export const SHAKE_MIN_REVERSALS = 3
 
 /** 单段位移速度下限（px/ms；严格大于才计入，design F4）。 */
-export const SHAKE_MIN_SPEED_PX_PER_MS = 1.5
+export const SHAKE_MIN_SPEED_PX_PER_MS = 0.8
 
 /** 单段位移幅度下限（px；严格大于才计入，design F4）。 */
-export const SHAKE_MIN_AMPLITUDE_PX = 8
+export const SHAKE_MIN_AMPLITUDE_PX = 15
 
-/** 样本缓冲上限（design F4：≤12 个，超出丢弃最旧）。 */
-export const SHAKE_SAMPLE_BUFFER_MAX = 12
+/** 样本缓冲上限（design F4：≤40 个，覆盖 60Hz 下 >600ms，超出丢弃最旧）。 */
+export const SHAKE_SAMPLE_BUFFER_MAX = 40
 
 /** 信标圆环直径（px，design F4）。 */
 export const BEACON_SIZE_PX = 44
@@ -78,7 +81,7 @@ export interface ShakeSample {
   y: number
 }
 
-/** 追加样本并维持缓冲 ≤12 个（超出丢弃最旧）。纯函数便于单测。 */
+/** 追加样本并维持缓冲 ≤40 个（超出丢弃最旧）。纯函数便于单测。 */
 export function pushShakeSample(
   buffer: readonly ShakeSample[],
   sample: ShakeSample,
@@ -95,8 +98,8 @@ export function pushShakeSample(
  * - 仅统计最新样本之前 500ms 窗口内的段（含窗口边界：样本 t 等于
  *   `最新.t - 500` 仍计入）；
  * - 反转 = 相邻位移段水平方向（dx 符号）变化次数，dx=0 的段不改变方向
- *   记忆；≥4 次为满足；
- * - 速度段 = 单段 `dist/dt > 1.5px/ms` 且 `dist > 8px`（dt≤0 的段跳过
+ *   记忆；≥3 次为满足；
+ * - 速度段 = 单段 `dist/dt > 0.8px/ms` 且 `dist > 15px`（dt≤0 的段跳过
  *   速度判定，避免除零/时钟回退误判）；
  * - 两个条件同时满足才判定晃动。
  */
@@ -228,9 +231,9 @@ export default function CursorBeacon() {
       }
     }
 
-    window.addEventListener('pointermove', onPointerMove, { passive: true })
+    window.addEventListener('pointermove', onPointerMove, { passive: true, capture: true })
     return () => {
-      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointermove', onPointerMove, { capture: true })
       if (rafIdRef.current !== 0) {
         window.cancelAnimationFrame(rafIdRef.current)
         rafIdRef.current = 0

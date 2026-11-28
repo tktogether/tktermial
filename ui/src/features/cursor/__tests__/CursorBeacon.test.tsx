@@ -1,14 +1,18 @@
 //! 鼠标晃动高亮信标（F4）测试：
 //! - detectShake 参数边界（design F4 各方向正反例）：
-//!   · 反转次数：≥4 触发、3 不触发（水平轴 dx 符号变化计数）；
-//!   · 速度：单段 >1.5px/ms 且幅度 >8px 才算快段；恰在边界（=1.5、=8）不算；
+//!   · 反转次数：≥3 触发、2 不触发（水平轴 dx 符号变化计数）；
+//!   · 速度：单段 >0.8px/ms 且幅度 >15px 才算快段；恰在边界（=0.8、=15）不算；
 //!   · 窗口：段必须落在最新样本前 500ms 内（含边界恰好 500ms，超出不计）；
 //!   · 组合：仅快段无反转、仅反转无快段、纯纵向移动均不触发；
 //!   · dt≤0 的段跳过速度判定（除零/时钟回退守卫）；
-//!   · 缓冲 ≤12：pushShakeSample 超出丢弃最旧。
+//!   · 缓冲 ≤40：pushShakeSample 超出丢弃最旧。
+//! - 人手序列：60Hz 采样、每 160ms 反向、峰峰值约 120px 的正弦晃动触发；
+//!   每 600ms 反向的慢速往返、峰峰值 10px 的高频抖动不触发；
 //! - 信标生命周期（vi.useFakeTimers + 手动派发 pointermove + 手动 rAF）：
 //!   触发→显示→跟随（translate3d）→超时 1200ms 淡出（元素常驻 DOM）→
 //!   持续晃动刷新计时；
+//! - 捕获阶段监听：addEventListener/removeEventListener 均带 capture，
+//!   子元素（终端类）在冒泡阶段 stopPropagation 时信标仍触发；
 //! - 首次提示只显示一次：无标记键时首次触发显示、4s 自动消失、写键后
 //!   再触发不显示；预置标记键同样不显示；
 //! - 开关 off 时不响应晃动；运行中关闭立即隐藏并清缓冲；
@@ -61,7 +65,7 @@ function buildSamples(
   return out
 }
 
-/** 快速左右晃动段（30px/12ms = 2.5px/ms > 1.5、30px > 8）。 */
+/** 快速左右晃动段（30px/12ms = 2.5px/ms > 0.8、30px > 15）。 */
 function fastLR(count: number): { dx: number; dt: number }[] {
   return Array.from({ length: count }, (_unused, index) => ({
     dx: index % 2 === 0 ? -30 : 30,
@@ -69,70 +73,108 @@ function fastLR(count: number): { dx: number; dt: number }[] {
   }))
 }
 
+/** 60Hz 采样步长（ms）。 */
+const FRAME_MS = 1000 / 60
+
+/**
+ * 人手快速晃动纯样本：正弦，60Hz 采样，每 160ms 反向（周期 320ms），
+ * 峰峰值约 120px。500ms 窗口内约 3 次反转、峰值速度约 1.18px/ms。
+ */
+function humanShakeSamples(durationMs = 700): ShakeSample[] {
+  const samples: ShakeSample[] = []
+  const count = Math.round(durationMs / FRAME_MS)
+  for (let index = 0; index <= count; index += 1) {
+    const t = index * FRAME_MS
+    samples.push({ t, x: 60 * Math.sin((2 * Math.PI * t) / 320), y: 0 })
+  }
+  return samples
+}
+
+/** 慢速往返样本：正弦，每 600ms 反向（周期 1200ms），峰峰值约 120px。 */
+function slowShakeSamples(durationMs = 2_500): ShakeSample[] {
+  const samples: ShakeSample[] = []
+  const count = Math.round(durationMs / FRAME_MS)
+  for (let index = 0; index <= count; index += 1) {
+    const t = index * FRAME_MS
+    samples.push({ t, x: 60 * Math.sin((2 * Math.PI * t) / 1_200), y: 0 })
+  }
+  return samples
+}
+
+/** 高频小幅抖动样本：正弦峰峰值 10px（幅度 5px），每 40ms 反向。 */
+function jitterSamples(durationMs = 700): ShakeSample[] {
+  const samples: ShakeSample[] = []
+  const count = Math.round(durationMs / FRAME_MS)
+  for (let index = 0; index <= count; index += 1) {
+    const t = index * FRAME_MS
+    samples.push({ t, x: 5 * Math.sin((2 * Math.PI * t) / 80), y: 0 })
+  }
+  return samples
+}
+
 describe('detectShake 晃动判定参数边界', () => {
-  it('正例：5 段快速左右（4 次反转）全部在窗口内 → 触发', () => {
+  it('正例：4 段快速左右（3 次反转）全部在窗口内 → 触发', () => {
     expect(detectShake(buildSamples(fastLR(SHAKE_MIN_REVERSALS + 1)))).toBe(true)
   })
 
-  it('反转不足：4 段（3 次反转）即使全部为快段也不触发', () => {
+  it('反转不足：3 段（2 次反转）即使全部为快段也不触发（阈值下）', () => {
     expect(detectShake(buildSamples(fastLR(SHAKE_MIN_REVERSALS)))).toBe(false)
   })
 
-  it('速度边界：单段恰为 1.5px/ms 不算快段，略高于阈值算', () => {
-    // 12px/8ms = 1.5 恰在阈值（严格大于才计入）→ 无快段，即便 4 次反转。
+  it('速度边界：单段恰为 0.8px/ms 不算快段，略高于阈值算', () => {
+    // 16px/20ms = 0.8 恰在阈值（严格大于才计入）→ 无快段，即便 3 次反转。
     const atBoundary = buildSamples(
-      Array.from({ length: 5 }, (_unused, index) => ({
-        dx: index % 2 === 0 ? -12 : 12,
-        dt: 8,
+      Array.from({ length: 4 }, (_unused, index) => ({
+        dx: index % 2 === 0 ? -16 : 16,
+        dt: 20,
       })),
     )
     expect(detectShake(atBoundary)).toBe(false)
-    // 12.1px/8ms ≈ 1.51 > 1.5 → 快段成立。
+    // 17px/20ms = 0.85 > 0.8 → 快段成立。
     const above = buildSamples(
-      Array.from({ length: 5 }, (_unused, index) => ({
-        dx: index % 2 === 0 ? -12.1 : 12.1,
-        dt: 8,
+      Array.from({ length: 4 }, (_unused, index) => ({
+        dx: index % 2 === 0 ? -17 : 17,
+        dt: 20,
       })),
     )
     expect(detectShake(above)).toBe(true)
   })
 
-  it('幅度边界：单段恰为 8px 不算快段，略大于阈值算', () => {
-    // 8px/4ms = 2px/ms 速度达标，但幅度恰为 8（严格大于才计入）。
+  it('幅度边界：单段恰为 15px 不算快段，略大于阈值算', () => {
+    // 15px/10ms = 1.5px/ms 速度达标，但幅度恰为 15（严格大于才计入）。
     const atBoundary = buildSamples(
-      Array.from({ length: 5 }, (_unused, index) => ({
+      Array.from({ length: 4 }, (_unused, index) => ({
         dx: index % 2 === 0 ? -SHAKE_MIN_AMPLITUDE_PX : SHAKE_MIN_AMPLITUDE_PX,
-        dt: 4,
+        dt: 10,
       })),
     )
     expect(detectShake(atBoundary)).toBe(false)
     const above = buildSamples(
-      Array.from({ length: 5 }, (_unused, index) => ({
-        dx: index % 2 === 0 ? -8.5 : 8.5,
-        dt: 4,
+      Array.from({ length: 4 }, (_unused, index) => ({
+        dx: index % 2 === 0 ? -16 : 16,
+        dt: 10,
       })),
     )
     expect(detectShake(above)).toBe(true)
   })
 
   it('窗口边界：段跨度恰为 500ms 全部计入（含边界）；超出 1ms 丢最早段', () => {
-    // 快段需 dt=100ms 时 dist>150px：取 ±160（速度 1.6 > 1.5）。
-    // 5 段 × 100ms = 500ms：最早样本恰在窗口边界（t >= 最新-500 含边界）。
+    // 4 段 × 125ms = 500ms：最早样本恰在窗口边界（t >= 最新-500 含边界）。
+    // ±200px/125ms = 1.6px/ms > 0.8、200px > 15，3 次反转满足阈值。
     const inclusive = buildSamples(
-      Array.from({ length: 5 }, (_unused, index) => ({
-        dx: index % 2 === 0 ? -160 : 160,
-        dt: 100,
+      Array.from({ length: 4 }, (_unused, index) => ({
+        dx: index % 2 === 0 ? -200 : 200,
+        dt: 125,
       })),
     )
     expect(detectShake(inclusive)).toBe(true)
-    // 末段 101ms（跨度 501ms）：最早样本落在窗口外 1ms → 窗口内只剩
-    // 4 段（3 反转），不再触发。
+    // 末段 126ms（跨度 501ms）：最早样本落在窗口外 → 窗口内只剩 3 段
+    // （2 反转），低于阈值不再触发。
     const exclusive = buildSamples([
-      { dx: -160, dt: 100 },
-      { dx: 160, dt: 100 },
-      { dx: -160, dt: 100 },
-      { dx: 160, dt: 100 },
-      { dx: -160, dt: 101 },
+      { dx: -200, dt: 125 },
+      { dx: 200, dt: 125 },
+      { dx: -200, dt: 125 },
+      { dx: 200, dt: 126 },
     ])
     expect(detectShake(exclusive)).toBe(false)
   })
@@ -142,14 +184,26 @@ describe('detectShake 晃动判定参数边界', () => {
       Array.from({ length: 6 }, () => ({ dx: 30, dt: 12 })),
     )
     expect(detectShake(straightFast)).toBe(false)
-    // 8px/100ms = 0.08px/ms：反转 4 次但无快段（幅度 8 也不严格大于阈值）。
+    // 60px/100ms = 0.6px/ms：3 次反转且幅度 >15，但速度不足 → 无快段。
     const slowLR = buildSamples(
-      Array.from({ length: 5 }, (_unused, index) => ({
-        dx: index % 2 === 0 ? -8 : 8,
+      Array.from({ length: 4 }, (_unused, index) => ({
+        dx: index % 2 === 0 ? -60 : 60,
         dt: 100,
       })),
     )
     expect(detectShake(slowLR)).toBe(false)
+  })
+
+  it('人手快速晃动：60Hz 采样、每 160ms 反向、峰峰值约 120px → 触发', () => {
+    expect(detectShake(humanShakeSamples())).toBe(true)
+  })
+
+  it('慢速往返：每 600ms 反向的 120px 摆动不触发（无快段）', () => {
+    expect(detectShake(slowShakeSamples())).toBe(false)
+  })
+
+  it('小幅抖动：峰峰值 10px 的高频抖动不触发（单段幅度不足 15px）', () => {
+    expect(detectShake(jitterSamples())).toBe(false)
   })
 
   it('纵向移动：dx 恒为 0（上下快移）不触发（左右晃动语义）', () => {
@@ -179,23 +233,23 @@ describe('detectShake 晃动判定参数边界', () => {
     expect(detectShake([{ t: 1000, x: 5, y: 5 }])).toBe(false)
   })
 
-  it('pushShakeSample：缓冲 ≤12，超出丢弃最旧', () => {
+  it('pushShakeSample：缓冲 ≤40，超出丢弃最旧', () => {
     let buffer: ShakeSample[] = []
-    for (let index = 0; index < 15; index += 1) {
+    for (let index = 0; index < 50; index += 1) {
       buffer = pushShakeSample(buffer, { t: index, x: index, y: 0 })
       expect(buffer.length).toBeLessThanOrEqual(SHAKE_SAMPLE_BUFFER_MAX)
     }
     expect(buffer).toHaveLength(SHAKE_SAMPLE_BUFFER_MAX)
-    expect(buffer[0]?.t).toBe(3)
-    expect(buffer[SHAKE_SAMPLE_BUFFER_MAX - 1]?.t).toBe(14)
+    expect(buffer[0]?.t).toBe(10)
+    expect(buffer[SHAKE_SAMPLE_BUFFER_MAX - 1]?.t).toBe(49)
   })
 
   it('阈值常量为 design F4 固定值（防止无意调整）', () => {
     expect(SHAKE_WINDOW_MS).toBe(500)
-    expect(SHAKE_MIN_REVERSALS).toBe(4)
-    expect(SHAKE_MIN_SPEED_PX_PER_MS).toBe(1.5)
-    expect(SHAKE_MIN_AMPLITUDE_PX).toBe(8)
-    expect(SHAKE_SAMPLE_BUFFER_MAX).toBe(12)
+    expect(SHAKE_MIN_REVERSALS).toBe(3)
+    expect(SHAKE_MIN_SPEED_PX_PER_MS).toBe(0.8)
+    expect(SHAKE_MIN_AMPLITUDE_PX).toBe(15)
+    expect(SHAKE_SAMPLE_BUFFER_MAX).toBe(40)
     expect(BEACON_SIZE_PX).toBe(44)
     expect(BEACON_CENTER_OFFSET_PX).toBe(22)
     expect(BEACON_HIDE_DELAY_MS).toBe(1200)
@@ -236,8 +290,13 @@ function flushRaf(): void {
   for (const [, callback] of entries) callback(0)
 }
 
-/** 派发 pointermove（注入确定性 timeStamp），不 flush。 */
-function dispatchPointerMove(x: number, y: number, dt = 12): void {
+/** 在指定目标上派发 pointermove（注入确定性 timeStamp），不 flush。 */
+function dispatchPointerMoveAt(
+  target: EventTarget,
+  x: number,
+  y: number,
+  dt = 12,
+): void {
   clock += dt
   const event = new MouseEvent('pointermove', {
     bubbles: true,
@@ -245,7 +304,12 @@ function dispatchPointerMove(x: number, y: number, dt = 12): void {
     clientY: y,
   })
   Object.defineProperty(event, 'timeStamp', { value: clock })
-  window.dispatchEvent(event)
+  target.dispatchEvent(event)
+}
+
+/** 派发 pointermove 到 window（注入确定性 timeStamp），不 flush。 */
+function dispatchPointerMove(x: number, y: number, dt = 12): void {
+  dispatchPointerMoveAt(window, x, y, dt)
 }
 
 /** 派发 + 处理一帧（act 包裹：processFrame 内有 setState）。 */
@@ -256,7 +320,7 @@ function moveAndFlush(x: number, y: number, dt = 12): void {
   })
 }
 
-/** 一次完整晃动手势：6 次快速反向移动（5 段 ≥4 反转），默认结束在原位。 */
+/** 一次完整晃动手势：6 次快速反向移动（5 段，≥3 反转），默认结束在原位。 */
 function shakeGesture(startX = 400, startY = 300): { x: number; y: number } {
   let x = startX
   let y = startY
@@ -265,6 +329,18 @@ function shakeGesture(startX = 400, startY = 300): { x: number; y: number } {
     moveAndFlush(x, y)
   }
   return { x, y }
+}
+
+/**
+ * 组件级人手快晃序列：60Hz 采样正弦，每 160ms 反向、峰峰值约 120px。
+ * 700ms 共约 42 个样本，超出 40 缓冲后仍保留完整 500ms 窗口。
+ */
+function humanShakeGesture(startX = 400, startY = 300, durationMs = 700): void {
+  const count = Math.round(durationMs / FRAME_MS)
+  for (let index = 0; index <= count; index += 1) {
+    const t = index * FRAME_MS
+    moveAndFlush(startX + 60 * Math.sin((2 * Math.PI * t) / 320), startY, FRAME_MS)
+  }
 }
 
 beforeEach(() => {
@@ -324,6 +400,13 @@ describe('CursorBeacon 信标生命周期', () => {
     expect(hint.style.transform).toBe(
       `translate3d(${end.x - 110}px, ${end.y + 30}px, 0px)`,
     )
+  })
+
+  it('人手速度晃动（60Hz、每 160ms 反向、峰峰值约 120px）触发信标', () => {
+    render(<CursorBeacon />)
+    const ring = screen.getByTestId('cursor-beacon-ring')
+    humanShakeGesture()
+    expect(ring.classList.contains('is-active')).toBe(true)
   })
 
   it('超时淡出：停止晃动 1200ms 后移除激活类，元素常驻 DOM', () => {
@@ -389,6 +472,53 @@ describe('CursorBeacon 信标生命周期', () => {
   })
 })
 
+describe('CursorBeacon 捕获阶段监听', () => {
+  it('挂载/卸载均使用 capture：注册选项为 { passive: true, capture: true }', () => {
+    const addSpy = vi.spyOn(window, 'addEventListener')
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    const { unmount } = render(<CursorBeacon />)
+    expect(addSpy).toHaveBeenCalledWith('pointermove', expect.any(Function), {
+      passive: true,
+      capture: true,
+    })
+    unmount()
+    expect(removeSpy).toHaveBeenCalledWith('pointermove', expect.any(Function), {
+      capture: true,
+    })
+  })
+
+  it('子元素冒泡阶段 stopPropagation（终端类目标）时信标仍触发', () => {
+    const bubbleSpy = vi.fn()
+    window.addEventListener('pointermove', bubbleSpy)
+    try {
+      render(<CursorBeacon />)
+      const ring = screen.getByTestId('cursor-beacon-ring')
+      // 模拟终端元素：pointermove 在目标自身冒泡阶段阻断传播（xterm 行为）。
+      const terminalLike = document.createElement('div')
+      terminalLike.className = 'xterm-screen'
+      terminalLike.addEventListener('pointermove', (event) => {
+        event.stopPropagation()
+      })
+      document.body.appendChild(terminalLike)
+
+      let x = 400
+      for (const dx of [-30, 30, -30, 30, -30, 30]) {
+        x += dx
+        act(() => {
+          dispatchPointerMoveAt(terminalLike, x, 300)
+          flushRaf()
+        })
+      }
+      // 前提成立：窗口冒泡监听被阻断；但窗口捕获监听已收到并触发信标。
+      expect(bubbleSpy).not.toHaveBeenCalled()
+      expect(ring.classList.contains('is-active')).toBe(true)
+      terminalLike.remove()
+    } finally {
+      window.removeEventListener('pointermove', bubbleSpy)
+    }
+  })
+})
+
 describe('CursorBeacon 开关', () => {
   it('开关 off：不响应晃动（监听不挂载），开启后恢复', () => {
     render(<CursorBeacon />)
@@ -434,7 +564,9 @@ describe('CursorBeacon 卸载清理', () => {
       dispatchPointerMove(10, 10)
     })
     unmount()
-    expect(removeSpy).toHaveBeenCalledWith('pointermove', expect.any(Function))
+    expect(removeSpy).toHaveBeenCalledWith('pointermove', expect.any(Function), {
+      capture: true,
+    })
     expect(cancelRafMock).toHaveBeenCalledTimes(1)
     expect(rafQueue.size).toBe(0)
   })
