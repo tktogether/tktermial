@@ -77,8 +77,9 @@ export const useWindowCloseSettings = create<WindowCloseSettingsState>()(
 
 /** 关闭请求的窗口动作（由调用方注入，隔离 Tauri API 便于测试）。 */
 export interface WindowCloseActions {
-  /** 隐藏窗口到托盘（模式 `"tray"`）。 */
-  hide(): Promise<void> | void
+  /** 隐藏窗口到托盘（模式 `"tray"`）。异步实现先确保托盘可用；托盘不可用
+   * 时返回 false 且不隐藏（窗口保持可见，由注入实现负责）。 */
+  hide(): Promise<boolean> | void
   /** 打开关闭询问对话框（模式 `"ask"`）。 */
   onAsk(): void
 }
@@ -88,7 +89,8 @@ export interface WindowCloseActions {
  *
  * - `"exit"`：不拦截——核心自动 prevent 后由 JS 层放行（`destroy()`），
  *   窗口销毁触发 Rust `Destroyed` → 应用退出；
- * - `"tray"`：拦截并隐藏窗口（进程与会话保留，托盘常驻）；
+ * - `"tray"`：拦截并在托盘可用时隐藏窗口（进程与会话保留）；托盘创建
+ *   失败则不隐藏，窗口保持可见；
  * - `"ask"`：拦截并打开询问对话框（窗口保留，由用户决定托盘/退出/取消）。
  *
  * 在读取模式之后、打开对话框之前同步调用 `preventDefault`：JS 层在处理
@@ -105,6 +107,8 @@ export function applyWindowCloseRequest(
   }
   event.preventDefault()
   if (mode === 'tray') {
+    // hide 可为异步（先创建/确认托盘再隐藏）；失败路径由注入实现保持窗口
+    // 可见，这里不阻塞关闭事件处理（preventDefault 已同步执行）。
     void actions.hide()
     return
   }

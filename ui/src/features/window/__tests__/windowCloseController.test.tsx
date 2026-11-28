@@ -169,16 +169,41 @@ describe('WindowCloseController 关闭拦截与托盘同步', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 
-  it('tray 模式：preventDefault + hide；不打开对话框、不销毁窗口', async () => {
+  it('tray 模式：先启用托盘再 hide；不打开对话框、不销毁窗口', async () => {
     act(() => useWindowCloseSettings.getState().setMode('tray'))
     render(<WindowCloseController />)
     await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    // 等挂载同步 effect 完成，再清空调用记录，只观察关闭动作。
+    await waitFor(() => expect(setTrayEnabledMock).toHaveBeenCalledWith(true))
+    setTrayEnabledMock.mockClear()
     const { preventDefault } = await fireCloseRequest()
     expect(preventDefault).toHaveBeenCalledTimes(1)
-    expect(hideWindowMock).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(hideWindowMock).toHaveBeenCalledTimes(1))
+    expect(setTrayEnabledMock).toHaveBeenCalledWith(true)
+    expect(setTrayEnabledMock.mock.invocationCallOrder[0]).toBeLessThan(
+      hideWindowMock.mock.invocationCallOrder[0],
+    )
     expect(destroyWindowApiMock).not.toHaveBeenCalled()
     expect(destroyWindowMock).not.toHaveBeenCalled()
     expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('tray 模式托盘启用失败（返回 false）：不 hide，窗口保留', async () => {
+    act(() => useWindowCloseSettings.getState().setMode('tray'))
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    await waitFor(() => expect(setTrayEnabledMock).toHaveBeenCalledWith(true))
+    setTrayEnabledMock.mockClear()
+    setTrayEnabledMock.mockResolvedValue(false)
+    const { preventDefault } = await fireCloseRequest()
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    // 启动/设置同步时托盘创建失败后，tray 模式关闭仍不得隐藏（同症状残余）。
+    expect(setTrayEnabledMock).toHaveBeenCalledWith(true)
+    expect(hideWindowMock).not.toHaveBeenCalled()
+    expect(destroyWindowApiMock).not.toHaveBeenCalled()
   })
 
   it('ask 模式：preventDefault + 打开询问对话框；Esc 取消后窗口保留可再问', async () => {
@@ -239,7 +264,27 @@ describe('WindowCloseController 关闭拦截与托盘同步', () => {
     )
   })
 
-  it('托盘创建失败（reject）：不隐藏窗口、不写记住设置', async () => {
+  it('托盘创建失败（返回 false，真实契约）：不隐藏窗口、不写记住设置', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    await waitFor(() => expect(setTrayEnabledMock).toHaveBeenCalledWith(false))
+    await fireCloseRequest()
+    setTrayEnabledMock.mockClear()
+    setTrayEnabledMock.mockResolvedValue(false)
+    fireEvent.click(screen.getByTestId('close-ask-remember'))
+    fireEvent.click(screen.getByRole('button', { name: '最小化到系统托盘' }))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    await act(async () => {
+      await Promise.resolve()
+    })
+    // 真实契约（setTrayEnabled 命令失败返回 false）同样保持窗口可见。
+    expect(setTrayEnabledMock).toHaveBeenCalledWith(true)
+    expect(hideWindowMock).not.toHaveBeenCalled()
+    expect(useWindowCloseSettings.getState().mode).toBe('ask')
+    expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBeNull()
+  })
+
+  it('托盘创建失败（reject，防御性）：不隐藏窗口、不写记住设置', async () => {
     render(<WindowCloseController />)
     await waitFor(() => expect(registeredHandlers).toHaveLength(1))
     await fireCloseRequest()

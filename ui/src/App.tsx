@@ -282,12 +282,32 @@ function App() {
   )
 }
 
+/**
+ * 关闭到托盘：先确保托盘创建成功再隐藏窗口，返回是否已隐藏。
+ *
+ * 托盘创建失败（返回 false 或调用异常）时不隐藏：窗口保持可见，避免进程
+ * 仍在却没有任何入口可找回。所有「最小化到系统托盘」路径（tray 模式关闭、
+ * 关闭询问按钮）统一走此函数，保证托盘先于 hide。
+ */
+async function hideWithTray(): Promise<boolean> {
+  let trayReady = false
+  try {
+    trayReady = await setTrayEnabled(true)
+  } catch {
+    trayReady = false
+  }
+  if (!trayReady) return false
+  await hideWindow()
+  return true
+}
+
 /** 关闭拦截与托盘常驻（F3）：
  * - 注册 `onCloseRequested`（挂载一次；回调内经 store `getState()` 读最新
  *   模式，不随设置变更重挂监听）：`"exit"` 不拦截（JS 层放行 destroy →
- *   Rust Destroyed → 退出）、`"tray"` 拦截并隐藏窗口、`"ask"` 拦截并打开
- *   询问对话框（更新提示打开时同样询问；对话框背板 z = 60+栈序，高于
- *   vault 覆盖层(50)与更新提示/总览层(40 系)，见 CloseAskDialog.tsx）；
+ *   Rust Destroyed → 退出）、`"tray"` 拦截并在确认托盘可用后隐藏窗口、
+ *   `"ask"` 拦截并打开询问对话框（更新提示打开时同样询问；对话框背板
+ *   z = 60+栈序，高于 vault 覆盖层(50)与更新提示/总览层(40 系)，见
+ *   CloseAskDialog.tsx）；
  * - 「关闭主窗口时」模式变化时同步 `tray_set_enabled`（后端幂等；tray 模式
  *   创建托盘，其余移除）；
  * - 非 Tauri 环境（jsdom/浏览器）守卫为无操作，组件安全挂载。
@@ -311,7 +331,7 @@ export function WindowCloseController() {
         const win = getCurrentWindow()
         const un = await win.onCloseRequested((event) => {
           applyWindowCloseRequest(event, {
-            hide: () => hideWindow(),
+            hide: () => hideWithTray(),
             onAsk: () => setCloseAskOpen(true),
           })
         })
@@ -336,21 +356,14 @@ export function WindowCloseController() {
     (remember: boolean) => {
       setCloseAskOpen(false)
       void (async () => {
-        // 无论是否勾选「记住」，都先确保托盘创建成功再隐藏：未勾选时也必须
-        // 创建托盘，否则窗口隐藏后进程仍在却没有任何入口可找回（用户实测
-        // 缺陷）。托盘创建失败则保持窗口可见，避免用户无处可找回；静默降级，
-        // 不新增原生弹窗。
-        let trayReady = false
-        try {
-          trayReady = await setTrayEnabled(true)
-        } catch {
-          trayReady = false
-        }
-        if (!trayReady) return
+        // 与 tray 模式关闭共用 hideWithTray：无论是否勾选「记住」，都先确保
+        // 托盘创建成功再隐藏（未勾选也必须创建托盘，否则窗口隐藏后进程仍在
+        // 却没有任何入口可找回）。托盘创建失败则保持窗口可见，静默降级。
+        const hidden = await hideWithTray()
+        if (!hidden) return
         // 记住与否只决定是否持久化模式；写入放在托盘创建成功后，避免把无法
         // 兑现的 tray 模式落盘（下次关闭再次自动隐藏且仍无托盘）。
         if (remember) setCloseMode('tray')
-        await hideWindow()
       })()
     },
     [setCloseMode],
