@@ -2014,19 +2014,89 @@ describe('关于分区：更新控件', () => {
     expect(useUpdateStore.getState().manual).toBe(true)
   })
 
+  it('检查期间按钮保持焦点与 aria-disabled，完成后恢复可操作', async () => {
+    const pending = deferred<PendingUpdate | null>()
+    checkForUpdateMock.mockReturnValue(pending.promise)
+    openDialog()
+    const button = within(section('about')).getByRole('button', {
+      name: '检查更新',
+    }) as HTMLButtonElement
+    button.focus()
+    fireEvent.click(button)
+
+    expect(checkForUpdateMock).toHaveBeenCalledTimes(1)
+    expect(statusLine().textContent).toBe('检查中…')
+    // 焦点仍在按钮上：不会触发焦点陷阱回顶部初始焦点、把内容滚回顶部。
+    expect(document.activeElement).toBe(button)
+    expect(button.hasAttribute('disabled')).toBe(false)
+    expect(button.getAttribute('aria-disabled')).toBe('true')
+
+    await act(async () => {
+      pending.resolve(null)
+      await pending.promise
+    })
+    expect(statusLine().textContent).toBe('当前已是最新版本 0.1.0')
+    expect(button.getAttribute('aria-disabled')).toBeNull()
+    expect(document.activeElement).toBe(button)
+  })
+
+  it('检查期间再次点击不产生额外 check 调用', async () => {
+    const pending = deferred<PendingUpdate | null>()
+    checkForUpdateMock.mockReturnValue(pending.promise)
+    openDialog()
+    const button = within(section('about')).getByRole('button', {
+      name: '检查更新',
+    }) as HTMLButtonElement
+    button.focus()
+    fireEvent.click(button)
+    fireEvent.click(button)
+    fireEvent.click(button)
+
+    expect(checkForUpdateMock).toHaveBeenCalledTimes(1)
+    expect(useUpdateStore.getState().phase).toBe('checking')
+
+    await act(async () => {
+      pending.resolve(null)
+      await pending.promise
+    })
+    expect(useUpdateStore.getState().phase).toBe('up-to-date')
+  })
+
+  it('检查失败后按钮移除 aria-disabled，可再次操作', async () => {
+    checkForUpdateMock.mockRejectedValue(
+      new UpdateClientError('network request failed', 'network'),
+    )
+    openDialog()
+    const button = within(section('about')).getByRole('button', {
+      name: '检查更新',
+    }) as HTMLButtonElement
+    button.focus()
+    fireEvent.click(button)
+
+    await waitFor(() =>
+      expect(statusLine().textContent).toBe('检查更新失败'),
+    )
+    expect(button.getAttribute('aria-disabled')).toBeNull()
+    expect(button.hasAttribute('disabled')).toBe(false)
+    // 手动检查失败会打开更新提示（本用例未挂载提示层，焦点陷阱让出后
+    // 归位入口按钮）；此处只验证检查按钮恢复可操作。
+    fireEvent.click(button)
+    await waitFor(() => expect(checkForUpdateMock).toHaveBeenCalledTimes(2))
+  })
+
   it('状态行：尚未检查 / 检查中 / 发现新版本 / 已跳过', () => {
     openDialog()
     expect(statusLine().textContent).toBe('尚未检查')
 
     setUpdateState({ phase: 'checking' })
     expect(statusLine().textContent).toBe('检查中…')
-    expect(
-      (
-        within(section('about')).getByRole('button', {
-          name: '检查更新',
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true)
+    const checkingButton = within(section('about')).getByRole('button', {
+      name: '检查更新',
+    }) as HTMLButtonElement
+    // 不用 disabled：被禁用的聚焦按钮会失焦，焦点陷阱把内容滚回顶部。
+    expect(checkingButton.disabled).toBe(false)
+    expect(checkingButton.hasAttribute('disabled')).toBe(false)
+    expect(checkingButton.getAttribute('aria-disabled')).toBe('true')
 
     setUpdateState({
       phase: 'available',
@@ -2041,7 +2111,7 @@ describe('关于分区：更新控件', () => {
     expect(statusLine().textContent).toBe('已跳过版本 1.4.0')
   })
 
-  it('下载/安装期间检查按钮禁用', () => {
+  it('下载/安装期间检查按钮标记 aria-disabled 且保持可聚焦', () => {
     openDialog()
     for (const phase of ['downloading', 'installing'] as const) {
       setUpdateState({
@@ -2049,13 +2119,12 @@ describe('关于分区：更新控件', () => {
         info: makePending('1.4.0'),
         promptOpen: true,
       })
-      expect(
-        (
-          within(section('about')).getByRole('button', {
-            name: '检查更新',
-          }) as HTMLButtonElement
-        ).disabled,
-      ).toBe(true)
+      const button = within(section('about')).getByRole('button', {
+        name: '检查更新',
+      }) as HTMLButtonElement
+      expect(button.disabled).toBe(false)
+      expect(button.hasAttribute('disabled')).toBe(false)
+      expect(button.getAttribute('aria-disabled')).toBe('true')
     }
   })
 
@@ -3135,6 +3204,17 @@ describe('CSS 规格', () => {
       ),
     ).toContain('outline: 1px solid var(--focus-ring)')
     expect(cssRule('.settings-update-check')).toContain('height: 44px')
+    // 忙碌态沿用全局禁用面/文字 token，且不提供悬停/按下反馈。
+    const busy = cssRule(".settings-update-check[aria-disabled='true']")
+    expect(busy).toContain('background: var(--disabled-surface)')
+    expect(busy).toContain('color: var(--disabled-text)')
+    expect(busy).toContain('cursor: default')
+    expect(
+      cssRule(".settings-update-check[aria-disabled='true']:hover"),
+    ).toContain('background: var(--disabled-surface)')
+    expect(
+      cssRule(".settings-update-check[aria-disabled='true']:active"),
+    ).toContain('background: var(--disabled-surface)')
   })
 
   it('说明色对 cell/panel 的对比度 ≥4.5:1（浅色 ≥8:1）', () => {

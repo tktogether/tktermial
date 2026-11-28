@@ -3541,6 +3541,19 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   gap: 4px;
 }
 .settings-update-check { min-width: 88px; height: 44px; }
+/* 检查进行中（aria-disabled）保持可聚焦：沿用全局禁用面/文字 token，仅去掉
+ * 悬停/按下反馈，不改变主按钮自身 token（恢复后仍为 accent 面）。 */
+.settings-update-check[aria-disabled='true'] {
+  background: var(--disabled-surface);
+  border-color: var(--line);
+  color: var(--disabled-text);
+  cursor: default;
+}
+.settings-update-check[aria-disabled='true']:hover,
+.settings-update-check[aria-disabled='true']:active {
+  background: var(--disabled-surface);
+  border-color: var(--line);
+}
 
 /* ===== 更新提示对话框（Task 4） =====
  * 复用 .overlay-panel 直角/描边/cell 底；宽度随视口收敛，说明区限高滚动，

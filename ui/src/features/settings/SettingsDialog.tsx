@@ -2490,12 +2490,19 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                     {t('settings.updateResume')}
                   </button>
                 )}
+                {/* 忙碌期间不用 disabled：被禁用的聚焦按钮会在浏览器中失焦，
+                 * 焦点陷阱随即把焦点移回顶部初始焦点，设置内容被滚回顶部。
+                 * 改用 aria-disabled 保持焦点，重复点击由本守卫与 store 的
+                 * 并发 no-op 共同拦截。 */}
                 <button
                   type="button"
                   className="btn btn-primary settings-action-primary settings-update-check"
-                  disabled={updateBusy}
+                  aria-disabled={updateBusy || undefined}
                   data-testid="settings-update-check"
-                  onClick={() => void useUpdateStore.getState().check(true)}
+                  onClick={() => {
+                    if (updateBusy) return
+                    void useUpdateStore.getState().check(true)
+                  }}
                 >
                   {t('settings.updateCheckNow')}
                 </button>
