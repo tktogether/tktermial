@@ -1,6 +1,6 @@
 [package]
 name = "tktermial"
-version = "0.2.1"
+version = "0.2.2"
 description = "TKtermial — cross-platform SSH terminal client"
 authors = ["橙先生 <2376117754@qq.com>"]
 license = "LicenseRef-TKtermial-Source-Available-1.0"
