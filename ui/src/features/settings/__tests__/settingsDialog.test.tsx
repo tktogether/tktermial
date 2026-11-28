@@ -463,7 +463,14 @@ describe('默认渲染与分区范围', () => {
           name: '恢复默认值',
         }) as HTMLButtonElement
       ).disabled,
-    ).toBe(true)
+    ).toBe(false)
+    expect(
+      (
+        within(download).getByRole('button', {
+          name: '恢复默认值',
+        }) as HTMLButtonElement
+      ).getAttribute('aria-disabled'),
+    ).toBe('true')
     expect(
       (within(download).getByTestId(
         'settings-download-input',
@@ -1441,50 +1448,47 @@ describe('下载分区', () => {
     fireEvent.click(within(download).getByRole('button', { name: '保存' }))
     expect(within(download).getByRole('alert')).toBeTruthy()
 
-    fireEvent.click(
-      within(download).getByRole('button', { name: '恢复默认值' }),
-    )
+    const reset = within(download).getByRole('button', {
+      name: '恢复默认值',
+    }) as HTMLButtonElement
+    reset.focus()
+    fireEvent.click(reset)
     expect(input.value).toBe('')
     expect(within(download).queryByRole('alert')).toBeNull()
     expect(useDownloadSettingsStore.getState().settings.downloadDir).toBe(
       'D:\\已保存',
     )
-    expect(
-      (
-        within(download).getByRole('button', {
-          name: '恢复默认值',
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true)
+    expect(reset.disabled).toBe(false)
+    expect(reset.getAttribute('aria-disabled')).toBe('true')
     const save = within(download).getByRole('button', {
       name: '保存',
     }) as HTMLButtonElement
     expect(save.disabled).toBe(false)
     expect(save.getAttribute('aria-disabled')).toBeNull()
-    // 保存可用时焦点落保存按钮（不落 body/关闭按钮）。
-    expect(document.activeElement).toBe(save)
+    // 恢复默认值按钮为 aria-disabled 但仍可聚焦，焦点不被挪走。
+    expect(document.activeElement).toBe(reset)
   })
 
-  it('恢复默认值后保存不可用时焦点回下载输入', () => {
+  it('恢复默认值后保存不可用时焦点保留在恢复默认值按钮', () => {
     openDialog()
     const download = section('download')
     const input = within(download).getByTestId(
       'settings-download-input',
     ) as HTMLInputElement
     fireEvent.change(input, { target: { value: 'D:\\草稿' } })
-    fireEvent.click(
-      within(download).getByRole('button', { name: '恢复默认值' }),
-    )
+    const reset = within(download).getByRole('button', {
+      name: '恢复默认值',
+    }) as HTMLButtonElement
+    reset.focus()
+    fireEvent.click(reset)
     expect(input.value).toBe('')
+    expect(reset.disabled).toBe(false)
+    expect(reset.getAttribute('aria-disabled')).toBe('true')
     expect(
       (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
         .getAttribute('aria-disabled'),
     ).toBe('true')
-    expect(
-      (within(download).getByRole('button', { name: '保存' }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(false)
-    expect(document.activeElement).toBe(input)
+    expect(document.activeElement).toBe(reset)
     // 无改动时再次提交（按钮 aria-disabled 可聚焦）不触发目录探测。
     fireEvent.click(
       within(download).getByRole('button', { name: '保存' }),
@@ -1775,7 +1779,7 @@ describe('历史分区', () => {
     )
   })
 
-  it('恢复默认值只把草稿设为 30/200，不提交；当前值已默认时禁用', () => {
+  it('恢复默认值只把草稿设为 30/200，不提交；当前值已默认时 aria-disabled', () => {
     act(() => {
       useTransferHistoryStore.setState({
         settings: { retentionDays: 10, retentionCount: 50 },
@@ -1791,7 +1795,9 @@ describe('历史分区', () => {
     expect((days as HTMLInputElement).value).toBe('10')
     expect((count as HTMLInputElement).value).toBe('50')
     expect(reset.disabled).toBe(false)
+    expect(reset.getAttribute('aria-disabled')).toBeNull()
 
+    reset.focus()
     fireEvent.click(reset)
     expect(days.value).toBe('30')
     expect(count.value).toBe('200')
@@ -1799,34 +1805,39 @@ describe('历史分区', () => {
       retentionDays: 10,
       retentionCount: 50,
     })
-    expect(reset.disabled).toBe(true)
+    expect(reset.disabled).toBe(false)
+    expect(reset.getAttribute('aria-disabled')).toBe('true')
     const save = within(history).getByRole('button', {
       name: '保存',
     }) as HTMLButtonElement
     expect(save.disabled).toBe(false)
     expect(save.getAttribute('aria-disabled')).toBeNull()
-    // 保存可用时焦点落保存按钮。
-    expect(document.activeElement).toBe(save)
+    // 恢复默认值按钮为 aria-disabled 但仍可聚焦，焦点不被挪走。
+    expect(document.activeElement).toBe(reset)
 
     fireEvent.change(days, { target: { value: '30' } })
-    expect(reset.disabled).toBe(true)
+    expect(reset.getAttribute('aria-disabled')).toBe('true')
   })
 
-  it('恢复默认值后保存不可用时焦点回保留天数输入', () => {
+  it('恢复默认值后保存不可用时焦点保留在恢复默认值按钮', () => {
     openDialog()
     const history = section('history')
     const days = within(history).getByLabelText('保留天数') as HTMLInputElement
     fireEvent.change(days, { target: { value: '99' } })
-    fireEvent.click(
-      within(history).getByRole('button', { name: '恢复默认值' }),
-    )
+    const reset = within(history).getByRole('button', {
+      name: '恢复默认值',
+    }) as HTMLButtonElement
+    reset.focus()
+    fireEvent.click(reset)
     expect(days.value).toBe('30')
+    expect(reset.disabled).toBe(false)
+    expect(reset.getAttribute('aria-disabled')).toBe('true')
     const save = within(history).getByRole('button', {
       name: '保存',
     }) as HTMLButtonElement
     expect(save.disabled).toBe(false)
     expect(save.getAttribute('aria-disabled')).toBe('true')
-    expect(document.activeElement).toBe(days)
+    expect(document.activeElement).toBe(reset)
   })
 
   it('关闭再打开丢弃下载/历史草稿，显示已保存值', () => {
@@ -3348,6 +3359,13 @@ describe('CSS 规格', () => {
     expect(
       cssRule(".settings-backup-action[aria-disabled='true']:hover"),
     ).toContain('background: var(--panel)')
+    // 恢复默认值等次按钮复用同一禁用观感。
+    const secondaryBusy = cssRule(
+      ".settings-dialog .settings-action-secondary[aria-disabled='true']",
+    )
+    expect(secondaryBusy).toContain('background: var(--disabled-surface)')
+    expect(secondaryBusy).toContain('color: var(--disabled-text)')
+    expect(secondaryBusy).toContain('cursor: default')
   })
 
   it('说明色对 cell/panel 的对比度 ≥4.5:1（浅色 ≥8:1）', () => {

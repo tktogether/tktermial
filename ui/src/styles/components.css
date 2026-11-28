@@ -3552,17 +3552,20 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   gap: 4px;
 }
 .settings-update-check { min-width: 88px; height: 44px; }
-/* 设置页主动作按钮忙碌或无改动（aria-disabled）时保持可聚焦：沿用全局
+/* 设置页主/次动作按钮忙碌或无改动（aria-disabled）时保持可聚焦：沿用全局
  * 禁用面/文字 token，仅去掉悬停/按下反馈，不改变按钮自身 token（恢复后
  * 仍为 accent 面）。 */
-.settings-dialog .settings-action-primary[aria-disabled='true'] {
+.settings-dialog .settings-action-primary[aria-disabled='true'],
+.settings-dialog .settings-action-secondary[aria-disabled='true'] {
   background: var(--disabled-surface);
   border-color: var(--line);
   color: var(--disabled-text);
   cursor: default;
 }
 .settings-dialog .settings-action-primary[aria-disabled='true']:hover,
-.settings-dialog .settings-action-primary[aria-disabled='true']:active {
+.settings-dialog .settings-action-primary[aria-disabled='true']:active,
+.settings-dialog .settings-action-secondary[aria-disabled='true']:hover,
+.settings-dialog .settings-action-secondary[aria-disabled='true']:active {
   background: var(--disabled-surface);
   border-color: var(--line);
 }

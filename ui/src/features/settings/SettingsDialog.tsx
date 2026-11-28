@@ -202,9 +202,6 @@ function parseBandwidthInput(raw: string): number | null {
   return isTransferBandwidth(value) ? value : null
 }
 
-/** 恢复默认值后的焦点目标（渲染提交后按按钮可用性决定实际元素）。 */
-type PendingFocusTarget = 'download-after-reset' | 'history-after-reset'
-
 function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation()
   const { theme, setTheme } = useTheme()
@@ -230,7 +227,6 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const darkRadioRef = useRef<HTMLInputElement>(null)
   const lightRadioRef = useRef<HTMLInputElement>(null)
   const aliveRef = useRef(true)
-  const pendingFocusRef = useRef<PendingFocusTarget | null>(null)
   const onCloseRef = useRef(onClose)
   useEffect(() => {
     onCloseRef.current = onClose
@@ -629,7 +625,6 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const [downloadSaving, setDownloadSaving] = useState(false)
   const [downloadSaved, setDownloadSaved] = useState(false)
   const downloadInputRef = useRef<HTMLInputElement>(null)
-  const downloadSaveRef = useRef<HTMLButtonElement>(null)
   const downloadLabelId = `${idSeed}-download-label`
   const downloadHintId = `${idSeed}-download-hint`
   const downloadInputId = `${idSeed}-download-input`
@@ -744,13 +739,12 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   }
 
   const resetDownloadDraft = (): void => {
+    if (downloadResetDisabled || downloadSaving) return
     dirDraftRef.current = ''
     setDirDraft('')
     setDownloadError(null)
     setDownloadErrorDetail(null)
     setDownloadSaved(false)
-    // 草稿清空后提交完成再决定焦点：保存可用则保存，否则回输入。
-    pendingFocusRef.current = 'download-after-reset'
   }
 
   const showDownloadError = (message: string, detail: string | null): void => {
@@ -839,7 +833,6 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   const [historySaved, setHistorySaved] = useState(false)
   const daysInputRef = useRef<HTMLInputElement>(null)
   const countInputRef = useRef<HTMLInputElement>(null)
-  const historySaveRef = useRef<HTMLButtonElement>(null)
   const daysInputId = `${idSeed}-history-days`
   const countInputId = `${idSeed}-history-count`
   const historyHintId = `${idSeed}-history-hint`
@@ -916,39 +909,12 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
   }
 
   const resetHistoryDraft = (): void => {
+    if (historyResetDisabled) return
     setDaysDraft(String(DEFAULT_TRANSFER_HISTORY_SETTINGS.retentionDays))
     setCountDraft(String(DEFAULT_TRANSFER_HISTORY_SETTINGS.retentionCount))
     setHistoryErrors({})
     setHistorySaved(false)
-    // 提交后保存可用则聚焦保存，否则回保留天数输入。
-    pendingFocusRef.current = 'history-after-reset'
   }
-
-  // 恢复默认值后的焦点（渲染提交后执行）：保存按钮可用时优先，否则回
-  // 对应输入；避免聚焦到已禁用按钮导致焦点落到 body。
-  useEffect(() => {
-    const target = pendingFocusRef.current
-    if (target === null) return
-    pendingFocusRef.current = null
-    const focusIfUsable = (button: HTMLButtonElement | null): boolean => {
-      if (
-        button === null ||
-        button.disabled ||
-        button.getAttribute('aria-disabled') === 'true'
-      ) {
-        return false
-      }
-      button.focus()
-      return true
-    }
-    if (target === 'download-after-reset') {
-      if (!focusIfUsable(downloadSaveRef.current)) {
-        downloadInputRef.current?.focus()
-      }
-    } else if (!focusIfUsable(historySaveRef.current)) {
-      daysInputRef.current?.focus()
-    }
-  })
 
   // —— 安全：加密方式 + 修改/设置/移除主口令 + 备份列表（G3/F2） ——
 
@@ -1895,7 +1861,6 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   {downloadSaved ? t('settings.saved') : ''}
                 </span>
                 <button
-                  ref={downloadSaveRef}
                   type="submit"
                   className="btn btn-primary settings-action-primary"
                   data-testid="settings-download-save"
@@ -1911,7 +1876,9 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   type="button"
                   className="btn settings-action-secondary"
                   data-testid="settings-download-reset"
-                  disabled={downloadResetDisabled || downloadSaving}
+                  aria-disabled={
+                    downloadResetDisabled || downloadSaving || undefined
+                  }
                   onClick={resetDownloadDraft}
                 >
                   {t('settings.resetDefault')}
@@ -2043,7 +2010,6 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   {historySaved ? t('settings.saved') : ''}
                 </span>
                 <button
-                  ref={historySaveRef}
                   type="submit"
                   className="btn btn-primary settings-action-primary"
                   data-testid="settings-history-save"
@@ -2055,7 +2021,7 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
                   type="button"
                   className="btn settings-action-secondary"
                   data-testid="settings-history-reset"
-                  disabled={historyResetDisabled}
+                  aria-disabled={historyResetDisabled || undefined}
                   onClick={resetHistoryDraft}
                 >
                   {t('settings.resetDefault')}
