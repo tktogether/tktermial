@@ -46,7 +46,8 @@ vi.mock('../../../platform/windowControls', () => ({
   useWindowMaximized: vi.fn(() => false),
   hideWindow: vi.fn(async () => {}),
   destroyWindow: vi.fn(async () => {}),
-  setTrayEnabled: vi.fn(async () => {}),
+  // 新契约：返回是否同步成功；默认成功，失败用例改 mock 实现/拒绝。
+  setTrayEnabled: vi.fn(async () => true),
 }))
 
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn() }))
@@ -125,7 +126,8 @@ beforeEach(() => {
     progress: null,
     error: null,
   })
-  setTrayEnabledMock.mockClear()
+  setTrayEnabledMock.mockReset()
+  setTrayEnabledMock.mockResolvedValue(true)
   hideWindowMock.mockClear()
   destroyWindowMock.mockClear()
   destroyWindowApiMock.mockClear()
@@ -200,13 +202,61 @@ describe('WindowCloseController 关闭拦截与托盘同步', () => {
     expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBeNull()
   })
 
-  it('ask 模式对话框选「最小化到系统托盘」：hide 且（未勾选记住）不改设置', async () => {
+  it('ask 模式选「最小化到系统托盘」（未勾选记住）：先启用托盘再 hide，设置不变', async () => {
     render(<WindowCloseController />)
     await waitFor(() => expect(registeredHandlers).toHaveLength(1))
     await fireCloseRequest()
     fireEvent.click(screen.getByRole('button', { name: '最小化到系统托盘' }))
+    await waitFor(() => expect(hideWindowMock).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
-    expect(hideWindowMock).toHaveBeenCalledTimes(1)
+    // 用户实测缺陷回归：未勾选时同样必须创建托盘（否则窗口隐藏后无入口找回）。
+    expect(setTrayEnabledMock).toHaveBeenCalledWith(true)
+    const enableIndex = setTrayEnabledMock.mock.calls.findIndex(([enabled]) => enabled === true)
+    expect(enableIndex).toBeGreaterThanOrEqual(0)
+    expect(setTrayEnabledMock.mock.invocationCallOrder[enableIndex]).toBeLessThan(
+      hideWindowMock.mock.invocationCallOrder[0],
+    )
+    expect(useWindowCloseSettings.getState().mode).toBe('ask')
+    expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBeNull()
+  })
+
+  it('ask 模式勾选记住选「最小化到系统托盘」：写 tray 模式、先启用托盘再 hide', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    await fireCloseRequest()
+    fireEvent.click(screen.getByTestId('close-ask-remember'))
+    fireEvent.click(screen.getByRole('button', { name: '最小化到系统托盘' }))
+    await waitFor(() => expect(hideWindowMock).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(useWindowCloseSettings.getState().mode).toBe('tray')
+    expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBe('tray')
+    expect(setTrayEnabledMock).toHaveBeenCalledWith(true)
+    // 显式启用托盘调用（非模式 effect 的重复同步）先于 hide。
+    const enableIndex = setTrayEnabledMock.mock.calls.findIndex(([enabled]) => enabled === true)
+    expect(enableIndex).toBeGreaterThanOrEqual(0)
+    expect(setTrayEnabledMock.mock.invocationCallOrder[enableIndex]).toBeLessThan(
+      hideWindowMock.mock.invocationCallOrder[0],
+    )
+  })
+
+  it('托盘创建失败（reject）：不隐藏窗口、不写记住设置', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    await fireCloseRequest()
+    // 仅拒绝 true（启用）调用；挂载同步的 false 调用不受影响。
+    setTrayEnabledMock.mockImplementation(async (enabled) => {
+      if (enabled) throw new Error('tray unavailable')
+      return true
+    })
+    fireEvent.click(screen.getByTestId('close-ask-remember'))
+    fireEvent.click(screen.getByRole('button', { name: '最小化到系统托盘' }))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    await act(async () => {
+      await Promise.resolve()
+    })
+    // 托盘不可用 → 保持窗口可见，避免用户无处可找回。
+    expect(setTrayEnabledMock).toHaveBeenCalledWith(true)
+    expect(hideWindowMock).not.toHaveBeenCalled()
     expect(useWindowCloseSettings.getState().mode).toBe('ask')
     expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBeNull()
   })
@@ -216,12 +266,17 @@ describe('WindowCloseController 关闭拦截与托盘同步', () => {
     await waitFor(() => expect(registeredHandlers).toHaveLength(1))
     await fireCloseRequest()
     fireEvent.click(screen.getByTestId('close-ask-remember'))
+    // 只观察退出动作本身（挂载同步的 false 调用已发生）。
+    setTrayEnabledMock.mockClear()
     fireEvent.click(screen.getByRole('button', { name: '退出 TKtermial' }))
     await waitFor(() => expect(destroyWindowMock).toHaveBeenCalledTimes(1))
     expect(useWindowCloseSettings.getState().mode).toBe('exit')
     expect(window.localStorage.getItem(WINDOW_CLOSE_STORAGE_KEY)).toBe('exit')
     // 先关托盘再销毁（避免幽灵托盘图标）。
     expect(setTrayEnabledMock).toHaveBeenLastCalledWith(false)
+    expect(setTrayEnabledMock.mock.invocationCallOrder[0]).toBeLessThan(
+      destroyWindowMock.mock.invocationCallOrder[0],
+    )
     expect(hideWindowMock).not.toHaveBeenCalled()
     expect(destroyWindowApiMock).not.toHaveBeenCalled()
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())

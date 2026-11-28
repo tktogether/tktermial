@@ -67,15 +67,19 @@ export async function destroyWindow(): Promise<void> {
 
 /**
  * 托盘常驻开关（F3）：`true` 创建托盘、`false` 移除；后端幂等。非 Tauri
- * 环境（jsdom/浏览器）无操作；调用失败不阻断 UI（托盘是增强能力）。
+ * 环境（jsdom/浏览器）无操作并视为成功；返回是否同步成功——调用方需要
+ * 「托盘不可用时不隐藏窗口」（关闭询问的最小化路径）时据此判断，其余
+ * 入口忽略返回值即可（失败不阻断前端设置生效，下次变更或重启再同步）。
  */
-export async function setTrayEnabled(enabled: boolean): Promise<void> {
-  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+export async function setTrayEnabled(enabled: boolean): Promise<boolean> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return true
   try {
     const { invoke } = await import('@tauri-apps/api/core')
     await invoke('tray_set_enabled', { enabled })
+    return true
   } catch {
-    // 后端不可用/命令失败不阻断前端设置生效（下次变更或重启再同步）。
+    // 后端不可用/命令失败：不抛错，返回 false 由调用方决定是否降级。
+    return false
   }
 }
 

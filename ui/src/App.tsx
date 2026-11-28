@@ -334,9 +334,24 @@ export function WindowCloseController() {
 
   const handleCloseAskTray = useCallback(
     (remember: boolean) => {
-      if (remember) setCloseMode('tray')
       setCloseAskOpen(false)
-      void hideWindow()
+      void (async () => {
+        // 无论是否勾选「记住」，都先确保托盘创建成功再隐藏：未勾选时也必须
+        // 创建托盘，否则窗口隐藏后进程仍在却没有任何入口可找回（用户实测
+        // 缺陷）。托盘创建失败则保持窗口可见，避免用户无处可找回；静默降级，
+        // 不新增原生弹窗。
+        let trayReady = false
+        try {
+          trayReady = await setTrayEnabled(true)
+        } catch {
+          trayReady = false
+        }
+        if (!trayReady) return
+        // 记住与否只决定是否持久化模式；写入放在托盘创建成功后，避免把无法
+        // 兑现的 tray 模式落盘（下次关闭再次自动隐藏且仍无托盘）。
+        if (remember) setCloseMode('tray')
+        await hideWindow()
+      })()
     },
     [setCloseMode],
   )
