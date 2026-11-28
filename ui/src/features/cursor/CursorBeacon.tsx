@@ -10,7 +10,8 @@
 //! 晃动判定（design F4 参数，常量导出供测试）：
 //! - 500ms 窗口内水平方向反转 ≥3 次；
 //! - 存在单段位移速度 >0.8px/ms 且幅度 >15px 的段；
-//! - 样本缓冲 ≤40 个（覆盖 60Hz 下 >600ms，超出丢弃最旧）。
+//! - 样本按固定 20ms 时间片重采样（同片保留最新，缓冲 ≤40 个≈800ms），
+//!   60–240Hz 刷新率下等效约 50Hz 采样，判定不受帧率影响。
 //! `detectShake` 为模块内纯函数，便于单测；反转按水平轴（dx 符号）统计，
 //! 与「快速左右晃动鼠标」的交互语义一致（上下拖动不误触发）。
 //!
@@ -53,7 +54,10 @@ export const SHAKE_MIN_SPEED_PX_PER_MS = 0.8
 /** 单段位移幅度下限（px；严格大于才计入，design F4）。 */
 export const SHAKE_MIN_AMPLITUDE_PX = 15
 
-/** 样本缓冲上限（design F4：≤40 个，覆盖 60Hz 下 >600ms，超出丢弃最旧）。 */
+/** 样本重采样时间片（ms，design F4）：同一片只保留最新样本，帧率无关。 */
+export const SHAKE_SAMPLE_MIN_INTERVAL_MS = 20
+
+/** 样本缓冲上限（design F4：≤40 个；20ms 时间片下约 800ms，超出丢弃最旧）。 */
 export const SHAKE_SAMPLE_BUFFER_MAX = 40
 
 /** 信标圆环直径（px，design F4）。 */
@@ -81,11 +85,41 @@ export interface ShakeSample {
   y: number
 }
 
-/** 追加样本并维持缓冲 ≤40 个（超出丢弃最旧）。纯函数便于单测。 */
+/**
+ * pointermove 监听选项（design F4）：passive 不阻止默认行为；capture 保证
+ * 终端元素 stopPropagation 时仍能收到。注册与移除共用同一对象；passive
+ * 不参与 removeEventListener 的匹配，capture 必须一致。
+ */
+const POINTER_MOVE_LISTENER_OPTIONS: AddEventListenerOptions = {
+  passive: true,
+  capture: true,
+}
+
+/**
+ * 追加样本并维持缓冲 ≤40 个（超出丢弃最旧）；按固定 20ms 时间片重采样。
+ *
+ * rAF 每帧最多一个样本，刷新率越高单帧位移越小（120/144Hz 下可能低于
+ * 15px 幅度阈值）、缓冲覆盖时间越短。重采样把样本归入 `Math.floor(t/20)`
+ * 时间桶：同一桶保留最新位置与时间（替换桶内最后一条，缓冲长度不增），
+ * 跨桶才追加。这样 60–240Hz 均等效约 50Hz 采样，40×20ms=800ms 完整覆盖
+ * 500ms 窗口。纯函数便于单测。
+ *
+ * 注：桶归属按样本时间戳的固定网格计算，而不是与上一条样本的滑动时间差
+ * 比较——后者在替换后时间戳前移，会连续命中“间隔 <20ms”而把缓冲压缩成
+ * 一条样本。
+ */
 export function pushShakeSample(
   buffer: readonly ShakeSample[],
   sample: ShakeSample,
 ): ShakeSample[] {
+  const last = buffer[buffer.length - 1]
+  if (
+    last !== undefined &&
+    Math.floor(last.t / SHAKE_SAMPLE_MIN_INTERVAL_MS) ===
+      Math.floor(sample.t / SHAKE_SAMPLE_MIN_INTERVAL_MS)
+  ) {
+    return [...buffer.slice(0, -1), sample]
+  }
   const next = [...buffer, sample]
   return next.length > SHAKE_SAMPLE_BUFFER_MAX
     ? next.slice(next.length - SHAKE_SAMPLE_BUFFER_MAX)
@@ -231,9 +265,10 @@ export default function CursorBeacon() {
       }
     }
 
-    window.addEventListener('pointermove', onPointerMove, { passive: true, capture: true })
+    window.addEventListener('pointermove', onPointerMove, POINTER_MOVE_LISTENER_OPTIONS)
     return () => {
-      window.removeEventListener('pointermove', onPointerMove, { capture: true })
+      // 与注册共用同一选项对象（capture 参与匹配，passive 不参与）。
+      window.removeEventListener('pointermove', onPointerMove, POINTER_MOVE_LISTENER_OPTIONS)
       if (rafIdRef.current !== 0) {
         window.cancelAnimationFrame(rafIdRef.current)
         rafIdRef.current = 0

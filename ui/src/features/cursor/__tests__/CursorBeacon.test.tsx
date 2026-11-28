@@ -5,8 +5,11 @@
 //!   · 窗口：段必须落在最新样本前 500ms 内（含边界恰好 500ms，超出不计）；
 //!   · 组合：仅快段无反转、仅反转无快段、纯纵向移动均不触发；
 //!   · dt≤0 的段跳过速度判定（除零/时钟回退守卫）；
-//!   · 缓冲 ≤40：pushShakeSample 超出丢弃最旧。
+//!   · 缓冲 ≤40：pushShakeSample 超出丢弃最旧；
+//!   · 重采样：20ms 时间片内只保留最新样本（长度不增），间隔 20ms 整追加，
+//!     19ms 合并；
 //! - 人手序列：60Hz 采样、每 160ms 反向、峰峰值约 120px 的正弦晃动触发；
+//!   经 20ms 时间片重采样后，60/90/120/144/165/240Hz 采样均触发；
 //!   每 600ms 反向的慢速往返、峰峰值 10px 的高频抖动不触发；
 //! - 信标生命周期（vi.useFakeTimers + 手动派发 pointermove + 手动 rAF）：
 //!   触发→显示→跟随（translate3d）→超时 1200ms 淡出（元素常驻 DOM）→
@@ -35,6 +38,7 @@ import CursorBeacon, {
   SHAKE_MIN_REVERSALS,
   SHAKE_MIN_SPEED_PX_PER_MS,
   SHAKE_SAMPLE_BUFFER_MAX,
+  SHAKE_SAMPLE_MIN_INTERVAL_MS,
   SHAKE_WINDOW_MS,
   type ShakeSample,
 } from '../CursorBeacon'
@@ -77,17 +81,23 @@ function fastLR(count: number): { dx: number; dt: number }[] {
 const FRAME_MS = 1000 / 60
 
 /**
- * 人手快速晃动纯样本：正弦，60Hz 采样，每 160ms 反向（周期 320ms），
- * 峰峰值约 120px。500ms 窗口内约 3 次反转、峰值速度约 1.18px/ms。
+ * 人手快速晃动纯样本：正弦，每 160ms 反向（周期 320ms），峰峰值约 120px。
+ * 默认 60Hz 采样；`hz` 可指定 90/120/144/165/240 等高刷新率。
  */
-function humanShakeSamples(durationMs = 700): ShakeSample[] {
+function humanShakeSamples(durationMs = 700, hz = 60): ShakeSample[] {
+  const stepMs = 1000 / hz
   const samples: ShakeSample[] = []
-  const count = Math.round(durationMs / FRAME_MS)
+  const count = Math.round(durationMs / stepMs)
   for (let index = 0; index <= count; index += 1) {
-    const t = index * FRAME_MS
+    const t = index * stepMs
     samples.push({ t, x: 60 * Math.sin((2 * Math.PI * t) / 320), y: 0 })
   }
   return samples
+}
+
+/** 按组件的 20ms 时间片重采样（依次调用 pushShakeSample）。 */
+function resample(samples: readonly ShakeSample[]): ShakeSample[] {
+  return samples.reduce<ShakeSample[]>(pushShakeSample, [])
 }
 
 /** 慢速往返样本：正弦，每 600ms 反向（周期 1200ms），峰峰值约 120px。 */
@@ -198,6 +208,31 @@ describe('detectShake 晃动判定参数边界', () => {
     expect(detectShake(humanShakeSamples())).toBe(true)
   })
 
+  it.each([60, 90, 120, 144, 165, 240])(
+    '高刷新率 %iHz：重采样到 20ms 时间片后人手晃动仍触发',
+    (hz) => {
+      const resampled = resample(humanShakeSamples(700, hz))
+      expect(detectShake(resampled)).toBe(true)
+    },
+  )
+
+  it('重采样：同一时间桶只保留最新（长度不增，位置/时间为后者）', () => {
+    let buffer = pushShakeSample([], { t: 1000, x: 0, y: 0 })
+    buffer = pushShakeSample(buffer, { t: 1_019, x: 10, y: 4 })
+    expect(buffer).toHaveLength(1)
+    expect(buffer[0]).toEqual({ t: 1_019, x: 10, y: 4 })
+  })
+
+  it('重采样边界：间隔 20ms 整不合并（追加），19ms 合并', () => {
+    const start = pushShakeSample([], { t: 1000, x: 0, y: 0 })
+    const at20 = pushShakeSample(start, { t: 1_020, x: 20, y: 0 })
+    expect(at20).toHaveLength(2)
+    expect(at20[1]).toEqual({ t: 1_020, x: 20, y: 0 })
+    const at19 = pushShakeSample(start, { t: 1_019, x: 19, y: 0 })
+    expect(at19).toHaveLength(1)
+    expect(at19[0]).toEqual({ t: 1_019, x: 19, y: 0 })
+  })
+
   it('慢速往返：每 600ms 反向的 120px 摆动不触发（无快段）', () => {
     expect(detectShake(slowShakeSamples())).toBe(false)
   })
@@ -236,12 +271,19 @@ describe('detectShake 晃动判定参数边界', () => {
   it('pushShakeSample：缓冲 ≤40，超出丢弃最旧', () => {
     let buffer: ShakeSample[] = []
     for (let index = 0; index < 50; index += 1) {
-      buffer = pushShakeSample(buffer, { t: index, x: index, y: 0 })
+      // 间隔恰为 20ms（跨时间桶）：每次追加，验证缓冲上限。
+      buffer = pushShakeSample(buffer, {
+        t: index * SHAKE_SAMPLE_MIN_INTERVAL_MS,
+        x: index,
+        y: 0,
+      })
       expect(buffer.length).toBeLessThanOrEqual(SHAKE_SAMPLE_BUFFER_MAX)
     }
     expect(buffer).toHaveLength(SHAKE_SAMPLE_BUFFER_MAX)
-    expect(buffer[0]?.t).toBe(10)
-    expect(buffer[SHAKE_SAMPLE_BUFFER_MAX - 1]?.t).toBe(49)
+    expect(buffer[0]?.t).toBe(10 * SHAKE_SAMPLE_MIN_INTERVAL_MS)
+    expect(buffer[SHAKE_SAMPLE_BUFFER_MAX - 1]?.t).toBe(
+      49 * SHAKE_SAMPLE_MIN_INTERVAL_MS,
+    )
   })
 
   it('阈值常量为 design F4 固定值（防止无意调整）', () => {
@@ -249,6 +291,7 @@ describe('detectShake 晃动判定参数边界', () => {
     expect(SHAKE_MIN_REVERSALS).toBe(3)
     expect(SHAKE_MIN_SPEED_PX_PER_MS).toBe(0.8)
     expect(SHAKE_MIN_AMPLITUDE_PX).toBe(15)
+    expect(SHAKE_SAMPLE_MIN_INTERVAL_MS).toBe(20)
     expect(SHAKE_SAMPLE_BUFFER_MAX).toBe(40)
     expect(BEACON_SIZE_PX).toBe(44)
     expect(BEACON_CENTER_OFFSET_PX).toBe(22)
@@ -320,13 +363,16 @@ function moveAndFlush(x: number, y: number, dt = 12): void {
   })
 }
 
-/** 一次完整晃动手势：6 次快速反向移动（5 段，≥3 反转），默认结束在原位。 */
+/**
+ * 一次完整晃动手势：6 次快速反向移动（5 段，≥3 反转），默认结束在原位。
+ * 段间隔 24ms > 20ms 时间片，重采样后每段独立保留（12ms 会被合并）。
+ */
 function shakeGesture(startX = 400, startY = 300): { x: number; y: number } {
   let x = startX
   let y = startY
   for (const dx of [-30, 30, -30, 30, -30, 30]) {
     x += dx
-    moveAndFlush(x, y)
+    moveAndFlush(x, y, 24)
   }
   return { x, y }
 }
@@ -473,16 +519,18 @@ describe('CursorBeacon 信标生命周期', () => {
 })
 
 describe('CursorBeacon 捕获阶段监听', () => {
-  it('挂载/卸载均使用 capture：注册选项为 { passive: true, capture: true }', () => {
+  it('挂载/卸载使用同一 handler 与 capture 选项', () => {
     const addSpy = vi.spyOn(window, 'addEventListener')
     const removeSpy = vi.spyOn(window, 'removeEventListener')
     const { unmount } = render(<CursorBeacon />)
-    expect(addSpy).toHaveBeenCalledWith('pointermove', expect.any(Function), {
-      passive: true,
-      capture: true,
-    })
+    const pointerMoveAdd = addSpy.mock.calls.find(([type]) => type === 'pointermove')
+    expect(pointerMoveAdd).toBeDefined()
+    const handler = pointerMoveAdd?.[1]
+    expect(pointerMoveAdd?.[2]).toEqual({ passive: true, capture: true })
     unmount()
-    expect(removeSpy).toHaveBeenCalledWith('pointermove', expect.any(Function), {
+    // 同一 handler 引用 + 同一 capture 选项才能移除（passive 不参与匹配）。
+    expect(removeSpy).toHaveBeenCalledWith('pointermove', handler, {
+      passive: true,
       capture: true,
     })
   })
@@ -490,30 +538,40 @@ describe('CursorBeacon 捕获阶段监听', () => {
   it('子元素冒泡阶段 stopPropagation（终端类目标）时信标仍触发', () => {
     const bubbleSpy = vi.fn()
     window.addEventListener('pointermove', bubbleSpy)
+    let terminalLike: HTMLDivElement | null = null
     try {
       render(<CursorBeacon />)
       const ring = screen.getByTestId('cursor-beacon-ring')
-      // 模拟终端元素：pointermove 在目标自身冒泡阶段阻断传播（xterm 行为）。
-      const terminalLike = document.createElement('div')
-      terminalLike.className = 'xterm-screen'
-      terminalLike.addEventListener('pointermove', (event) => {
+      // 模拟终端元素：先验证正常冒泡可收到（正向对照）。
+      const target = document.createElement('div')
+      target.className = 'xterm-screen'
+      terminalLike = target
+      document.body.appendChild(target)
+      act(() => {
+        dispatchPointerMoveAt(target, 400, 300, 24)
+        flushRaf()
+      })
+      expect(bubbleSpy).toHaveBeenCalledTimes(1)
+
+      // 终端行为：pointermove 在目标自身冒泡阶段阻断传播。
+      target.addEventListener('pointermove', (event) => {
         event.stopPropagation()
       })
-      document.body.appendChild(terminalLike)
+      bubbleSpy.mockClear()
 
       let x = 400
       for (const dx of [-30, 30, -30, 30, -30, 30]) {
         x += dx
         act(() => {
-          dispatchPointerMoveAt(terminalLike, x, 300)
+          dispatchPointerMoveAt(target, x, 300, 24)
           flushRaf()
         })
       }
       // 前提成立：窗口冒泡监听被阻断；但窗口捕获监听已收到并触发信标。
       expect(bubbleSpy).not.toHaveBeenCalled()
       expect(ring.classList.contains('is-active')).toBe(true)
-      terminalLike.remove()
     } finally {
+      terminalLike?.remove()
       window.removeEventListener('pointermove', bubbleSpy)
     }
   })
@@ -556,15 +614,18 @@ describe('CursorBeacon 开关', () => {
 })
 
 describe('CursorBeacon 卸载清理', () => {
-  it('卸载移除 pointermove 监听并取消在途 rAF', () => {
+  it('卸载移除同一 pointermove handler 并取消在途 rAF', () => {
+    const addSpy = vi.spyOn(window, 'addEventListener')
     const removeSpy = vi.spyOn(window, 'removeEventListener')
     const { unmount } = render(<CursorBeacon />)
+    const handler = addSpy.mock.calls.find(([type]) => type === 'pointermove')?.[1]
     // 在途 rAF：派发但不 flush，卸载应取消该帧。
     act(() => {
       dispatchPointerMove(10, 10)
     })
     unmount()
-    expect(removeSpy).toHaveBeenCalledWith('pointermove', expect.any(Function), {
+    expect(removeSpy).toHaveBeenCalledWith('pointermove', handler, {
+      passive: true,
       capture: true,
     })
     expect(cancelRafMock).toHaveBeenCalledTimes(1)

@@ -91,7 +91,7 @@
 
 - 行为：应用内监听 pointermove；500ms 内方向反转 ≥3 次、单段位移速度 >0.8px/ms 且幅度 >15px 判定“晃动”，触发指针信标：44px 圆环（`--accent` 描边 + 8% 填充 + 轻投影），`pointer-events:none`、`aria-hidden`、rAF 跟随；持续晃动保持，停止晃动 1.2s 后 200ms 淡出。
 - 提示：首次触发显示轻提示「连续晃动鼠标可高亮指针位置」（自动消失，`localStorage["tk-cursor-hint-v1"]` 只显示一次）；设置 → 外观新增开关「晃动鼠标高亮指针」（默认开，`tk-cursor-highlight` = `"on"|"off"`）。
-- 实现：全局单例 overlay；不拦截任何输入；与既有 overlay 层级无互斥；深浅主题取 token；性能（rAF、缓冲 ≤40 点，覆盖 60Hz 下 >600ms，保证 500ms 窗口内样本完整）。监听采用捕获阶段（`{ passive: true, capture: true }`），终端的 stopPropagation 不影响信标收到指针移动。
+- 实现：全局单例 overlay；不拦截任何输入；与既有 overlay 层级无互斥；深浅主题取 token；性能（rAF、样本按 20ms 时间片重采样（同片保留最新），缓冲 40≈800ms，60–240Hz 等效约 50Hz 采样，完整覆盖 500ms 窗口）。监听采用捕获阶段（`{ passive: true, capture: true }`），终端的 stopPropagation 不影响信标收到指针移动。
 - 数据操作：两个 localStorage 偏好，无秘密，非法值回退默认。
 
 ## F5 终端网址识别与 Ctrl+点击打开
