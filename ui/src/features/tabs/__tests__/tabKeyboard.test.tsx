@@ -261,6 +261,16 @@ function pressCtrlTab(target: EventTarget, init: KeyboardEventInit = {}): Keyboa
   return event
 }
 
+/** 等待 TerminalView 挂载 effect 注册自定义键处理器后取最新一个。
+ * renderApp 只保证页签行已提交；终端子树的 effect 在并行负载下晚于
+ * 该提交冲刷，读取前必须重试等待（不引入固定延时）。 */
+async function terminalKeyHandler(): Promise<(event: KeyboardEvent) => boolean> {
+  await waitFor(() => expect(mockXterm.keyHandlers.length).toBeGreaterThan(0), {
+    timeout: 3000,
+  })
+  return mockXterm.keyHandlers[mockXterm.keyHandlers.length - 1]
+}
+
 describe('Ctrl+Tab / Ctrl+Shift+Tab（App 级）', () => {
   it('终端区域聚焦时循环切换、首尾循环、阻止默认且不写终端', async () => {
     const ids = seedTabs(['web-01', 'web-02', 'web-03'])
@@ -284,7 +294,7 @@ describe('Ctrl+Tab / Ctrl+Shift+Tab（App 级）', () => {
     expect(useWorkspace.getState().activeTabId).toBe(ids[2].tabId)
 
     // 终端自定义键处理器对 Ctrl+Tab / Ctrl+Shift+Tab 返回 false（不送 pty）。
-    const handler = mockXterm.keyHandlers[mockXterm.keyHandlers.length - 1]
+    const handler = await terminalKeyHandler()
     expect(handler).toBeDefined()
     for (const shiftKey of [false, true]) {
       const event = new KeyboardEvent('keydown', {
@@ -358,7 +368,7 @@ describe('Ctrl+Tab / Ctrl+Shift+Tab（App 级）', () => {
     expect(one.defaultPrevented).toBe(true)
     expect(useWorkspace.getState().activeTabId).toBe(soloTabId)
 
-    const handler = mockXterm.keyHandlers[mockXterm.keyHandlers.length - 1]
+    const handler = await terminalKeyHandler()
     expect(handler).toBeDefined()
     const terminalEvent = new KeyboardEvent('keydown', {
       key: 'Tab',
