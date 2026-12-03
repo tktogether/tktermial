@@ -376,6 +376,40 @@ describe('单栏浏览态行内下载入口', () => {
       screen.getByRole('button', { name: '选择' }).getAttribute('aria-pressed'),
     ).toBe('true')
   })
+
+  it('选择模式行：复选框/图标/名称/大小/时间/下载 6 个网格子项与 6 列一一对应', async () => {
+    remoteListMock.mockResolvedValue([remoteFile('a.txt')])
+    renderDirect()
+    const row = await screen.findByTestId('remote-entry-a.txt')
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
+
+    expect(screen.getByTestId('remote-browser').className).toContain(
+      'direct-download',
+    )
+    expect(row.className).toContain('selecting')
+    // 参与网格布局的子项（排除绝对定位动作区与视觉隐藏说明节点）。
+    const gridItems = Array.from(row.children).filter(
+      (child) =>
+        !child.classList.contains('sftp-row-actions') &&
+        !child.classList.contains('visually-hidden'),
+    )
+    expect(gridItems).toHaveLength(6)
+    expect(gridItems[0].classList.contains('sftp-row-check')).toBe(true)
+    expect(gridItems[1].classList.contains('sftp-icon')).toBe(true)
+    expect(gridItems[2].classList.contains('sftp-name')).toBe(true)
+    expect(gridItems[3].classList.contains('sftp-size')).toBe(true)
+    expect(gridItems[4].classList.contains('sftp-mtime')).toBe(true)
+    expect(gridItems[5].classList.contains('sftp-download-entry')).toBe(true)
+
+    // 6 子项对应 6 列：下载按钮不会落到隐式第二行（320px 单栏默认宽度）。
+    const rule =
+      /\.remote-browser\.direct-download \.sftp-row\.selecting\s*\{([^}]*)\}/.exec(
+        css(),
+      )?.[1] ?? ''
+    expect(rule).toContain(
+      'grid-template-columns: 16px 16px minmax(0, 1fr) 64px auto 24px',
+    )
+  })
 })
 
 describe('F1：双击下载禁选文字', () => {
@@ -668,6 +702,11 @@ describe('RemoteOnlyPane 与窄栏样式', () => {
     // 单栏直接下载：行网格追加常显下载列，动作区右移让位。
     expect(styles).toMatch(
       /\.remote-browser\.direct-download \.sftp-row\s*\{[^}]*grid-template-columns:\s*16px minmax\(0,\s*1fr\) 64px auto 24px/,
+    )
+    // H1 R4-1：选择模式 6 子项对应 6 列（复选框/图标/名称/大小/时间/下载），
+    // 320px 单栏默认宽度不产生隐式第二行。
+    expect(styles).toMatch(
+      /\.remote-browser\.direct-download \.sftp-row\.selecting\s*\{\s*grid-template-columns:\s*16px 16px minmax\(0,\s*1fr\) 64px auto 24px/,
     )
     expect(styles).toMatch(
       /\.remote-browser\.direct-download \.sftp-row-actions\s*\{\s*right:\s*32px/,

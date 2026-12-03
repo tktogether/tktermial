@@ -266,4 +266,24 @@ describe('R3 M2/M3/M6：网格线、字号与次级文字', () => {
       )
     }
   })
+
+  it('R3-1：页签溢出按钮计数 12px；面板主机/空态次级文字 --dim-strong 两主题 ≥4.5:1', () => {
+    expect(declarationValue(ruleBody(COMPONENTS, '.tab-overflow-btn'), 'font')).toBe(
+      '12px/1 var(--font-ui)',
+    )
+    for (const selector of ['.tab-overflow-host', '.tab-overflow-empty']) {
+      expect(declarationValue(ruleBody(COMPONENTS, selector), 'color'), selector).toBe(
+        'var(--dim-strong)',
+      )
+    }
+    for (const [name, vars] of [
+      ['dark', DARK],
+      ['light', LIGHT],
+    ] as const) {
+      expect(
+        contrast(vars['--dim-strong'], vars['--cell']),
+        `${name} dim-strong/cell`,
+      ).toBeGreaterThanOrEqual(4.5)
+    }
+  })
 })

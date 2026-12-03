@@ -172,6 +172,47 @@ describe('LedgerTable 台账', () => {
     window.removeEventListener('keydown', onWindowKeyDown)
   })
 
+  it('H1 R4-2 行内按钮保留原生键盘语义：Enter/Space 不接通、方向键不移动选中、菜单键不开行菜单', () => {
+    const onConnect = vi.fn()
+    const onEdit = vi.fn()
+    render(<Harness onConnect={onConnect} onEdit={onEdit} />)
+
+    const row = screen.getByTestId('ledger-b1')
+    const editButton = within(row).getByRole('button', { name: '编辑' })
+    const copyButton = within(row).getByRole('button', { name: '复制地址' })
+    const moreButton = within(row).getByRole('button', { name: '更多操作' })
+
+    // Enter/Space 不被行级处理器取消（fireEvent 返回 false = preventDefault），
+    // 浏览器的按钮原生激活得以继续（jsdom 不模拟原生 click，真机由 T2a 承接）。
+    for (const button of [editButton, copyButton, moreButton]) {
+      expect(fireEvent.keyDown(button, { key: 'Enter' })).toBe(true)
+      expect(fireEvent.keyDown(button, { key: ' ' })).toBe(true)
+    }
+    expect(onConnect).not.toHaveBeenCalled()
+    // 行内按钮的原生动作仍可用（点击路径不回归）。
+    fireEvent.click(editButton)
+    expect(onEdit).toHaveBeenCalledTimes(1)
+    expect(onEdit.mock.calls[0][0].id).toBe('b1')
+
+    // 方向键在行内按钮上不移动选中/焦点（行本身仍按既有逻辑处理）。
+    editButton.focus()
+    fireEvent.keyDown(editButton, { key: 'ArrowDown' })
+    fireEvent.keyDown(editButton, { key: 'ArrowUp' })
+    expect(document.querySelector('.ledger-table tbody tr.selected')).toBeNull()
+    expect(document.activeElement).toBe(editButton)
+
+    // 菜单键在行内按钮上不打开行菜单。
+    fireEvent.keyDown(editButton, { key: 'ContextMenu' })
+    fireEvent.keyDown(editButton, { key: 'F10', shiftKey: true })
+    expect(screen.queryByRole('menu')).toBeNull()
+
+    // 行本身 Enter 仍接通（行为不回退）。
+    row.focus()
+    expect(fireEvent.keyDown(row, { key: 'Enter' })).toBe(false)
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0].id).toBe('b1')
+  })
+
   it('筛选无结果时显示空态与“清除筛选”；Enter 无选中不触发接通', () => {
     const onConnect = vi.fn()
     render(<Harness onConnect={onConnect} />)

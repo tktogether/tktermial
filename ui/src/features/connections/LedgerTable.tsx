@@ -281,11 +281,12 @@ export default function LedgerTable(props: LedgerTableProps) {
   }
 
   const onRowKeyDown = (e: React.KeyboardEvent, bookmark: Bookmark): void => {
-    // 菜单键只在行本身聚焦时接管（行内按钮/输入保留原生语义）。
-    if (
-      e.target === e.currentTarget &&
-      (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))
-    ) {
+    // 行级键盘只接管焦点在行本身时的按键（H1 R4-2）：行内按钮（连接/编辑/
+    // 收藏/更多/复制）自行保留原生 Enter/Space 激活，方向键/菜单键也不得
+    // 冒泡触发移动选中或行菜单、Enter 更不得触发行接通。
+    if (e.target !== e.currentTarget) return
+    // 菜单键只在行本身聚焦时接管。
+    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       e.preventDefault()
       e.stopPropagation()
       const anchor = keyboardAnchor(e.currentTarget as HTMLElement)

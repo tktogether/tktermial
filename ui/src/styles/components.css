@@ -776,7 +776,7 @@ tr:hover .host-cell .copy-btn,
   border-left: 1px solid var(--line);
   color: var(--dim);
   cursor: pointer;
-  font: 11px/1 var(--font-ui);
+  font: 12px/1 var(--font-ui);
   font-variant-numeric: tabular-nums;
 }
 .tab-overflow-btn:hover { background: var(--sel); color: var(--text); }
@@ -872,7 +872,7 @@ tr:hover .host-cell .copy-btn,
   text-overflow: ellipsis;
   white-space: nowrap;
   font: 12px/1 var(--font-ui);
-  color: var(--dim);
+  color: var(--dim-strong);
 }
 .tab-overflow-current {
   flex-shrink: 0;
@@ -899,7 +899,7 @@ tr:hover .host-cell .copy-btn,
   padding: 16px 12px;
   text-align: center;
   font: 12px/1.5 var(--font-ui);
-  color: var(--dim);
+  color: var(--dim-strong);
 }
 /* aria-live 节点常驻且在可访问树中（F15/N3）：空内容用 1px/clip 视觉隐藏，
  * 不用 display:none（否则 live region 被移出无障碍树）。 */
@@ -2475,6 +2475,12 @@ tr:hover .host-cell .copy-btn,
  * 为 0，允许覆盖名称尾部但不水平溢出。 */
 .remote-browser.direct-download .sftp-row {
   grid-template-columns: 16px minmax(0, 1fr) 64px auto 24px;
+}
+/* 选择模式（H1 R4-1）：最左追加 16px 复选框列，6 个网格子项与 6 列一一
+ * 对应（复选框/图标/名称/大小/时间/下载）；列数不足时下载按钮会落到隐式
+ * 第二行并与下一行重叠，320px 单栏默认宽度下不得复现。 */
+.remote-browser.direct-download .sftp-row.selecting {
+  grid-template-columns: 16px 16px minmax(0, 1fr) 64px auto 24px;
 }
 .sftp-download-entry {
   justify-content: center;
