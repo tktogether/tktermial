@@ -291,6 +291,86 @@ describe('Round 4 测试连接（表单内联结果）', () => {
       auth: { type: 'credential', id: 'c1' },
     }))
   })
+
+  it('编辑主机：凭证测试载荷携带当前编辑书签 bookmarkId', async () => {
+    invokeMock.mockResolvedValueOnce({ ok: true, elapsed_ms: 500, error: null })
+    const bookmark: Bookmark = {
+      id: 'b1',
+      name: 'db-01',
+      group_id: null,
+      host: '10.0.0.9',
+      port: 22,
+      username: 'root',
+      credential_id: 'owned-1',
+      color: null,
+      favorite: false,
+      last_connected_at: null,
+    }
+    render(
+      <ConnectionForm
+        bookmark={bookmark}
+        groups={GROUPS}
+        credentials={[
+          {
+            id: 'owned-1',
+            name: 'db-01',
+            kind: 'password',
+            scope: 'host',
+            owner_bookmark_id: 'b1',
+          },
+        ]}
+        onSave={vi.fn()}
+        onCancel={() => {}}
+      />,
+    )
+
+    // 留空口令即“保留既有绑定”：测试按当前书签使用 host-owned 凭证。
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+    await screen.findByText('已接通 · 0.5s')
+    expect(invokeMock).toHaveBeenCalledWith('connection_test', expect.objectContaining({
+      auth: { type: 'credential', id: 'owned-1', bookmarkId: 'b1' },
+    }))
+  })
+
+  it('跨 owner 的 host-owned 凭证按悬空回退：测试连接使用 none，不携带凭证 id', async () => {
+    invokeMock.mockResolvedValueOnce({ ok: true, elapsed_ms: 400, error: null })
+    const bookmark: Bookmark = {
+      id: 'b1',
+      name: 'db-01',
+      group_id: null,
+      host: '10.0.0.9',
+      port: 22,
+      username: 'root',
+      credential_id: 'owned-2',
+      color: null,
+      favorite: false,
+      last_connected_at: null,
+    }
+    render(
+      <ConnectionForm
+        bookmark={bookmark}
+        groups={GROUPS}
+        credentials={[
+          {
+            id: 'owned-2',
+            name: 'other-host',
+            kind: 'password',
+            scope: 'host',
+            owner_bookmark_id: 'b2',
+          },
+        ]}
+        onSave={vi.fn()}
+        onCancel={() => {}}
+      />,
+    )
+
+    expect(screen.getByText('原凭证已删除，请重新配置')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+    await screen.findByText('可达 · 未认证（已完成 SSH 握手）')
+    expect(invokeMock).toHaveBeenCalledWith('connection_test', expect.objectContaining({
+      auth: { type: 'none' },
+    }))
+  })
 })
 
 const BOUND_BOOKMARK: Bookmark = {

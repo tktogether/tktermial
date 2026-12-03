@@ -237,23 +237,30 @@ export default function ConnectionForm({
     beginMaterial(mode, boundIsHost ? boundCredential.id : null)
   }
 
-  /** 表单当前认证材料 → connection_test 载荷（serde tag=type，camelCase 变体名）。 */
+  /** 表单当前认证材料 → connection_test 载荷（serde tag=type，camelCase 变体名）。
+   * 凭证 id 路径必须携带当前编辑书签 id（新建主机省略）：后端据此校验
+   * host-owned 凭证 owner，跨主机引用在取秘密前被拒绝（H2b-1）。 */
   const authPayload = (): Record<string, unknown> => {
+    const credentialAuth = (id: string | null): Record<string, unknown> => ({
+      type: 'credential',
+      id,
+      ...(bookmark !== null ? { bookmarkId: bookmark.id } : {}),
+    })
     if (authMode === 'password') {
       // “留空保留”编辑语义：测试用已绑定凭证 id（秘密不出后端）。
       if (secret.length === 0 && targetIsBound) {
-        return { type: 'credential', id: targetCredentialId }
+        return credentialAuth(targetCredentialId)
       }
       return { type: 'password', secret }
     }
     if (authMode === 'key') {
       // 与保存路径同一口径：空白 PEM 视为“留空保留”，测试用已绑定凭证 id。
       if (pem.trim().length === 0 && targetIsBound) {
-        return { type: 'credential', id: targetCredentialId }
+        return credentialAuth(targetCredentialId)
       }
       return passphrase.length > 0 ? { type: 'key', pem, passphrase } : { type: 'key', pem }
     }
-    if (authMode === 'existing') return { type: 'credential', id: credentialId }
+    if (authMode === 'existing') return credentialAuth(credentialId)
     return { type: 'none' }
   }
 

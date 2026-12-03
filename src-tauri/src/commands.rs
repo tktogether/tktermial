@@ -2723,6 +2723,8 @@ const CONNECTION_TEST_TIMEOUT_SECS: u64 = 30;
 
 /// "测试连接"认证材料：来自表单当前输入，一次性上行，不落库。
 /// `Credential` 为已有凭证 id——服务端从已解锁凭证库解出秘密（秘密永不回传前端）。
+/// host-owned 凭证必须携带 `bookmarkId`（当前编辑书签）：后端在取秘密前校验
+/// owner，避免把某主机的凭证用于其他主机（H2b-1）。
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ConnectionTestAuth {
@@ -2733,7 +2735,34 @@ pub enum ConnectionTestAuth {
     /// 表单粘贴的 OpenSSH PEM 私钥（可带密钥口令）。
     Key { pem: String, passphrase: Option<String> },
     /// 已有凭证：按 id 从凭证库解出认证材料。
-    Credential { id: uuid::Uuid },
+    /// `bookmarkId` 为当前编辑书签（新建主机省略）；host-owned 凭证据此校验 owner。
+    Credential {
+        id: uuid::Uuid,
+        #[serde(default, rename = "bookmarkId")]
+        bookmark_id: Option<uuid::Uuid>,
+    },
+}
+
+/// H2b-1：`connection_test` 使用已有凭证前校验 host-owned owner 上下文。
+///
+/// - 共享凭证（`owner=None`）不受限；
+/// - host-owned 凭证（`owner=Some`）只允许其 owner 书签使用：`bookmark_id`
+///   必须与 owner 一致；
+/// - 无法取得 owner 上下文（`bookmark_id=None`）时 host-owned 一律拒绝
+///   （fail closed）。
+///
+/// 纯判定：不读取秘密、不触碰网络；拒绝文案不含秘密或 owner 映射。
+fn ensure_connection_test_credential_owner(
+    credential_id: uuid::Uuid,
+    owner: Option<uuid::Uuid>,
+    bookmark_id: Option<uuid::Uuid>,
+) -> Result<(), AppError> {
+    match owner {
+        Some(owner) if bookmark_id != Some(owner) => Err(AppError::Store(format!(
+            "credential {credential_id} is host-owned; connection test requires its owning bookmark"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// 测试连接观测到的主机指纹状态（前端四态渲染依据）。
@@ -2817,6 +2846,18 @@ pub async fn connection_test(
     auth: ConnectionTestAuth,
     state: State<'_, AppState>,
 ) -> Result<ConnectionTestResult, AppError> {
+    connection_test_with_state(state.inner(), host, port, username, auth).await
+}
+
+/// [`connection_test`] 的实现（接收 `&AppState`，便于单测 owner 校验早于
+/// 解密与连接；命令层只负责 State 解包）。
+async fn connection_test_with_state(
+    state: &AppState,
+    host: String,
+    port: u16,
+    username: String,
+    auth: ConnectionTestAuth,
+) -> Result<ConnectionTestResult, AppError> {
     // 认证材料装配（同步段：凭证库锁不跨 await）。
     let ssh_auth: Option<SshAuth> = match &auth {
         ConnectionTestAuth::None => None,
@@ -2827,11 +2868,14 @@ pub async fn connection_test(
             pem: Zeroizing::new(pem.clone().into_bytes()),
             passphrase: passphrase.clone().map(Zeroizing::new),
         }),
-        ConnectionTestAuth::Credential { id } => {
+        ConnectionTestAuth::Credential { id, bookmark_id } => {
             let slot = state.vault.lock().expect("vault slot poisoned");
-            let VaultSlot::Unlocked { index, .. } = &*slot else {
+            let VaultSlot::Unlocked { store, index } = &*slot else {
                 return Err(vault_locked_error());
             };
+            // H2b-1：取秘密/解密前先校验 owner；跨主机 host-owned 结构化拒绝，
+            // 不进入凭证查找、材料转换与连接阶段。
+            ensure_connection_test_credential_owner(*id, store.owner_of(*id), *bookmark_id)?;
             let credential = index
                 .iter()
                 .find(|c| c.id == *id)
@@ -2905,6 +2949,206 @@ pub async fn connection_test(
             error: Some(format!("connection test timed out ({CONNECTION_TEST_TIMEOUT_SECS}s)")),
             host_key,
         }),
+    }
+}
+
+#[cfg(test)]
+mod connection_test_owner_tests {
+    use super::*;
+
+    fn uid(value: u128) -> uuid::Uuid {
+        uuid::Uuid::from_u128(value)
+    }
+
+    /// host-owned 密钥凭证：口令为非 UTF-8。若 owner 校验晚于材料转换，
+    /// 会先报材料/解码错误而不是 owner 拒绝。
+    fn invalid_utf8_key(id: uuid::Uuid) -> Credential {
+        Credential {
+            id,
+            name: String::from("host-owned"),
+            kind: CredentialKind::Key {
+                pem: Zeroizing::new(
+                    b"-----BEGIN OPENSSH PRIVATE KEY-----\nnot-a-key\n-----END OPENSSH PRIVATE KEY-----\n"
+                        .to_vec(),
+                ),
+                passphrase: Some(Zeroizing::new(vec![0xff, 0xfe])),
+            },
+        }
+    }
+
+    /// 直接装配已解锁槽位（免主口令 KDF/落盘），返回临时目录与状态。
+    fn unlocked_state(
+        credentials: Vec<Credential>,
+        bindings: Vec<(uuid::Uuid, uuid::Uuid)>,
+    ) -> (std::path::PathBuf, AppState) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-conn-test-owner-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = CredentialStore::from_decrypted_machine(
+            &dir.join("vault.json"),
+            credentials.clone(),
+            bindings.into_iter().collect::<HashMap<_, _>>(),
+        );
+        let state = AppState::init(&dir).expect("init state");
+        *state.vault.lock().expect("vault slot poisoned") = VaultSlot::Unlocked {
+            store: Arc::new(store),
+            index: credentials,
+        };
+        (dir, state)
+    }
+
+    /// owner 判定矩阵：跨 owner 拒绝、owner 匹配允许、共享允许、host-owned
+    /// 缺上下文拒绝。
+    #[test]
+    fn credential_owner_matrix() {
+        let credential = uid(1);
+        let owner = uid(2);
+        let other = uid(3);
+
+        let err = ensure_connection_test_credential_owner(credential, Some(owner), Some(other))
+            .expect_err("cross-owner host-owned credential must be rejected");
+        assert!(
+            err.to_string().contains("host-owned"),
+            "denial keeps the host-owned reason: {err}"
+        );
+
+        ensure_connection_test_credential_owner(credential, Some(owner), Some(owner))
+            .expect("owner bookmark may use its host-owned credential");
+
+        ensure_connection_test_credential_owner(credential, None, None)
+            .expect("shared credential needs no bookmark context");
+        ensure_connection_test_credential_owner(credential, None, Some(other))
+            .expect("shared credential is usable from any bookmark");
+
+        let err = ensure_connection_test_credential_owner(credential, Some(owner), None)
+            .expect_err("host-owned credential without bookmark context must be rejected");
+        assert!(
+            err.to_string().contains("host-owned"),
+            "denial keeps the host-owned reason: {err}"
+        );
+    }
+
+    /// 线协议：`bookmarkId` 为 camelCase 可选字段；省略时按 None 处理。
+    #[test]
+    fn credential_auth_wire_accepts_camel_case_bookmark_id() {
+        let id = uid(10);
+        let owner = uid(11);
+        let with: ConnectionTestAuth = serde_json::from_value(serde_json::json!({
+            "type": "credential",
+            "id": id,
+            "bookmarkId": owner,
+        }))
+        .expect("camelCase bookmarkId must deserialize");
+        match with {
+            ConnectionTestAuth::Credential {
+                id: parsed,
+                bookmark_id,
+            } => {
+                assert_eq!(parsed, id);
+                assert_eq!(bookmark_id, Some(owner));
+            }
+            other => panic!("unexpected auth variant: {other:?}"),
+        }
+
+        let without: ConnectionTestAuth = serde_json::from_value(serde_json::json!({
+            "type": "credential",
+            "id": id,
+        }))
+        .expect("omitted bookmarkId must default to None");
+        match without {
+            ConnectionTestAuth::Credential {
+                id: parsed,
+                bookmark_id,
+            } => {
+                assert_eq!(parsed, id);
+                assert_eq!(bookmark_id, None);
+            }
+            other => panic!("unexpected auth variant: {other:?}"),
+        }
+    }
+
+    /// 拒绝发生在材料转换与连接之前：无效主机 + 非 UTF-8 口令材料仍返回
+    /// owner 错误（不是 SSH/解码错误）。
+    #[tokio::test]
+    async fn cross_owner_rejected_before_decrypt_and_connect() {
+        let credential_id = uid(20);
+        let owner = uid(21);
+        let other = uid(22);
+        let (dir, state) = unlocked_state(
+            vec![invalid_utf8_key(credential_id)],
+            vec![(credential_id, owner)],
+        );
+
+        let err = connection_test_with_state(
+            &state,
+            String::from("no-such-host.invalid"),
+            1,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: Some(other),
+            },
+        )
+        .await
+        .expect_err("cross-owner host-owned credential must be rejected");
+
+        let text = err.to_string();
+        assert!(
+            text.contains("host-owned"),
+            "owner denial expected, got {text}"
+        );
+        assert!(
+            !text.contains("ssh error"),
+            "must reject before dial/auth, got {text}"
+        );
+        assert!(
+            !text.contains("utf-8") && !text.contains("utf8"),
+            "must reject before credential material conversion, got {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// host-owned 凭证缺少 bookmark 上下文：在连接前拒绝（fail closed）。
+    #[tokio::test]
+    async fn host_owned_missing_context_rejected_before_connect() {
+        let credential_id = uid(30);
+        let owner = uid(31);
+        let (dir, state) = unlocked_state(
+            vec![invalid_utf8_key(credential_id)],
+            vec![(credential_id, owner)],
+        );
+
+        let err = connection_test_with_state(
+            &state,
+            String::from("no-such-host.invalid"),
+            1,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: None,
+            },
+        )
+        .await
+        .expect_err("host-owned credential without bookmark context must be rejected");
+
+        let text = err.to_string();
+        assert!(
+            text.contains("host-owned"),
+            "owner denial expected, got {text}"
+        );
+        assert!(
+            !text.contains("ssh error"),
+            "must reject before dial/auth, got {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
