@@ -680,15 +680,38 @@ function presetDisconnectedPane(): void {
   useWorkspace.setState({ tabs: [tab], activeTabId: 't1' })
 }
 
+/**
+ * 数据装载完成后触发全局 Ctrl+N，并等待“新建主机”表单出现。
+ *
+ * 主界面元素与 App 的 window keydown 监听分属两次提交：元素已可见时监听
+ * 可能尚未挂载（慢机窗口更宽），此时单次 keydown 会被丢弃且无错误可观测。
+ * 以表单出现作为监听就绪的具体信号，在限期内重试同一组合键；覆盖层打开后
+ * Ctrl+N 被 App 守卫忽略，重试不会叠加表单。监听完全失效时重试耗尽仍失败，
+ * 不掩盖回归。
+ */
+async function openNewHostFormViaCtrlN(timeoutMs = 8000): Promise<HTMLElement> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    fireEvent.keyDown(document.body, { key: 'n', ctrlKey: true })
+    const form = screen.queryByRole('form', { name: '新建主机' })
+    if (form !== null) return form
+    if (Date.now() >= deadline) {
+      // 最后一轮交给 findByRole：失败时输出标准超时与查询错误。
+      return await screen.findByRole('form', { name: '新建主机' })
+    }
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+  }
+}
+
 describe('S7 全局快捷键不穿透（App 守卫）', () => {
   it('无覆盖层时 Ctrl+N 打开新建主机表单（守卫路径基线）', async () => {
     installBackend()
     render(<App />)
     // 等数据装载完成（vault_status → 列表刷新）再触发全局键位。
     await screen.findAllByRole('button', { name: '凭证库' }, { timeout: 8000 })
-    fireEvent.keyDown(document.body, { key: 'n', ctrlKey: true })
-    // 慢机（CI）下数据装载与表单挂载可能超过默认 1s，统一放宽到 8s。
-    expect(await screen.findByRole('form', { name: '新建主机' }, { timeout: 8000 })).toBeTruthy()
+    expect(await openNewHostFormViaCtrlN()).toBeTruthy()
   })
 
   it('表单打开时 Ctrl+N/T/W/\\ 均不穿透：覆盖层、页签与分屏不变', async () => {

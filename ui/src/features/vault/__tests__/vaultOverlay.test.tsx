@@ -338,7 +338,9 @@ describe('VaultOverlay 重建恢复与备份重试', () => {
     expect(vaultInput().value).toBe('new-master-passphrase')
     expect(vaultInput().getAttribute('aria-invalid')).toBeNull()
     const recovery = await screen.findByTestId('vault-recovery-backups')
-    expect(recovery.textContent).toContain(BACKUP_VAULT.name)
+    // 备份列表在面板挂载后由 effect 异步加载：面板先出现，条目后到。
+    // 等待列表中的具体备份名，而不是读面板首次渲染时的 textContent。
+    expect(await within(recovery).findByText(BACKUP_VAULT.name)).toBeTruthy()
     fireEvent.click(
       within(recovery).getByRole('button', { name: '在资源管理器中显示备份' }),
     )
@@ -479,7 +481,8 @@ describe('VaultOverlay 备份并重建', () => {
     expect(
       await screen.findByText('已备份旧凭证库并创建新库。'),
     ).toBeTruthy()
-    expect(screen.getByText(BACKUP_VAULT.name)).toBeTruthy()
+    // 备份条目同样随 effect 异步加载：等具体文件名出现再断言行内按钮。
+    expect(await screen.findByText(BACKUP_VAULT.name)).toBeTruthy()
     expect(screen.getByText(BACKUP_BOOKMARKS.name)).toBeTruthy()
     expect(screen.getAllByText('旧凭证库备份').length).toBeGreaterThan(0)
     expect(screen.getAllByText('主机目录备份').length).toBeGreaterThan(0)

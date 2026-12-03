@@ -8,7 +8,7 @@
 //! - 卸载清定时器；
 //! - App 锁定态不挂载/不调度，解锁后挂载。
 
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import UpdateAutoCheck, {
   UPDATE_AUTO_CHECK_DELAY_MS,
@@ -243,12 +243,18 @@ describe('App 挂载分支', () => {
     vi.useRealTimers()
     installAppBackend('unlocked')
     const timeoutSpy = vi.spyOn(window, 'setTimeout')
-    render(<App />)
-    expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy()
-    expect(
+    const autoCheckTimers = (): unknown[][] =>
       timeoutSpy.mock.calls.filter(
         (call) => call[1] === UPDATE_AUTO_CHECK_DELAY_MS,
-      ),
-    ).toHaveLength(1)
+      )
+    render(<App />)
+    expect(await screen.findByRole('button', { name: '设置' })).toBeTruthy()
+    // 主界面元素先于 UpdateAutoCheck 的被动 effect 提交可见：findByRole
+    // 通过时 5 秒定时器可能尚未登记（重负载下 effect 刷新更晚）。等待
+    // “恰好一次 5000ms 调度”这一具体副作用，而不是在渲染瞬间读 spy。
+    await waitFor(() => expect(autoCheckTimers()).toHaveLength(1))
+    // 再冲刷一轮 effect/微任务，确认没有第二次挂载造成重复调度。
+    await act(async () => {})
+    expect(autoCheckTimers()).toHaveLength(1)
   })
 })

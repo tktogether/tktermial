@@ -5,7 +5,8 @@
 //! - leave 后无链接项；菜单关闭只清快照（hover 保留可再次右键）；
 //! - 菜单打开期间 hover/leave 不改变已打开的快照；
 //! - activeId 变化（重连/属性换会话）与卸载清空并关闭菜单；
-//! - 两个 TerminalView 实例上下文隔离；非 http(s) 不显示链接项；
+//! - 真实分屏两个 TerminalView 实例上下文隔离：pane A 悬停链接后，pane B
+//!   的菜单无链接项，pane A 的菜单含链接项；非 http(s) 不显示链接项；
 //! - 剪贴板失败静默；菜单近右/下翻转；
 //! - role=menu/menuitem、打开聚焦首项、Up/Down/Home/End/Enter/Esc、关闭回焦。
 
@@ -354,6 +355,46 @@ describe('T2 终端链接右键', () => {
     fireEvent.keyDown(menu, { key: 'Enter' })
     expect(pluginWriteMock).toHaveBeenCalledWith(LINK)
     expect(view.container.querySelector('.ctx-menu')).toBeNull()
+  })
+
+  it('真实分屏两实例隔离：pane A 悬停链接，pane B 菜单无链接项，pane A 菜单有', async () => {
+    const view = render(
+      <>
+        <TerminalView sessionId="7" kind={SSH_KIND} onClose={vi.fn()} />
+        <TerminalView sessionId="8" kind={SSH_KIND} onClose={vi.fn()} />
+      </>,
+    )
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
+      expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 8 })
+    })
+    const hosts = view.container.querySelectorAll<HTMLElement>('.terminal-host')
+    expect(hosts).toHaveLength(2)
+    // 每个 TerminalView 的根节点同时承载各自的 .ctx-menu 与 .terminal-host。
+    const paneA = hosts[0].parentElement as HTMLElement
+    const paneB = hosts[1].parentElement as HTMLElement
+    expect(harness.linkAddons).toHaveLength(2)
+
+    // 只在 pane A 悬停链接。
+    hover(0, LINK)
+
+    // pane B 未悬停：菜单只有既有项，链接上下文不跨实例泄漏。
+    fireEvent.contextMenu(hosts[1])
+    expect(menuItems(menuIn(paneB))).toEqual(EXISTING_ITEMS)
+    expect(
+      within(paneB).queryByRole('menuitem', { name: '打开链接' }),
+    ).toBeNull()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(paneB.querySelector('.ctx-menu')).toBeNull()
+
+    // pane A 的悬停上下文未被 B 的菜单操作影响：菜单仍含链接项。
+    fireEvent.contextMenu(hosts[0])
+    expect(menuItems(menuIn(paneA))).toEqual([
+      '打开链接',
+      '复制链接地址',
+      ...EXISTING_ITEMS,
+    ])
+    expect(paneB.querySelector('.ctx-menu')).toBeNull()
   })
 
   it('非 http(s) 悬停不显示链接项，也不打开', async () => {
