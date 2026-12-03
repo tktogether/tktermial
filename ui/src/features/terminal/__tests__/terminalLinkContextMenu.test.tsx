@@ -34,7 +34,10 @@ const harness = vi.hoisted(() => ({
     hasSelection: ReturnType<typeof vi.fn>
     getSelection: ReturnType<typeof vi.fn>
     clearSelection: ReturnType<typeof vi.fn>
+    clear: ReturnType<typeof vi.fn>
   }>,
+  /** term.onScroll 登记的回调（F3：滚动失效悬停 URI）。 */
+  scrollHandlers: [] as Array<() => void>,
 }))
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -90,6 +93,11 @@ vi.mock('@xterm/xterm', () => ({
     hasSelection = vi.fn().mockReturnValue(false)
     getSelection = vi.fn().mockReturnValue('')
     clearSelection = vi.fn()
+    clear = vi.fn()
+    onScroll = vi.fn((handler: () => void) => {
+      harness.scrollHandlers.push(handler)
+      return { dispose: vi.fn() }
+    })
     refresh = vi.fn()
     dispose = vi.fn()
     constructor(options: Record<string, unknown> = {}) {
@@ -155,6 +163,7 @@ afterAll(() => {
 beforeEach(() => {
   harness.linkAddons.length = 0
   harness.terminals.length = 0
+  harness.scrollHandlers.length = 0
   listeners.clear()
   invokeMock.mockReset()
   invokeMock.mockImplementation(async (command: string) => {
@@ -212,6 +221,14 @@ function leave(index: number, uri: string): void {
   })
 }
 
+function scrollTerminal(index: number): void {
+  const handler = harness.scrollHandlers[index]
+  if (handler === undefined) throw new Error(`scroll handler ${index} missing`)
+  act(() => {
+    handler()
+  })
+}
+
 function menuIn(container: HTMLElement): HTMLElement {
   const menu = container.querySelector<HTMLElement>('.ctx-menu')
   if (menu === null) throw new Error('context menu missing')
@@ -242,6 +259,7 @@ describe('T2 终端链接右键', () => {
 
     const menu = menuIn(view.container)
     expect(menu.getAttribute('role')).toBe('menu')
+    expect(within(view.container).getByRole('menu', { name: '终端操作菜单' })).toBe(menu)
     expect(menuItems(menu)).toEqual(['打开链接', '复制链接地址', ...EXISTING_ITEMS])
     // 打开后聚焦首个可用项。
     expect(document.activeElement?.textContent).toBe('打开链接')
@@ -381,6 +399,9 @@ describe('T2 终端链接右键', () => {
     expect(top).toBeLessThan(innerHeight - 12)
     expect(left).toBeGreaterThanOrEqual(0)
     expect(top).toBeGreaterThanOrEqual(0)
+    // 回退尺寸（min-width 132；6 行 × 36 + 上下 8）必须完整落在视口内。
+    expect(left + 132).toBeLessThanOrEqual(innerWidth)
+    expect(top + (6 * 36 + 8)).toBeLessThanOrEqual(innerHeight)
   })
 
   it('sessionId 属性变化（重连/重开）清空悬停快照并关闭菜单', async () => {
@@ -426,7 +447,7 @@ describe('T2 终端链接右键', () => {
     expect(view.container.querySelector('.ctx-menu')).toBeNull()
   })
 
-  it('两个 TerminalView 实例上下文隔离：一个悬停不影响另一个', async () => {
+  it('两个 TerminalView 实例上下文隔离，且同时最多一个菜单', async () => {
     const first = await renderTerminal('7')
     const second = await renderTerminal('8')
 
@@ -438,9 +459,174 @@ describe('T2 终端链接右键', () => {
       ...EXISTING_ITEMS,
     ])
 
+    // 第二个终端打开菜单：第一个菜单被外部右键关闭，页面仅一个终端菜单。
     fireEvent.contextMenu(hostOf(second.container))
+    expect(document.querySelectorAll('.ctx-menu')).toHaveLength(1)
+    expect(first.container.querySelector('.ctx-menu')).toBeNull()
     expect(menuItems(menuIn(second.container))).toEqual(EXISTING_ITEMS)
-    // 第一个实例的菜单仍保留自己的链接快照（互不串扰）。
-    expect(menuItems(menuIn(first.container))).toContain('打开链接')
+  })
+
+  it('active=false 关闭菜单并让出 Escape；切回不恢复旧菜单', async () => {
+    const view = await renderTerminal('7')
+    const host = hostOf(view.container)
+    hover(0, LINK)
+    fireEvent.contextMenu(host)
+    expect(view.container.querySelector('.ctx-menu')).not.toBeNull()
+
+    view.rerender(
+      <TerminalView sessionId="7" kind={SSH_KIND} active={false} onClose={vi.fn()} />,
+    )
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+
+    // 非活动终端的 Esc 监听失效：事件继续冒泡且不被 preventDefault。
+    const seen: KeyboardEvent[] = []
+    const listener = (event: KeyboardEvent): void => {
+      seen.push(event)
+    }
+    window.addEventListener('keydown', listener)
+    const escape = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      document.body.dispatchEvent(escape)
+    })
+    window.removeEventListener('keydown', listener)
+    expect(seen).toHaveLength(1)
+    expect(escape.defaultPrevented).toBe(false)
+
+    // 切回活动：旧菜单不恢复，悬停快照已清空。
+    view.rerender(<TerminalView sessionId="7" kind={SSH_KIND} active onClose={vi.fn()} />)
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+    fireEvent.contextMenu(host)
+    expect(menuItems(menuIn(view.container))).toEqual(EXISTING_ITEMS)
+  })
+
+  it('外部 pointerdown / 其他区域右键 / 滚动 / resize 关闭菜单', async () => {
+    const view = await renderTerminal()
+    const host = hostOf(view.container)
+
+    const reopen = (): void => {
+      hover(0, LINK)
+      fireEvent.contextMenu(host)
+      expect(view.container.querySelector('.ctx-menu')).not.toBeNull()
+    }
+
+    reopen()
+    fireEvent.pointerDown(document.body)
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+
+    reopen()
+    fireEvent.contextMenu(document.body)
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+
+    reopen()
+    fireEvent.scroll(host)
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+
+    reopen()
+    fireEvent(window, new Event('resize'))
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+    // resize 同时清空悬停快照：随后的右键不再出现链接项。
+    fireEvent.contextMenu(host)
+    expect(menuItems(menuIn(view.container))).toEqual(EXISTING_ITEMS)
+  })
+
+  it('终端滚动清空悬停 URI 并关闭菜单；同位置右键不再出现链接项', async () => {
+    const view = await renderTerminal()
+    const host = hostOf(view.container)
+    hover(0, LINK)
+    fireEvent.contextMenu(host)
+    expect(menuItems(menuIn(view.container))).toContain('打开链接')
+
+    scrollTerminal(0)
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+
+    fireEvent.contextMenu(host)
+    expect(menuItems(menuIn(view.container))).toEqual(EXISTING_ITEMS)
+  })
+
+  it('Tab 关闭菜单且不执行；Space 执行当前项', async () => {
+    const view = await renderTerminal()
+    const host = hostOf(view.container)
+    hover(0, LINK)
+    fireEvent.contextMenu(host)
+    invokeMock.mockClear()
+
+    // 首项（打开链接）聚焦时按 Tab：关闭且不打开。
+    fireEvent.keyDown(menuIn(view.container), { key: 'Tab' })
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'open_external'),
+    ).toHaveLength(0)
+    expect(harness.terminals[0].focus).toHaveBeenCalled()
+
+    // 重开并移动到「复制链接地址」，Space 执行点击。
+    fireEvent.contextMenu(host)
+    const menu = menuIn(view.container)
+    fireEvent.keyDown(menu, { key: 'ArrowDown' })
+    fireEvent.keyDown(menu, { key: ' ' })
+    expect(pluginWriteMock).toHaveBeenCalledWith(LINK)
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+  })
+
+  it('openExternal 拒绝静默：菜单关闭且不抛错', async () => {
+    const view = await renderTerminal()
+    const host = hostOf(view.container)
+    hover(0, LINK)
+    fireEvent.contextMenu(host)
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'session_open') return 201
+      if (command === 'open_external') throw new Error('invalid-url: scheme')
+      return undefined
+    })
+
+    fireEvent.click(within(menuIn(view.container)).getByRole('menuitem', { name: '打开链接' }))
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+  })
+
+  it('既有复制/粘贴/清屏回归：参数与关闭行为不变', async () => {
+    const view = await renderTerminal()
+    const host = hostOf(view.container)
+    const term = harness.terminals[0]
+    term.hasSelection.mockReturnValue(true)
+    term.getSelection.mockReturnValue('terminal selection')
+    pluginReadMock.mockResolvedValue('pwd\r')
+
+    // 复制：写选区文本。
+    fireEvent.contextMenu(host)
+    fireEvent.click(
+      within(menuIn(view.container)).getByRole('menuitem', { name: '复制' }),
+    )
+    expect(pluginWriteMock).toHaveBeenCalledWith('terminal selection')
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+
+    // 粘贴：菜单项在剪贴板读取完成后可用，写入会话（与 Ctrl+V 同一通路）。
+    fireEvent.contextMenu(host)
+    const paste = within(menuIn(view.container)).getByRole('menuitem', {
+      name: '粘贴',
+    }) as HTMLButtonElement
+    await waitFor(() => expect(paste.disabled).toBe(false))
+    fireEvent.click(paste)
+    await vi.waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_write', {
+        id: 7,
+        data: [112, 119, 100, 13],
+      })
+    })
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+
+    // 清屏：只清终端缓冲并关闭菜单。
+    fireEvent.contextMenu(host)
+    fireEvent.click(
+      within(menuIn(view.container)).getByRole('menuitem', { name: '清屏' }),
+    )
+    expect(term.clear).toHaveBeenCalledTimes(1)
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
   })
 })

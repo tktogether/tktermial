@@ -243,6 +243,7 @@
     "ctxClear": "清屏",
     "ctxOpenLink": "打开链接",
     "ctxCopyLink": "复制链接地址",
+    "ctxMenuLabel": "终端操作菜单",
     "ctxDisconnect": "断开连接"
   },
   "vault": {

@@ -150,6 +150,7 @@ export default function SplitPane({
                       <TerminalView
                         sessionId={pane.sessionId}
                         kind={pane.kind}
+                        active={active && tab.activePaneId === pane.id}
                         onClose={(failure) => onSessionClosed(tab.id, pane.id, failure)}
                         onSessionReplaced={
                           onSessionReplaced === undefined

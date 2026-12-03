@@ -112,6 +112,9 @@ export interface TerminalViewProps {
   onCloseFailed?: (sessionId: string, label: string) => void
   /** closeSession 失败时展示的标签（页签/pane 标题）；缺省用会话 id。 */
   closeLabel?: string
+  /** 页签/分屏可见性（T2 F1）：非活动终端关闭并禁用右键菜单，避免隐藏
+   * 菜单残留并截获 Escape。缺省 true（独立挂载/冒烟）。 */
+  active?: boolean
 }
 
 export default function TerminalView({
@@ -123,6 +126,7 @@ export default function TerminalView({
   onUserDisconnect,
   onCloseFailed,
   closeLabel,
+  active = true,
 }: TerminalViewProps) {
   const { t } = useTranslation()
   // 主题（ThemeProvider 缺省回退暗色）：变化时热更新终端 theme 项（§8 即时生效）。
@@ -164,8 +168,22 @@ export default function TerminalView({
   const [ctxPos, setCtxPos] = useState({ left: 0, top: 0 })
   const ctxMenuRef = useRef<HTMLDivElement | null>(null)
   // WebLinksAddon 悬停 URI：仅记录当前悬停链接（不参与渲染、不写日志）；
-  // leave/重建/卸载清空。
+  // leave/重建/卸载/滚动/resize 清空。
   const hoveredUriRef = useRef<string | null>(null)
+  // 活动态镜像：contextmenu 监听在 [activeId] 生效周期内注册，读 ref 而非
+  // 闭包，隐藏页签不得打开菜单（T2 F1）。
+  const activeRef = useRef(active)
+  useEffect(() => {
+    activeRef.current = active
+  }, [active])
+
+  /** 丢弃链接上下文（F2/F3）：清悬停 URI 与菜单快照并关闭菜单，不回焦。
+   * 用于滚动/resize/非活动页签等“上下文已失效”的关闭路径。 */
+  const clearLinkContext = useCallback((): void => {
+    hoveredUriRef.current = null
+    setCtxMenu(null)
+    setCtxLinkUri(null)
+  }, [])
 
   /** 关闭菜单回焦终端（Esc/动作执行/Tab）：xterm.focus 优先；桩/未就绪环境
    * 回退宿主内 textarea（真实 xterm 的 `.xterm-helper-textarea`）。 */
@@ -192,16 +210,37 @@ export default function TerminalView({
     [focusTerminal],
   )
 
-  // 菜单打开期间：Esc / 点击外部关闭。Esc 用捕获阶段——xterm textarea 的
-  // keydown 处理器会消费 Escape（发给 pty），冒泡监听收不到。键盘/Action
-  // 关闭回焦终端；外部点击不抢焦点（与共享 ContextMenu 一致）。
+  // 菜单打开期间：Esc / 点击外部 / 其他区域右键 / 指针按下 / 滚动 / 窗口
+  // 尺寸变化关闭。Esc 用捕获阶段——xterm textarea 的 keydown 处理器会消费
+  // Escape（发给 pty），冒泡监听收不到。键盘/Action 关闭回焦终端；外部关闭
+  // 不抢焦点（与共享 ContextMenu 一致）。非活动终端不注册监听（F1：隐藏
+  // 页签不得吞掉当前页签的 Escape）。
   useEffect(() => {
-    if (ctxMenu === null) return
+    if (!active || ctxMenu === null) return
+    const menu = ctxMenuRef.current
+    const host = hostRef.current
+    const insideMenu = (target: EventTarget | null): boolean =>
+      menu !== null && target instanceof Node && menu.contains(target)
+    const insideHost = (target: EventTarget | null): boolean =>
+      host !== null && target instanceof Node && host.contains(target)
     const onClick = (): void => {
       // 系统级更新提示打开时，点击提示层不关闭终端右键菜单。
       if (isUpdatePromptOpen()) return
       closeCtxMenu(false)
     }
+    // 指针按下即关闭（目标不在本菜单内）：菜单项自身按下保持打开，由 click
+    // 执行；点击终端/页签/其他区域不等 click 完成即收起。
+    const onPointerDown = (e: PointerEvent): void => {
+      if (insideMenu(e.target)) return
+      closeCtxMenu(false)
+    }
+    // 其他区域右键：本 host 内的右键由 host 监听重新锚定；菜单内保持打开。
+    const onContextMenuOutside = (e: MouseEvent): void => {
+      if (insideMenu(e.target) || insideHost(e.target)) return
+      closeCtxMenu(false)
+    }
+    const onScroll = (): void => closeCtxMenu(false)
+    const onResize = (): void => closeCtxMenu(false)
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
       // 系统级更新提示优先：不拦截 Esc、不关闭菜单（Esc 归提示层）。
@@ -210,13 +249,21 @@ export default function TerminalView({
       e.stopPropagation()
       closeCtxMenu(true)
     }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('contextmenu', onContextMenuOutside, true)
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', onResize)
     window.addEventListener('click', onClick)
     window.addEventListener('keydown', onKey, true)
     return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('contextmenu', onContextMenuOutside, true)
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', onResize)
       window.removeEventListener('click', onClick)
       window.removeEventListener('keydown', onKey, true)
     }
-  }, [ctxMenu, closeCtxMenu])
+  }, [active, ctxMenu, closeCtxMenu])
 
   // 菜单定位（T2）：按实际尺寸在近右/下窗沿翻转并夹紧视口；jsdom/未布局时
   // 用条目数与 min-width 回退。布局阶段计算，避免首帧闪到视口外。
@@ -267,6 +314,21 @@ export default function TerminalView({
     setCtxMenu(null)
     setCtxLinkUri(null)
   }
+
+  // 页签/分屏切换（T2 F1）：变为非活动时立即关闭菜单并丢弃链接快照；
+  // hoveredUriRef 由下方 active effect 清空。窗口 Esc 监听同时失效，隐藏
+  // 页签不再截获当前页签的 Escape。
+  const [syncedActive, setSyncedActive] = useState(active)
+  if (syncedActive !== active) {
+    setSyncedActive(active)
+    if (!active) {
+      setCtxMenu(null)
+      setCtxLinkUri(null)
+    }
+  }
+  useEffect(() => {
+    if (!active) hoveredUriRef.current = null
+  }, [active])
 
   useEffect(() => {
     const host = hostRef.current
@@ -331,6 +393,8 @@ export default function TerminalView({
     // （复制/粘贴/清屏/断开；不再直接粘贴）。中键粘贴保留（与 Ctrl+V 同为
     // pasteToSession 单一路径）。
     const onContextMenu = (e: MouseEvent): void => {
+      // 非活动页签（display:none 的常驻终端）不得打开菜单（T2 F1）。
+      if (!activeRef.current) return
       e.preventDefault()
       // T2：右键时把当前悬停 URI 快照进菜单状态（仅 http/https）；翻转与
       // 视口夹紧由菜单定位 effect 按实际尺寸处理。
@@ -353,7 +417,11 @@ export default function TerminalView({
     // 容器级变化可靠，但窗口尺寸变化与组合器提交存在时序差——补一次显式
     // fit 消除 canvas 与容器的余隙黑条）。F5 Task 5a：改走控制器 debounce，
     // 窗口最大化/还原动画的 0 宽中间帧不会被采样。
-    const onWindowResize = (): void => fitController.schedule()
+    const onWindowResize = (): void => {
+      // 窗口尺寸变化立即失效链接上下文（F2 resize 关闭 + F3 URI 失效）。
+      clearLinkContext()
+      fitController.schedule()
+    }
     window.addEventListener('resize', onWindowResize)
     // （终端重绘登记见上方 unregisterRepaint）
 
@@ -391,6 +459,16 @@ export default function TerminalView({
       },
     })
     term.loadAddon(webLinksAddon)
+
+    // 滚动/resize 后旧 URI 失效（T2 F3）：终端滚动（滚轮/键盘滚屏）与尺寸
+    // 变化清空悬停 URI 并关闭菜单；onScroll 在桩环境可能缺失，按可选处理。
+    const scrollSource = term as {
+      onScroll?: (handler: () => void) => { dispose(): void }
+    }
+    const scrollSubscription =
+      typeof scrollSource.onScroll === 'function'
+        ? scrollSource.onScroll(() => clearLinkContext())
+        : null
 
     let disposed = false
     let binding: TerminalSessionBinding | null = null
@@ -431,6 +509,8 @@ export default function TerminalView({
       // session_resize；退化尺寸在 term.onResize 处二次拒绝。
       let resizeSent = false
       term.onResize(({ cols, rows }) => {
+        // 尺寸变化使旧悬停位置/菜单锚点失效（T2 F3）。
+        clearLinkContext()
         if (cols < MIN_TERMINAL_COLS || rows < MIN_TERMINAL_ROWS) return
         resizeSent = true
         bound.resize(cols, rows)
@@ -464,9 +544,8 @@ export default function TerminalView({
       // addon 本体随 term.dispose() 释放）。
       setTerminalLinkHover(host, false)
       // T2：终端重连重建/卸载清空悬停 URI 并关闭菜单（链接快照不得跨会话）。
-      hoveredUriRef.current = null
-      setCtxMenu(null)
-      setCtxLinkUri(null)
+      clearLinkContext()
+      scrollSubscription?.dispose()
       host.removeEventListener('contextmenu', onContextMenu)
       host.removeEventListener('auxclick', onAuxClick)
       window.removeEventListener('resize', onWindowResize)
@@ -475,7 +554,7 @@ export default function TerminalView({
       termRef.current = null
       term.dispose()
     }
-  }, [activeId])
+  }, [activeId, clearLinkContext])
 
   // 终端设置跟随（F5 Task 5-1a）：字号/光标闪烁变化只更新存活实例的
   // options 并调用既有 fit 控制器；不重建终端、不改 sessionId、不清回放
@@ -643,6 +722,7 @@ export default function TerminalView({
         <div
           ref={ctxMenuRef}
           role="menu"
+          aria-label={t('terminal.ctxMenuLabel')}
           className="ctx-menu"
           style={{ left: ctxPos.left, top: ctxPos.top, zIndex: 60 }}
           tabIndex={-1}

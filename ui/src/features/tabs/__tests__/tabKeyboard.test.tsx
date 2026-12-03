@@ -284,6 +284,49 @@ describe('Ctrl+Tab / Ctrl+Shift+Tab（App 级）', () => {
     ).toHaveLength(0)
   })
 
+  it('页签切换关闭隐藏终端的右键菜单并释放 Escape（T2 F1）', async () => {
+    const ids = seedTabs(['web-01', 'web-02'])
+    await renderApp()
+    const hostA = screen
+      .getByTestId(`pane-terminal-${ids[0].paneId}`)
+      .querySelector('.terminal-host') as HTMLElement
+
+    // TerminalView 的 contextmenu 监听在 effect 中挂载，重试直到菜单出现。
+    await waitFor(() => {
+      fireEvent.contextMenu(hostA)
+      expect(document.querySelector('.ctx-menu')).not.toBeNull()
+    })
+
+    const switched = pressCtrlTab(document.body)
+    expect(switched.defaultPrevented).toBe(true)
+    expect(useWorkspace.getState().activeTabId).toBe(ids[1].tabId)
+    // 隐藏页签 A 的菜单随 active=false 关闭。
+    expect(document.querySelector('.ctx-menu')).toBeNull()
+
+    // B 上 Escape 继续冒泡（隐藏 A 的捕获监听不再拦截）且无默认阻止。
+    const seen: KeyboardEvent[] = []
+    const listener = (event: KeyboardEvent): void => {
+      seen.push(event)
+    }
+    window.addEventListener('keydown', listener)
+    const escape = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      document.body.dispatchEvent(escape)
+    })
+    window.removeEventListener('keydown', listener)
+    expect(seen).toHaveLength(1)
+    expect(escape.defaultPrevented).toBe(false)
+
+    // 切回 A：旧菜单不恢复。
+    pressCtrlTab(document.body)
+    expect(useWorkspace.getState().activeTabId).toBe(ids[0].tabId)
+    expect(document.querySelector('.ctx-menu')).toBeNull()
+  })
+
   it('0/1 页签：Ctrl+Tab 一律阻断默认，但不切换；1 页签终端同样不接收', async () => {
     await renderAppEmpty()
     expect(pressCtrlTab(document.body).defaultPrevented).toBe(true)
