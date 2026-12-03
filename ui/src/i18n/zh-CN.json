@@ -241,6 +241,8 @@
     "ctxCopy": "复制",
     "ctxPaste": "粘贴",
     "ctxClear": "清屏",
+    "ctxOpenLink": "打开链接",
+    "ctxCopyLink": "复制链接地址",
     "ctxDisconnect": "断开连接"
   },
   "vault": {

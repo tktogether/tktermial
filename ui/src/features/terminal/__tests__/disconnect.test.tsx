@@ -296,7 +296,7 @@ describe('TerminalView 断线横幅', () => {
     fireEvent.contextMenu(host)
     const menu = document.querySelector('.ctx-menu') as HTMLElement
     expect(menu).toBeTruthy()
-    fireEvent.click(within(menu).getByRole('button', { name: '断开连接' }))
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '断开连接' }))
 
     expect(onUserDisconnect).toHaveBeenCalledWith('7')
     const closeIndex = invokeMock.mock.calls.findIndex(([command]) => command === 'session_close')
@@ -329,7 +329,7 @@ describe('TerminalView 断线横幅', () => {
     fireEvent.contextMenu(host)
     const menu = document.querySelector('.ctx-menu') as HTMLElement
     expect(menu).toBeTruthy()
-    fireEvent.click(within(menu).getByRole('button', { name: '重连' }))
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '重连' }))
     expect(onReconnect).toHaveBeenCalledTimes(1)
     expect(
       invokeMock.mock.calls.some(([command]) => command === 'session_open'),

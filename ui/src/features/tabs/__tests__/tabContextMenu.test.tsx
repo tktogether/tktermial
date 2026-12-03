@@ -631,7 +631,7 @@ describe('App 批量关闭与重连目标', () => {
       expect(document.querySelector('.ctx-menu')).not.toBeNull()
     })
     fireEvent.click(
-      within(document.querySelector('.ctx-menu') as HTMLElement).getByRole('button', {
+      within(document.querySelector('.ctx-menu') as HTMLElement).getByRole('menuitem', {
         name: '断开连接',
       }),
     )
@@ -679,7 +679,7 @@ describe('App 批量关闭与重连目标', () => {
       expect(document.querySelector('.ctx-menu')).not.toBeNull()
     })
     fireEvent.click(
-      within(document.querySelector('.ctx-menu') as HTMLElement).getByRole('button', {
+      within(document.querySelector('.ctx-menu') as HTMLElement).getByRole('menuitem', {
         name: '断开连接',
       }),
     )

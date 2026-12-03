@@ -213,7 +213,7 @@ describe('自动重连（App 级）', () => {
     fireEvent.contextMenu(host)
     const menu = document.querySelector('.ctx-menu') as HTMLElement
     expect(menu).toBeTruthy()
-    fireEvent.click(within(menu).getByRole('button', { name: '断开连接' }))
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '断开连接' }))
     // 主动断开 = session_close 已发出。
     expect(invokeMock).toHaveBeenCalledWith('session_close', { id: 101 })
 
@@ -494,7 +494,7 @@ describe('自动重连（App 级）', () => {
     fireEvent.contextMenu(host)
     const menu = document.querySelector('.ctx-menu') as HTMLElement
     expect(menu).toBeTruthy()
-    fireEvent.click(within(menu).getByRole('button', { name: '断开连接' }))
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '断开连接' }))
     expect(invokeMock).toHaveBeenCalledWith('session_close', { id: 101 })
 
     vi.useFakeTimers()
@@ -601,7 +601,7 @@ describe('自动重连（App 级）', () => {
     const host = document.querySelector('.terminal-host') as HTMLElement
     fireEvent.contextMenu(host)
     const menu = document.querySelector('.ctx-menu') as HTMLElement
-    fireEvent.click(within(menu).getByRole('button', { name: '断开连接' }))
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '断开连接' }))
 
     // 模拟 pane 已进入断开态（closed 事件未到达）：图签动作位显示[重连]。
     act(() => {

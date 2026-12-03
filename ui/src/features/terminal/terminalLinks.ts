@@ -21,6 +21,17 @@ import { openExternal } from '../../platform/openExternal'
 export const TERMINAL_LINK_HOVER_CLASS = 'tk-link-hover'
 
 /**
+ * 链接协议判定（T2 链接右键菜单门控）：仅 http/https 允许显示「打开链接」
+ * 与「复制链接地址」。与后端 `open_external` 白名单一致；按前缀判定（大小写
+ * 不敏感），不做 URL 解析——addon 已保证识别结果是显式 scheme 链接。
+ */
+export function isHttpLink(uri: string | null | undefined): uri is string {
+  if (typeof uri !== 'string') return false
+  const lower = uri.toLowerCase()
+  return lower.startsWith('http://') || lower.startsWith('https://')
+}
+
+/**
  * 链接激活门控（activator 语义）：仅 Ctrl+左键（左键 = `button === 0`，
  * xterm 在 mouseup 回调 handler，button 即触发键）才允许打开。
  * macOS Cmd（metaKey）不参与——本项目为 Windows 交付，Ctrl 即修饰键，

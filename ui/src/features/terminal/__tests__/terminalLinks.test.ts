@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import {
   handleLinkActivation,
+  isHttpLink,
   setTerminalLinkHover,
   shouldOpenLink,
   TERMINAL_LINK_HOVER_CLASS,
@@ -128,6 +129,24 @@ describe('openExternal 打开通道（platform 封装）', () => {
   it('非 Tauri 环境：直接返回 false，不触碰 invoke', async () => {
     await expect(openExternal('https://example.com/')).resolves.toBe(false)
     expect(invokeMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('isHttpLink 链接协议判定（右键菜单链接项门控）', () => {
+  it('http:// 与 https://（大小写不敏感）→ true', () => {
+    expect(isHttpLink('http://example.com')).toBe(true)
+    expect(isHttpLink('https://example.com/a?b=c')).toBe(true)
+    expect(isHttpLink('HTTPS://EXAMPLE.COM')).toBe(true)
+  })
+
+  it('其他协议 / 空值 / 裸域 → false', () => {
+    expect(isHttpLink('ftp://example.com')).toBe(false)
+    expect(isHttpLink('mailto:a@example.com')).toBe(false)
+    expect(isHttpLink('file:///c:/windows')).toBe(false)
+    expect(isHttpLink('www.example.com')).toBe(false)
+    expect(isHttpLink('httpx://example.com')).toBe(false)
+    expect(isHttpLink(null)).toBe(false)
+    expect(isHttpLink(undefined)).toBe(false)
   })
 })
 

@@ -25,7 +25,14 @@
 //!   经 [activeId] 依赖复用组件重绑，旧会话不重复 close（后端幂等且已
 //!   结束）。上层未传 `kind` 时只展示横幅，不提供重连。
 
-import { useEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -44,7 +51,7 @@ import {
   type TerminalSessionBinding,
 } from './session'
 import { pickRenderer } from './renderer'
-import { handleLinkActivation, setTerminalLinkHover } from './terminalLinks'
+import { handleLinkActivation, isHttpLink, setTerminalLinkHover } from './terminalLinks'
 import { isUpdatePromptOpen } from '../update/updateStore'
 import {
   pasteToSession,
@@ -52,6 +59,7 @@ import {
   routeCopyPasteKey,
   writeClipboardText,
 } from './clipboard'
+import { openExternal } from '../../platform/openExternal'
 import { terminalTheme, useTheme } from '../../theme/theme-utils'
 import { registerTerminalRepaint } from '../../platform/terminalRestore'
 import {
@@ -74,6 +82,13 @@ import {
 // 字体栈不随主题切换，保持字面量与 tokens.css --font-mono 一致。
 const TERMINAL_FONT_STACK =
   '"Sarasa Mono SC", "Cascadia Mono", Consolas, "Courier New", monospace'
+
+/** 自绘右键菜单未布局环境（jsdom）的尺寸回退：`.ctx-menu` min-width 132、
+ * 行高 36px + 上下 4px padding；近右/下窗沿翻转与视口夹紧使用。 */
+const CTX_MENU_WIDTH_FALLBACK = 132
+const CTX_ITEM_HEIGHT = 36
+const CTX_MENU_PADDING_Y = 8
+const CTX_VIEWPORT_MARGIN = 4
 
 export interface TerminalViewProps {
   /** 会话 id（session_open 返回 u64 的十进制字符串）。 */
@@ -142,23 +157,58 @@ export default function TerminalView({
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null)
   const [pasteAvailable, setPasteAvailable] = useState(false)
   const [ctxSelection, setCtxSelection] = useState<string | null>(null)
+  // T2 链接右键：右键时把悬停 URI 快照进菜单状态（菜单打开期间 hover/leave
+  // 变化不影响已打开的链接项）；菜单关闭只清快照，hoveredUriRef 保留。
+  const [ctxLinkUri, setCtxLinkUri] = useState<string | null>(null)
+  // 菜单定位（近右/下窗沿翻转 + 视口夹紧），在布局阶段按实际尺寸计算。
+  const [ctxPos, setCtxPos] = useState({ left: 0, top: 0 })
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null)
+  // WebLinksAddon 悬停 URI：仅记录当前悬停链接（不参与渲染、不写日志）；
+  // leave/重建/卸载清空。
+  const hoveredUriRef = useRef<string | null>(null)
+
+  /** 关闭菜单回焦终端（Esc/动作执行/Tab）：xterm.focus 优先；桩/未就绪环境
+   * 回退宿主内 textarea（真实 xterm 的 `.xterm-helper-textarea`）。 */
+  const focusTerminal = useCallback((): void => {
+    const term = termRef.current
+    if (term !== null) {
+      const focus = (term as { focus?: () => void }).focus
+      if (typeof focus === 'function') {
+        focus.call(term)
+        return
+      }
+    }
+    hostRef.current?.querySelector('textarea')?.focus()
+  }, [])
+
+  /** 关闭右键菜单：只清链接快照与菜单状态（hoveredUriRef 保留，可对同一
+   * 链接再次右键）；restoreFocus=键盘/动作关闭时回焦终端，外部点击不回焦。 */
+  const closeCtxMenu = useCallback(
+    (restoreFocus: boolean): void => {
+      setCtxMenu(null)
+      setCtxLinkUri(null)
+      if (restoreFocus) focusTerminal()
+    },
+    [focusTerminal],
+  )
 
   // 菜单打开期间：Esc / 点击外部关闭。Esc 用捕获阶段——xterm textarea 的
-  // keydown 处理器会消费 Escape（发给 pty），冒泡监听收不到。
+  // keydown 处理器会消费 Escape（发给 pty），冒泡监听收不到。键盘/Action
+  // 关闭回焦终端；外部点击不抢焦点（与共享 ContextMenu 一致）。
   useEffect(() => {
     if (ctxMenu === null) return
-    const close = (): void => setCtxMenu(null)
     const onClick = (): void => {
       // 系统级更新提示打开时，点击提示层不关闭终端右键菜单。
       if (isUpdatePromptOpen()) return
-      close()
+      closeCtxMenu(false)
     }
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
       // 系统级更新提示优先：不拦截 Esc、不关闭菜单（Esc 归提示层）。
       if (isUpdatePromptOpen()) return
+      e.preventDefault()
       e.stopPropagation()
-      close()
+      closeCtxMenu(true)
     }
     window.addEventListener('click', onClick)
     window.addEventListener('keydown', onKey, true)
@@ -166,6 +216,43 @@ export default function TerminalView({
       window.removeEventListener('click', onClick)
       window.removeEventListener('keydown', onKey, true)
     }
+  }, [ctxMenu, closeCtxMenu])
+
+  // 菜单定位（T2）：按实际尺寸在近右/下窗沿翻转并夹紧视口；jsdom/未布局时
+  // 用条目数与 min-width 回退。布局阶段计算，避免首帧闪到视口外。
+  useLayoutEffect(() => {
+    if (ctxMenu === null) return
+    const menu = ctxMenuRef.current
+    const rect = menu?.getBoundingClientRect()
+    const itemCount = menu?.querySelectorAll('[role="menuitem"]').length ?? 0
+    const width =
+      rect !== undefined && rect.width > 0 ? rect.width : CTX_MENU_WIDTH_FALLBACK
+    const height =
+      rect !== undefined && rect.height > 0
+        ? rect.height
+        : itemCount * CTX_ITEM_HEIGHT + CTX_MENU_PADDING_Y
+    let left = ctxMenu.x
+    let top = ctxMenu.y
+    if (left + width > window.innerWidth) left = ctxMenu.x - width
+    if (top + height > window.innerHeight) top = ctxMenu.y - height
+    left = Math.max(
+      CTX_VIEWPORT_MARGIN,
+      Math.min(left, window.innerWidth - width - CTX_VIEWPORT_MARGIN),
+    )
+    top = Math.max(
+      CTX_VIEWPORT_MARGIN,
+      Math.min(top, window.innerHeight - height - CTX_VIEWPORT_MARGIN),
+    )
+    setCtxPos({ left, top })
+  }, [ctxMenu])
+
+  // 打开（或换锚点）后聚焦首个可用项（跳过禁用项）；全部禁用时聚焦菜单壳。
+  useEffect(() => {
+    if (ctxMenu === null) return
+    const menu = ctxMenuRef.current
+    if (menu === null) return
+    const first = menu.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+    ;(first ?? menu).focus({ preventScroll: true })
   }, [ctxMenu])
 
   // 上层传入的 sessionId 变化（页签重开等）时在渲染期同步内部会话状态
@@ -175,6 +262,10 @@ export default function TerminalView({
     setSyncedSessionId(sessionId)
     setActiveId(sessionId)
     setDisconnect(null)
+    // T2：换会话（页签重开/上层换绑）立即关闭链接右键菜单并丢弃快照；
+    // hoveredUriRef 由绑定 effect 的清理统一清空。
+    setCtxMenu(null)
+    setCtxLinkUri(null)
   }
 
   useEffect(() => {
@@ -241,9 +332,11 @@ export default function TerminalView({
     // pasteToSession 单一路径）。
     const onContextMenu = (e: MouseEvent): void => {
       e.preventDefault()
-      // 复审 R5-closing 3：弹层近右窗沿时向左翻转（菜单宽约 132px + 8px 边距）。
-      const flip = e.clientX + 140 > window.innerWidth
-      setCtxMenu({ x: flip ? window.innerWidth - 148 : e.clientX, y: e.clientY })
+      // T2：右键时把当前悬停 URI 快照进菜单状态（仅 http/https）；翻转与
+      // 视口夹紧由菜单定位 effect 按实际尺寸处理。
+      const hovered = hoveredUriRef.current
+      setCtxMenu({ x: e.clientX, y: e.clientY })
+      setCtxLinkUri(isHttpLink(hovered) ? hovered : null)
       setCtxSelection(termRef.current?.hasSelection() ? (termRef.current.getSelection() ?? null) : null)
       void readClipboardText().then((text) => setPasteAvailable(text !== null && text.length > 0))
     }
@@ -287,8 +380,15 @@ export default function TerminalView({
     // 终端共用本组件路径（SFTP 弹出窗无终端），一处挂载即全覆盖。
     // 生命周期与 FitAddon 相同：loadAddon 挂载，term.dispose() 统一释放。
     const webLinksAddon = new WebLinksAddon(handleLinkActivation, {
-      hover: () => setTerminalLinkHover(host, true),
-      leave: () => setTerminalLinkHover(host, false),
+      hover: (_event, uri) => {
+        // 只记录当前悬停链接；菜单打开期间不影响已快照的链接项。
+        hoveredUriRef.current = uri
+        setTerminalLinkHover(host, true)
+      },
+      leave: () => {
+        hoveredUriRef.current = null
+        setTerminalLinkHover(host, false)
+      },
     })
     term.loadAddon(webLinksAddon)
 
@@ -363,6 +463,10 @@ export default function TerminalView({
       // F5：清悬停容器类（leave 回调不保证触发——如鼠标正悬停链接时卸载；
       // addon 本体随 term.dispose() 释放）。
       setTerminalLinkHover(host, false)
+      // T2：终端重连重建/卸载清空悬停 URI 并关闭菜单（链接快照不得跨会话）。
+      hoveredUriRef.current = null
+      setCtxMenu(null)
+      setCtxLinkUri(null)
       host.removeEventListener('contextmenu', onContextMenu)
       host.removeEventListener('auxclick', onAuxClick)
       window.removeEventListener('resize', onWindowResize)
@@ -431,28 +535,41 @@ export default function TerminalView({
       })
   }
 
-  /** 右键菜单动作（Round 4 续）：
+  /** 右键菜单动作（Round 4 续 + T2 链接）：
+   * - 打开链接：openExternal(uri)（http/https 白名单；失败静默）；
+   * - 复制链接地址：写剪贴板（失败静默）；
    * - 复制：写剪贴板，按用户习惯保留选区；
    * - 粘贴：pasteToSession 单一路径（与 Ctrl+V/中键一致）；
    * - 清屏：xterm 层 terminal.clear() 只清终端缓冲，**不写 pty**——shell
    *   状态/历史保持（远端不清屏语义由用户命令自行承担）；
    * - 断开连接：binding closeSession（session://closed → 断线横幅 + pane
-   *   断开态，与图签动作位语义一致）；重连：既有 handleReconnect。 */
+   *   断开态，与图签动作位语义一致）；重连：既有 handleReconnect。
+   * 动作执行关闭菜单并回焦终端；URI 不写日志。 */
+  const ctxOpenLink = (): void => {
+    if (ctxLinkUri === null) return
+    void openExternal(ctxLinkUri)
+    closeCtxMenu(true)
+  }
+  const ctxCopyLink = (): void => {
+    if (ctxLinkUri === null) return
+    void writeClipboardText(ctxLinkUri)
+    closeCtxMenu(true)
+  }
   const ctxCopy = (): void => {
     const term = termRef.current
     if (term === null || !term.hasSelection()) return
     void writeClipboardText(term.getSelection())
-    setCtxMenu(null)
+    closeCtxMenu(true)
   }
   const ctxPaste = (): void => {
     void readClipboardText().then((text) => {
       pasteToSession(text, (data) => writeToSessionRef.current(data))
     })
-    setCtxMenu(null)
+    closeCtxMenu(true)
   }
   const ctxClear = (): void => {
     termRef.current?.clear()
-    setCtxMenu(null)
+    closeCtxMenu(true)
   }
   const ctxDisconnect = (): void => {
     // Task 14：先标记用户主动断开（上层不得自动重连该会话），再关会话；
@@ -462,7 +579,54 @@ export default function TerminalView({
       // N1：断开失败不再静默——上抛由 App 统一展示/重试。
       onCloseFailed?.(activeId, closeLabel ?? activeId)
     })
-    setCtxMenu(null)
+    closeCtxMenu(true)
+  }
+  const ctxReconnect = (): void => {
+    closeCtxMenu(true)
+    handleReconnect()
+  }
+
+  /** 菜单键盘（T2，自绘菜单不迁移共享组件）：Up/Down 循环、Home/End 首末、
+   * Enter/Space 执行、Tab/Esc 关闭并回焦终端；方向键跳过禁用项。Esc 在
+   * window 捕获阶段已优先处理（xterm textarea 会消费 Escape）。 */
+  const onCtxMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (event.key === 'Tab') {
+      closeCtxMenu(true)
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeCtxMenu(true)
+      return
+    }
+    const items = Array.from(
+      event.currentTarget.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      ),
+    )
+    if (items.length === 0) return
+    const current = items.indexOf(document.activeElement as HTMLButtonElement)
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      const delta = event.key === 'ArrowDown' ? 1 : -1
+      const next =
+        current === -1
+          ? delta === 1
+            ? 0
+            : items.length - 1
+          : (current + delta + items.length) % items.length
+      items[next].focus({ preventScroll: true })
+    } else if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault()
+      items[event.key === 'Home' ? 0 : items.length - 1].focus({ preventScroll: true })
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      if (current === -1) return
+      // 阻断按钮原生二次激活，由当前项单次执行。
+      event.preventDefault()
+      event.stopPropagation()
+      items[current].click()
+    }
   }
 
   return (
@@ -477,13 +641,38 @@ export default function TerminalView({
     >
       {ctxMenu !== null && (
         <div
+          ref={ctxMenuRef}
+          role="menu"
           className="ctx-menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y, zIndex: 60 }}
+          style={{ left: ctxPos.left, top: ctxPos.top, zIndex: 60 }}
+          tabIndex={-1}
+          onKeyDown={onCtxMenuKeyDown}
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
         >
+          {ctxLinkUri !== null && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={ctxOpenLink}
+              >
+                {t('terminal.ctxOpenLink')}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={ctxCopyLink}
+              >
+                {t('terminal.ctxCopyLink')}
+              </button>
+            </>
+          )}
           <button
             type="button"
+            role="menuitem"
             className="ctx-item"
             disabled={!ctxSelection}
             onClick={ctxCopy}
@@ -492,22 +681,33 @@ export default function TerminalView({
           </button>
           <button
             type="button"
+            role="menuitem"
             className="ctx-item"
             disabled={!pasteAvailable}
             onClick={ctxPaste}
           >
             {t('terminal.ctxPaste')}
           </button>
-          <button type="button" className="ctx-item" onClick={ctxClear}>
+          <button type="button" role="menuitem" className="ctx-item" onClick={ctxClear}>
             {t('terminal.ctxClear')}
           </button>
           {disconnect === null ? (
-            <button type="button" className="ctx-item danger" onClick={ctxDisconnect}>
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item danger"
+              onClick={ctxDisconnect}
+            >
               {t('terminal.ctxDisconnect')}
             </button>
           ) : (
             kind !== undefined && (
-              <button type="button" className="ctx-item" onClick={handleReconnect}>
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={ctxReconnect}
+              >
                 {t('terminal.reconnect')}
               </button>
             )
