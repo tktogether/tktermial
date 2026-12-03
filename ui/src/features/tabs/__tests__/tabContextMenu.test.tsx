@@ -663,10 +663,16 @@ describe('App 批量关闭与重连目标', () => {
       return base(command, args as never)
     })
 
-    const host = screen
-      .getByTestId(`pane-terminal-${paneId}`)
-      .querySelector('.terminal-host') as HTMLElement
-    fireEvent.contextMenu(host)
+    // R5：TerminalView 的 contextmenu 监听在其 effect 中挂载，App 解锁提交与
+    // 监听落地之间可能有一拍延迟（全量并发/慢机可复现）。重试触发直至菜单
+    // 出现，再执行点击；菜单必须出现才可继续，断言语义不变。
+    await waitFor(() => {
+      const host = screen
+        .getByTestId(`pane-terminal-${paneId}`)
+        .querySelector('.terminal-host') as HTMLElement
+      fireEvent.contextMenu(host)
+      expect(document.querySelector('.ctx-menu')).not.toBeNull()
+    })
     fireEvent.click(
       within(document.querySelector('.ctx-menu') as HTMLElement).getByRole('button', {
         name: '断开连接',
