@@ -1,59 +1,59 @@
-# Phase 0 收口（B2-A）实施计划
+# Phase 0 桌面与地基收口（B2-A 子集）实施计划 v2
 
-- 日期：2026-12-04
-- 依据：`.superpowers/sdd/b2-phase0-closure/inventory-2026-11-28.md`、`docs/ops/foundation.md`、F5 计划/ledger
-- 基线：main（T1/T2 页签与链接工作之后）
-- 计划评审：按 2026-12-03 规则，派 fresh 独立评审后开工；未决项由控制器裁定
-- 范围：只做收口（校验/修复/实机证据/文档），不新增功能；M2c/M2b 另立 B2-B
+- 日期：2026-12-04（计划评审后修订）
+- 依据：`.superpowers/sdd/b2-phase0-closure/inventory-2026-11-28.md`、`docs/plans/2026-11-24-phase-0-desktop-closure.md`、`docs/plans/2026-11-24-sync-and-android-roadmap.md`、`docs/ops/foundation.md`、F5 计划/ledger/checklist
+- 基线：G1 Approved（f595593 真机复测 PASS）后的 main
+- 定位：**B2-A 子集**，不宣称 Phase 0 关闭；M2b/M2c/M2d 与剩余实机项登记到 B2-B/残留清单
 
-## Goal
+## 计划评审裁定（R-B2-A-1…12）
 
-关闭 Phase 0 剩余缺口：浅色主题与焦点口径、历史复审结论补记、F5 Task 6 真实窗口验收、foundation/F5 报告刷新；为 M3a 提供干净基线。
+| 编号 | 裁定 |
+|---|---|
+| R-1 | 标题/Goal 改为“Phase 0 桌面与地基收口（B2-A 子集）”；新增 Phase 0 残留登记与收口报告任务；不宣称 Phase 0 关闭 |
+| R-2 | T2 拆为 T2a（本机可完成）与 T2b（需 SSH 主机/管理员）；T2b 环境不具备时 BLOCKED，foundation 对应行保持 ⚠️，不得改 ✅ |
+| R-3 | 远程语义优先用 WSL2 Ubuntu sshd（非 22 端口，用户态配置）；Windows OpenSSH 仅补 Windows 路径行为；两者不可用则 T2b BLOCKED |
+| R-4 | sshd 安全前置：仅 `ListenAddress 127.0.0.1`、专用测试账户/密钥、测试后停止并清理配置/主机密钥/known_hosts/账户；不得改真实用户 authorized_keys；不暴露 0.0.0.0 |
+| R-5 | 隔离统一用 `appDirectoriesOverride`（`D:/dev-env/tmp/tk-m2a-t12/tauri-isolated.json` 先例），不备份/还原真实数据；记录真实 APPDATA/LOCALAPPDATA mtime 未变 |
+| R-6 | 证据合同：真实 WebView2 截图、数值/哈希、HEAD commit、清理退出码；禁止 jsdom 替代；旧截图仅调试不计入；T2 报告由 fresh 只读代理复核后才能更新 foundation |
+| R-7 | 焦点环改 token（不得改判据）：浅色 `--focus-ring` 调至对 bg/panel/cell/sel 四底色 ≥4.5，测试下限同步 4.5；不得保留 4.4 下限 |
+| R-8 | `.knownhost-header` 改 `--font-ui` 作为 B2-T1 裁定记录（不称审计要求）；`.tb-label` 保留 `--font-note`；字体断言精确到类 |
+| R-9 | 主窗/侧栏矩阵按实际 clamp：主侧栏 280/320/520 与 640 的夹取；≤260 降级属 popout 双栏；补 popout 720×480/最大化/还原 |
+| R-10 | DPI/缩放明确为 OS 缩放 100/125/150/200%；“32%”改为 32px 基准；200% 在 1920×1080 可能超出工作区，记录限制/BLOCKED；区分用户 resize 与 SetWindowPos |
+| R-11 | T0 对象为 a711a35、6632abc、542df5f+415b0a1（H2b 含 R3），在当前 HEAD 复核；门禁固定 CI 五条命令 |
+| R-12 | M2b/M2c 纳入 B2-B；M2d 单列延后并记录理由；同步修订上游 Phase 0/路线图 |
 
-## Foundation/Interaction
+## Task 0：历史复审补记与门禁
 
-- 主流程/平台基础缺口优先；浅色主题与主窗布局为 foundation 阻塞项。
-- 状态矩阵：F5 Task 6 的权限/symlink/删除对账/设置页/主窗 resizing 按既有 F5 清单；不重复设计。
-- 数据操作：本批不改持久数据格式；M2c 另立计划含矩阵。
+- 派 fresh 只读代理，以 a711a35（H1 R4）、6632abc（全局 R3）、542df5f+415b0a1（H2b R2+R3）为对象，按原 brief/checklist 复核键盘/焦点/token/凭证 owner 关键点；可做定向 mutation。
+- 固定门禁：`pnpm --filter ui lint`、`pnpm --filter ui test`、`pnpm --filter ui build`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（CARGO_TARGET_DIR 指向仓库外）。
+- 记录 HEAD、`git status`、三份 verdict（reviewer/commit/证据）；T0 Important 先修再 T1。
+- 若历史复审无法复现/证据缺失，foundation 对应行保持 ⚠️，不得 ✅。
 
-## 控制器裁定（记录）
+## Task 1：焦点环与字体口径
 
-- R-B2-1：M2b 端口转发不纳入 B2-A；作为增强在 B2-B 或 M3 后安排，不阻塞 Phase 0 主流程（端口转发非主流程必需）。
-- R-B2-2：M2c 文件选择器采用系统文件选择器（tauri-plugin-dialog），在 B2-B 计划中评估权限/依赖；若评审否决则回退路径输入。
-- R-B2-3：100 活跃会话压力/终端回收不在 B2-A；单独性能任务。
+**Files**：`ui/src/styles/tokens.css`、`ui/src/theme/__tests__/tokens.test.ts`、`ui/src/styles/components.css`（仅 knownhost 字体）
+- 浅色 `--focus-ring` 调整（候选 #9B491F；实测对 bg/panel/cell/sel ≥4.5），四底色断言 ≥4.5；不得改判据或降低阈值。
+- `.knownhost-header` 改 `var(--font-ui)`；`.tb-label` 保留 `--font-note`；测试精确断言。
+- `pnpm --filter ui test/lint/build`；提交 `fix(ui): close light focus contrast and font note gap`。
 
-## Task 0：历史复审结论补记与门禁
+## Task 2a：本机实机验收（无 SSH）
 
-- 核对 H1 R4（a711a35）、全局 R3（6632abc）、H2b R2（542df5f）对应 scoped 复审（71f47e59/9e04c9fa/793f1b75）是否已有结论；缺结论则派 fresh scoped 复审（只读）覆盖这些提交的关键点（键盘/焦点/全局 token/凭证 owner）。
-- 全量 `pnpm --filter ui test`、`cargo test --workspace`、lint/clippy/build；记录退出码。
-- 输出：ledger 记录结论或新 Findings；缺证据不得进入 T2。
+- 隔离 `appDirectoriesOverride`；真实 WebView2 + CDP/Win32；证据 `f5-t6-shots`（本轮）、`f5-t6-evidence.json`（HEAD/时间/命令/数值）。
+- 覆盖 checklist §1-§4 本机项：设置页真实像素/IME Esc/长路径/alertdialog 叠放/关闭回焦；主窗 1024/1280/1366/1440/1600 × 侧栏 280/320/520/640（夹取）与 popout 720×480/最大化；≤260 popout 降级；OS 100/125/150/200%；终端 Ctrl+R/P/U/N/T/W/F、剪贴板、autofill/权限弹层、字号/光标/历史持久化；本地 1k/10k 虚拟滚动、UNC 慢路径、read_dir partial；浅/深逐屏与焦点/对比度；CSP 0 error；清理。
+- 发现项按 Foundation/Important 修复并复审；不能覆盖项标 BLOCKED 并保持 foundation ⚠️。
 
-## Task 1：焦点环 ≥4.5 与 .knownhost-header 字体
+## Task 2b：远程实机验收（SSH）
 
-**Files**：`ui/src/styles/tokens.css`、`ui/src/theme/__tests__/tokens.test.ts`、必要时 `components.css`
-- 浅色 `--focus-ring` 对 sel 实测 4.49；调整到 ≥4.5 并同步测试阈值（不得只改注释/放宽断言低于判据）。
-- `.knownhost-header` 12px 运行性文字改用 `--font-ui`（与审计口径一致），保留短标签 `--font-note` 例外。
-- 测试：对比度断言、字体断言；ui test/lint/build。
-- 提交 `fix(ui): close light focus contrast and font note gap`。
-
-## Task 2：F5 Task 6 真实窗口验收
-
-- 环境：本机 OpenSSH Server（`Start-Service sshd`，首次启动生成 host key；配置本地账户认证/administrators_authorized_keys），127.0.0.1 作为测试主机；隔离 APPDATA/LOCALAPPDATA；CDP+Win32；真实数据备份/还原。
-- 覆盖（按 F5 计划 Task 6/5a/5b/5-1/5-3 清单）：
-  1. 远端权限 mode/is_symlink/uid/gid 展示、chmod 成功/非法/服务器拒绝、symlink 不递归、删除失败对账重试；本地只读切换。
-  2. 设置页真实像素/IME Esc/长路径/alertdialog 叠放/关闭回焦；并发 1/3/5、带宽限制吞吐、SHA256 成功/mismatch/.part。
-  3. 主窗 1024/1280/1366/1440/1600 × 侧栏 280/320/520/640、最大化/还原/全屏、≤260 降级、125%/200% 缩放、80×24 SIGWINCH。
-  4. 侧栏单栏下载入口（行内/右键/双击）落默认目录、目录不可用引导设置；popout 双栏内部拖拽/reveal/跨栏上传下载；Explorer 系统拖入。
-  5. 浅/深逐屏复测（脚本/焦点环/图签/徽标/禁用/checkbox）、32/125/150/200% 像素；CSP 0 error。
-  6. 大目录 1k/10k 虚拟滚动、UNC 慢路径、read_dir 部分失败提示（记录）。
-- 输出：`docs/plans/2026-11-24-f5-report.md`（PASS/FAIL/BLOCKED + 证据）；发现项直接修复并复审，不转 backlog（Foundation/Important）。
+- 预检：WSL2 Ubuntu 可用则以非 root 用户态 sshd（非 22 端口、ListenAddress 127.0.0.1、密钥认证）；不可用则评估 Windows OpenSSH（需管理员：复制 sshd_config_default、ssh-keygen -A、专用账户、loopback、测试后清理）；仍不可用 → BLOCKED。
+- 覆盖：远端权限 mode/uid/gid、chmod 成功/非法/服务器拒绝、symlink 不递归、删除失败对账重试；远端 1k/10k 过滤/隐藏；SHA256 成功/mismatch/.part、带宽/并发吞吐；内部 Pointer 拖拽/跨栏上传下载、Explorer 拖入；H1/H2 凭证 owner、整理/清理真实链路（如适用）。
+- 证据/清理/安全前置按 R-4/R-6。
 
 ## Task 3：文档与 verdict 收口
 
-- 更新 `docs/ops/foundation.md`：16/17/18/19/20/23/37 行与新增更新/托盘/页签/链接行；⚠️→✅ 需独立证据。
-- 更新 `.superpowers/sdd/b2-phase0-closure/progress.md`、F5 ledger、`docs/plans/2026-11-24-file-management-f5.md` 实施记录。
-- 提交 `docs(ops): close phase 0 foundation and f5 evidence`。
+- 刷新 foundation 全部受影响行（含 26/27、18/19/20/23/37、更新/托盘/页签/链接），以项目名而非行号定位；⚠️→✅ 附独立证据与 reviewer；重写“当前阻塞”段。
+- 写 `docs/plans/2026-11-24-f5-report.md`（PASS/FAIL/BLOCKED + HEAD + 证据）；Phase 0 残留登记（M2b/M2c/M2d、未覆盖实机项）与 B2-B 链接；上游 Phase 0/路线图同步。
+- T2a/T2b 修复后重跑五条门禁；T3 由 fresh 只读代理复核；提交 `docs(ops): close phase 0 foundation and f5 evidence`（不宣称 Phase 0 关闭）。
 
 ## 顺序/门禁
 
-T0 → T1 → T2 → T3；T2 发现 Important/Foundation 先修再 T3；计划评审未闭环不得开工。
+T0 → T1 → T2a → T2b → T3；T2 发现 Important/Foundation 先修；计划评审已闭环；不并行实现。
