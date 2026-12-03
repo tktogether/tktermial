@@ -254,6 +254,17 @@ describe('R3 M2/M3/M6：网格线、字号与次级文字', () => {
     expect(ruleBody(COMPONENTS, '.transfer-tab-danger')).toContain('font: 12px/16px')
   })
 
+  it('B2-T1 R-8：主机指纹表头运行性文字用 --font-ui，图签短标签保留 --font-note', () => {
+    // 精确到类：仅 .knownhost-header 改为 UI 字体，不再回退仿宋。
+    const knownhostHeader = ruleBody(COMPONENTS, '.knownhost-header')
+    expect(declarationValue(knownhostHeader, 'font')).toBe('12px/1.3 var(--font-ui)')
+    expect(knownhostHeader).not.toContain('--font-note')
+    // .tb-label 是图签短标签，保留 --font-note。
+    const tbLabel = ruleBody(COMPONENTS, '.tb-label')
+    expect(declarationValue(tbLabel, 'font')).toBe('12px/1.2 var(--font-note)')
+    expect(tbLabel).not.toContain('--font-ui')
+  })
+
   it('cell/sel 次级文字使用 --dim-strong（暗色 ≥4.5）', () => {
     for (const selector of [
       '.tree-count',

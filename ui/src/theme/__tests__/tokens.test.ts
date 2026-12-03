@@ -267,9 +267,10 @@ describe('tokens.css（design-spec §4）', () => {
     for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
       expectContrastAtLeast(lightVars['--disabled-text'], lightVars[bg], 3.5, `disabled-text/${bg}(light)`)
     }
-    // 焦点描边：审计实测对 sel 4.49，按 4.4 下限锁定。
+    // 焦点描边：按普通文本 4.5:1 锁定，四种底色均覆盖（B2-A T1 R-7；
+    // 旧值对 sel 仅 4.49，不得回退到 4.4 下限）。
     for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
-      expectContrastAtLeast(lightVars['--focus-ring'], lightVars[bg], 4.4, `focus-ring/${bg}(light)`)
+      expectContrastAtLeast(lightVars['--focus-ring'], lightVars[bg], 4.5, `focus-ring/${bg}(light)`)
     }
     // 占位文字按普通文本 4.5:1。
     for (const bg of ['--bg', '--panel', '--cell', '--sel'] as const) {
