@@ -161,6 +161,11 @@ export default function TerminalView({
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null)
   const [pasteAvailable, setPasteAvailable] = useState(false)
   const [ctxSelection, setCtxSelection] = useState<string | null>(null)
+  /** 右键按下前的选区快照（G1-2）：xterm 会在右键按下时清选区，contextmenu
+   * 已读不到；pointerdown 捕获阶段先保存，菜单“复制”以它为准。 */
+  const contextSelectionRef = useRef<string | null>(null)
+  /** 本次 contextmenu 是否紧随右键 pointerdown（快照可信）。 */
+  const contextSelectionArmedRef = useRef(false)
   // T2 链接右键：右键时把悬停 URI 快照进菜单状态（菜单打开期间 hover/leave
   // 变化不影响已打开的链接项）；菜单关闭只清快照，hoveredUriRef 保留。
   const [ctxLinkUri, setCtxLinkUri] = useState<string | null>(null)
@@ -401,6 +406,16 @@ export default function TerminalView({
     // 右键（Round 4 续，Xterminal 语义）：阻止原生菜单并打开应用内菜单
     // （复制/粘贴/清屏/断开；不再直接粘贴）。中键粘贴保留（与 Ctrl+V 同为
     // pasteToSession 单一路径）。
+    // G1-2：右键按下（捕获阶段，先于 xterm 清选区）保存选区快照；contextmenu
+    // 据此决定“复制”可用与内容。无右键按下（键盘菜单）时退回实时选区。
+    const onPointerDownSelection = (e: PointerEvent): void => {
+      if (e.button !== 2) return
+      const term = termRef.current
+      const selected =
+        term !== null && term.hasSelection() ? (term.getSelection() ?? null) : null
+      contextSelectionRef.current = selected !== null && selected.length > 0 ? selected : null
+      contextSelectionArmedRef.current = true
+    }
     const onContextMenu = (e: MouseEvent): void => {
       // 非活动页签（display:none 的常驻终端）不得打开菜单（T2 F1）。
       if (!activeRef.current) return
@@ -408,9 +423,18 @@ export default function TerminalView({
       // T2：右键时把当前悬停 URI 快照进菜单状态（仅 http/https）；翻转与
       // 视口夹紧由菜单定位 effect 按实际尺寸处理。
       const hovered = hoveredUriRef.current
+      const term = termRef.current
+      const selection = contextSelectionArmedRef.current
+        ? contextSelectionRef.current
+        : term !== null && term.hasSelection()
+          ? (term.getSelection() ?? null)
+          : null
+      contextSelectionArmedRef.current = false
+      contextSelectionRef.current =
+        selection !== null && selection.length > 0 ? selection : null
       setCtxMenu({ x: e.clientX, y: e.clientY })
       setCtxLinkUri(isHttpLink(hovered) ? hovered : null)
-      setCtxSelection(termRef.current?.hasSelection() ? (termRef.current.getSelection() ?? null) : null)
+      setCtxSelection(contextSelectionRef.current)
       void readClipboardText().then((text) => setPasteAvailable(text !== null && text.length > 0))
     }
     const onAuxClick = (e: MouseEvent): void => {
@@ -420,6 +444,7 @@ export default function TerminalView({
         pasteToSession(text, (data) => writeToSessionRef.current(data))
       })
     }
+    host.addEventListener('pointerdown', onPointerDownSelection, true)
     host.addEventListener('contextmenu', onContextMenu)
     host.addEventListener('auxclick', onAuxClick)
     // 复审 R5-closing 1：OS 窗口级 resize 后强制一次 fit（ResizeObserver 对
@@ -555,6 +580,7 @@ export default function TerminalView({
       // T2：终端重连重建/卸载清空悬停 URI 并关闭菜单（链接快照不得跨会话）。
       clearLinkContext()
       scrollSubscription?.dispose()
+      host.removeEventListener('pointerdown', onPointerDownSelection, true)
       host.removeEventListener('contextmenu', onContextMenu)
       host.removeEventListener('auxclick', onAuxClick)
       window.removeEventListener('resize', onWindowResize)
@@ -644,9 +670,12 @@ export default function TerminalView({
     closeCtxMenu(true)
   }
   const ctxCopy = (): void => {
-    const term = termRef.current
-    if (term === null || !term.hasSelection()) return
-    void writeClipboardText(term.getSelection())
+    // G1-2：复制使用右键按下时的选区快照（此时 xterm 已清空实时选区）。
+    const selection = contextSelectionRef.current
+    if (selection === null || selection.length === 0) return
+    contextSelectionRef.current = null
+    setCtxSelection(null)
+    void writeClipboardText(selection)
     closeCtxMenu(true)
   }
   const ctxPaste = (): void => {

@@ -264,6 +264,36 @@ describe('溢出面板行与焦点', () => {
     expect(document.activeElement).toBe(overflowButton())
   })
 
+  it('条带末端行内关闭：条带 scroll 不关闭面板，焦点落相邻行（G1-1）', async () => {
+    const ids = makeTabs(
+      Array.from({ length: 30 }, (_, index) => ({ title: `web-${index + 1}` })),
+    )
+    render(<StoreDrivenTabBar />)
+    openPanel()
+    const strip = screen.getByRole('tablist')
+    Object.defineProperty(strip, 'scrollWidth', { value: 2_000, configurable: true })
+    Object.defineProperty(strip, 'clientWidth', { value: 300, configurable: true })
+    strip.scrollLeft = 1_700
+    fireEvent.scroll(strip)
+    expect(panelElement()).toBeTruthy()
+
+    // 关闭末行 → 条带宽度收缩/scrollLeft 夹紧并触发 scroll：面板不得关闭。
+    fireEvent.click(screen.getByTestId(`tab-overflow-close-${ids[29].tabId}`))
+    await waitFor(() => expect(rowButtons()).toHaveLength(29))
+    strip.scrollLeft = 1_600
+    fireEvent.scroll(strip)
+    expect(panelElement()).toBeTruthy()
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByTestId(`tab-overflow-row-${ids[28].tabId}`),
+      ),
+    )
+
+    // 其他区域（终端/页面）滚动仍按原行为关闭面板。
+    fireEvent.scroll(document.body)
+    expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
+  })
+
   it('行内关闭/Delete 后焦点迁移：下一行 → 上一行 → 溢出按钮', async () => {
     const ids = makeTabs([{ title: 'web-01' }, { title: 'web-02' }, { title: 'web-03' }])
     render(<StoreDrivenTabBar />)

@@ -613,6 +613,58 @@ describe('T2 终端链接右键', () => {
     expect(view.container.querySelector('.ctx-menu')).toBeNull()
   })
 
+  it('G1-2 选区快照：拖选后右键（xterm 已清实时选区）复制仍可用并写入快照', async () => {
+    const view = await renderTerminal()
+    const host = hostOf(view.container)
+    const term = harness.terminals[0]
+    term.hasSelection.mockReturnValue(true)
+    term.getSelection.mockReturnValue('selected terminal text')
+
+    // 右键按下（捕获阶段保存快照），随后 xterm 清除实时选区。
+    fireEvent.pointerDown(host, { button: 2 })
+    term.hasSelection.mockReturnValue(false)
+    term.getSelection.mockReturnValue('')
+    fireEvent.contextMenu(host)
+
+    const copy = within(menuIn(view.container)).getByRole('menuitem', {
+      name: '复制',
+    }) as HTMLButtonElement
+    expect(copy.disabled).toBe(false)
+    fireEvent.click(copy)
+    expect(pluginWriteMock).toHaveBeenCalledWith('selected terminal text')
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+  })
+
+  it('G1-2 无选区右键：复制保持禁用', async () => {
+    const view = await renderTerminal()
+    const host = hostOf(view.container)
+    fireEvent.pointerDown(host, { button: 2 })
+    fireEvent.contextMenu(host)
+    const copy = within(menuIn(view.container)).getByRole('menuitem', {
+      name: '复制',
+    }) as HTMLButtonElement
+    expect(copy.disabled).toBe(true)
+  })
+
+  it('G1-2 链接与选区共存：链接项仍显示，复制写入选区快照', async () => {
+    const view = await renderTerminal()
+    const host = hostOf(view.container)
+    const term = harness.terminals[0]
+    hover(0, LINK)
+    term.hasSelection.mockReturnValue(true)
+    term.getSelection.mockReturnValue('coexisting selection')
+
+    fireEvent.pointerDown(host, { button: 2 })
+    term.hasSelection.mockReturnValue(false)
+    term.getSelection.mockReturnValue('')
+    fireEvent.contextMenu(host)
+
+    const menu = menuIn(view.container)
+    expect(menuItems(menu)).toEqual(['打开链接', '复制链接地址', ...EXISTING_ITEMS])
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '复制' }))
+    expect(pluginWriteMock).toHaveBeenCalledWith('coexisting selection')
+  })
+
   it('既有复制/粘贴/清屏回归：参数与关闭行为不变', async () => {
     const view = await renderTerminal()
     const host = hostOf(view.container)

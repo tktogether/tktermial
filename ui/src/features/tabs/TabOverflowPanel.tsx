@@ -243,8 +243,14 @@ export default function TabOverflowPanel({
       if (isInside(event.target) || isTrigger(event.target)) return
       dismiss(false)
     }
+    // 2026-12-04 G1-1：条带在行删除后宽度收缩会把 scrollLeft 夹紧并触发
+    // scroll；这属于页签条带自身布局变化，不得关闭面板。只对终端/页面/
+    // 其他区域滚动关闭。
+    const isTabStripScroll = (target: EventTarget | null): boolean =>
+      target instanceof Element && target.closest('.tab-strip, .tab-row') !== null
     const onScroll = (event: Event): void => {
       if (isInside(event.target)) return
+      if (isTabStripScroll(event.target)) return
       dismiss(false)
     }
     const onResize = (): void => dismiss(false)
