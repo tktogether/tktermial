@@ -55,10 +55,7 @@ use tk_core::ssh::{
     SshConfig, SshError, SshSession, TransferFingerprint,
 };
 use tk_core::model::{Bookmark, Group};
-use tk_core::store::{
-    BookmarkStore, GroupStore, QuickCommandStore, QuickCommandStoreError,
-    QuickCommandsRecoveryNotice, StoreError,
-};
+use tk_core::store::{BookmarkStore, GroupStore, QuickCommandStore, StoreError};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -412,12 +409,6 @@ pub(crate) fn store_error(e: tk_core::store::StoreError) -> AppError {
     AppError::Store(e.to_string())
 }
 
-/// `QuickCommandStoreError` → 命令层存储错误（与 [`store_error`] 相同的
-/// 字符串序列化；结构化信息保留在 core 错误类型中）。
-pub(crate) fn quick_command_error(e: QuickCommandStoreError) -> AppError {
-    AppError::Store(e.to_string())
-}
-
 /// 凭证库未就绪（未解锁）错误。
 pub(crate) fn vault_locked_error() -> AppError {
     AppError::Store("credential vault is locked".into())
@@ -453,22 +444,28 @@ impl AppState {
         };
         let groups = Arc::new(GroupStore::load(&bookmarks_path).map_err(store_error)?);
         // 快捷命令独立文件：损坏时由 store 原样隔离为 `.bak-<ms>` 并以空列表
-        // 继续；未来版本以只读状态加载（命令写入返回错误，不隔离不覆写）。
-        // 日志只记备份文件名，不记路径/内容。
+        // 继续；隔离失败或未来版本以只读状态加载（写入返回结构化只读错误，
+        // 不隔离不覆写）。启动不因损坏/隔离失败/未来版本阻塞。
+        // 日志只记备份文件名/版本，不记路径或命令内容。
         let quick_commands_path = data_dir.join("quick_commands.json");
         let quick_commands = Arc::new(
-            QuickCommandStore::load(&quick_commands_path).map_err(quick_command_error)?,
+            QuickCommandStore::load(&quick_commands_path)
+                .map_err(|error| AppError::Store(error.to_string()))?,
         );
-        if let Some(notice) = quick_commands.recovery_notice() {
-            log::warn!(
-                "quick_commands_recovery status=isolated backup={}",
-                notice.backup_file
-            );
+        let quick_commands_status = quick_commands.status();
+        if let Some(notice) = &quick_commands_status.corruption_notice {
+            if notice.quarantine_failed {
+                log::warn!("quick_commands_recovery status=quarantine_failed");
+            } else if let Some(backup_file) = &notice.backup_file {
+                log::warn!(
+                    "quick_commands_recovery status=isolated backup={backup_file}"
+                );
+            }
         }
-        if quick_commands.is_read_only() {
+        if quick_commands_status.read_only {
             log::warn!(
                 "quick_commands status=read_only schema_version={} supported={}",
-                quick_commands.schema_version(),
+                quick_commands_status.schema_version,
                 tk_core::store::QUICK_COMMANDS_SCHEMA_VERSION
             );
         }
@@ -496,11 +493,6 @@ impl AppState {
     /// 启动恢复通知（G2-01）：损坏书签被隔离时返回备份文件名/路径；否则 None。
     pub fn bookmarks_recovery_notice(&self) -> Option<BookmarksRecoveryNotice> {
         self.bookmarks_recovery.clone()
-    }
-
-    /// 启动恢复通知：快捷命令文件损坏被隔离时返回备份信息；否则 None。
-    pub fn quick_commands_recovery_notice(&self) -> Option<QuickCommandsRecoveryNotice> {
-        self.quick_commands.recovery_notice()
     }
 
     /// 装配会话服务（凭证库就绪后调用一次）。
@@ -9520,21 +9512,25 @@ mod unlock_tests {
 
         let state = AppState::init(&dir).expect("corrupt quick commands must not block startup");
         assert!(state.quick_commands.list().is_empty());
-        let notice = state
-            .quick_commands_recovery_notice()
-            .expect("recovery notice for isolated file");
+        let status = state.quick_commands.status();
+        assert!(!status.read_only);
+        let notice = status
+            .corruption_notice
+            .expect("corruption notice for isolated file");
+        assert!(!notice.quarantine_failed);
+        let backup_file = notice.backup_file.expect("backup file name");
+        let backup_path = notice.backup_path.expect("backup file path");
         assert!(
-            notice.backup_file.starts_with("quick_commands.json.bak-"),
-            "backup name: {}",
-            notice.backup_file
+            backup_file.starts_with("quick_commands.json.bak-"),
+            "backup name: {backup_file}"
         );
         assert_eq!(
-            Path::new(&notice.backup_path),
-            dir.join(&notice.backup_file),
+            Path::new(&backup_path),
+            dir.join(&backup_file),
             "notice path points at the isolated backup"
         );
         assert_eq!(
-            std::fs::read(dir.join(&notice.backup_file)).expect("read isolated backup"),
+            std::fs::read(dir.join(&backup_file)).expect("read isolated backup"),
             corrupt,
             "isolated backup keeps the original bytes"
         );
@@ -9551,16 +9547,64 @@ mod unlock_tests {
         std::fs::write(&path, &future).expect("seed future quick commands");
 
         let state = AppState::init(&dir).expect("future schema must not block startup");
-        assert!(state.quick_commands.is_read_only());
-        assert_eq!(state.quick_commands.schema_version(), 2);
+        let status = state.quick_commands.status();
+        assert!(status.read_only);
+        assert_eq!(status.schema_version, 2);
         assert!(state.quick_commands.list().is_empty());
-        assert!(state.quick_commands_recovery_notice().is_none());
+        assert!(status.corruption_notice.is_none());
         assert!(backup_names(&dir, "quick_commands.json.bak-").is_empty());
         assert_eq!(
             std::fs::read(&path).expect("read future file"),
             future,
             "future file must not be overwritten"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 快捷命令损坏隔离重命名失败：启动成功、只读、quarantine_failed 通知。
+    #[cfg(windows)]
+    #[test]
+    fn quick_commands_quarantine_failure_does_not_block_startup() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = temp_dir("quick-commands-quarantine-fail");
+        let path = dir.join("quick_commands.json");
+        let corrupt = b"{\"commands\":[".to_vec();
+        std::fs::write(&path, &corrupt).expect("seed corrupt quick commands");
+        // 允许读取/写入共享，但不允许删除/重命名。
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .expect("open without share-delete");
+
+        let state = AppState::init(&dir).expect("quarantine failure must not block startup");
+        let status = state.quick_commands.status();
+        assert!(status.read_only);
+        assert_eq!(status.schema_version, 1);
+        assert!(state.quick_commands.list().is_empty());
+        let notice = status.corruption_notice.expect("corruption notice");
+        assert!(notice.quarantine_failed);
+        assert!(notice.backup_file.is_none());
+        assert!(notice.backup_path.is_none());
+        assert!(backup_names(&dir, "quick_commands.json.bak-").is_empty());
+        assert_eq!(
+            std::fs::read(&path).expect("original intact"),
+            corrupt,
+            "failed quarantine leaves the original file in place"
+        );
+        assert!(matches!(
+            state.quick_commands.upsert(tk_core::model::QuickCommand {
+                id: uuid::Uuid::new_v4(),
+                name: String::from("x"),
+                command: String::from("echo x"),
+                description: None,
+                sort_order: 0,
+            }),
+            Err(tk_core::store::QuickCommandStoreError::QuarantineFailed)
+        ));
+
+        drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

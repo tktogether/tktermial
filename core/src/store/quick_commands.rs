@@ -11,10 +11,14 @@
 //!   `upsert`/`delete`/`reorder` 在锁内校验、修改并在失败时回滚内存。
 //! - 文件缺失视为空文档；JSON 无法解析或版本 1 内容不合法时，原文件原样
 //!   重命名为 `<文件名>.bak-<unix_ms>`（冲突追加 `-<n>`）并以空列表继续，
-//!   恢复通知由 [`QuickCommandStore::recovery_notice`] 提供。
+//!   恢复通知由 [`QuickCommandStore::status`] 提供；隔离重命名失败时同样以
+//!   空列表继续，但标记只读并返回 `quarantine_failed` 通知，不阻塞启动。
 //! - `schema_version` 大于当前支持版本时以只读状态加载：`list` 返回空列表，
 //!   所有写入返回 [`QuickCommandStoreError::ReadOnly`]；不隔离、不覆写原文件。
 //! - 缺少 `schema_version` 按 1 处理。
+//! - 命令文本写入前去除末尾所有 CR/LF（保留内部换行）；发送层统一追加 `\r`。
+//! - 进程异常终止可能遗留同目录 `.tmp`；后续写入使用新的唯一临时名，不复用、
+//!   不自动清理。应用为单实例桌面程序，本层只做进程内单写者锁，不实现跨进程锁。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -88,7 +92,7 @@ impl QuickCommandValidationError {
             Self::NameTooLong { .. } => "name_too_long",
             Self::CommandTooLong { .. } => "command_too_long",
             Self::DescriptionTooLong { .. } => "description_too_long",
-            Self::TooManyCommands { .. } => "too_many_commands",
+            Self::TooManyCommands { .. } => "too_many",
             Self::DuplicateId { .. } => "duplicate_id",
             Self::DuplicateName { .. } => "duplicate_name",
             Self::ReorderMismatch { .. } => "reorder_mismatch",
@@ -102,6 +106,13 @@ pub enum QuickCommandStoreError {
     /// 文件读写失败（旧文件保持原样）。
     #[error("store io error: {0}")]
     Io(#[from] std::io::Error),
+    /// 文件内容无法解析（损坏）；加载路径会隔离并以空列表继续，此变体保留
+    /// 给显式解析/诊断调用，保证命令层错误码契约完整。
+    #[error("quick commands file is corrupt: {0}")]
+    Corrupt(serde_json::Error),
+    /// 文档版本号不是任何已定义版本（例如 0）。
+    #[error("quick commands file schema version {found} is invalid")]
+    InvalidSchema { found: u32 },
     /// 序列化内存文档失败（正常不可达）。
     #[error("quick commands file encoding failed: {0}")]
     Encode(serde_json::Error),
@@ -111,19 +122,40 @@ pub enum QuickCommandStoreError {
          {supported}; the file is read-only"
     )]
     ReadOnly { found: u32, supported: u32 },
+    /// 损坏文件隔离重命名失败：只读，原文件保持原位，不阻塞启动。
+    #[error("quick commands file is read-only because corruption quarantine failed")]
+    QuarantineFailed,
     /// 输入校验失败（未写盘）。
     #[error(transparent)]
     Invalid(#[from] QuickCommandValidationError),
 }
 
-/// 启动时隔离损坏快捷命令文件的恢复通知：只含备份文件信息，不含文件内容。
+/// 快捷命令文件损坏通知：隔离成功时含备份文件名/路径；隔离失败时标记
+/// `quarantine_failed` 且不带路径。文件内容不进入通知。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QuickCommandsRecoveryNotice {
-    /// 数据目录下的备份文件名。
-    pub backup_file: String,
-    /// 备份文件完整路径（供“在资源管理器中显示”）。
-    pub backup_path: String,
+pub struct QuickCommandsCorruptionNotice {
+    /// 数据目录下的备份文件名（隔离成功时）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_file: Option<String>,
+    /// 备份文件完整路径（隔离成功时；供“在资源管理器中显示”）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    /// 损坏文件无法重命名隔离时为 true；此时原文件保持原位。
+    pub quarantine_failed: bool,
+}
+
+/// 快捷命令存储状态（IPC 状态快照，不改变 list 的数组契约）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickCommandsStatus {
+    /// 当前文档版本（未来版本只读时为磁盘上的版本号）。
+    pub schema_version: u32,
+    /// 是否禁止编辑：未来版本或损坏隔离失败均为 true。
+    pub read_only: bool,
+    /// 启动时损坏隔离通知；未发生损坏时为 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corruption_notice: Option<QuickCommandsCorruptionNotice>,
 }
 
 /// 快捷命令存储文档（独立于书签/分组的 `StoreDoc`）。
@@ -156,9 +188,16 @@ struct VersionProbe {
     schema_version: Option<u32>,
 }
 
+/// 归一化命令文本：去除末尾所有 CR/LF，保留内部换行。发送层在发送前统一
+/// 追加单个 `\r`（本层只负责存储形态，不追加换行）。
+fn normalized_command_text(command: &str) -> &str {
+    command.trim_end_matches(['\r', '\n'])
+}
+
 /// 校验单条快捷命令（名称/命令非空，长度按 Unicode chars 计）。
 ///
-/// 名称与命令的“非空”按 trim 后判断，但保存原文不裁剪；描述不要求非空。
+/// 名称与命令的“非空”按 trim 后判断，但保存原文不裁剪；命令长度按去除
+/// 末尾 CR/LF 后的归一化文本计算；描述不要求非空。
 pub fn validate_quick_command(command: &QuickCommand) -> Result<(), QuickCommandValidationError> {
     if command.name.trim().is_empty() {
         return Err(QuickCommandValidationError::EmptyName);
@@ -170,10 +209,11 @@ pub fn validate_quick_command(command: &QuickCommand) -> Result<(), QuickCommand
             max: MAX_QUICK_COMMAND_NAME_CHARS,
         });
     }
-    if command.command.trim().is_empty() {
+    let command_text = normalized_command_text(&command.command);
+    if command_text.trim().is_empty() {
         return Err(QuickCommandValidationError::EmptyCommand);
     }
-    let command_len = command.command.chars().count();
+    let command_len = command_text.chars().count();
     if command_len > MAX_QUICK_COMMAND_CHARS {
         return Err(QuickCommandValidationError::CommandTooLong {
             actual: command_len,
@@ -225,12 +265,20 @@ fn normalize_sort_order(commands: &mut [QuickCommand]) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOnlyReason {
+    /// 文件版本高于支持版本（`found` 为磁盘版本）。
+    FutureSchema(u32),
+    /// 损坏文件隔离重命名失败，原文件保持原位。
+    QuarantineFailed,
+}
+
 #[derive(Default)]
 struct State {
     doc: QuickCommandsDoc,
-    /// `Some(found)`：文件版本高于支持版本，所有写入返回只读错误。
-    read_only: Option<u32>,
-    recovery: Option<QuickCommandsRecoveryNotice>,
+    /// 只读原因；`Some` 时所有写入返回只读错误。
+    read_only: Option<ReadOnlyReason>,
+    corruption_notice: Option<QuickCommandsCorruptionNotice>,
 }
 
 type SharedState = Arc<Mutex<State>>;
@@ -249,7 +297,8 @@ impl QuickCommandStore {
     /// 从 `path` 加载。
     ///
     /// - 文件缺失：空文档；
-    /// - 损坏：原样隔离为 `<文件名>.bak-<unix_ms>`，空列表 + 恢复通知；
+    /// - 损坏：原样隔离为 `<文件名>.bak-<unix_ms>`，空列表 + 损坏通知；
+    ///   隔离重命名失败也继续启动，改为只读 + `quarantine_failed` 通知；
     /// - 未来版本：只读状态，不隔离、不覆写；
     /// - 同进程内同路径重复加载复用同一份内存状态。
     pub fn load(path: &Path) -> Result<Self, QuickCommandStoreError> {
@@ -293,6 +342,9 @@ impl QuickCommandStore {
             .expect("quick command store lock poisoned");
         ensure_writable(&state)?;
 
+        // CRLF 归一：末尾所有 CR/LF 不进入存储，内部换行保留；发送层统一
+        // 追加 `\r`（Task 3）。
+        command.command = normalized_command_text(&command.command).to_owned();
         let mut next = state.doc.commands.clone();
         match next.iter_mut().find(|item| item.id == command.id) {
             Some(existing) => {
@@ -410,24 +462,31 @@ impl QuickCommandStore {
         Ok(())
     }
 
-    /// 将当前内存文档整体校验后原子落盘。
+    /// 将当前内存文档整体校验后原子落盘（写入前再次归一化命令末尾 CR/LF）。
     pub fn save(&self) -> Result<(), QuickCommandStoreError> {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .expect("quick command store lock poisoned");
         ensure_writable(&state)?;
+        for command in &mut state.doc.commands {
+            command.command = normalized_command_text(&command.command).to_owned();
+        }
         validate_quick_commands(&state.doc.commands)?;
         write_doc_atomic(&self.path, &state.doc)
     }
 
-    /// 启动时损坏隔离的恢复通知；未发生隔离时为 `None`。
-    pub fn recovery_notice(&self) -> Option<QuickCommandsRecoveryNotice> {
-        self.state
+    /// 快捷命令状态快照（IPC 单一状态入口）：版本、只读标记与损坏通知。
+    pub fn status(&self) -> QuickCommandsStatus {
+        let state = self
+            .state
             .lock()
-            .expect("quick command store lock poisoned")
-            .recovery
-            .clone()
+            .expect("quick command store lock poisoned");
+        QuickCommandsStatus {
+            schema_version: state.doc.schema_version,
+            read_only: state.read_only.is_some(),
+            corruption_notice: state.corruption_notice.clone(),
+        }
     }
 
     /// 当前文档的 `schema_version`（未来版本只读时为磁盘上的版本号）。
@@ -439,7 +498,7 @@ impl QuickCommandStore {
             .schema_version
     }
 
-    /// 文件是否为未来版本只读状态。
+    /// 文件是否为只读状态（未来版本或损坏隔离失败）。
     pub fn is_read_only(&self) -> bool {
         self.state
             .lock()
@@ -451,10 +510,11 @@ impl QuickCommandStore {
 
 fn ensure_writable(state: &State) -> Result<(), QuickCommandStoreError> {
     match state.read_only {
-        Some(found) => Err(QuickCommandStoreError::ReadOnly {
+        Some(ReadOnlyReason::FutureSchema(found)) => Err(QuickCommandStoreError::ReadOnly {
             found,
             supported: QUICK_COMMANDS_SCHEMA_VERSION,
         }),
+        Some(ReadOnlyReason::QuarantineFailed) => Err(QuickCommandStoreError::QuarantineFailed),
         None => Ok(()),
     }
 }
@@ -473,7 +533,7 @@ fn load_state(path: &Path) -> Result<State, QuickCommandStoreError> {
         Ok(probe) => probe
             .schema_version
             .unwrap_or(QUICK_COMMANDS_SCHEMA_VERSION),
-        Err(_) => return quarantine(path),
+        Err(_) => return Ok(quarantine(path)),
     };
     if version > QUICK_COMMANDS_SCHEMA_VERSION {
         return Ok(State {
@@ -481,50 +541,80 @@ fn load_state(path: &Path) -> Result<State, QuickCommandStoreError> {
                 schema_version: version,
                 commands: Vec::new(),
             },
-            read_only: Some(version),
-            recovery: None,
+            read_only: Some(ReadOnlyReason::FutureSchema(version)),
+            corruption_notice: None,
         });
     }
     // 0 不是任何已定义版本，按损坏隔离（不把未知旧格式当作空文档覆盖）。
     if version == 0 {
-        return quarantine(path);
+        return Ok(quarantine(path));
     }
 
     let mut doc = match serde_json::from_slice::<QuickCommandsDoc>(&bytes) {
         Ok(doc) => doc,
-        Err(_) => return quarantine(path),
+        Err(_) => return Ok(quarantine(path)),
     };
     doc.schema_version = QUICK_COMMANDS_SCHEMA_VERSION;
+    for command in &mut doc.commands {
+        command.command = normalized_command_text(&command.command).to_owned();
+    }
     if validate_quick_commands(&doc.commands).is_err() {
-        return quarantine(path);
+        return Ok(quarantine(path));
     }
     doc.commands.sort_by_key(|command| command.sort_order);
     normalize_sort_order(&mut doc.commands);
     Ok(State {
         doc,
         read_only: None,
-        recovery: None,
+        corruption_notice: None,
     })
 }
 
 /// 隔离损坏文件：原样重命名为 `<文件名>.bak-<unix_ms>`（冲突追加 `-<n>`，
-/// 不覆盖既有备份），返回空文档状态与恢复通知。重命名失败返回 IO 错误。
-fn quarantine(path: &Path) -> Result<State, QuickCommandStoreError> {
-    let backup_file = isolate_corrupt_file(path)?;
-    Ok(State {
-        doc: QuickCommandsDoc::default(),
-        read_only: None,
-        recovery: Some(QuickCommandsRecoveryNotice {
-            backup_file: backup_file.clone(),
-            backup_path: path
-                .with_file_name(&backup_file)
-                .to_string_lossy()
-                .into_owned(),
-        }),
-    })
+/// 不覆盖既有备份）。
+///
+/// 隔离成功：空文档 + 备份通知，可写。隔离失败（重命名错误）：空文档 +
+/// 只读 + `quarantine_failed` 通知，原文件保持原位；两种情况都不阻塞启动。
+fn quarantine(path: &Path) -> State {
+    match isolate_corrupt_file(path) {
+        Ok(backup_file) => State {
+            doc: QuickCommandsDoc::default(),
+            read_only: None,
+            corruption_notice: Some(QuickCommandsCorruptionNotice {
+                backup_path: Some(
+                    path.with_file_name(&backup_file)
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                backup_file: Some(backup_file),
+                quarantine_failed: false,
+            }),
+        },
+        Err(_) => State {
+            doc: QuickCommandsDoc::default(),
+            read_only: Some(ReadOnlyReason::QuarantineFailed),
+            corruption_notice: Some(QuickCommandsCorruptionNotice {
+                backup_file: None,
+                backup_path: None,
+                quarantine_failed: true,
+            }),
+        },
+    }
 }
 
 fn isolate_corrupt_file(path: &Path) -> std::io::Result<String> {
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let name = unique_backup_file_name(path, &unix_ms.to_string())?;
+    std::fs::rename(path, path.with_file_name(&name))?;
+    Ok(name)
+}
+
+/// 生成不与既有文件冲突的备份名 `<文件名>.bak-<base>`；冲突时追加 `-<n>`
+/// （从 1 递增）。`base` 参数化以便测试固定时间戳下的冲突行为。
+fn unique_backup_file_name(path: &Path, base: &str) -> std::io::Result<String> {
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -532,11 +622,7 @@ fn isolate_corrupt_file(path: &Path) -> std::io::Result<String> {
         )
     })?;
     let prefix = format!("{}.bak-", file_name.to_string_lossy());
-    let unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let mut suffix = unix_ms.to_string();
+    let mut suffix = base.to_owned();
     let mut attempt = 0u32;
     let name = loop {
         let candidate = format!("{prefix}{suffix}");
@@ -544,9 +630,8 @@ fn isolate_corrupt_file(path: &Path) -> std::io::Result<String> {
             break candidate;
         }
         attempt += 1;
-        suffix = format!("{unix_ms}-{attempt}");
+        suffix = format!("{base}-{attempt}");
     };
-    std::fs::rename(path, path.with_file_name(&name))?;
     Ok(name)
 }
 
@@ -554,4 +639,54 @@ fn write_doc_atomic(path: &Path, doc: &QuickCommandsDoc) -> Result<(), QuickComm
     let json = serde_json::to_string_pretty(doc).map_err(QuickCommandStoreError::Encode)?;
     write_bytes_atomic(path, json.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod backup_name_tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-quick-commands-backup-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// 同一时间戳的备份名已存在时依次追加 `-1`、`-2`，不覆盖既有备份。
+    #[test]
+    fn conflicting_backup_names_append_counter() {
+        let dir = temp_dir("conflict");
+        let path = dir.join("quick_commands.json");
+        let base = "1234567890";
+        let first = format!("quick_commands.json.bak-{base}");
+        let second = format!("quick_commands.json.bak-{base}-1");
+        fs::write(dir.join(&first), b"first").expect("seed first backup");
+
+        assert_eq!(
+            unique_backup_file_name(&path, base).expect("unique name"),
+            second
+        );
+        assert_eq!(
+            fs::read(dir.join(&first)).expect("first backup intact"),
+            b"first",
+            "命名不得覆盖既有备份"
+        );
+
+        fs::write(dir.join(&second), b"second").expect("seed second backup");
+        assert_eq!(
+            unique_backup_file_name(&path, base).expect("unique name"),
+            format!("quick_commands.json.bak-{base}-2")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -11,15 +11,16 @@
 //!   加密库；`credentials_list` 只回传 summary（名称 + 认证类别名），
 //!   **秘密永不回传前端**。
 
+use serde::Serialize;
 use tauri::State;
 use tk_core::credentials::{Credential, CredentialKind};
 use tk_core::model::{Bookmark, Group, QuickCommand};
-use tk_core::store::QuickCommandsRecoveryNotice;
+use tk_core::store::{
+    QuickCommandStoreError, QuickCommandValidationError, QuickCommandsStatus,
+};
 use zeroize::Zeroizing;
 
-use crate::commands::{
-    AppState, CredentialDeleteResult, CredentialSummary, quick_command_error, store_error,
-};
+use crate::commands::{AppState, CredentialDeleteResult, CredentialSummary, store_error};
 use crate::session::AppError;
 
 /// 凭证新增载荷：秘密仅本次保存上行（Password secret / Key pem + 可选
@@ -87,26 +88,179 @@ pub fn groups_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), A
 
 // —— 快捷命令 ——
 
-/// 全部快捷命令（按 `sort_order` 升序；未来版本只读时为空列表）。
+/// 快捷命令命令层结构化错误码（前端按 code 映射本地化文案）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickCommandErrorCode {
+    EmptyName,
+    EmptyCommand,
+    NameTooLong,
+    CommandTooLong,
+    DescriptionTooLong,
+    TooMany,
+    DuplicateId,
+    DuplicateName,
+    ReorderMismatch,
+    ReadOnly,
+    Io,
+    Corrupt,
+    InvalidSchema,
+}
+
+/// 快捷命令命令层结构化错误：`{ code, field?, detail? }`。
+///
+/// 不回传命令正文、文件路径或底层 IO 原文；`field` 指出校验字段，
+/// `detail` 只含长度/数量/版本等非敏感摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickCommandsError {
+    pub code: QuickCommandErrorCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl QuickCommandsError {
+    fn new(code: QuickCommandErrorCode) -> Self {
+        Self {
+            code,
+            field: None,
+            detail: None,
+        }
+    }
+
+    fn field(code: QuickCommandErrorCode, field: &str) -> Self {
+        Self {
+            code,
+            field: Some(field.to_owned()),
+            detail: None,
+        }
+    }
+
+    fn detail(code: QuickCommandErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            field: None,
+            detail: Some(detail.into()),
+        }
+    }
+
+    fn field_detail(code: QuickCommandErrorCode, field: &str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            field: Some(field.to_owned()),
+            detail: Some(detail.into()),
+        }
+    }
+}
+
+impl From<QuickCommandValidationError> for QuickCommandsError {
+    fn from(error: QuickCommandValidationError) -> Self {
+        match error {
+            QuickCommandValidationError::EmptyName => {
+                Self::field(QuickCommandErrorCode::EmptyName, "name")
+            }
+            QuickCommandValidationError::EmptyCommand => {
+                Self::field(QuickCommandErrorCode::EmptyCommand, "command")
+            }
+            QuickCommandValidationError::NameTooLong { actual, max } => Self::field_detail(
+                QuickCommandErrorCode::NameTooLong,
+                "name",
+                format!("{actual} > {max} characters"),
+            ),
+            QuickCommandValidationError::CommandTooLong { actual, max } => Self::field_detail(
+                QuickCommandErrorCode::CommandTooLong,
+                "command",
+                format!("{actual} > {max} characters"),
+            ),
+            QuickCommandValidationError::DescriptionTooLong { actual, max } => Self::field_detail(
+                QuickCommandErrorCode::DescriptionTooLong,
+                "description",
+                format!("{actual} > {max} characters"),
+            ),
+            QuickCommandValidationError::TooManyCommands { actual, max } => Self::detail(
+                QuickCommandErrorCode::TooMany,
+                format!("{actual} > {max} entries"),
+            ),
+            QuickCommandValidationError::DuplicateId { .. } => {
+                Self::field(QuickCommandErrorCode::DuplicateId, "id")
+            }
+            QuickCommandValidationError::DuplicateName { .. } => Self::field_detail(
+                QuickCommandErrorCode::DuplicateName,
+                "name",
+                "name must be unique",
+            ),
+            QuickCommandValidationError::ReorderMismatch {
+                expected,
+                actual,
+                missing,
+                unknown,
+                duplicate,
+            } => Self::field_detail(
+                QuickCommandErrorCode::ReorderMismatch,
+                "ids",
+                format!(
+                    "expected {expected}, got {actual}, missing {missing}, \
+                     unknown {unknown}, duplicate {duplicate}"
+                ),
+            ),
+        }
+    }
+}
+
+impl From<QuickCommandStoreError> for QuickCommandsError {
+    fn from(error: QuickCommandStoreError) -> Self {
+        match error {
+            // 不透传底层 IO 原文：可能含路径。
+            QuickCommandStoreError::Io(_) => Self::new(QuickCommandErrorCode::Io),
+            QuickCommandStoreError::Corrupt(_) => Self::new(QuickCommandErrorCode::Corrupt),
+            QuickCommandStoreError::InvalidSchema { found } => Self::detail(
+                QuickCommandErrorCode::InvalidSchema,
+                format!("schema version {found} is not supported"),
+            ),
+            QuickCommandStoreError::Encode(_) => Self::detail(
+                QuickCommandErrorCode::Io,
+                "failed to encode quick commands",
+            ),
+            QuickCommandStoreError::ReadOnly { found, supported } => Self::detail(
+                QuickCommandErrorCode::ReadOnly,
+                format!("schema version {found} is newer than supported version {supported}"),
+            ),
+            QuickCommandStoreError::QuarantineFailed => Self::detail(
+                QuickCommandErrorCode::ReadOnly,
+                "corrupt file could not be quarantined",
+            ),
+            QuickCommandStoreError::Invalid(validation) => validation.into(),
+        }
+    }
+}
+
+/// 全部快捷命令（按 `sort_order` 升序；只读时为空列表）。数组契约不变。
 #[tauri::command]
 pub fn quick_commands_list(state: State<'_, AppState>) -> Vec<QuickCommand> {
     state.quick_commands.list()
 }
 
+/// 快捷命令状态：`{schemaVersion, readOnly, corruptionNotice?}`。
+/// 未来版本/隔离失败时 UI 据此禁用编辑；`corruptionNotice` 含备份文件名/路径
+/// 或 `quarantineFailed`。
+#[tauri::command]
+pub fn quick_commands_status(state: State<'_, AppState>) -> QuickCommandsStatus {
+    state.quick_commands.status()
+}
+
 /// 新增或按 id 覆盖快捷命令，并立即原子落盘。
 ///
-/// 校验（名称/命令非空、长度上限、总条数、重名）由 core 完成；失败不写盘，
-/// 错误以既有 store 错误字符串返回。`sort_order` 由存储维护（新条目追加、
-/// 更新保留原位置）。
+/// 校验（名称/命令非空、长度上限、总条数、重名）与命令末尾 CR/LF 归一化
+/// 由 core 完成；失败不写盘，返回结构化错误。`sort_order` 由存储维护
+/// （新条目追加、更新保留原位置）。
 #[tauri::command]
 pub fn quick_commands_upsert(
     command: QuickCommand,
     state: State<'_, AppState>,
-) -> Result<(), AppError> {
-    state
-        .quick_commands
-        .upsert(command)
-        .map_err(quick_command_error)
+) -> Result<(), QuickCommandsError> {
+    state.quick_commands.upsert(command).map_err(Into::into)
 }
 
 /// 按 id 删除快捷命令（幂等）；删除后 `sort_order` 连续化。
@@ -114,11 +268,8 @@ pub fn quick_commands_upsert(
 pub fn quick_commands_delete(
     id: uuid::Uuid,
     state: State<'_, AppState>,
-) -> Result<(), AppError> {
-    state
-        .quick_commands
-        .delete(id)
-        .map_err(quick_command_error)
+) -> Result<(), QuickCommandsError> {
+    state.quick_commands.delete(id).map_err(Into::into)
 }
 
 /// 按 id 顺序重排快捷命令；`ids` 必须与当前集合完全一致（否则拒绝且不写盘）。
@@ -126,19 +277,8 @@ pub fn quick_commands_delete(
 pub fn quick_commands_reorder(
     ids: Vec<uuid::Uuid>,
     state: State<'_, AppState>,
-) -> Result<(), AppError> {
-    state
-        .quick_commands
-        .reorder(&ids)
-        .map_err(quick_command_error)
-}
-
-/// 启动时快捷命令文件损坏隔离的恢复通知（未隔离为 None）。
-#[tauri::command]
-pub fn quick_commands_recovery_notice(
-    state: State<'_, AppState>,
-) -> Option<QuickCommandsRecoveryNotice> {
-    state.quick_commands_recovery_notice()
+) -> Result<(), QuickCommandsError> {
+    state.quick_commands.reorder(&ids).map_err(Into::into)
 }
 
 // —— 凭证 ——
@@ -236,4 +376,189 @@ pub fn credentials_delete_owned_for_bookmark(
     state: State<'_, AppState>,
 ) -> Result<bool, AppError> {
     state.vault_delete_owned_for_bookmark(bookmark_id)
+}
+
+#[cfg(test)]
+mod quick_command_error_tests {
+    use super::*;
+
+    /// 全部错误码的 IPC 线名为 snake_case 且稳定。
+    #[test]
+    fn all_error_codes_have_stable_wire_names() {
+        let cases = [
+            (QuickCommandErrorCode::EmptyName, "empty_name"),
+            (QuickCommandErrorCode::EmptyCommand, "empty_command"),
+            (QuickCommandErrorCode::NameTooLong, "name_too_long"),
+            (QuickCommandErrorCode::CommandTooLong, "command_too_long"),
+            (QuickCommandErrorCode::DescriptionTooLong, "description_too_long"),
+            (QuickCommandErrorCode::TooMany, "too_many"),
+            (QuickCommandErrorCode::DuplicateId, "duplicate_id"),
+            (QuickCommandErrorCode::DuplicateName, "duplicate_name"),
+            (QuickCommandErrorCode::ReorderMismatch, "reorder_mismatch"),
+            (QuickCommandErrorCode::ReadOnly, "read_only"),
+            (QuickCommandErrorCode::Io, "io"),
+            (QuickCommandErrorCode::Corrupt, "corrupt"),
+            (QuickCommandErrorCode::InvalidSchema, "invalid_schema"),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(
+                serde_json::to_value(code).expect("serialize code"),
+                serde_json::Value::String(expected.to_owned()),
+                "{code:?}"
+            );
+        }
+    }
+
+    /// 校验错误逐项映射到 code/field；错误不含命令正文。
+    #[test]
+    fn validation_errors_map_to_structured_codes_and_fields() {
+        let id = uuid::Uuid::new_v4();
+        let cases = [
+            (
+                QuickCommandValidationError::EmptyName,
+                QuickCommandErrorCode::EmptyName,
+                Some("name"),
+            ),
+            (
+                QuickCommandValidationError::EmptyCommand,
+                QuickCommandErrorCode::EmptyCommand,
+                Some("command"),
+            ),
+            (
+                QuickCommandValidationError::NameTooLong {
+                    actual: 101,
+                    max: 100,
+                },
+                QuickCommandErrorCode::NameTooLong,
+                Some("name"),
+            ),
+            (
+                QuickCommandValidationError::CommandTooLong {
+                    actual: 8001,
+                    max: 8000,
+                },
+                QuickCommandErrorCode::CommandTooLong,
+                Some("command"),
+            ),
+            (
+                QuickCommandValidationError::DescriptionTooLong {
+                    actual: 501,
+                    max: 500,
+                },
+                QuickCommandErrorCode::DescriptionTooLong,
+                Some("description"),
+            ),
+            (
+                QuickCommandValidationError::TooManyCommands {
+                    actual: 201,
+                    max: 200,
+                },
+                QuickCommandErrorCode::TooMany,
+                None,
+            ),
+            (
+                QuickCommandValidationError::DuplicateId { id },
+                QuickCommandErrorCode::DuplicateId,
+                Some("id"),
+            ),
+            (
+                QuickCommandValidationError::DuplicateName {
+                    name: String::from("same"),
+                },
+                QuickCommandErrorCode::DuplicateName,
+                Some("name"),
+            ),
+            (
+                QuickCommandValidationError::ReorderMismatch {
+                    expected: 3,
+                    actual: 2,
+                    missing: 1,
+                    unknown: 0,
+                    duplicate: 0,
+                },
+                QuickCommandErrorCode::ReorderMismatch,
+                Some("ids"),
+            ),
+        ];
+        for (validation, expected_code, expected_field) in cases {
+            let mapped: QuickCommandsError = QuickCommandStoreError::Invalid(validation).into();
+            assert_eq!(mapped.code, expected_code);
+            assert_eq!(mapped.field.as_deref(), expected_field);
+            let json = serde_json::to_string(&mapped).expect("serialize error");
+            assert!(!json.contains("echo"), "error leaks command body: {json}");
+        }
+    }
+
+    /// 存储/版本错误逐项映射；IO 不透明传输原文（可能含路径）。
+    #[test]
+    fn store_errors_map_to_structured_codes() {
+        let io_error = QuickCommandStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            r"C:\Users\secret.txt; echo SECRET_TOKEN",
+        ));
+        let mapped: QuickCommandsError = io_error.into();
+        assert_eq!(mapped.code, QuickCommandErrorCode::Io);
+        let json = serde_json::to_string(&mapped).expect("serialize io error");
+        assert_eq!(json, r#"{"code":"io"}"#);
+        assert!(!json.contains("secret"));
+        assert!(!json.contains("SECRET_TOKEN"));
+        assert!(!json.contains("C:\\"));
+
+        let corrupt_json = serde_json::from_str::<serde_json::Value>("{").expect_err("bad json");
+        let mapped: QuickCommandsError =
+            QuickCommandStoreError::Corrupt(corrupt_json).into();
+        assert_eq!(mapped.code, QuickCommandErrorCode::Corrupt);
+        assert!(mapped.field.is_none());
+        assert!(mapped.detail.is_none());
+
+        let mapped: QuickCommandsError =
+            QuickCommandStoreError::InvalidSchema { found: 0 }.into();
+        assert_eq!(mapped.code, QuickCommandErrorCode::InvalidSchema);
+        assert!(mapped.detail.as_deref().is_some_and(|d| d.contains('0')));
+
+        let mapped: QuickCommandsError =
+            QuickCommandStoreError::ReadOnly { found: 2, supported: 1 }.into();
+        assert_eq!(mapped.code, QuickCommandErrorCode::ReadOnly);
+        let detail = mapped.detail.as_deref().expect("read-only detail");
+        assert!(detail.contains('2') && detail.contains('1'));
+
+        let mapped: QuickCommandsError = QuickCommandStoreError::QuarantineFailed.into();
+        assert_eq!(mapped.code, QuickCommandErrorCode::ReadOnly);
+        assert!(
+            mapped
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("quarantined"))
+        );
+
+        let encode_json = serde_json::from_str::<serde_json::Value>("{").expect_err("bad json");
+        let mapped: QuickCommandsError = QuickCommandStoreError::Encode(encode_json).into();
+        assert_eq!(mapped.code, QuickCommandErrorCode::Io);
+        assert!(
+            mapped
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("encode"))
+        );
+    }
+
+    /// 结构化错误序列化只含约定字段，不含底层错误原文/路径/命令正文。
+    #[test]
+    fn structured_error_payload_is_minimal() {
+        let mapped = QuickCommandsError::field_detail(
+            QuickCommandErrorCode::CommandTooLong,
+            "command",
+            "8001 > 8000 characters",
+        );
+        let value = serde_json::to_value(&mapped).expect("serialize error");
+        assert_eq!(value["code"], "command_too_long");
+        assert_eq!(value["field"], "command");
+        assert_eq!(value["detail"], "8001 > 8000 characters");
+        assert_eq!(value.as_object().expect("object").len(), 3);
+
+        let bare = QuickCommandsError::new(QuickCommandErrorCode::Io);
+        let value = serde_json::to_value(&bare).expect("serialize error");
+        assert_eq!(value["code"], "io");
+        assert_eq!(value.as_object().expect("object").len(), 1);
+    }
 }

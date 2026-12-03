@@ -44,8 +44,10 @@ pub struct Group {
 /// 快捷命令：可复用的一段命令文本，由命令面板发送到活动会话。
 ///
 /// 只保存用户输入的名称、命令与可选描述，不含任何秘密；`sort_order` 由
-/// 存储层维护（0 起始连续编号，`list` 按该字段升序返回）。字段缺省兼容
-/// 早期/不完整输入：`description` 缺省为 `None`，`sort_order` 缺省为 0。
+/// 存储层维护（0 起始连续编号，`list` 按该字段升序返回）。存储层在写入前
+/// 去除命令末尾所有 CR/LF（保留内部换行），发送层统一追加单个 `\r`。
+/// 字段缺省兼容早期/不完整输入：`description` 缺省为 `None`，
+/// `sort_order` 缺省为 0。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickCommand {
     pub id: Uuid,

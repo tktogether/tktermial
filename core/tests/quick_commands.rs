@@ -126,7 +126,10 @@ fn missing_file_loads_empty_and_first_write_creates_schema_one() {
     assert!(store.list().is_empty());
     assert_eq!(store.schema_version(), QUICK_COMMANDS_SCHEMA_VERSION);
     assert!(!store.is_read_only());
-    assert!(store.recovery_notice().is_none());
+    let status = store.status();
+    assert_eq!(status.schema_version, QUICK_COMMANDS_SCHEMA_VERSION);
+    assert!(!status.read_only);
+    assert!(status.corruption_notice.is_none());
     assert!(!path.exists(), "加载不得创建文件");
 
     let command = quick_command("one");
@@ -584,29 +587,33 @@ fn corrupt_file_is_isolated_with_backup_and_notice() {
     let store = QuickCommandStore::load(&path).expect("load corrupt file");
     assert!(store.list().is_empty(), "损坏后以空列表继续");
     assert_eq!(store.schema_version(), QUICK_COMMANDS_SCHEMA_VERSION);
-    assert!(!store.is_read_only());
+    let status = store.status();
+    assert!(!status.read_only);
+    assert_eq!(status.schema_version, QUICK_COMMANDS_SCHEMA_VERSION);
     assert!(!path.exists(), "原文件已被移走");
     assert!(tmp_entries(&dir).is_empty());
 
-    let notice = store.recovery_notice().expect("recovery notice");
+    let notice = status.corruption_notice.expect("corruption notice");
+    assert!(!notice.quarantine_failed);
+    let backup_file = notice.backup_file.expect("backup file name");
+    let backup_path = notice.backup_path.expect("backup file path");
     assert!(
-        notice.backup_file.starts_with("quick_commands.json.bak-"),
-        "backup name: {}",
-        notice.backup_file
+        backup_file.starts_with("quick_commands.json.bak-"),
+        "backup name: {backup_file}"
     );
     assert_eq!(
-        fs::read(&notice.backup_path).expect("read backup"),
+        fs::read(&backup_path).expect("read backup"),
         corrupt,
         "备份必须原样保留损坏内容"
     );
-    assert_eq!(backup_entries(&dir), vec![notice.backup_file.clone()]);
+    assert_eq!(backup_entries(&dir), vec![backup_file]);
 
     store
         .upsert(quick_command("recovered"))
         .expect("write after quarantine");
     assert_eq!(persisted_names(&path), vec!["recovered"]);
     assert_eq!(
-        fs::read(&notice.backup_path).expect("backup still intact"),
+        fs::read(&backup_path).expect("backup still intact"),
         corrupt
     );
     let _ = fs::remove_dir_all(&dir);
@@ -632,8 +639,16 @@ fn semantically_invalid_version_one_file_is_isolated() {
 
     let store = QuickCommandStore::load(&path).expect("load invalid file");
     assert!(store.list().is_empty());
-    let notice = store.recovery_notice().expect("recovery notice");
-    assert!(notice.backup_file.starts_with("quick_commands.json.bak-"));
+    let status = store.status();
+    assert!(!status.read_only);
+    let notice = status.corruption_notice.expect("corruption notice");
+    assert!(!notice.quarantine_failed);
+    assert!(
+        notice
+            .backup_file
+            .as_deref()
+            .is_some_and(|name| name.starts_with("quick_commands.json.bak-"))
+    );
     assert!(!path.exists());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -656,7 +671,10 @@ fn future_schema_version_is_read_only_and_never_overwritten() {
     assert!(store.is_read_only());
     assert_eq!(store.schema_version(), 2);
     assert!(store.list().is_empty());
-    assert!(store.recovery_notice().is_none(), "未来版本不得隔离");
+    let status = store.status();
+    assert!(status.read_only);
+    assert_eq!(status.schema_version, 2);
+    assert!(status.corruption_notice.is_none(), "未来版本不得隔离");
     assert!(backup_entries(&dir).is_empty(), "不得产生 .bak");
 
     assert!(matches!(
@@ -870,4 +888,332 @@ fn collection_validation_reports_structured_variants() {
             max: MAX_QUICK_COMMANDS,
         })
     );
+}
+
+/// F-01：命令末尾 CRLF/CR/LF 在写入前全部去除，内部换行保留。
+#[test]
+fn command_trailing_crlf_is_normalized_before_storage() {
+    let dir = temp_dir("crlf-normalize");
+    let path = dir.join("quick_commands.json");
+    let store = QuickCommandStore::load(&path).expect("load store");
+
+    let cases = [
+        ("crlf", "echo one\r\n", "echo one"),
+        ("lf", "echo two\n", "echo two"),
+        ("cr", "echo three\r", "echo three"),
+        ("multi-trailing", "echo four\r\n\n\r", "echo four"),
+        (
+            "internal",
+            "echo five\r\necho six\necho seven\r\n",
+            "echo five\r\necho six\necho seven",
+        ),
+    ];
+    for (name, raw, expected) in cases {
+        let mut command = quick_command(name);
+        command.command = String::from(raw);
+        store.upsert(command).expect("upsert command");
+        let stored = store
+            .list()
+            .into_iter()
+            .find(|command| command.name == name)
+            .expect("stored command");
+        assert_eq!(stored.command, expected, "normalized storage for {name}");
+        assert!(
+            !stored.command.ends_with('\r') && !stored.command.ends_with('\n'),
+            "stored command has no trailing line ending: {name}"
+        );
+    }
+
+    // 磁盘同样保存归一化后的文本。
+    let persisted = read_json(&path);
+    for command in persisted["commands"].as_array().expect("commands") {
+        let text = command["command"].as_str().expect("command text");
+        assert!(
+            !text.ends_with('\r') && !text.ends_with('\n'),
+            "persisted command is normalized: {text:?}"
+        );
+    }
+
+    // 发送层（Task 3）统一追加单个 `\r`；归一化后的文本再加 `\r` 即发送形态。
+    let internal = store
+        .list()
+        .into_iter()
+        .find(|command| command.name == "internal")
+        .expect("internal command");
+    let payload = format!("{}\r", internal.command);
+    assert!(
+        payload.ends_with("\r") && payload.contains("\r\necho six"),
+        "sender appends exactly one trailing CR and keeps internal newlines"
+    );
+}
+
+/// F-01：校验长度/非空使用归一化后的命令文本。
+#[test]
+fn command_validation_uses_normalized_text() {
+    let dir = temp_dir("crlf-validation");
+    let store = QuickCommandStore::load(&dir.join("quick_commands.json")).expect("load store");
+
+    let mut only_newlines = quick_command("empty");
+    only_newlines.command = String::from("\r\n\r\n");
+    let error = store
+        .upsert(only_newlines)
+        .expect_err("newline-only command is empty");
+    assert_validation(error, QuickCommandValidationError::EmptyCommand);
+
+    let mut at_limit = quick_command("at-limit");
+    at_limit.command = format!("{}\r\n", "汉".repeat(MAX_QUICK_COMMAND_CHARS));
+    store
+        .upsert(at_limit)
+        .expect("trailing CRLF does not count toward the limit");
+    let stored = store
+        .list()
+        .into_iter()
+        .find(|command| command.name == "at-limit")
+        .expect("command");
+    assert_eq!(stored.command.chars().count(), MAX_QUICK_COMMAND_CHARS);
+    assert!(!stored.command.ends_with('\n'));
+
+    let mut over_limit = quick_command("over-limit");
+    over_limit.command = format!("{}\r\n", "汉".repeat(MAX_QUICK_COMMAND_CHARS + 1));
+    let error = store
+        .upsert(over_limit)
+        .expect_err("normalized command still over limit");
+    assert_validation(
+        error,
+        QuickCommandValidationError::CommandTooLong {
+            actual: MAX_QUICK_COMMAND_CHARS + 1,
+            max: MAX_QUICK_COMMAND_CHARS,
+        },
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// F-01：加载旧文件时命令末尾 CRLF 在内存中归一化，下一次写入持久化。
+#[test]
+fn loaded_command_trailing_crlf_is_normalized() {
+    let dir = temp_dir("crlf-load");
+    let path = dir.join("quick_commands.json");
+    let doc = serde_json::json!({
+        "schema_version": 1,
+        "commands": [
+            {"id": Uuid::new_v4().to_string(), "name": "crlf", "command": "echo one\r\n", "sort_order": 0},
+            {"id": Uuid::new_v4().to_string(), "name": "internal", "command": "echo a\r\necho b\r\n", "sort_order": 1}
+        ]
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&doc).expect("serialize")).expect("write file");
+
+    let store = QuickCommandStore::load(&path).expect("load store");
+    let listed = store.list();
+    assert_eq!(listed[0].command, "echo one");
+    assert_eq!(listed[1].command, "echo a\r\necho b");
+
+    store.upsert(quick_command("next")).expect("write next");
+    let persisted = read_json(&path);
+    let texts: Vec<&str> = persisted["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .map(|command| command["command"].as_str().expect("command text"))
+        .collect();
+    assert_eq!(texts, vec!["echo one", "echo a\r\necho b", "echo next"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// F-02：状态快照字段为 camelCase；无损坏时不出现 corruptionNotice。
+#[test]
+fn status_serializes_camel_case_and_omits_absent_notice() {
+    let dir = temp_dir("status-shape");
+    let store = QuickCommandStore::load(&dir.join("quick_commands.json")).expect("load store");
+    let value = serde_json::to_value(store.status()).expect("serialize status");
+    assert_eq!(value["schemaVersion"], QUICK_COMMANDS_SCHEMA_VERSION);
+    assert_eq!(value["readOnly"], false);
+    assert!(
+        value.get("corruptionNotice").is_none(),
+        "absent notice omitted: {value}"
+    );
+
+    let corrupt_dir = temp_dir("status-corrupt");
+    let corrupt_path = corrupt_dir.join("quick_commands.json");
+    fs::write(&corrupt_path, b"not-json").expect("write corrupt");
+    let corrupt = QuickCommandStore::load(&corrupt_path).expect("load corrupt");
+    let value = serde_json::to_value(corrupt.status()).expect("serialize status");
+    assert_eq!(value["readOnly"], false);
+    let notice = &value["corruptionNotice"];
+    assert_eq!(notice["quarantineFailed"], false);
+    assert!(
+        notice["backupFile"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("quick_commands.json.bak-"))
+    );
+    assert!(notice["backupPath"].as_str().is_some());
+    let _ = fs::remove_dir_all(&corrupt_dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// F-04：隔离重命名失败不阻塞加载；空列表 + 只读 + quarantine_failed。
+#[cfg(windows)]
+#[test]
+fn quarantine_rename_failure_loads_read_only_without_blocking() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dir = temp_dir("quarantine-failed");
+    let path = dir.join("quick_commands.json");
+    let corrupt = b"{ this is not json".to_vec();
+    fs::write(&path, &corrupt).expect("write corrupt file");
+    // 允许读取/写入共享，但不允许删除/重命名。
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .open(&path)
+        .expect("open without share-delete");
+
+    let store =
+        QuickCommandStore::load(&path).expect("quarantine rename failure must not fail load");
+    let status = store.status();
+    assert!(status.read_only);
+    assert_eq!(status.schema_version, QUICK_COMMANDS_SCHEMA_VERSION);
+    assert!(store.list().is_empty(), "隔离失败时以空列表继续");
+    let notice = status.corruption_notice.expect("corruption notice");
+    assert!(notice.quarantine_failed);
+    assert!(notice.backup_file.is_none());
+    assert!(notice.backup_path.is_none());
+    assert!(backup_entries(&dir).is_empty(), "失败不得产生备份");
+    assert_eq!(fs::read(&path).expect("original intact"), corrupt);
+
+    assert!(matches!(
+        store.upsert(quick_command("x")),
+        Err(QuickCommandStoreError::QuarantineFailed)
+    ));
+    assert!(matches!(
+        store.delete(Uuid::new_v4()),
+        Err(QuickCommandStoreError::QuarantineFailed)
+    ));
+    assert!(matches!(
+        store.reorder(&[]),
+        Err(QuickCommandStoreError::QuarantineFailed)
+    ));
+    assert!(matches!(
+        store.save(),
+        Err(QuickCommandStoreError::QuarantineFailed)
+    ));
+    assert_eq!(fs::read(&path).expect("original still intact"), corrupt);
+
+    drop(lock);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// F-05：delete 写盘失败回滚内存且旧文件不变。
+#[cfg(windows)]
+#[test]
+fn delete_write_failure_rolls_back() {
+    let dir = temp_dir("delete-write-failure");
+    let path = dir.join("quick_commands.json");
+    let store = QuickCommandStore::load(&path).expect("load store");
+    let first = quick_command("first");
+    let second = quick_command("second");
+    store.upsert(first.clone()).expect("seed first");
+    store.upsert(second.clone()).expect("seed second");
+    let before_list = store.list();
+    let before_file = fs::read(&path).expect("read before");
+    let original_permissions = fs::metadata(&path).expect("metadata").permissions();
+    let mut readonly = original_permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).expect("make file read-only");
+
+    let error = store.delete(first.id).expect_err("delete write fails");
+    assert!(
+        matches!(error, QuickCommandStoreError::Io(_)),
+        "got {error:?}"
+    );
+    assert_eq!(store.list(), before_list, "删除内存已回滚");
+    assert_eq!(fs::read(&path).expect("read after"), before_file);
+    assert!(tmp_entries(&dir).is_empty());
+
+    fs::set_permissions(&path, original_permissions).expect("restore permissions");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// F-05：reorder 写盘失败回滚内存与磁盘顺序。
+#[cfg(windows)]
+#[test]
+fn reorder_write_failure_rolls_back() {
+    let dir = temp_dir("reorder-write-failure");
+    let path = dir.join("quick_commands.json");
+    let store = QuickCommandStore::load(&path).expect("load store");
+    let first = quick_command("first");
+    let second = quick_command("second");
+    let third = quick_command("third");
+    for command in [&first, &second, &third] {
+        store.upsert(command.clone()).expect("seed command");
+    }
+    let before_list = store.list();
+    let before_file = fs::read(&path).expect("read before");
+    let original_permissions = fs::metadata(&path).expect("metadata").permissions();
+    let mut readonly = original_permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).expect("make file read-only");
+
+    let error = store
+        .reorder(&[third.id, second.id, first.id])
+        .expect_err("reorder write fails");
+    assert!(
+        matches!(error, QuickCommandStoreError::Io(_)),
+        "got {error:?}"
+    );
+    assert_eq!(store.list(), before_list, "重排内存已回滚");
+    assert_eq!(fs::read(&path).expect("read after"), before_file);
+    assert!(tmp_entries(&dir).is_empty());
+
+    fs::set_permissions(&path, original_permissions).expect("restore permissions");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// F-05：save 成功写入当前文档且无 .tmp 残留。
+#[test]
+fn save_writes_current_document_without_tmp() {
+    let dir = temp_dir("save-success");
+    let path = dir.join("quick_commands.json");
+    let store = QuickCommandStore::load(&path).expect("load store");
+
+    store.save().expect("save empty document");
+    assert_eq!(
+        read_json(&path)["schema_version"],
+        QUICK_COMMANDS_SCHEMA_VERSION
+    );
+    assert!(
+        read_json(&path)["commands"]
+            .as_array()
+            .expect("commands")
+            .is_empty()
+    );
+
+    let command = quick_command("saved");
+    store.upsert(command.clone()).expect("seed command");
+    store.save().expect("save existing document");
+    assert_eq!(persisted_names(&path), vec!["saved"]);
+    assert_eq!(store.list(), vec![command]);
+    assert!(tmp_entries(&dir).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// F-07：校验/存储错误文本不包含命令正文。
+#[test]
+fn errors_do_not_contain_command_body() {
+    let dir = temp_dir("error-no-body");
+    let store = QuickCommandStore::load(&dir.join("quick_commands.json")).expect("load store");
+    store.upsert(quick_command("build")).expect("seed command");
+
+    let mut duplicate = quick_command("  build  ");
+    duplicate.id = Uuid::new_v4();
+    duplicate.command = String::from("echo SECRET_TOKEN");
+    let error = store
+        .upsert(duplicate)
+        .expect_err("duplicate name rejected");
+    let text = error.to_string();
+    assert!(
+        !text.contains("SECRET_TOKEN"),
+        "error leaks command body: {text}"
+    );
+    assert!(!text.contains("echo"), "error leaks command body: {text}");
+    let _ = fs::remove_dir_all(&dir);
 }

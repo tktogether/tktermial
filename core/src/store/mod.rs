@@ -11,7 +11,8 @@
 //! 文档锁内完成，并发写盘不会互相覆盖（同时免去 save 的重复读盘）。
 //!
 //! 快捷命令使用独立文件 `quick_commands.json` 与独立文档/写锁，见
-//! [`quick_commands`]。
+//! [`quick_commands`]。进程异常终止可能遗留同目录 `.tmp`；后续写入使用新的
+//! 唯一临时名，不复用、不自动清理。应用为单实例桌面程序，本层不实现跨进程锁。
 //!
 //! 各 store 的统一语义：
 //! - `load`：文件缺失时得到空存储（首次启动引导）；文件存在但无法解析时
@@ -27,9 +28,9 @@ mod quick_commands;
 pub use bookmarks::BookmarkStore;
 pub use groups::GroupStore;
 pub use quick_commands::{
-    MAX_QUICK_COMMANDS, MAX_QUICK_COMMAND_CHARS, MAX_QUICK_COMMAND_DESCRIPTION_CHARS,
-    MAX_QUICK_COMMAND_NAME_CHARS, QUICK_COMMANDS_SCHEMA_VERSION, QuickCommandStore,
-    QuickCommandStoreError, QuickCommandValidationError, QuickCommandsRecoveryNotice,
+    MAX_QUICK_COMMAND_CHARS, MAX_QUICK_COMMAND_DESCRIPTION_CHARS, MAX_QUICK_COMMAND_NAME_CHARS,
+    MAX_QUICK_COMMANDS, QUICK_COMMANDS_SCHEMA_VERSION, QuickCommandStore, QuickCommandStoreError,
+    QuickCommandValidationError, QuickCommandsCorruptionNotice, QuickCommandsStatus,
     validate_quick_command, validate_quick_commands,
 };
 
