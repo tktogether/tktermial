@@ -93,6 +93,10 @@ export interface TerminalViewProps {
   /** 用户主动"断开连接"（右键菜单）：会话 close 前先上抛当前 sessionId，
    * 供上层标记该会话为用户主动断开（避免被误判为意外断线而自动重连）。 */
   onUserDisconnect?: (sessionId: string) => void
+  /** 主动断开时 closeSession 失败上报（N1）：上层记入全局关闭失败错误条。 */
+  onCloseFailed?: (sessionId: string, label: string) => void
+  /** closeSession 失败时展示的标签（页签/pane 标题）；缺省用会话 id。 */
+  closeLabel?: string
 }
 
 export default function TerminalView({
@@ -102,6 +106,8 @@ export default function TerminalView({
   onSessionReplaced,
   onReconnect,
   onUserDisconnect,
+  onCloseFailed,
+  closeLabel,
 }: TerminalViewProps) {
   const { t } = useTranslation()
   // 主题（ThemeProvider 缺省回退暗色）：变化时热更新终端 theme 项（§8 即时生效）。
@@ -452,7 +458,10 @@ export default function TerminalView({
     // Task 14：先标记用户主动断开（上层不得自动重连该会话），再关会话；
     // close 幂等（对不存在/已关闭会话为无操作）；断开语义 = 关会话保 pane。
     onUserDisconnect?.(activeId)
-    void closeSession(activeId).catch(() => {})
+    void closeSession(activeId).catch(() => {
+      // N1：断开失败不再静默——上抛由 App 统一展示/重试。
+      onCloseFailed?.(activeId, closeLabel ?? activeId)
+    })
     setCtxMenu(null)
   }
 

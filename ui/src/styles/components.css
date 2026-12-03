@@ -901,8 +901,19 @@ tr:hover .host-cell .copy-btn,
   font: 12px/1.5 var(--font-ui);
   color: var(--dim);
 }
-/* aria-live 节点常驻，空内容不占位（F15）。 */
-.tab-overflow-empty:empty { display: none; }
+/* aria-live 节点常驻且在可访问树中（F15/N3）：空内容用 1px/clip 视觉隐藏，
+ * 不用 display:none（否则 live region 被移出无障碍树）。 */
+.tab-overflow-empty:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
 
 /* ===== 主区页签体与分屏（T12：CSS grid 二分，比例存内存） ===== */
 

@@ -7,7 +7,7 @@
 //!   切换后活动页签滚入可见。
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { getVersion } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -326,6 +326,24 @@ describe('Ctrl+Tab / Ctrl+Shift+Tab（App 级）', () => {
     // 设置页焦点陷阱会接管 Tab 的默认行为；此处只断言 Ctrl+Tab 不切换页签。
     fireEvent.keyDown(document.body, { key: 'Tab', ctrlKey: true })
     expect(useWorkspace.getState().activeTabId).toBe(ids[0].tabId)
+  })
+
+  it('面板打开时 Ctrl+W 关闭活动页签：搜索框卸载后焦点落当前行（N4）', async () => {
+    seedTabs(Array.from({ length: 9 }, (_, index) => `web-${index + 1}`))
+    await renderApp()
+    fireEvent.click(screen.getByTestId('tab-overflow-btn'))
+    const search = screen.getByTestId('tab-overflow-search')
+    expect(document.activeElement).toBe(search)
+
+    fireEvent.keyDown(search, { key: 'w', ctrlKey: true })
+    await waitFor(() => expect(useWorkspace.getState().tabs).toHaveLength(8))
+    const activeId = useWorkspace.getState().activeTabId
+    expect(activeId).not.toBeNull()
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByTestId(`tab-overflow-row-${activeId}`),
+      ),
+    )
   })
 
   it('alertdialog 打开时让出', async () => {

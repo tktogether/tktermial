@@ -79,6 +79,8 @@ export default function TabOverflowPanel({
   /** 行内关闭后的焦点落点（关闭后行索引，末行回退上一行）。 */
   const [pendingFocusIndex, setPendingFocusIndex] = useState<number | null>(null)
   const [pos, setPos] = useState({ left: 0, top: 0 })
+  /** 上一轮的搜索框可见性（N4：搜索框卸载时迁移焦点）。 */
+  const prevShowSearchRef = useRef(false)
 
   const displayTitle = (tab: Tab): string => {
     const pane = paneOf(tab)
@@ -118,6 +120,16 @@ export default function TabOverflowPanel({
     },
     [onClose, returnFocusRef],
   )
+
+  /** 面板外是否存在覆盖层/模态（N2）：存在时面板不抢 Esc，并主动关闭。 */
+  const hasExternalModal = useCallback((): boolean => {
+    const panel = panelRef.current
+    return Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '.overlay-backdrop, [role="dialog"], [role="alertdialog"]',
+      ),
+    ).some((element) => panel === null || !panel.contains(element))
+  }, [])
 
   const focusRow = useCallback(
     (index: number): void => {
@@ -248,17 +260,21 @@ export default function TabOverflowPanel({
     }
   }, [open, dismiss, triggerRef])
 
-  // alertdialog（确认框/指纹确认）打开时让位：观察 DOM 中 alertdialog 出现。
+  // 任意覆盖层/模态（alertdialog/更新提示/设置等）出现时关闭面板（N2/U11），
+  // 焦点原本在面板内则回焦溢出按钮。
   useEffect(() => {
     if (!open) return
     const observer = new MutationObserver(() => {
-      if (document.querySelector('[role="alertdialog"]') !== null) dismiss(false)
+      if (!hasExternalModal()) return
+      const focusInside = panelRef.current?.contains(document.activeElement) === true
+      dismiss(focusInside)
     })
     observer.observe(document.body, { childList: true, subtree: true })
     return () => observer.disconnect()
-  }, [open, dismiss])
+  }, [open, dismiss, hasExternalModal])
 
   // 焦点在面板外按 Esc 也关闭（F14）；面板内的 Esc 由 onKeyDown 处理。
+  // 面板外存在覆盖层/模态时让出 Esc（N2）：不阻止、不关闭，由最上层处理。
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -270,13 +286,37 @@ export default function TabOverflowPanel({
       ) {
         return
       }
+      if (hasExternalModal()) return
       event.preventDefault()
       event.stopPropagation()
       dismiss(false)
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [open, dismiss])
+  }, [open, dismiss, hasExternalModal])
+
+  // 搜索框因页签减少而卸载（如面板打开时 Ctrl+W）时迁移焦点（N4）：焦点
+  // 原本在面板内/掉到 body 则聚焦当前行（空列表回溢出按钮），否则不动。
+  useEffect(() => {
+    const wasVisible = prevShowSearchRef.current
+    prevShowSearchRef.current = showSearch
+    if (!open || !wasVisible || showSearch) return
+    const active = document.activeElement
+    const focusWasInside =
+      panelRef.current?.contains(active) === true ||
+      active === null ||
+      active === document.body
+    if (!focusWasInside) return
+    const activeIndex = filtered.findIndex((tab) => tab.id === activeTabId)
+    if (filtered.length > 0) {
+      focusRow(activeIndex >= 0 ? activeIndex : 0)
+      return
+    }
+    const target = returnFocusRef.current
+    if (target !== null && target.isConnected) target.focus({ preventScroll: true })
+    // 仅在搜索框可见性切换时处理；filtered 为派生值。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, showSearch, activeTabId, filtered.length])
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
     // IME 组合中的按键归输入法（避免 Enter/Esc/方向键被面板截走）。

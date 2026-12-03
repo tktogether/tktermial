@@ -926,6 +926,43 @@ function AppShell() {
     autoReconnectStableTimersRef.current.set(paneId, timer)
   }, [clearAutoReconnectStableTimer])
 
+  /** 记录关闭失败（F6/N1）：终端“断开连接”等已在组件内尝试关闭的路径只
+   * 上报记录，由全局错误条展示并可重试。 */
+  const recordCloseFailure = useCallback((sessionId: string, tabTitle: string): void => {
+    setCloseFailures((prev) =>
+      prev.some((item) => item.sessionId === sessionId)
+        ? prev
+        : [...prev, { sessionId, tabTitle }],
+    )
+  }, [])
+
+  /** 关闭单个会话并记录失败（F6）：成功清除该条错误，失败保留供重试。 */
+  const attemptCloseSession = useCallback(
+    (sessionId: string, tabTitle: string): void => {
+      void closeSession(sessionId).then(
+        () => {
+          setCloseFailures((prev) => prev.filter((item) => item.sessionId !== sessionId))
+        },
+        () => recordCloseFailure(sessionId, tabTitle),
+      )
+    },
+    [recordCloseFailure],
+  )
+
+  /** 晚到回收/终端断开的标签：页签/pane 标题；不可得用「会话 + 短 id」。 */
+  const closeLabelForPane = useCallback(
+    (tabId: string, paneId: string, sessionId: string): string => {
+      const pane = useWorkspace
+        .getState()
+        .tabs.find((tab) => tab.id === tabId)
+        ?.panes.find((item) => item.id === paneId)
+      const title = pane?.title.trim() ?? ''
+      if (title.length > 0) return title
+      return t('tabs.sessionFallback', { id: sessionId.slice(0, 8) })
+    },
+    [t],
+  )
+
   /** 为 pane 发起 session_open：代际守卫丢弃晚到 resolve（T10 minor③/T11
    * 模式）——pane 已被关闭时晚到的 sessionId 立即 close 回收。
    * Round 4-3：SSH 连接各阶段标记实时写入 pane.progress（过程条渲染；
@@ -968,7 +1005,9 @@ function AppShell() {
       )
         .then((id) => {
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) {
-            void closeSession(id).catch(() => {})
+            // 晚到回收同样走统一失败记录（F6 残余）：面板/页签已关闭时无法
+            // 用当前页签标题，退化为「会话 + 短 id」。
+            attemptCloseSession(id, closeLabelForPane(tabId, paneId, id))
             return
           }
           useWorkspace.getState().setPaneSession(tabId, paneId, id)
@@ -1034,7 +1073,9 @@ function AppShell() {
         })
     },
     [
+      attemptCloseSession,
       bookmarks,
+      closeLabelForPane,
       enqueueHostkeyPrompt,
       paneExists,
       refresh,
@@ -1264,22 +1305,6 @@ function AppShell() {
     }
     window.addEventListener('contextmenu', onContextMenu)
     return () => window.removeEventListener('contextmenu', onContextMenu)
-  }, [])
-
-  /** 关闭单个会话并记录失败（F6）：成功清除该条错误，失败保留供重试。 */
-  const attemptCloseSession = useCallback((sessionId: string, tabTitle: string): void => {
-    void closeSession(sessionId).then(
-      () => {
-        setCloseFailures((prev) => prev.filter((item) => item.sessionId !== sessionId))
-      },
-      () => {
-        setCloseFailures((prev) =>
-          prev.some((item) => item.sessionId === sessionId)
-            ? prev
-            : [...prev, { sessionId, tabTitle }],
-        )
-      },
-    )
   }, [])
 
   /** 重试关闭全部失败会话（F6）：成功项由 attemptCloseSession 清除。 */
@@ -2610,6 +2635,7 @@ function AppShell() {
               onSessionReplaced={handleSessionReplaced}
               onReconnectPane={reconnectPane}
               onUserDisconnect={handleUserDisconnect}
+              onCloseFailed={recordCloseFailure}
               onOpenSettings={() => setOverlay({ type: 'settings' })}
             />
           ) : (

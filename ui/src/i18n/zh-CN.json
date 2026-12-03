@@ -796,7 +796,8 @@
     "batchCloseMessage": "将关闭 {{count}} 个页签（含分屏）及其终端会话，终端输出与传输将停止。",
     "batchCloseConfirm": "关闭",
     "closeFailed": "关闭会话失败：{{items}}。会话可能仍在运行。",
-    "closeRetry": "重试关闭"
+    "closeRetry": "重试关闭",
+    "sessionFallback": "会话 {{id}}"
   },
   "transfer": {
     "directionUpload": "上传",

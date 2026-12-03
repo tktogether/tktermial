@@ -28,6 +28,12 @@ describe('页签条带与溢出面板 CSS', () => {
     expect(css).toMatch(/\.tab-overflow-title\s*\{[^}]*text-overflow:\s*ellipsis/)
   })
 
+  it('aria-live 空态用视觉隐藏（clip）而非 display:none（N3）', () => {
+    const rule = css.match(/\.tab-overflow-empty:empty\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(rule).not.toContain('display: none')
+    expect(rule).toContain('clip:')
+  })
+
   it('溢出面板：fixed、z-index 30（低于 overlay 40）、列表内部滚动', () => {
     const panelRule = css.match(/\.tab-overflow-panel\s*\{[^}]*\}/)?.[0] ?? ''
     expect(panelRule).toContain('position: fixed')

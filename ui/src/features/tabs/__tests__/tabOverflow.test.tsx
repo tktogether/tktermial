@@ -317,7 +317,7 @@ describe('溢出面板行与焦点', () => {
     expect(screen.getByTestId('tab-overflow-list').textContent).not.toContain('web-02')
   })
 
-  it('alertdialog 打开时面板自动关闭', async () => {
+  it('alertdialog 打开时面板自动关闭并回焦溢出按钮（焦点原在面板内）', async () => {
     const ids = makeTabs([
       { title: 'web-01' },
       { title: 'web-02' },
@@ -328,7 +328,31 @@ describe('溢出面板行与焦点', () => {
     dialog.setAttribute('role', 'alertdialog')
     document.body.appendChild(dialog)
     await waitFor(() => expect(screen.queryByTestId('tab-overflow-panel')).toBeNull())
+    expect(document.activeElement).toBe(overflowButton())
     dialog.remove()
+  })
+
+  it('面板 + 更新提示（role=dialog）：外部模态 Esc 不被面板吞，模态出现时面板关闭', async () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+    ])
+    renderBar({}, currentTabs(), ids[0].tabId)
+    openPanel()
+    const overlay = document.createElement('div')
+    overlay.className = 'overlay-backdrop'
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    dialog.tabIndex = -1
+    overlay.appendChild(dialog)
+    document.body.appendChild(overlay)
+
+    // MutationObserver 关闭面板前先派发 Esc：面板不得 preventDefault/stop。
+    const notBlocked = fireEvent.keyDown(dialog, { key: 'Escape' })
+    expect(notBlocked).toBe(true)
+    await waitFor(() => expect(screen.queryByTestId('tab-overflow-panel')).toBeNull())
+    expect(document.activeElement).toBe(overflowButton())
+    overlay.remove()
   })
 
   it('搜索框：Home/End/ArrowUp 保持光标；ArrowDown/Enter/Tab 进列表；IME 不处理', () => {

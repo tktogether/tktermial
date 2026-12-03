@@ -685,19 +685,19 @@ describe('S7 全局快捷键不穿透（App 守卫）', () => {
     installBackend()
     render(<App />)
     // 等数据装载完成（vault_status → 列表刷新）再触发全局键位。
-    await screen.findAllByRole('button', { name: '凭证库' })
+    await screen.findAllByRole('button', { name: '凭证库' }, { timeout: 8000 })
     fireEvent.keyDown(document.body, { key: 'n', ctrlKey: true })
-    // 慢机（CI）下表单挂载可能超过默认 1s，放宽避免抖动。
-    expect(await screen.findByRole('form', { name: '新建主机' }, { timeout: 3000 })).toBeTruthy()
+    // 慢机（CI）下数据装载与表单挂载可能超过默认 1s，统一放宽到 8s。
+    expect(await screen.findByRole('form', { name: '新建主机' }, { timeout: 8000 })).toBeTruthy()
   })
 
   it('表单打开时 Ctrl+N/T/W/\\ 均不穿透：覆盖层、页签与分屏不变', async () => {
     installBackend({ bookmarks: [BOUND_BOOKMARK], credentials: CREDENTIALS })
     render(<App />)
 
-    const row = await screen.findByTestId('ledger-b1')
+    const row = await screen.findByTestId('ledger-b1', {}, { timeout: 8000 })
     fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
-    const form = await screen.findByRole('form', { name: '编辑主机' })
+    const form = await screen.findByRole('form', { name: '编辑主机' }, { timeout: 8000 })
 
     // 覆盖层打开期间挂上线上的页签（用于观测 Ctrl+T/W/\ 是否泄漏）。
     act(() => presetDisconnectedPane())
@@ -717,10 +717,10 @@ describe('S7 全局快捷键不穿透（App 守卫）', () => {
     installBackend({ bookmarks: [BOUND_BOOKMARK], credentials: CREDENTIALS })
     render(<App />)
 
-    const row = await screen.findByTestId('ledger-b1')
+    const row = await screen.findByTestId('ledger-b1', {}, { timeout: 8000 })
     fireEvent.click(row)
     fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
-    await screen.findByRole('form', { name: '编辑主机' })
+    await screen.findByRole('form', { name: '编辑主机' }, { timeout: 8000 })
 
     // 焦点离开输入框后，全局 Enter 不得落到图签动作位（覆盖层优先）。
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
@@ -738,12 +738,12 @@ describe('S7 全局快捷键不穿透（App 守卫）', () => {
     installBackend({ bookmarks: [BOUND_BOOKMARK], credentials: CREDENTIALS, upsert })
     render(<App />)
 
-    const row = await screen.findByTestId('ledger-b1')
+    const row = await screen.findByTestId('ledger-b1', {}, { timeout: 8000 })
     fireEvent.click(within(row).getByRole('button', { name: '编辑' }))
-    await screen.findByRole('form', { name: '编辑主机' })
+    await screen.findByRole('form', { name: '编辑主机' }, { timeout: 8000 })
 
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
-    await screen.findByRole('button', { name: '保存中…' })
+    await screen.findByRole('button', { name: '保存中…' }, { timeout: 8000 })
 
     fireEvent.keyDown(screen.getByLabelText('名称'), { key: 'n', ctrlKey: true })
     expect(screen.getByRole('form', { name: '编辑主机' })).toBeTruthy()

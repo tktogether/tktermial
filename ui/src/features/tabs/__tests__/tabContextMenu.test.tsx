@@ -30,7 +30,12 @@ vi.mock('@tauri-apps/api/path', () => ({
   downloadDir: vi.fn(),
   homeDir: vi.fn().mockResolvedValue('/home/user'),
 }))
-vi.mock('../../terminal/clipboard', () => ({ writeClipboardText: vi.fn() }))
+vi.mock('../../terminal/clipboard', () => ({
+  writeClipboardText: vi.fn(),
+  readClipboardText: vi.fn().mockResolvedValue(null),
+  routeCopyPasteKey: vi.fn().mockReturnValue('pass'),
+  pasteToSession: vi.fn(),
+}))
 vi.mock('../../sftp/transferSession', () => ({
   notifyTransferSessionClosed: vi.fn(),
   registerTransferHostSession: vi.fn(),
@@ -528,6 +533,116 @@ describe('App 批量关闭与重连目标', () => {
 
     failClose = false
     fireEvent.click(within(bar).getByRole('button', { name: '重试关闭' }))
+    await waitFor(() => expect(screen.queryByTestId('tab-close-error')).toBeNull())
+  })
+
+  it('晚到 session_open 回收失败：错误条可见，重试失败保留、成功清除（N1）', async () => {
+    const bookmark: Bookmark = {
+      id: 'b1',
+      name: 'web-01',
+      group_id: null,
+      host: '10.0.0.8',
+      port: 22,
+      username: 'root',
+      credential_id: 'c1',
+      color: null,
+      favorite: false,
+      last_connected_at: null,
+    }
+    const credential: CredentialSummary = { id: 'c1', name: '主机凭证', kind: 'password' }
+    let resolveOpen!: (sessionId: number) => void
+    const openPromise = new Promise<number>((resolve) => {
+      resolveOpen = resolve
+    })
+    let failClose = true
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'vault_status':
+          return { status: 'unlocked' }
+        case 'bookmarks_list':
+          return [bookmark]
+        case 'groups_list':
+          return []
+        case 'credentials_list':
+          return [credential]
+        case 'known_hosts_list':
+        case 'transfer_list':
+          return []
+        case 'shell_probe':
+          return 'pwsh'
+        case 'session_open':
+          return openPromise
+        case 'session_close':
+          if (failClose) throw new Error('close failed')
+          return undefined
+        default:
+          return undefined
+      }
+    })
+
+    render(<App />)
+    fireEvent.doubleClick(await screen.findByTestId('ledger-b1'))
+    await screen.findAllByRole('tab')
+    fireEvent.click(
+      screen
+        .getByTestId(`tab-${useWorkspace.getState().tabs[0].id}`)
+        .querySelector('.tab-close') as Element,
+    )
+    await waitFor(() => expect(useWorkspace.getState().tabs).toHaveLength(0))
+
+    await act(async () => {
+      resolveOpen(77)
+      await Promise.resolve()
+    })
+    const bar = await screen.findByTestId('tab-close-error')
+    expect(bar.textContent).toContain('会话 77')
+
+    // 重试仍失败：错误条保留。
+    fireEvent.click(within(bar).getByRole('button', { name: '重试关闭' }))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(screen.getByTestId('tab-close-error')).toBeTruthy()
+
+    failClose = false
+    fireEvent.click(
+      within(screen.getByTestId('tab-close-error')).getByRole('button', { name: '重试关闭' }),
+    )
+    await waitFor(() => expect(screen.queryByTestId('tab-close-error')).toBeNull())
+  })
+
+  it('终端“断开连接”close 失败：错误条可见，重试失败保留、成功清除（N1）', async () => {
+    const ids = seedTabs(['web-01'])
+    await renderApp()
+    const base = invokeMock.getMockImplementation()!
+    let failClose = true
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'session_close' && failClose) throw new Error('close failed')
+      return base(command, args as never)
+    })
+
+    const host = screen
+      .getByTestId(`pane-terminal-${ids[0].paneId}`)
+      .querySelector('.terminal-host') as HTMLElement
+    fireEvent.contextMenu(host)
+    fireEvent.click(
+      within(document.querySelector('.ctx-menu') as HTMLElement).getByRole('button', {
+        name: '断开连接',
+      }),
+    )
+
+    const bar = await screen.findByTestId('tab-close-error')
+    expect(bar.textContent).toContain('web-01')
+    fireEvent.click(within(bar).getByRole('button', { name: '重试关闭' }))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(screen.getByTestId('tab-close-error')).toBeTruthy()
+
+    failClose = false
+    fireEvent.click(
+      within(screen.getByTestId('tab-close-error')).getByRole('button', { name: '重试关闭' }),
+    )
     await waitFor(() => expect(screen.queryByTestId('tab-close-error')).toBeNull())
   })
 
