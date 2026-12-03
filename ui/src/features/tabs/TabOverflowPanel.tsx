@@ -79,8 +79,8 @@ export default function TabOverflowPanel({
   /** 行内关闭后的焦点落点（关闭后行索引，末行回退上一行）。 */
   const [pendingFocusIndex, setPendingFocusIndex] = useState<number | null>(null)
   const [pos, setPos] = useState({ left: 0, top: 0 })
-  /** 上一轮的搜索框可见性（N4：搜索框卸载时迁移焦点）。 */
-  const prevShowSearchRef = useRef(false)
+  /** 上一轮页签数（R1：面板内重复 Ctrl+W 时迁移焦点）。 */
+  const prevTabCountRef = useRef(tabs.length)
 
   const displayTitle = (tab: Tab): string => {
     const pane = paneOf(tab)
@@ -121,12 +121,14 @@ export default function TabOverflowPanel({
     [onClose, returnFocusRef],
   )
 
-  /** 面板外是否存在覆盖层/模态（N2）：存在时面板不抢 Esc，并主动关闭。 */
+  /** 面板外是否存在覆盖层/模态（N2/R2）：仅 overlay、alertdialog 与
+   * aria-modal!=false 的 dialog 视为模态；`aria-modal="false"` 的非模态浮层
+   *（如远端目录树）不得关闭面板。存在时面板不抢 Esc，并主动关闭。 */
   const hasExternalModal = useCallback((): boolean => {
     const panel = panelRef.current
     return Array.from(
       document.querySelectorAll<HTMLElement>(
-        '.overlay-backdrop, [role="dialog"], [role="alertdialog"]',
+        '.overlay-backdrop, [role="alertdialog"], [role="dialog"]:not([aria-modal="false"])',
       ),
     ).some((element) => panel === null || !panel.contains(element))
   }, [])
@@ -295,18 +297,27 @@ export default function TabOverflowPanel({
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [open, dismiss, hasExternalModal])
 
-  // 搜索框因页签减少而卸载（如面板打开时 Ctrl+W）时迁移焦点（N4）：焦点
-  // 原本在面板内/掉到 body 则聚焦当前行（空列表回溢出按钮），否则不动。
+  // 面板打开期间页签减少（Ctrl+W/其它统一关闭路径，含 9→8 搜索框卸载后的
+  // 连续关闭）时保持焦点可用（N4/R1）：原焦点随行/搜索框卸载落到 body 或
+  // 面板外时，聚焦当前活动行 → 首行；列表为空聚焦溢出按钮；0 页签关闭面板
+  // 交由台账规则接管。焦点仍在面板内（如搜索框保持挂载）时不抢。
   useEffect(() => {
-    const wasVisible = prevShowSearchRef.current
-    prevShowSearchRef.current = showSearch
-    if (!open || !wasVisible || showSearch) return
+    const previousCount = prevTabCountRef.current
+    prevTabCountRef.current = tabs.length
+    if (!open || tabs.length >= previousCount) return
+    // 行内关闭有专用焦点迁移（下一行→上一行），此处不重复。
+    if (pendingFocusIndex !== null) return
     const active = document.activeElement
-    const focusWasInside =
-      panelRef.current?.contains(active) === true ||
+    const focusLost =
       active === null ||
-      active === document.body
-    if (!focusWasInside) return
+      active === document.body ||
+      panelRef.current === null ||
+      !panelRef.current.contains(active)
+    if (!focusLost) return
+    if (tabs.length === 0) {
+      dismiss(false)
+      return
+    }
     const activeIndex = filtered.findIndex((tab) => tab.id === activeTabId)
     if (filtered.length > 0) {
       focusRow(activeIndex >= 0 ? activeIndex : 0)
@@ -314,9 +325,16 @@ export default function TabOverflowPanel({
     }
     const target = returnFocusRef.current
     if (target !== null && target.isConnected) target.focus({ preventScroll: true })
-    // 仅在搜索框可见性切换时处理；filtered 为派生值。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, showSearch, activeTabId, filtered.length])
+  }, [
+    tabs,
+    filtered,
+    open,
+    activeTabId,
+    pendingFocusIndex,
+    dismiss,
+    focusRow,
+    returnFocusRef,
+  ])
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
     // IME 组合中的按键归输入法（避免 Enter/Esc/方向键被面板截走）。

@@ -8,8 +8,10 @@
 //! 纯 deltaY 横滚、活动页签滚入可见、边缘渐变。
 
 import { beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import TabBar, { type TabBarProps } from '../TabBar'
+import UpdateDialog from '../../update/UpdateDialog'
+import { useUpdateStore } from '../../update/updateStore'
 import { useWorkspace, type Tab } from '../../../stores/workspace'
 import { failureForCode, type SessionKind } from '../../terminal/session'
 import '../../../i18n'
@@ -119,6 +121,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   useWorkspace.setState({ tabs: [], activeTabId: null })
+  useUpdateStore.setState(useUpdateStore.getInitialState(), true)
   scrollCalls = []
   vi.clearAllMocks()
 })
@@ -353,6 +356,70 @@ describe('溢出面板行与焦点', () => {
     await waitFor(() => expect(screen.queryByTestId('tab-overflow-panel')).toBeNull())
     expect(document.activeElement).toBe(overflowButton())
     overlay.remove()
+  })
+
+  it('aria-modal=false 非模态浮层不关闭面板（R2）', async () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+    ])
+    renderBar({}, currentTabs(), ids[0].tabId)
+    openPanel()
+    const floating = document.createElement('div')
+    floating.setAttribute('role', 'dialog')
+    floating.setAttribute('aria-modal', 'false')
+    document.body.appendChild(floating)
+    // 让 MutationObserver 回调跑完后仍保持面板打开。
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByTestId('tab-overflow-panel')).toBeTruthy()
+    // 非模态浮层不接管 Esc：面板仍按 F14 关闭。
+    expect(fireEvent.keyDown(document.body, { key: 'Escape' })).toBe(false)
+    expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
+    floating.remove()
+  })
+
+  it('真实 UpdateDialog（aria-modal=true）出现时关闭面板，Esc 由更新提示处理（R2）', async () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+    ])
+    render(
+      <>
+        <TabBar
+          tabs={currentTabs()}
+          activeTabId={ids[0].tabId}
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+          onReconnect={vi.fn()}
+          onCloseOthers={vi.fn()}
+          onCloseRight={vi.fn()}
+        />
+        <UpdateDialog />
+      </>,
+    )
+    openPanel()
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '0.3.0',
+          notes: null,
+          date: null,
+          download: vi.fn(),
+          install: vi.fn(),
+          close: vi.fn(),
+        },
+        promptOpen: true,
+      })
+    })
+    await waitFor(() => expect(screen.queryByTestId('tab-overflow-panel')).toBeNull())
+
+    // 面板已让出 Esc：更新提示按自身规则“稍后”关闭。
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    await waitFor(() => expect(useUpdateStore.getState().promptOpen).toBe(false))
   })
 
   it('搜索框：Home/End/ArrowUp 保持光标；ArrowDown/Enter/Tab 进列表；IME 不处理', () => {

@@ -346,6 +346,30 @@ describe('Ctrl+Tab / Ctrl+Shift+Tab（App 级）', () => {
     )
   })
 
+  it('面板内连续 Ctrl+W（9→…→1→0）：焦点始终留在面板，0 页签回台账（R1）', async () => {
+    seedTabs(Array.from({ length: 9 }, (_, index) => `web-${index + 1}`))
+    await renderApp()
+    fireEvent.click(screen.getByTestId('tab-overflow-btn'))
+    expect(screen.getByTestId('tab-overflow-search')).toBe(document.activeElement)
+
+    for (let remaining = 8; remaining >= 1; remaining -= 1) {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'w', ctrlKey: true })
+      await waitFor(() => expect(useWorkspace.getState().tabs).toHaveLength(remaining))
+      await waitFor(() =>
+        expect(
+          screen.getByTestId('tab-overflow-panel').contains(document.activeElement),
+        ).toBe(true),
+      )
+    }
+
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'w', ctrlKey: true })
+    await waitFor(() => expect(useWorkspace.getState().tabs).toHaveLength(0))
+    await waitFor(() => expect(screen.queryByTestId('tab-overflow-panel')).toBeNull())
+    await waitFor(() =>
+      expect(document.activeElement).toBe(document.querySelector('.ledger-filter input')),
+    )
+  })
+
   it('alertdialog 打开时让出', async () => {
     const ids = seedTabs(['web-01', 'web-02', 'web-03'])
     await renderApp()

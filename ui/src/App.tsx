@@ -958,6 +958,8 @@ function AppShell() {
         ?.panes.find((item) => item.id === paneId)
       const title = pane?.title.trim() ?? ''
       if (title.length > 0) return title
+      const hostPort = pane?.hostPort.trim() ?? ''
+      if (hostPort.length > 0) return hostPort
       return t('tabs.sessionFallback', { id: sessionId.slice(0, 8) })
     },
     [t],

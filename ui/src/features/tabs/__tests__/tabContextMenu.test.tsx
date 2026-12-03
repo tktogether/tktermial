@@ -646,6 +646,36 @@ describe('App 批量关闭与重连目标', () => {
     await waitFor(() => expect(screen.queryByTestId('tab-close-error')).toBeNull())
   })
 
+  it('终端断开失败标签按 title→hostPort 回退（R3）', async () => {
+    useWorkspace.setState({ tabs: [], activeTabId: null })
+    const { tabId, paneId } = useWorkspace.getState().openTab({
+      title: '',
+      hostPort: 'host-fb:22',
+      authLabel: '口令',
+      bookmarkId: null,
+      kind: { Ssh: { bookmark_id: 'bm-1' } },
+    })
+    useWorkspace.getState().setPaneSession(tabId, paneId, '301')
+    await renderApp()
+    const base = invokeMock.getMockImplementation()!
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'session_close') throw new Error('close failed')
+      return base(command, args as never)
+    })
+
+    const host = screen
+      .getByTestId(`pane-terminal-${paneId}`)
+      .querySelector('.terminal-host') as HTMLElement
+    fireEvent.contextMenu(host)
+    fireEvent.click(
+      within(document.querySelector('.ctx-menu') as HTMLElement).getByRole('button', {
+        name: '断开连接',
+      }),
+    )
+    const bar = await screen.findByTestId('tab-close-error')
+    expect(bar.textContent).toContain('host-fb:22')
+  })
+
   it('确认框打开期间重复提交幂等（目标快照不变）', async () => {
     const ids = seedTabs(['web-01', 'web-02', 'web-03'])
     await renderApp()
