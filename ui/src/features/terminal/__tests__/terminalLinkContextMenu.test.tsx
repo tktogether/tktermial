@@ -400,6 +400,7 @@ describe('T2 终端链接右键', () => {
     expect(left).toBeGreaterThanOrEqual(0)
     expect(top).toBeGreaterThanOrEqual(0)
     // 回退尺寸（min-width 132；6 行 × 36 + 上下 8）必须完整落在视口内。
+    // jsdom 无布局测量，使用 fallback；真机边界由 G1 复验。
     expect(left + 132).toBeLessThanOrEqual(innerWidth)
     expect(top + (6 * 36 + 8)).toBeLessThanOrEqual(innerHeight)
   })
@@ -445,25 +446,6 @@ describe('T2 终端链接右键', () => {
 
     expect(() => view.unmount()).not.toThrow()
     expect(view.container.querySelector('.ctx-menu')).toBeNull()
-  })
-
-  it('两个 TerminalView 实例上下文隔离，且同时最多一个菜单', async () => {
-    const first = await renderTerminal('7')
-    const second = await renderTerminal('8')
-
-    hover(0, LINK)
-    fireEvent.contextMenu(hostOf(first.container))
-    expect(menuItems(menuIn(first.container))).toEqual([
-      '打开链接',
-      '复制链接地址',
-      ...EXISTING_ITEMS,
-    ])
-
-    // 第二个终端打开菜单：第一个菜单被外部右键关闭，页面仅一个终端菜单。
-    fireEvent.contextMenu(hostOf(second.container))
-    expect(document.querySelectorAll('.ctx-menu')).toHaveLength(1)
-    expect(first.container.querySelector('.ctx-menu')).toBeNull()
-    expect(menuItems(menuIn(second.container))).toEqual(EXISTING_ITEMS)
   })
 
   it('active=false 关闭菜单并让出 Escape；切回不恢复旧菜单', async () => {

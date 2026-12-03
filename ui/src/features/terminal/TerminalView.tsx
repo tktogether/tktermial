@@ -245,6 +245,15 @@ export default function TerminalView({
       if (e.key !== 'Escape') return
       // 系统级更新提示优先：不拦截 Esc、不关闭菜单（Esc 归提示层）。
       if (isUpdatePromptOpen()) return
+      // 两个可见 pane 同属活动页签（N1）：Esc 只由菜单所在/聚焦 pane 处理；
+      // 监听仅在菜单打开时注册，额外排除焦点在其他终端的情况，避免隐藏
+      // 菜单或邻近 pane 抢焦点/吞掉当前终端的 Escape。
+      const activeElement = document.activeElement
+      const focusInOtherTerminal =
+        activeElement instanceof Element &&
+        activeElement.closest('.terminal-host') !== null &&
+        !insideHost(activeElement)
+      if (focusInOtherTerminal) return
       e.preventDefault()
       e.stopPropagation()
       closeCtxMenu(true)

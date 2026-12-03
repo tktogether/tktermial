@@ -79,6 +79,24 @@ function makeTabs(titles: string[]): Array<{ tabId: string; paneId: string }> {
   })
 }
 
+/** 种子化一个真实分屏页签：两个 pane 均有会话，活动 pane 指回第一个。 */
+function seedSplitTab(): { tabId: string; paneId: string; secondPaneId: string } {
+  useWorkspace.setState({ tabs: [], activeTabId: null })
+  const { tabId, paneId } = useWorkspace.getState().openTab({
+    title: 'split-host',
+    hostPort: '10.0.0.1:22',
+    authLabel: '口令',
+    bookmarkId: null,
+    kind: { Ssh: { bookmark_id: 'bm-1' } },
+  })
+  useWorkspace.getState().setPaneSession(tabId, paneId, '301')
+  const secondPaneId = useWorkspace.getState().split(tabId, 'vertical') as string
+  useWorkspace.getState().setPaneSession(tabId, secondPaneId, '302')
+  // 第二个 pane 可见但非活动：活动 pane 显式指回第一个。
+  useWorkspace.getState().activatePane(tabId, paneId)
+  return { tabId, paneId, secondPaneId }
+}
+
 function renderBar(
   tabs: Tab[],
   activeTabId: string | null,
@@ -427,5 +445,72 @@ describe('Ctrl+Tab / Ctrl+Shift+Tab（App 级）', () => {
     const notBlocked = fireEvent.keyDown(document.body, { key: 'Tab', ctrlKey: true })
     expect(notBlocked).toBe(true)
     expect(useWorkspace.getState().activeTabId).toBe(activeBefore)
+  })
+})
+
+describe('分屏终端右键菜单（N1/N2）', () => {
+  it('可见的非活动 pane 可右键；单菜单互斥、不强制激活；Esc 只由菜单所在 pane 处理；左键激活不回归', async () => {
+    const { tabId, paneId, secondPaneId } = seedSplitTab()
+    await renderApp()
+    const paneA = screen.getByTestId(`pane-terminal-${paneId}`)
+    const paneB = screen.getByTestId(`pane-terminal-${secondPaneId}`)
+    const hostA = paneA.querySelector('.terminal-host') as HTMLElement
+    const hostB = paneB.querySelector('.terminal-host') as HTMLElement
+    const activePaneId = (): string =>
+      useWorkspace.getState().tabs.find((tab) => tab.id === tabId)!.activePaneId
+
+    expect(activePaneId()).toBe(paneId)
+
+    // TerminalView 的 contextmenu 监听在 effect 中挂载，重试直到菜单出现。
+    await waitFor(() => {
+      fireEvent.contextMenu(hostB)
+      expect(document.querySelector('.ctx-menu')).not.toBeNull()
+    })
+    // 非活动 pane 右键打开自己的菜单（不强制激活），页面仅一个菜单。
+    expect(within(paneB).getByRole('menu', { name: '终端操作菜单' })).toBeTruthy()
+    expect(within(paneA).queryByRole('menu')).toBeNull()
+    expect(document.querySelectorAll('.ctx-menu')).toHaveLength(1)
+    expect(activePaneId()).toBe(paneId)
+
+    // 活动 pane 打开菜单：另一 pane 菜单先关闭，始终单菜单。
+    fireEvent.contextMenu(hostA)
+    expect(document.querySelectorAll('.ctx-menu')).toHaveLength(1)
+    expect(within(paneA).getByRole('menu', { name: '终端操作菜单' })).toBeTruthy()
+    expect(within(paneB).queryByRole('menu')).toBeNull()
+
+    // 焦点在 B 终端：A 的菜单不得消费 Esc 或抢焦点。
+    const focusSink = document.createElement('div')
+    focusSink.tabIndex = -1
+    hostB.appendChild(focusSink)
+    focusSink.focus()
+    const otherPaneEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      focusSink.dispatchEvent(otherPaneEsc)
+    })
+    expect(otherPaneEsc.defaultPrevented).toBe(false)
+    expect(within(paneA).getByRole('menu', { name: '终端操作菜单' })).toBeTruthy()
+
+    // 焦点回到 A 菜单：Esc 关闭 A 菜单并阻止默认。
+    const menuA = within(paneA).getByRole('menu', { name: '终端操作菜单' })
+    const firstItem = within(menuA).getAllByRole('menuitem')[0] as HTMLElement
+    firstItem.focus()
+    const ownEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      firstItem.dispatchEvent(ownEsc)
+    })
+    expect(ownEsc.defaultPrevented).toBe(true)
+    expect(within(paneA).queryByRole('menu')).toBeNull()
+
+    // 左键点击非活动 pane 仍激活（既有行为不回归）。
+    fireEvent.click(screen.getByTestId(`pane-${secondPaneId}`))
+    expect(activePaneId()).toBe(secondPaneId)
   })
 })
