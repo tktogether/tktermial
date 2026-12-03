@@ -621,10 +621,15 @@ describe('App 批量关闭与重连目标', () => {
       return base(command, args as never)
     })
 
-    const host = screen
-      .getByTestId(`pane-terminal-${ids[0].paneId}`)
-      .querySelector('.terminal-host') as HTMLElement
-    fireEvent.contextMenu(host)
+    // 与 R3 相同：TerminalView 的 contextmenu 监听在 effect 中挂载，重试触发
+    // 直至菜单出现再点击；断言语义不变。
+    await waitFor(() => {
+      const host = screen
+        .getByTestId(`pane-terminal-${ids[0].paneId}`)
+        .querySelector('.terminal-host') as HTMLElement
+      fireEvent.contextMenu(host)
+      expect(document.querySelector('.ctx-menu')).not.toBeNull()
+    })
     fireEvent.click(
       within(document.querySelector('.ctx-menu') as HTMLElement).getByRole('button', {
         name: '断开连接',
