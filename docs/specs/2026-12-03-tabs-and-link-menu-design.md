@@ -66,3 +66,17 @@
 3. 终端链接：悬停 http(s) 链接右键出现「打开链接/复制链接地址」；打开走系统浏览器；复制内容正确；非链接右键保持原菜单；Esc/外部点击关闭。
 4. 键盘/焦点：Tab 到页签、Enter 激活、Shift+F10 或菜单键打开页签菜单（若实现，见计划）；溢出菜单键盘可操作、关闭回焦。
 5. 深浅主题、窄窗（1024）与 200% 缩放无溢出破版；CSP 控制台无新错误。
+
+## 6. 计划评审判定（2026-12-04）
+
+- **Ctrl+Tab**：捕获阶段拦截并 `preventDefault`，终端不得收到 Tab/Shift+Tab；IME 组合、alertdialog、更新提示、设置/总览等覆盖层打开时让出；Ctrl+Tab/Shift 首尾循环，切换后活动页签滚入可见。
+- **批量关闭归属**：App 持有 `batchClose={kind, anchorTabId, targetIds}` 快照与 ConfirmDialog；TabBar 只发意图。>1 页签确认，分屏页签计 1；正文「将关闭 N 个页签（含分屏）及其终端会话，终端输出与传输将停止。」；确认按钮「关闭」。
+- **关闭顺序/焦点**：先关非活动目标、后关活动目标；右键页签仍存活则激活它，否则右邻→左邻；0 页签焦点到台账筛选框；取消回焦右键页签。
+- **页签键盘**：roving tabindex（活动 0、其余 -1）；ArrowLeft/Right/Home/End 移动并激活；关闭按钮 `tabIndex=-1`，页签聚焦时 Delete 关闭；Shift+F10/菜单键打开右键菜单并锚定页签；中键关闭需阻止自动滚动。
+- **溢出面板**：非模态 `role="dialog"` + 按钮列表，当前项 `aria-current`；`position:fixed`、z-index 30（低于 overlay 40/vault 50），alertdialog 打开时关闭；宽度 `min(320px, calc(100vw - 8px))` 并夹紧；活动页签变化滚入可见；面板打开时列表实时更新；行内关闭按钮可访问名称含标题；搜索框内 Home/End 保持光标，仅 ArrowDown/Enter/Tab 进入列表；组合态不处理；纯 `deltaY` 转横滚并 preventDefault，`deltaX`/Shift 交原生；无结果 `aria-live`。
+- **菜单条件**：不可用条目隐藏（非 disabled）；重连目标=被右键页签的 activePane；右键菜单打开期间页签集合/活动页签变化则关闭菜单。
+- **标题与徽标**：页签/面板行 `title` + ellipsis；空标题回退 `hostPort`，再无则 i18n `tabs.untitled`；徽标总数量精确，>99 显示 99+，aria-label 含精确数。
+- **i18n 补齐**：`tabs.overflow`、`tabs.current`、`tabs.reconnect`、`tabs.copyName`、`tabs.copyHost`、`tabs.closeOthers`、`tabs.closeRight`、`tabs.untitled`、`tabs.searchPlaceholder`、`tabs.searchEmpty`、`tabs.count`、`tabs.panelLabel`、`tabs.closeTabLabel`、`tabs.batchCloseTitle`、`tabs.batchCloseMessage`、`tabs.batchCloseConfirm`；终端 `terminal.ctxOpenLink`、`terminal.ctxCopyLink`。
+- **终端右键菜单**：保留自绘 `.ctx-menu`，补 `role="menu"/menuitem`、打开聚焦首项、Up/Down/Home/End/Enter/Esc、关闭回焦终端；迁移共享 ContextMenu 列为后续。
+- **链接上下文**：右键时 `ctxLinkUri` 快照进菜单状态；`hoveredUriRef` 保留至 leave/重建/卸载；菜单关闭只清快照，hover 仍可再次右键；`activeId` 变化/重连/卸载清 ref 并关闭菜单。
+- **规模边界**：UI 支持 100 行列表；本轮 G1 验证 30–50 活跃页签；100 活跃会话（100 个 xterm/PTY/WebGL）另立压力任务，不在本批承诺；若后续要求 100 活跃会话为产品承诺，需用户确认并先做懒挂载/终端回收。
