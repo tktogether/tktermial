@@ -12,12 +12,15 @@
 
 **Interfaces**：
 - `TabBarProps` 新增：`onReconnect(tabId)`、`onCloseOthers(tabId)`、`onCloseRight(tabId)`、`onCopyName(tabId)`、`onCopyHost(tabId)` 或在 TabBar 内直接调用 `writeClipboardText`（推荐：复制动作在 TabBar 内完成，关闭/重连回传 App；避免 App 膨胀）。
-- 结构：`tab-strip` 滚动容器 + `tab-overflow-btn`；页签宽度 120–220，溢出菜单用共享 `ContextMenu`（条目=页签列表，当前项前缀「当前 · 」）。
+- 结构：`tab-strip` 滚动容器 + `tab-overflow-btn`；页签宽度 120–220；溢出用**独立面板**（非 ContextMenu）：320px、max-height min(60vh,480px)、内部滚动、>8 页签显示搜索、行内关闭、当前高亮、键盘导航、关闭回焦。
+- 活动页签变化（含 Ctrl+Tab/Ctrl+Shift+Tab）滚入可见；溢出按钮显示总数（>99 为 99+）。
 - 页签右键菜单条目与条件按设计 §2；`onContextMenu` 阻止原生；中键关闭；菜单关闭回焦页签。
+- 关闭其他/右侧：先统计目标页签数，>1 时应用内 ConfirmDialog 确认（文案含“未保存的终端输出不会保留”），确认后逐个走 handleCloseTab；取消不动。
+- Ctrl+Tab/Ctrl+Shift+Tab 循环切换页签；切换后滚动到可见。
 - App：`handleCloseOthers`/`handleCloseRight` 用现有 `handleCloseTab` 逐项关闭；重连复用 `reconnectPane(tab.id, tab.activePaneId)`。
 
 **Steps**：
-1. 失败测试：溢出按钮出现/菜单列出全部页签并切换；滚轮横向滚动；右键菜单条件（失败/断开才有重连；右侧无页签时禁用关闭右侧）；关闭其他/右侧调用次数；中键关闭；右键不激活页签。
+1. 失败测试：大量页签（30+）溢出面板高度受限/内部滚动/搜索过滤/行内关闭/当前高亮/自动滚入；滚轮横向滚动；Ctrl+Tab 循环；右键菜单条件（失败/断开才有重连；右侧无页签时禁用关闭右侧）；关闭其他/右侧调用次数；中键关闭；右键不激活页签。
 2. 实现结构与样式；`role`/aria（tablist 在滚动容器、溢出按钮 aria-haspopup、菜单键盘）。
 3. UI 测试/lint/build。
 4. 提交 `feat(tabs): tab overflow menu and rich context actions`。
