@@ -76,6 +76,8 @@ export default function TabOverflowPanel({
   const searchRef = useRef<HTMLInputElement>(null)
   const rowRefs = useRef<Array<HTMLButtonElement | null>>([])
   const [query, setQuery] = useState('')
+  /** 行内关闭后的焦点落点（关闭后行索引，末行回退上一行）。 */
+  const [pendingFocusIndex, setPendingFocusIndex] = useState<number | null>(null)
   const [pos, setPos] = useState({ left: 0, top: 0 })
 
   const displayTitle = (tab: Tab): string => {
@@ -86,14 +88,22 @@ export default function TabOverflowPanel({
   }
 
   const showSearch = tabs.length > SEARCH_THRESHOLD
-  const normalizedQuery = query.trim().toLocaleLowerCase()
+  // 搜索框因页签减少而隐藏时清空查询，列表立即恢复全部；隐藏期间不再用
+  // 旧查询过滤（避免 9→8 后仍只显示匹配项）。
+  useEffect(() => {
+    if (!showSearch && query !== '') setQuery('')
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+  }, [showSearch, query])
+  const activeQuery = showSearch ? query : ''
+  const normalizedQuery = activeQuery.trim().toLocaleLowerCase()
   const filtered =
     normalizedQuery.length === 0
       ? tabs
       : tabs.filter((tab) => {
           const pane = paneOf(tab)
+          // 搜索包含显示标题回退（未命名页签/主机地址，F11）。
           return (
-            pane.title.toLocaleLowerCase().includes(normalizedQuery) ||
+            displayTitle(tab).toLocaleLowerCase().includes(normalizedQuery) ||
             pane.hostPort.toLocaleLowerCase().includes(normalizedQuery)
           )
         })
@@ -133,6 +143,31 @@ export default function TabOverflowPanel({
     onSelect(tab.id)
     dismiss(true)
   }
+
+  /** 行内关闭：记下当前索引，待列表更新后把焦点交给下一行/上一行。 */
+  const closeRowAt = (tab: Tab, index: number): void => {
+    onCloseTab(tab.id)
+    setPendingFocusIndex(index)
+  }
+
+  // 行内关闭/Delete 后的焦点迁移（F3）：下一行 → 上一行 → 溢出按钮。
+  useEffect(() => {
+    if (pendingFocusIndex === null) return
+    if (!open) {
+      setPendingFocusIndex(null)
+      return
+    }
+    if (filtered.length === 0) {
+      const target = returnFocusRef.current
+      if (target !== null && target.isConnected) target.focus({ preventScroll: true })
+      setPendingFocusIndex(null)
+      return
+    }
+    focusRow(Math.min(pendingFocusIndex, filtered.length - 1))
+    setPendingFocusIndex(null)
+    // 仅在页签集合变化（关闭生效）后执行一次。
+    // eslint-disable-next-line react-hooks/exhaustive-deps, react-hooks/set-state-in-effect
+  }, [tabs, pendingFocusIndex])
 
   // 打开后定位：搜索框存在时聚焦输入（自动聚焦）；否则聚焦当前行/首行。
   useEffect(() => {
@@ -223,6 +258,26 @@ export default function TabOverflowPanel({
     return () => observer.disconnect()
   }, [open, dismiss])
 
+  // 焦点在面板外按 Esc 也关闭（F14）；面板内的 Esc 由 onKeyDown 处理。
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.isComposing) return
+      if (
+        panelRef.current !== null &&
+        event.target instanceof Node &&
+        panelRef.current.contains(event.target)
+      ) {
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+      dismiss(false)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [open, dismiss])
+
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
     // IME 组合中的按键归输入法（避免 Enter/Esc/方向键被面板截走）。
     if (event.nativeEvent.isComposing) return
@@ -232,9 +287,18 @@ export default function TabOverflowPanel({
       dismiss(true)
       return
     }
-    // 搜索框：Home/End/ArrowUp 保持光标；ArrowDown/Enter/Tab 进入列表。
+    // 搜索框：Home/End/ArrowUp 保持光标；ArrowDown/Enter/正向 Tab 在有余项时
+    // 进入列表。空结果不拦截（允许 Tab 离开）；Shift+Tab 始终交原生反向焦点。
     if (event.target === searchRef.current) {
-      if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === 'Tab') {
+      if (event.key === 'Tab') {
+        if (event.shiftKey || filtered.length === 0) return
+        event.preventDefault()
+        const activeIndex = filtered.findIndex((tab) => tab.id === activeTabId)
+        focusRow(activeIndex >= 0 ? activeIndex : 0)
+        return
+      }
+      if (event.key === 'ArrowDown' || event.key === 'Enter') {
+        if (filtered.length === 0) return
         event.preventDefault()
         const activeIndex = filtered.findIndex((tab) => tab.id === activeTabId)
         focusRow(activeIndex >= 0 ? activeIndex : 0)
@@ -278,7 +342,7 @@ export default function TabOverflowPanel({
       event.preventDefault()
       event.stopPropagation()
       const target = index === -1 ? undefined : filtered[index]
-      if (target !== undefined) onCloseTab(target.id)
+      if (target !== undefined) closeRowAt(target, index)
     }
   }
 
@@ -355,22 +419,22 @@ export default function TabOverflowPanel({
                 className="tab-overflow-close"
                 aria-label={t('tabs.closeTabLabel', { title })}
                 data-testid={`tab-overflow-close-${tab.id}`}
-                onClick={() => onCloseTab(tab.id)}
+                onClick={() => closeRowAt(tab, index)}
               >
                 <X size={14} strokeWidth={1.5} />
               </button>
             </div>
           )
         })}
-        {filtered.length === 0 && (
-          <div
-            className="tab-overflow-empty"
-            data-testid="tab-overflow-empty"
-            aria-live="polite"
-          >
-            {t('tabs.searchEmpty')}
-          </div>
-        )}
+        {/* 常驻 aria-live 节点（F15）：仅在无结果时填充文案，避免条件挂载
+            导致屏幕阅读器漏播；空内容由 CSS :empty 隐藏。 */}
+        <div
+          className="tab-overflow-empty"
+          data-testid="tab-overflow-empty"
+          aria-live="polite"
+        >
+          {filtered.length === 0 ? t('tabs.searchEmpty') : ''}
+        </div>
       </div>
     </div>
   )

@@ -153,6 +153,7 @@ beforeAll(() => {
 beforeEach(() => {
   useWorkspace.setState({ tabs: [], activeTabId: null })
   listeners.clear()
+  vi.clearAllMocks()
   window.localStorage.clear()
   invokeMock.mockReset()
   listenMock.mockReset()
@@ -213,7 +214,7 @@ describe('右键菜单矩阵（不可用项隐藏）', () => {
     expect(menuLabels()).not.toContain('复制主机地址')
   })
 
-  it('单页签隐藏关闭其他/关闭右侧；最右页签隐藏关闭右侧；空标题禁用复制名称', () => {
+  it('单页签隐藏关闭其他/关闭右侧；空标题复制名称用主机/未命名回退且可用', () => {
     const single = makeTabs([{ title: 'solo' }])
     renderBar(single[0].tabId)
     openTabMenu(single[0].tabId)
@@ -222,7 +223,7 @@ describe('右键菜单矩阵（不可用项隐藏）', () => {
 
     const pair = makeTabs([
       { title: 'web-01' },
-      { title: '' },
+      { title: '', host: '10.9.9.9:22' },
     ])
     renderBar(pair[0].tabId)
     openTabMenu(pair[0].tabId)
@@ -234,7 +235,17 @@ describe('右键菜单矩阵（不可用项隐藏）', () => {
     expect(menuLabels()).toContain('关闭其他')
     expect(menuLabels()).not.toContain('关闭右侧')
     const copyName = within(screen.getByRole('menu')).getByRole('menuitem', { name: '复制名称' })
-    expect(copyName.hasAttribute('disabled')).toBe(true)
+    expect(copyName.hasAttribute('disabled')).toBe(false)
+    fireEvent.click(copyName)
+    expect(writeClipboardMock).toHaveBeenCalledWith('10.9.9.9:22')
+
+    // 无标题且无主机 → 复制「未命名页签」。
+    cleanup()
+    const untitled = makeTabs([{ title: '', host: '' }])
+    renderBar(untitled[0].tabId)
+    openTabMenu(untitled[0].tabId)
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '复制名称' }))
+    expect(writeClipboardMock).toHaveBeenCalledWith('未命名页签')
   })
 
   it('右键不改变活动页签；Esc 关闭回焦该页签', () => {
@@ -267,6 +278,20 @@ describe('右键菜单矩阵（不可用项隐藏）', () => {
       <TabBar
         tabs={useWorkspace.getState().tabs}
         activeTabId={ids[1].tabId}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+        onReconnect={vi.fn()}
+        onCloseOthers={vi.fn()}
+        onCloseRight={vi.fn()}
+      />,
+    )
+    expect(screen.queryByRole('menu')).toBeNull()
+
+    // 切回打开时的快照也不得复活（F4：隐藏即清空状态）。
+    rerender(
+      <TabBar
+        tabs={useWorkspace.getState().tabs}
+        activeTabId={ids[0].tabId}
         onSelect={vi.fn()}
         onClose={vi.fn()}
         onReconnect={vi.fn()}
@@ -397,7 +422,10 @@ describe('App 批量关闭与重连目标', () => {
     expect(within(dialog).getByRole('button', { name: '关闭' })).toBeTruthy()
     fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
     expect(useWorkspace.getState().tabs).toHaveLength(3)
-    expect(document.activeElement).toBe(screen.getByTestId(`tab-${ids[2].tabId}`))
+    // F16：取消回焦右键页签（waitFor 消除对话框卸载与焦点的时序差）。
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId(`tab-${ids[2].tabId}`)),
+    )
 
     openTabMenu(ids[2].tabId)
     clickMenu('关闭其他')
@@ -407,8 +435,11 @@ describe('App 批量关闭与重连目标', () => {
     await waitFor(() =>
       expect(useWorkspace.getState().tabs.map((tab) => tab.id)).toEqual([ids[2].tabId]),
     )
-    // 右键页签存活 → 激活它。
+    // 右键页签存活 → 激活并聚焦它（F12）。
     expect(useWorkspace.getState().activeTabId).toBe(ids[2].tabId)
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId(`tab-${ids[2].tabId}`)),
+    )
     expect(screen.getByTestId(`tab-${ids[2].tabId}`).getAttribute('aria-selected')).toBe('true')
     // 先关非活动（web-02/102）、后关活动（web-01/101）。
     const closed = invokeMock.mock.calls
@@ -441,6 +472,63 @@ describe('App 批量关闭与重连目标', () => {
       expect(useWorkspace.getState().tabs.map((tab) => tab.id)).toEqual([ids[0].tabId, ids[1].tabId]),
     )
     expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('右键关闭后焦点落右邻，末页签落左邻（F13）', async () => {
+    const ids = seedTabs(['web-01', 'web-02', 'web-03'])
+    await renderApp()
+
+    openTabMenu(ids[1].tabId)
+    clickMenu('关闭会话')
+    await waitFor(() =>
+      expect(useWorkspace.getState().tabs.map((tab) => tab.id)).toEqual([
+        ids[0].tabId,
+        ids[2].tabId,
+      ]),
+    )
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId(`tab-${ids[2].tabId}`)),
+    )
+
+    openTabMenu(ids[2].tabId)
+    clickMenu('关闭会话')
+    await waitFor(() =>
+      expect(useWorkspace.getState().tabs.map((tab) => tab.id)).toEqual([ids[0].tabId]),
+    )
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId(`tab-${ids[0].tabId}`)),
+    )
+  })
+
+  it('关闭会话失败：role=alert 错误条列出页签/会话，重试成功后清除（批量同样）', async () => {
+    const base = invokeMock.getMockImplementation()!
+    let failClose = true
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'session_close' && failClose) throw new Error('close failed')
+      return base(command, args as never)
+    })
+    const ids = seedTabs(['web-01', 'web-02', 'web-03'])
+    await renderApp()
+
+    openTabMenu(ids[2].tabId)
+    clickMenu('关闭其他')
+    fireEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: '关闭' }),
+    )
+    await waitFor(() =>
+      expect(useWorkspace.getState().tabs.map((tab) => tab.id)).toEqual([ids[2].tabId]),
+    )
+
+    const bar = await screen.findByTestId('tab-close-error')
+    expect(bar.getAttribute('role')).toBe('alert')
+    expect(bar.textContent).toContain('web-01')
+    expect(bar.textContent).toContain('web-02')
+    expect(bar.textContent).toContain('101')
+    expect(bar.textContent).toContain('102')
+
+    failClose = false
+    fireEvent.click(within(bar).getByRole('button', { name: '重试关闭' }))
+    await waitFor(() => expect(screen.queryByTestId('tab-close-error')).toBeNull())
   })
 
   it('确认框打开期间重复提交幂等（目标快照不变）', async () => {

@@ -524,6 +524,10 @@ function AppShell() {
   } | null>(null)
   /** 批量关闭时锚点的右邻/左邻快照（U3：锚点意外不存在时右邻→左邻）。 */
   const batchNeighborsRef = useRef<{ right: string | null; left: string | null } | null>(null)
+  /** 会话关闭失败（F6）：按会话记录页签标题，供错误条展示与重试关闭。 */
+  const [closeFailures, setCloseFailures] = useState<
+    { sessionId: string; tabTitle: string }[]
+  >([])
   // 接通前预检拦截（S2）：未配置/悬空凭证 → 确认对话框 → 打开主机编辑表单，
   // 不创建页签。
   const [pendingConnectBlock, setPendingConnectBlock] = useState<{
@@ -1262,11 +1266,57 @@ function AppShell() {
     return () => window.removeEventListener('contextmenu', onContextMenu)
   }, [])
 
-  /** 关闭页签（页签 X / Ctrl+W）：store 出账 sessionId，App 统一 closeSession。
-   * S4：该页签所有挂起/排队的指纹确认先逐条答复拒绝并移除（避免握手悬挂
-   * 与无法答复的队列条目）。 */
+  /** 关闭单个会话并记录失败（F6）：成功清除该条错误，失败保留供重试。 */
+  const attemptCloseSession = useCallback((sessionId: string, tabTitle: string): void => {
+    void closeSession(sessionId).then(
+      () => {
+        setCloseFailures((prev) => prev.filter((item) => item.sessionId !== sessionId))
+      },
+      () => {
+        setCloseFailures((prev) =>
+          prev.some((item) => item.sessionId === sessionId)
+            ? prev
+            : [...prev, { sessionId, tabTitle }],
+        )
+      },
+    )
+  }, [])
+
+  /** 重试关闭全部失败会话（F6）：成功项由 attemptCloseSession 清除。 */
+  const retryCloseFailures = useCallback((): void => {
+    for (const failure of closeFailures) {
+      attemptCloseSession(failure.sessionId, failure.tabTitle)
+    }
+  }, [attemptCloseSession, closeFailures])
+
+  /** 关闭页签（页签 X / Ctrl+W / 右键菜单）：store 出账 sessionId，App 统一
+   * closeSession。S4：该页签所有挂起/排队的指纹确认先逐条答复拒绝并移除
+   *（避免握手悬挂与无法答复的队列条目）。 */
   const handleCloseTab = useCallback((tabId: string): void => {
-    const tab = useWorkspace.getState().tabs.find((t) => t.id === tabId)
+    const tabsBefore = useWorkspace.getState().tabs
+    const tabIndex = tabsBefore.findIndex((t) => t.id === tabId)
+    const tab = tabIndex === -1 ? undefined : tabsBefore[tabIndex]
+    // F13：只有焦点原本在该页签内（点击关闭位/右键菜单回焦）时才把焦点交给
+    // 右邻→左邻；Ctrl+W 时焦点在终端，不抢焦点。
+    const tabElement = document.querySelector<HTMLElement>(`[data-tab-id="${tabId}"]`)
+    const hadFocus = tabElement !== null && tabElement.contains(document.activeElement)
+    const rightId = tabIndex >= 0 ? (tabsBefore[tabIndex + 1]?.id ?? null) : null
+    const leftId = tabIndex > 0 ? (tabsBefore[tabIndex - 1]?.id ?? null) : null
+    const titleBySession = new Map<string, string>()
+    if (tab !== undefined) {
+      for (const pane of tab.panes) {
+        if (pane.sessionId !== null) {
+          titleBySession.set(
+            pane.sessionId,
+            pane.title.trim().length > 0
+              ? pane.title
+              : pane.hostPort.trim().length > 0
+                ? pane.hostPort
+                : t('tabs.untitled'),
+          )
+        }
+      }
+    }
     const sessionIds = useWorkspace.getState().closeTab(tabId)
     if (tab !== undefined) {
       for (const pane of tab.panes) {
@@ -1284,9 +1334,17 @@ function AppShell() {
       // Task 11：closeTab 返回的每个 sessionId 解除 host 登记并暂停任务
       //（closed 事件可能因 pane 已移除而丢失，不能只依赖事件路径）。
       notifyTransferSessionClosed(id)
-      void closeSession(id).catch(() => {})
+      attemptCloseSession(id, titleBySession.get(id) ?? t('tabs.untitled'))
     }
-  }, [cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts])
+    if (hadFocus && tabsBefore.length > 1) {
+      const next = rightId ?? leftId
+      if (next !== null) {
+        document
+          .querySelector<HTMLElement>(`[data-tab-id="${next}"]`)
+          ?.focus({ preventScroll: true })
+      }
+    }
+  }, [attemptCloseSession, cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts, t])
 
   /** 焦点回页签（批量关闭取消/完成后）。 */
   const focusTabElement = useCallback((tabId: string): void => {
@@ -1311,6 +1369,8 @@ function AppShell() {
       }
       if (state.tabs.some((tab) => tab.id === anchorTabId)) {
         state.activateTab(anchorTabId)
+        // F12：确认后不只激活，焦点也落在锚点页签。
+        focusTabElement(anchorTabId)
         return
       }
       // 锚点已不存在（并发关闭等防御路径）：优先右邻、其次左邻。
@@ -1319,9 +1379,12 @@ function AppShell() {
         (id): id is string =>
           typeof id === 'string' && state.tabs.some((tab) => tab.id === id),
       )
-      if (fallback !== undefined) state.activateTab(fallback)
+      if (fallback !== undefined) {
+        state.activateTab(fallback)
+        focusTabElement(fallback)
+      }
     },
-    [focusLedgerFilter],
+    [focusLedgerFilter, focusTabElement],
   )
 
   /** 按快照逐个关闭（U3：先关非活动目标、后关活动目标），全部走统一
@@ -1384,6 +1447,18 @@ function AppShell() {
   /** 关闭分屏 pane：另一 pane 的会话不受影响。S4：该 pane 的全部指纹确认
    * 逐条答复拒绝并移除（队列中其它 pane 的提示继续显示）。 */
   const handleClosePane = useCallback((tabId: string, paneId: string): void => {
+    const paneBefore = useWorkspace
+      .getState()
+      .tabs.find((tab) => tab.id === tabId)
+      ?.panes.find((pane) => pane.id === paneId)
+    const paneTitle =
+      paneBefore === undefined
+        ? t('tabs.untitled')
+        : paneBefore.title.trim().length > 0
+          ? paneBefore.title
+          : paneBefore.hostPort.trim().length > 0
+            ? paneBefore.hostPort
+            : t('tabs.untitled')
     const sessionId = useWorkspace.getState().closePane(tabId, paneId)
     openGenRef.current.delete(paneId)
     // Task 14：关闭 pane 清理自动重连定时器与主动断开标记。
@@ -1396,9 +1471,9 @@ function AppShell() {
     if (sessionId !== null) {
       // Task 11：关闭 pane 同样解除登记并暂停该会话任务。
       notifyTransferSessionClosed(sessionId)
-      void closeSession(sessionId).catch(() => {})
+      attemptCloseSession(sessionId, paneTitle)
     }
-  }, [cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts])
+  }, [attemptCloseSession, cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts, t])
 
   /** pane 会话退出（session://closed）：established → 断开（页签状态点熄灭）；
    * 其余状态忽略（重连窗口期旧会话的 closed 不回退新流程）。Task 11：无论
@@ -2232,8 +2307,6 @@ function AppShell() {
       // IME 组合中让出：不把 Tab/方向键从输入法上下文截走。
       if (e.isComposing) return
       const state = useWorkspace.getState()
-      // 有页签即代表已解锁可用；单页签没有切换目标。
-      if (state.tabs.length < 2) return
       const guard = tabCycleGuardRef.current
       if (guard.updatePromptOpen || guard.overviewOpen) return
       if (guard.overlay !== null) return
@@ -2241,8 +2314,11 @@ function AppShell() {
       // 覆盖层（设置/凭证/传输总览等）以事件时的 DOM 为准，避免状态 ref 在
       // 同一提交内尚未刷新的窗口期。
       if (document.querySelector('.overlay-backdrop') !== null) return
+      // 任何页签数（含 0/1）都先阻断并阻止默认：Ctrl+Tab/Shift 不透传给
+      // 终端/输入框；0/1 没有切换目标，只做到“不切换也不透传”。
       e.preventDefault()
       e.stopPropagation()
+      if (state.tabs.length < 2) return
       const index = state.tabs.findIndex((tab) => tab.id === state.activeTabId)
       if (index === -1) return
       const step = e.shiftKey ? -1 : 1
@@ -2479,6 +2555,24 @@ function AppShell() {
         </>
         )}
         <section className="content-area">
+          {closeFailures.length > 0 && (
+            <div className="app-error-bar" role="alert" data-testid="tab-close-error">
+              <span>
+                {t('tabs.closeFailed', {
+                  items: closeFailures
+                    .map((failure) => `${failure.tabTitle}（${failure.sessionId}）`)
+                    .join('、'),
+                })}
+              </span>
+              <button
+                type="button"
+                className="row-btn app-error-retry"
+                onClick={retryCloseFailures}
+              >
+                {t('tabs.closeRetry')}
+              </button>
+            </div>
+          )}
           {ownedCleanupErrors.map((notice) => (
             <div key={notice.bookmarkId} className="app-error-bar" role="alert">
               <span>{notice.message}</span>

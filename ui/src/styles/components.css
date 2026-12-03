@@ -901,6 +901,8 @@ tr:hover .host-cell .copy-btn,
   font: 12px/1.5 var(--font-ui);
   color: var(--dim);
 }
+/* aria-live 节点常驻，空内容不占位（F15）。 */
+.tab-overflow-empty:empty { display: none; }
 
 /* ===== 主区页签体与分屏（T12：CSS grid 二分，比例存内存） ===== */
 

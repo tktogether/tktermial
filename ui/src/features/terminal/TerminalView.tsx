@@ -202,6 +202,12 @@ export default function TerminalView({
     // Ctrl+Shift+C 无选区=拦截不误发。
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true
+      // Ctrl+Tab / Ctrl+Shift+Tab 归 App 页签循环（U7）：终端一律不处理，
+      // 即便事件未被上层捕获也不得把 Tab/Shift+Tab 写入 pty。
+      if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === 'Tab') {
+        e.preventDefault()
+        return false
+      }
       const route = routeCopyPasteKey(e, term.hasSelection())
       if (route === 'pass') return true
       if (route === 'copy-selection') {

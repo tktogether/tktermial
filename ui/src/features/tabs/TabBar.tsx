@@ -147,7 +147,12 @@ export default function TabBar({
     menuTab !== undefined &&
     tabMenu.tabsKey === tabsKeyOf(tabs) &&
     tabMenu.activeTabId === activeTabId
-  // 条目按页签状态裁剪（U9：不可用项隐藏，仅“复制名称”空标题禁用）。
+  // 隐藏即清空状态（F4）：切走再切回同一快照时不得复活。
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (tabMenu !== null && !menuVisible) setTabMenu(null)
+  }, [tabMenu, menuVisible])
+  // 条目按页签状态裁剪（U9：不可用项隐藏）。
   const menuEntries: ContextMenuEntry[] = []
   if (menuTab !== undefined) {
     const pane = activePaneOf(menuTab)
@@ -156,9 +161,9 @@ export default function TabBar({
     }
     menuEntries.push({
       label: t('tabs.copyName'),
-      disabled: pane.title.trim().length === 0,
+      // F9：空标题按显示回退复制（主机地址 → tabs.untitled），不置灰。
       action: () => {
-        void writeClipboardText(pane.title)
+        void writeClipboardText(displayTitle(menuTab))
       },
     })
     if ('Ssh' in pane.kind && pane.hostPort.trim().length > 0) {

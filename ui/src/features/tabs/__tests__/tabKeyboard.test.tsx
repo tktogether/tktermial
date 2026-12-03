@@ -7,7 +7,7 @@
 //!   切换后活动页签滚入可见。
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { getVersion } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -25,6 +25,10 @@ vi.mock('@tauri-apps/api/path', () => ({
   downloadDir: vi.fn(),
   homeDir: vi.fn().mockResolvedValue('/home/user'),
 }))
+const mockXterm = vi.hoisted(() => ({
+  keyHandlers: [] as Array<(event: KeyboardEvent) => boolean>,
+}))
+
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
     options: Record<string, unknown> = {}
@@ -33,7 +37,9 @@ vi.mock('@xterm/xterm', () => ({
     write = vi.fn()
     onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
     onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
-    attachCustomKeyEventHandler = vi.fn()
+    attachCustomKeyEventHandler = vi.fn((handler: (event: KeyboardEvent) => boolean) => {
+      mockXterm.keyHandlers.push(handler)
+    })
     hasSelection = vi.fn().mockReturnValue(false)
     getSelection = vi.fn().mockReturnValue('')
     clearSelection = vi.fn()
@@ -104,6 +110,7 @@ beforeAll(() => {
 beforeEach(() => {
   useWorkspace.setState({ tabs: [], activeTabId: null })
   scrollCalls = []
+  mockXterm.keyHandlers.length = 0
   window.localStorage.clear()
   invokeMock.mockReset()
   listenMock.mockReset()
@@ -221,57 +228,93 @@ describe('页签 roving tabindex 与方向键', () => {
   })
 })
 
+/** 派发真实的可取消 keydown，返回事件本体（断言 defaultPrevented）。 */
+function pressCtrlTab(target: EventTarget, init: KeyboardEventInit = {}): KeyboardEvent {
+  const event = new KeyboardEvent('keydown', {
+    key: 'Tab',
+    ctrlKey: true,
+    bubbles: true,
+    cancelable: true,
+    ...init,
+  })
+  act(() => {
+    target.dispatchEvent(event)
+  })
+  return event
+}
+
 describe('Ctrl+Tab / Ctrl+Shift+Tab（App 级）', () => {
   it('终端区域聚焦时循环切换、首尾循环、阻止默认且不写终端', async () => {
     const ids = seedTabs(['web-01', 'web-02', 'web-03'])
     await renderApp()
     const terminalArea = screen.getByTestId(`tab-body-${ids[0].tabId}`)
 
-    const notBlocked = fireEvent.keyDown(terminalArea, { key: 'Tab', ctrlKey: true })
-    expect(notBlocked).toBe(false)
+    const first = pressCtrlTab(terminalArea)
+    expect(first.defaultPrevented).toBe(true)
     expect(useWorkspace.getState().activeTabId).toBe(ids[1].tabId)
     // 切换后活动页签滚入可见。
     expect(
       scrollCalls.some((element) => element.dataset.tabId === ids[1].tabId),
     ).toBe(true)
 
-    fireEvent.keyDown(terminalArea, { key: 'Tab', ctrlKey: true })
+    expect(pressCtrlTab(terminalArea).defaultPrevented).toBe(true)
     expect(useWorkspace.getState().activeTabId).toBe(ids[2].tabId)
-    fireEvent.keyDown(terminalArea, { key: 'Tab', ctrlKey: true })
+    expect(pressCtrlTab(terminalArea).defaultPrevented).toBe(true)
     expect(useWorkspace.getState().activeTabId).toBe(ids[0].tabId)
 
-    fireEvent.keyDown(terminalArea, { key: 'Tab', ctrlKey: true, shiftKey: true })
+    expect(pressCtrlTab(terminalArea, { shiftKey: true }).defaultPrevented).toBe(true)
     expect(useWorkspace.getState().activeTabId).toBe(ids[2].tabId)
 
+    // 终端自定义键处理器对 Ctrl+Tab / Ctrl+Shift+Tab 返回 false（不送 pty）。
+    const handler = mockXterm.keyHandlers[mockXterm.keyHandlers.length - 1]
+    expect(handler).toBeDefined()
+    for (const shiftKey of [false, true]) {
+      const event = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        ctrlKey: true,
+        shiftKey,
+        cancelable: true,
+      })
+      expect(handler(event)).toBe(false)
+      expect(event.defaultPrevented).toBe(true)
+    }
     // 终端不得收到按键：没有任何 session_write。
     expect(
       invokeMock.mock.calls.filter(([command]) => command === 'session_write'),
     ).toHaveLength(0)
   })
 
-  it('0/1 页签边界：不接管、不阻止默认', async () => {
+  it('0/1 页签：Ctrl+Tab 一律阻断默认，但不切换；1 页签终端同样不接收', async () => {
     await renderAppEmpty()
-    const zeroBlocked = fireEvent.keyDown(document.body, { key: 'Tab', ctrlKey: true })
-    expect(zeroBlocked).toBe(true)
+    expect(pressCtrlTab(document.body).defaultPrevented).toBe(true)
     expect(useWorkspace.getState().activeTabId).toBeNull()
 
     cleanup()
     seedTabs(['solo'])
     await renderApp()
-    const oneBlocked = fireEvent.keyDown(document.body, { key: 'Tab', ctrlKey: true })
-    expect(oneBlocked).toBe(true)
-    expect(useWorkspace.getState().activeTabId).toBe(useWorkspace.getState().tabs[0].id)
+    const soloTabId = useWorkspace.getState().tabs[0].id
+    const one = pressCtrlTab(screen.getByTestId(`tab-body-${soloTabId}`))
+    expect(one.defaultPrevented).toBe(true)
+    expect(useWorkspace.getState().activeTabId).toBe(soloTabId)
+
+    const handler = mockXterm.keyHandlers[mockXterm.keyHandlers.length - 1]
+    expect(handler).toBeDefined()
+    const terminalEvent = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      ctrlKey: true,
+      cancelable: true,
+    })
+    expect(handler(terminalEvent)).toBe(false)
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'session_write'),
+    ).toHaveLength(0)
   })
 
   it('IME 组合中让出', async () => {
     const ids = seedTabs(['web-01', 'web-02'])
     await renderApp()
-    const notBlocked = fireEvent.keyDown(document.body, {
-      key: 'Tab',
-      ctrlKey: true,
-      isComposing: true,
-    })
-    expect(notBlocked).toBe(true)
+    const event = pressCtrlTab(document.body, { isComposing: true })
+    expect(event.defaultPrevented).toBe(false)
     expect(useWorkspace.getState().activeTabId).toBe(ids[0].tabId)
   })
 

@@ -658,18 +658,30 @@ describe('自动重连（App 级）', () => {
     await renderApp()
     vi.useFakeTimers()
 
+    // 捕获自动重连定时器的 id（1.5s 延迟），关闭后断言对应 id 被 clearTimeout
+    // 清除（F7：不引用 session_open 作间接代理）。
+    const scheduled: Array<{ id: number; delay: number }> = []
+    const realSetTimeout = globalThis.setTimeout
+    const setTimeoutSpy = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((((handler: TimerHandler, timeout?: number) => {
+        const id = realSetTimeout(handler, timeout)
+        scheduled.push({ id: id as number, delay: timeout ?? 0 })
+        return id
+      }) as typeof setTimeout))
     act(() => {
       emitClosed('101', failureForCode('remote_channel_closed', 'remote channel closed'))
     })
-    // 关闭前存在 pending 自动重连定时器（另有 React 调度器定时器，故只比较
-    // 关闭前后的数量变化而不断言绝对值）。
-    const timersBeforeClose = vi.getTimerCount()
-    expect(timersBeforeClose).toBeGreaterThan(0)
+    setTimeoutSpy.mockRestore()
+    const autoReconnectTimer = scheduled.find((timer) => timer.delay === 1_500)
+    expect(autoReconnectTimer).toBeDefined()
 
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout')
     fireEvent.click(screen.getByRole('button', { name: '关闭会话' }))
-    // 2026-12-04：最后一个页签关闭后 App 把焦点交给台账筛选框（U3），焦点
-    // 迁移会新增 React 调度定时器，不再以“定时器计数下降”作代理断言；
-    // 直接验证行为——时点过后没有新的 session_open，页签已移除。
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(autoReconnectTimer!.id)
+    clearTimeoutSpy.mockRestore()
+
+    // 行为兜底：时点过后没有新的 session_open，页签已移除。
     await advance(3000)
     expect(sessionOpenCount()).toBe(0)
     expect(useWorkspace.getState().tabs.some((tab) => tab.id === tabId)).toBe(false)

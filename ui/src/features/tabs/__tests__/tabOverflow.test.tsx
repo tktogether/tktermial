@@ -79,6 +79,23 @@ function renderBar(
   )
 }
 
+/** 由 workspace store 驱动的 TabBar：行内关闭会真实移除行（焦点迁移用例）。 */
+function StoreDrivenTabBar() {
+  const tabs = useWorkspace((state) => state.tabs)
+  const activeTabId = useWorkspace((state) => state.activeTabId)
+  return (
+    <TabBar
+      tabs={tabs}
+      activeTabId={activeTabId}
+      onSelect={(tabId) => useWorkspace.getState().activateTab(tabId)}
+      onClose={(tabId) => useWorkspace.getState().closeTab(tabId)}
+      onReconnect={vi.fn()}
+      onCloseOthers={vi.fn()}
+      onCloseRight={vi.fn()}
+    />
+  )
+}
+
 const overflowButton = (): HTMLElement => screen.getByTestId('tab-overflow-btn')
 const panelElement = (): HTMLElement => screen.getByTestId('tab-overflow-panel')
 const rowButtons = (): HTMLButtonElement[] =>
@@ -169,11 +186,14 @@ describe('溢出面板尺寸与搜索', () => {
     fireEvent.change(search, { target: { value: '10.0.0.1' } })
     expect(rowButtons()).toHaveLength(30)
 
+    // 常驻 aria-live 节点：有结果时为空，无结果时填充文案。
+    const empty = screen.getByTestId('tab-overflow-empty')
+    expect(empty.textContent).toBe('')
+    expect(empty.getAttribute('aria-live')).toBe('polite')
     fireEvent.change(search, { target: { value: '无此页签' } })
     expect(rowButtons()).toHaveLength(0)
-    const empty = screen.getByTestId('tab-overflow-empty')
+    expect(screen.getByTestId('tab-overflow-empty')).toBe(empty)
     expect(empty.textContent).toBe('没有匹配的页签')
-    expect(empty.getAttribute('aria-live')).toBe('polite')
 
     fireEvent.change(search, { target: { value: 'web-30' } })
     fireEvent.click(rowButtons()[0])
@@ -239,6 +259,37 @@ describe('溢出面板行与焦点', () => {
     expect(onSelect).toHaveBeenCalledWith(ids[1].tabId)
     expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
     expect(document.activeElement).toBe(overflowButton())
+  })
+
+  it('行内关闭/Delete 后焦点迁移：下一行 → 上一行 → 溢出按钮', async () => {
+    const ids = makeTabs([{ title: 'web-01' }, { title: 'web-02' }, { title: 'web-03' }])
+    render(<StoreDrivenTabBar />)
+    openPanel()
+    expect(rowButtons()).toHaveLength(3)
+
+    // Delete 中间行 → 焦点落到下一行。
+    rowButtons()[1].focus()
+    fireEvent.keyDown(rowButtons()[1], { key: 'Delete' })
+    await waitFor(() => expect(rowButtons()).toHaveLength(2))
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByTestId(`tab-overflow-row-${ids[2].tabId}`),
+      ),
+    )
+
+    // 关闭末行 → 焦点落到上一行。
+    fireEvent.click(screen.getByTestId(`tab-overflow-close-${ids[2].tabId}`))
+    await waitFor(() => expect(rowButtons()).toHaveLength(1))
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByTestId(`tab-overflow-row-${ids[0].tabId}`),
+      ),
+    )
+
+    // 关闭最后一行 → 空列表焦点落溢出按钮。
+    fireEvent.click(screen.getByTestId(`tab-overflow-close-${ids[0].tabId}`))
+    await waitFor(() => expect(rowButtons()).toHaveLength(0))
+    await waitFor(() => expect(document.activeElement).toBe(overflowButton()))
   })
 
   it('面板打开期间页签集合变化时列表实时更新', () => {
@@ -308,10 +359,85 @@ describe('溢出面板行与焦点', () => {
     expect(tabNotBlocked).toBe(false)
     expect(document.activeElement).toBe(rowButtons()[0])
 
+    // Shift+Tab 不当作正向 Tab，交原生反向焦点。
+    search.focus()
+    const shiftTab = fireEvent.keyDown(search, { key: 'Tab', shiftKey: true })
+    expect(shiftTab).toBe(true)
+    expect(document.activeElement).toBe(search)
+
+    // 无匹配时不拦截 Tab/Enter/ArrowDown（允许离开/无操作）。
+    fireEvent.change(search, { target: { value: '无匹配' } })
+    search.focus()
+    for (const key of ['Tab', 'Enter', 'ArrowDown']) {
+      const notBlocked = fireEvent.keyDown(search, { key })
+      expect(notBlocked).toBe(true)
+      expect(document.activeElement).toBe(search)
+    }
+
     search.focus()
     const imeNotBlocked = fireEvent.keyDown(search, { key: 'Enter', isComposing: true })
     expect(imeNotBlocked).toBe(true)
     expect(document.activeElement).toBe(search)
+  })
+
+  it('搜索包含显示标题回退（主机地址/未命名页签）', () => {
+    const ids = makeTabs([
+      ...Array.from({ length: 8 }, (_, index) => ({ title: `web-${index + 1}` })),
+      { title: '', host: 'fallback-host:22' },
+      { title: '', host: '' },
+    ])
+    renderBar({}, currentTabs(), ids[0].tabId)
+    openPanel()
+    const search = screen.getByTestId('tab-overflow-search')
+
+    fireEvent.change(search, { target: { value: 'fallback-host' } })
+    expect(rowButtons()).toHaveLength(1)
+    expect(rowButtons()[0].textContent).toContain('fallback-host:22')
+
+    fireEvent.change(search, { target: { value: '未命名页签' } })
+    expect(rowButtons()).toHaveLength(1)
+    expect(rowButtons()[0].textContent).toContain('未命名页签')
+  })
+
+  it('9→8 页签搜索框隐藏时清空查询并恢复全部（再显示时输入为空）', () => {
+    const ids = makeTabs(
+      Array.from({ length: 9 }, (_, index) => ({ title: `web-${index + 1}` })),
+    )
+    const renderWith = (count: number) =>
+      renderBar({}, currentTabs().slice(0, count), ids[0].tabId)
+    const { rerender } = renderWith(9)
+    openPanel()
+    const search = screen.getByTestId('tab-overflow-search')
+    fireEvent.change(search, { target: { value: 'web-9' } })
+    expect(rowButtons()).toHaveLength(1)
+
+    rerender(
+      <TabBar
+        tabs={currentTabs().slice(0, 8)}
+        activeTabId={ids[0].tabId}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+        onReconnect={vi.fn()}
+        onCloseOthers={vi.fn()}
+        onCloseRight={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('tab-overflow-search')).toBeNull()
+    expect(rowButtons()).toHaveLength(8)
+
+    rerender(
+      <TabBar
+        tabs={currentTabs()}
+        activeTabId={ids[0].tabId}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+        onReconnect={vi.fn()}
+        onCloseOthers={vi.fn()}
+        onCloseRight={vi.fn()}
+      />,
+    )
+    expect((screen.getByTestId('tab-overflow-search') as HTMLInputElement).value).toBe('')
+    expect(rowButtons()).toHaveLength(9)
   })
 
   it('行键盘 Up/Down/Home/End/Enter；Delete 关闭聚焦行且面板保留', () => {
@@ -369,6 +495,13 @@ describe('溢出面板行与焦点', () => {
     fireEvent.pointerDown(document.body)
     expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
     expect(onSelect).not.toHaveBeenCalled()
+
+    // 焦点在面板外时 Esc 同样关闭（F14）。
+    openPanel()
+    overflowButton().focus()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
+    expect(document.activeElement).toBe(overflowButton())
   })
 
   it('标题 title/ellipsis 回退：空标题用主机，再无则「未命名页签」', () => {
