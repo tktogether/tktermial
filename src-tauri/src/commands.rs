@@ -2765,6 +2765,35 @@ fn ensure_connection_test_credential_owner(
     }
 }
 
+/// H2b-1 F1：host-owned 凭证的测试目标必须属于其 owner 书签。
+///
+/// `bookmark` 为按 `bookmark_id` 从后端书签存储加载的结果：host-owned 凭证
+/// 要求书签存在，且命令参数 host/port/username 与书签完全一致；共享凭证
+/// （`owner=None`）保持现状不要求书签。纯判定，不读取秘密、不触碰网络。
+fn ensure_connection_test_credential_target(
+    credential_id: uuid::Uuid,
+    owner: Option<uuid::Uuid>,
+    bookmark: Option<&Bookmark>,
+    host: &str,
+    port: u16,
+    username: &str,
+) -> Result<(), AppError> {
+    if owner.is_none() {
+        return Ok(());
+    }
+    let bookmark = bookmark.ok_or_else(|| {
+        AppError::Store(format!(
+            "credential {credential_id} is host-owned; its bookmark was not found"
+        ))
+    })?;
+    if bookmark.host != host || bookmark.port != port || bookmark.username != username {
+        return Err(AppError::Store(format!(
+            "credential {credential_id} is host-owned; connection test target does not match its bookmark"
+        )));
+    }
+    Ok(())
+}
+
 /// 测试连接观测到的主机指纹状态（前端四态渲染依据）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -2873,9 +2902,32 @@ async fn connection_test_with_state(
             let VaultSlot::Unlocked { store, index } = &*slot else {
                 return Err(vault_locked_error());
             };
+            let owner = store.owner_of(*id);
             // H2b-1：取秘密/解密前先校验 owner；跨主机 host-owned 结构化拒绝，
             // 不进入凭证查找、材料转换与连接阶段。
-            ensure_connection_test_credential_owner(*id, store.owner_of(*id), *bookmark_id)?;
+            ensure_connection_test_credential_owner(*id, owner, *bookmark_id)?;
+            // H2b-1 F1：host-owned 凭证还须绑定到 owner 书签的主机。锁序为
+            // vault → bookmarks（与既有 gate → vault → bookmarks 一致；
+            // list 内部只短暂获取文档锁，不跨 await）。
+            let bookmark = if owner.is_some() {
+                (*bookmark_id).and_then(|wanted| {
+                    state
+                        .bookmarks
+                        .list()
+                        .into_iter()
+                        .find(|bookmark| bookmark.id == wanted)
+                })
+            } else {
+                None
+            };
+            ensure_connection_test_credential_target(
+                *id,
+                owner,
+                bookmark.as_ref(),
+                &host,
+                port,
+                &username,
+            )?;
             let credential = index
                 .iter()
                 .find(|c| c.id == *id)
@@ -2976,6 +3028,44 @@ mod connection_test_owner_tests {
         }
     }
 
+    /// 可正常转换的口令凭证（正向放行测试用；秘密不会用于真实认证成功）。
+    fn password_credential(id: uuid::Uuid) -> Credential {
+        Credential {
+            id,
+            name: String::from("host-owned"),
+            kind: CredentialKind::Password {
+                secret: Zeroizing::new(b"secret-not-used".to_vec()),
+            },
+        }
+    }
+
+    /// owner 书签：host/port/username 为后端绑定的测试目标。
+    fn owned_bookmark(
+        id: uuid::Uuid,
+        credential_id: uuid::Uuid,
+        host: &str,
+        port: u16,
+        username: &str,
+    ) -> Bookmark {
+        Bookmark {
+            id,
+            name: String::from("host"),
+            group_id: None,
+            host: host.to_string(),
+            port,
+            username: username.to_string(),
+            credential_id: Some(credential_id),
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+            tunnels: Vec::new(),
+        }
+    }
+
+    fn install_bookmark(state: &AppState, bookmark: Bookmark) {
+        state.bookmarks.upsert(bookmark).expect("install bookmark");
+    }
+
     /// 直接装配已解锁槽位（免主口令 KDF/落盘），返回临时目录与状态。
     fn unlocked_state(
         credentials: Vec<Credential>,
@@ -3032,6 +3122,78 @@ mod connection_test_owner_tests {
             err.to_string().contains("host-owned"),
             "denial keeps the host-owned reason: {err}"
         );
+    }
+
+    /// F1 目标绑定矩阵：host-owned 要求书签存在且 host/port/username 完全
+    /// 一致；共享凭证不受书签与目标限制。
+    #[test]
+    fn credential_target_matrix() {
+        let credential = uid(4);
+        let owner = uid(5);
+        let bookmark = owned_bookmark(owner, credential, "10.0.0.8", 22, "ops");
+
+        ensure_connection_test_credential_target(
+            credential,
+            Some(owner),
+            Some(&bookmark),
+            "10.0.0.8",
+            22,
+            "ops",
+        )
+        .expect("matching owner bookmark target is allowed");
+
+        for (label, host, port, username) in [
+            ("host", "10.0.0.9", 22, "ops"),
+            ("port", "10.0.0.8", 2222, "ops"),
+            ("username", "10.0.0.8", 22, "root"),
+        ] {
+            let err = ensure_connection_test_credential_target(
+                credential,
+                Some(owner),
+                Some(&bookmark),
+                host,
+                port,
+                username,
+            )
+            .expect_err("target mismatch must be rejected");
+            assert!(
+                err.to_string().contains("does not match its bookmark"),
+                "{label} mismatch keeps the target denial reason: {err}"
+            );
+        }
+
+        let err = ensure_connection_test_credential_target(
+            credential,
+            Some(owner),
+            None,
+            "10.0.0.8",
+            22,
+            "ops",
+        )
+        .expect_err("host-owned credential without a bookmark must be rejected");
+        assert!(
+            err.to_string().contains("bookmark was not found"),
+            "missing bookmark keeps its reason: {err}"
+        );
+
+        ensure_connection_test_credential_target(
+            credential,
+            None,
+            None,
+            "elsewhere.example",
+            1,
+            "anyone",
+        )
+        .expect("shared credential ignores bookmark binding");
+        ensure_connection_test_credential_target(
+            credential,
+            None,
+            Some(&bookmark),
+            "elsewhere.example",
+            1,
+            "anyone",
+        )
+        .expect("shared credential ignores a supplied bookmark");
     }
 
     /// 线协议：`bookmarkId` 为 camelCase 可选字段；省略时按 None 处理。
@@ -3146,6 +3308,182 @@ mod connection_test_owner_tests {
         assert!(
             !text.contains("ssh error"),
             "must reject before dial/auth, got {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1：owner 匹配但 host/port/username 任一与书签不一致 → 在材料转换与
+    /// 连接前拒绝。
+    #[tokio::test]
+    async fn bookmark_target_mismatch_rejected_before_decrypt_and_connect() {
+        let credential_id = uid(40);
+        let owner = uid(41);
+        let (dir, state) = unlocked_state(
+            vec![invalid_utf8_key(credential_id)],
+            vec![(credential_id, owner)],
+        );
+        install_bookmark(
+            &state,
+            owned_bookmark(owner, credential_id, "10.0.0.8", 22, "ops"),
+        );
+
+        for (host, port, username) in [
+            ("10.0.0.9", 22u16, "ops"),
+            ("10.0.0.8", 2222, "ops"),
+            ("10.0.0.8", 22, "root"),
+        ] {
+            let err = connection_test_with_state(
+                &state,
+                host.to_string(),
+                port,
+                username.to_string(),
+                ConnectionTestAuth::Credential {
+                    id: credential_id,
+                    bookmark_id: Some(owner),
+                },
+            )
+            .await
+            .expect_err("target mismatch must be rejected");
+
+            let text = err.to_string();
+            assert!(
+                text.contains("does not match its bookmark"),
+                "target denial expected, got {text}"
+            );
+            assert!(
+                !text.contains("ssh error"),
+                "must reject before dial/auth, got {text}"
+            );
+            assert!(
+                !text.contains("utf-8") && !text.contains("utf8"),
+                "must reject before credential material conversion, got {text}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1：owner 书签不存在 → 在材料转换与连接前拒绝。
+    #[tokio::test]
+    async fn missing_owner_bookmark_rejected_before_decrypt_and_connect() {
+        let credential_id = uid(50);
+        let owner = uid(51);
+        let (dir, state) = unlocked_state(
+            vec![invalid_utf8_key(credential_id)],
+            vec![(credential_id, owner)],
+        );
+        // 不安装书签：owner 绑定存在但书签存储缺失。
+
+        let err = connection_test_with_state(
+            &state,
+            String::from("10.0.0.8"),
+            22,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: Some(owner),
+            },
+        )
+        .await
+        .expect_err("missing owner bookmark must be rejected");
+
+        let text = err.to_string();
+        assert!(
+            text.contains("bookmark was not found"),
+            "missing bookmark denial expected, got {text}"
+        );
+        assert!(
+            !text.contains("ssh error"),
+            "must reject before dial/auth, got {text}"
+        );
+        assert!(
+            !text.contains("utf-8") && !text.contains("utf8"),
+            "must reject before credential material conversion, got {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1：owner 绑定存在但凭证索引缺失 → 在书签目标校验之后拒绝（锁定
+    /// owner → 书签 → 目标 → 索引 的查找顺序）。
+    #[tokio::test]
+    async fn bound_credential_missing_from_index_rejected_after_target_checks() {
+        let credential_id = uid(60);
+        let owner = uid(61);
+        let (dir, state) = unlocked_state(vec![], vec![(credential_id, owner)]);
+        install_bookmark(
+            &state,
+            owned_bookmark(owner, credential_id, "10.0.0.8", 22, "ops"),
+        );
+
+        let err = connection_test_with_state(
+            &state,
+            String::from("10.0.0.8"),
+            22,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: Some(owner),
+            },
+        )
+        .await
+        .expect_err("bound credential missing from index must be rejected");
+
+        let text = err.to_string();
+        assert!(
+            text.contains("not found"),
+            "index lookup denial expected, got {text}"
+        );
+        assert!(
+            !text.contains("host-owned") && !text.contains("does not match"),
+            "owner/bookmark checks must pass before index lookup, got {text}"
+        );
+        assert!(
+            !text.contains("ssh error"),
+            "must reject before dial/auth, got {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1 正向：owner、书签与命令目标完全一致时放行到连接阶段；目标为关闭
+    /// 的回环端口，只验证不再返回 owner/target 拒绝，不依赖真实 SSH 成功。
+    #[tokio::test]
+    async fn matching_owner_target_reaches_connection_stage() {
+        let credential_id = uid(70);
+        let owner = uid(71);
+        let (dir, state) = unlocked_state(
+            vec![password_credential(credential_id)],
+            vec![(credential_id, owner)],
+        );
+        install_bookmark(
+            &state,
+            owned_bookmark(owner, credential_id, "127.0.0.1", 1, "ops"),
+        );
+
+        let result = connection_test_with_state(
+            &state,
+            String::from("127.0.0.1"),
+            1,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: Some(owner),
+            },
+        )
+        .await
+        .expect("matching owner bookmark target must pass policy checks");
+
+        assert!(!result.ok, "closed port must fail the actual connection");
+        let error = result.error.unwrap_or_default();
+        assert!(
+            !error.contains("host-owned") && !error.contains("does not match"),
+            "must reach the connection stage, got {error}"
+        );
+        assert!(
+            error.contains("ssh error"),
+            "connection failure keeps the ssh error path, got {error}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
