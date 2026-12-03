@@ -775,7 +775,7 @@ tr:hover .host-cell .copy-btn,
   border: none;
   border-left: 1px solid var(--line);
   /* 计数文字（R3-1）：--dim 对 --cell 仅 4.47:1，改用 --dim-strong
-   * （暗色 5.31:1、浅色 5.17:1，均对 --cell/--sel 两底色达标）。 */
+   * （暗色 5.31/5.11、浅色 6.54/6.11，对 --cell/--sel 两底色均达标）。 */
   color: var(--dim-strong);
   cursor: pointer;
   font: 12px/1 var(--font-ui);

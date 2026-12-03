@@ -446,9 +446,12 @@ export default function LedgerTable(props: LedgerTableProps) {
                       props.onConnect(b)
                     }}
                     // 行右键菜单（H1）：行内按钮右键不打开整行菜单，也不
-                    // 冒泡成空白区菜单（H1-R4-2 复审）。
+                    // 冒泡成空白区菜单。App 的原生右键抑制在 window 冒泡阶段
+                    // （App.tsx），本层 stopPropagation 会截断它，因此必须
+                    // 先 preventDefault 阻止 WebView2 原生菜单（H1-R4-2 复审）。
                     onContextMenu={(e) => {
                       if (fromInlineButton(e)) {
+                        e.preventDefault()
                         e.stopPropagation()
                         return
                       }

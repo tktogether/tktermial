@@ -644,10 +644,9 @@ describe('H1 R4：键盘入口与“更多”触发元素', () => {
 })
 
 describe('H1-R4-2 复审：行内按钮不冒泡行级手势', () => {
-  it('行内按钮右键/双击不打开行菜单、不接通；行与单元格仍保持行行为', () => {
+  it('行内按钮右键阻止默认且不打开行菜单；行与单元格仍保持行行为', () => {
     const onConnect = vi.fn()
-    const onEdit = vi.fn()
-    render(<Harness onConnect={onConnect} onEdit={onEdit} />)
+    render(<Harness onConnect={onConnect} />)
     const row = screen.getByTestId('ledger-b1')
     const inlineButtons = [
       within(row).getByRole('button', { name: '连接' }),
@@ -657,18 +656,22 @@ describe('H1-R4-2 复审：行内按钮不冒泡行级手势', () => {
       within(row).getByRole('button', { name: '复制地址' }),
     ]
 
-    // Shift+F10/菜单键之外的指针路径：右键行内按钮既不开整行菜单，也不
-    // 冒泡到滚动区开空白菜单。
+    // 行内按钮右键：preventDefault（fireEvent 返回 false）阻止 WebView2
+    // 原生菜单，同时不开整行菜单、也不冒泡到滚动区开空白菜单。
     for (const button of inlineButtons) {
-      fireEvent.contextMenu(button)
+      expect(fireEvent.contextMenu(button)).toBe(false)
       expect(screen.queryByRole('menu')).toBeNull()
     }
+
+    // 双击：仅断言不触发行级 onConnect；按钮自身双击语义（真实浏览器的
+    // 两次 click）不在本用例范围，按钮自身动作由各自 click 用例覆盖。
     for (const button of inlineButtons) fireEvent.doubleClick(button)
     expect(onConnect).not.toHaveBeenCalled()
-    expect(onEdit).not.toHaveBeenCalled()
 
-    // 行本身行为保持：右键开行菜单，双击接通。
-    fireEvent.contextMenu(row)
+    // 行本身行为保持：右键打开行菜单（openRowMenu 内部同样 preventDefault，
+    // 应用内菜单替代原生菜单，故 dispatch 亦返回 false；与按钮的区别是
+    // 行菜单实际打开），双击接通。
+    expect(fireEvent.contextMenu(row)).toBe(false)
     const menu = screen.getByRole('menu', { name: '主机操作' })
     expect(within(menu).getAllByRole('menuitem')).toHaveLength(4)
     fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
@@ -679,7 +682,7 @@ describe('H1-R4-2 复审：行内按钮不冒泡行级手势', () => {
     // 单元格（非按钮）仍属于行手势范围：右键/双击照常（守卫只排除按钮，
     // 不退回 e.target===e.currentTarget 导致单元格失效）。
     const nameCell = row.querySelector('td') as HTMLElement
-    fireEvent.contextMenu(nameCell)
+    expect(fireEvent.contextMenu(nameCell)).toBe(false)
     expect(screen.getByRole('menu', { name: '主机操作' })).toBeTruthy()
     fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
     fireEvent.doubleClick(nameCell)
@@ -706,14 +709,20 @@ describe('H1-R4-2 复审：行内按钮不冒泡行级手势', () => {
     fireEvent.click(connectButton)
     expect(onConnect).toHaveBeenCalledTimes(2)
 
-    // Space 落在编辑/星标/更多/复制上：不接通、不打开行菜单、不选中行
-    //（行级 Enter/Space 处理器只接管行本身，排除假绿）。
+    // Space 落在编辑/星标/更多/复制上：只断言不触发行级动作（不接通、
+    // 不选中行）；按钮自身菜单/双击等语义不在本用例范围。keydown 未被
+    // 行级处理器取消（返回 true），保留按钮原生激活。
     for (const name of ['编辑', '收藏', '更多操作', '复制地址']) {
       const button = within(row).getByRole('button', { name })
       expect(fireEvent.keyDown(button, { key: ' ' })).toBe(true)
     }
     expect(onConnect).toHaveBeenCalledTimes(2)
-    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.querySelector('.ledger-table tbody tr.selected')).toBeNull()
+
+    // 补证一次按钮原生 click 派生：编辑按钮动作仍可达，且不选中行。
+    const editButton = within(row).getByRole('button', { name: '编辑' })
+    fireEvent.click(editButton)
+    expect(onEdit).toHaveBeenCalledTimes(1)
     expect(document.querySelector('.ledger-table tbody tr.selected')).toBeNull()
   })
 })
