@@ -267,9 +267,13 @@ describe('R3 M2/M3/M6：网格线、字号与次级文字', () => {
     }
   })
 
-  it('R3-1：页签溢出按钮计数 12px；面板主机/空态次级文字 --dim-strong 两主题 ≥4.5:1', () => {
+  it('R3-1：页签溢出按钮计数 --dim-strong 12px；面板主机/空态次级文字 --dim-strong 两主题对 cell/sel ≥4.5:1', () => {
     expect(declarationValue(ruleBody(COMPONENTS, '.tab-overflow-btn'), 'font')).toBe(
       '12px/1 var(--font-ui)',
+    )
+    // 计数文字继承按钮 color：--dim 对暗色 --cell 仅 4.47:1，必须为 --dim-strong。
+    expect(declarationValue(ruleBody(COMPONENTS, '.tab-overflow-btn'), 'color')).toBe(
+      'var(--dim-strong)',
     )
     for (const selector of ['.tab-overflow-host', '.tab-overflow-empty']) {
       expect(declarationValue(ruleBody(COMPONENTS, selector), 'color'), selector).toBe(
@@ -280,10 +284,13 @@ describe('R3 M2/M3/M6：网格线、字号与次级文字', () => {
       ['dark', DARK],
       ['light', LIGHT],
     ] as const) {
-      expect(
-        contrast(vars['--dim-strong'], vars['--cell']),
-        `${name} dim-strong/cell`,
-      ).toBeGreaterThanOrEqual(4.5)
+      // 计数文字可落在常驻 --cell 或 hover/展开 --sel 两种底色上。
+      for (const bg of ['--cell', '--sel'] as const) {
+        expect(
+          contrast(vars['--dim-strong'], vars[bg]),
+          `${name} dim-strong/${bg}`,
+        ).toBeGreaterThanOrEqual(4.5)
+      }
     }
   })
 })

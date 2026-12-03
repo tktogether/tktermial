@@ -642,3 +642,78 @@ describe('H1 R4：键盘入口与“更多”触发元素', () => {
     expect(screen.getByRole('menu', { name: '主机列表操作' })).toBeTruthy()
   })
 })
+
+describe('H1-R4-2 复审：行内按钮不冒泡行级手势', () => {
+  it('行内按钮右键/双击不打开行菜单、不接通；行与单元格仍保持行行为', () => {
+    const onConnect = vi.fn()
+    const onEdit = vi.fn()
+    render(<Harness onConnect={onConnect} onEdit={onEdit} />)
+    const row = screen.getByTestId('ledger-b1')
+    const inlineButtons = [
+      within(row).getByRole('button', { name: '连接' }),
+      within(row).getByRole('button', { name: '编辑' }),
+      within(row).getByRole('button', { name: '收藏' }),
+      within(row).getByRole('button', { name: '更多操作' }),
+      within(row).getByRole('button', { name: '复制地址' }),
+    ]
+
+    // Shift+F10/菜单键之外的指针路径：右键行内按钮既不开整行菜单，也不
+    // 冒泡到滚动区开空白菜单。
+    for (const button of inlineButtons) {
+      fireEvent.contextMenu(button)
+      expect(screen.queryByRole('menu')).toBeNull()
+    }
+    for (const button of inlineButtons) fireEvent.doubleClick(button)
+    expect(onConnect).not.toHaveBeenCalled()
+    expect(onEdit).not.toHaveBeenCalled()
+
+    // 行本身行为保持：右键开行菜单，双击接通。
+    fireEvent.contextMenu(row)
+    const menu = screen.getByRole('menu', { name: '主机操作' })
+    expect(within(menu).getAllByRole('menuitem')).toHaveLength(4)
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    fireEvent.doubleClick(row)
+    expect(onConnect).toHaveBeenCalledTimes(1)
+
+    // 单元格（非按钮）仍属于行手势范围：右键/双击照常（守卫只排除按钮，
+    // 不退回 e.target===e.currentTarget 导致单元格失效）。
+    const nameCell = row.querySelector('td') as HTMLElement
+    fireEvent.contextMenu(nameCell)
+    expect(screen.getByRole('menu', { name: '主机操作' })).toBeTruthy()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    fireEvent.doubleClick(nameCell)
+    expect(onConnect).toHaveBeenCalledTimes(2)
+  })
+
+  it('行内“连接”按钮 Enter/Space 各单次接通；Space 在行内按钮不触发行级动作', () => {
+    const onConnect = vi.fn()
+    const onEdit = vi.fn()
+    render(<Harness onConnect={onConnect} onEdit={onEdit} />)
+    const row = screen.getByTestId('ledger-b1')
+    const connectButton = within(row).getByRole('button', { name: '连接' })
+
+    // jsdom 不合成按钮原生激活：keydown 未被取消（返回 true）后补发浏览器
+    // 原生派生的 click；整条链路只允许一次 onConnect（行级 Enter 不重复）。
+    expect(fireEvent.keyDown(connectButton, { key: 'Enter' })).toBe(true)
+    expect(onConnect).not.toHaveBeenCalled()
+    fireEvent.click(connectButton)
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onConnect.mock.calls[0][0].id).toBe('b1')
+
+    expect(fireEvent.keyDown(connectButton, { key: ' ' })).toBe(true)
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    fireEvent.click(connectButton)
+    expect(onConnect).toHaveBeenCalledTimes(2)
+
+    // Space 落在编辑/星标/更多/复制上：不接通、不打开行菜单、不选中行
+    //（行级 Enter/Space 处理器只接管行本身，排除假绿）。
+    for (const name of ['编辑', '收藏', '更多操作', '复制地址']) {
+      const button = within(row).getByRole('button', { name })
+      expect(fireEvent.keyDown(button, { key: ' ' })).toBe(true)
+    }
+    expect(onConnect).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.querySelector('.ledger-table tbody tr.selected')).toBeNull()
+  })
+})

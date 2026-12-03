@@ -191,6 +191,12 @@ export default function LedgerTable(props: LedgerTableProps) {
     openRowMenuAt(bookmark, e.currentTarget, e.clientX, e.clientY, fromMore)
   }
 
+  /** 行级指针手势守卫（H1-R4-2 复审）：事件源自行内按钮（连接/编辑/收藏/
+   * 更多/复制）时不得冒泡成整行右键菜单或整行双击接通；单元格/文本等其余
+   * 行内区域保持行行为。 */
+  const fromInlineButton = (e: React.MouseEvent<HTMLElement>): boolean =>
+    e.target instanceof Element && e.target.closest('button') !== null
+
   /** "更多"按钮：同钮再次点击关闭，其余情况切到该行菜单。pointerdown 与
    * click 都由 ContextMenu 的触发元素排除跳过，最终以本函数为准（I2）。 */
   const toggleMoreMenu = (
@@ -433,9 +439,21 @@ export default function LedgerTable(props: LedgerTableProps) {
                     tabIndex={b.id === rovingRowId ? 0 : -1}
                     onClick={() => props.onSelect(b)}
                     // 双击直接连接（Round 9）：与行内"连接"按钮/图签"接通"
-                    // 同一连接流（App connectBookmark 含代际守卫）。
-                    onDoubleClick={() => props.onConnect(b)}
-                    onContextMenu={(e) => openRowMenu(b, e, false)}
+                    // 同一连接流（App connectBookmark 含代际守卫）。行内按钮
+                    // 双击不接通（H1-R4-2 复审：按钮自身动作优先）。
+                    onDoubleClick={(e) => {
+                      if (fromInlineButton(e)) return
+                      props.onConnect(b)
+                    }}
+                    // 行右键菜单（H1）：行内按钮右键不打开整行菜单，也不
+                    // 冒泡成空白区菜单（H1-R4-2 复审）。
+                    onContextMenu={(e) => {
+                      if (fromInlineButton(e)) {
+                        e.stopPropagation()
+                        return
+                      }
+                      openRowMenu(b, e, false)
+                    }}
                     onKeyDown={(e) => onRowKeyDown(e, b)}
                   >
                     <td title={b.name}>{b.name}</td>
