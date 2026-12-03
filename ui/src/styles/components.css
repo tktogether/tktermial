@@ -3910,3 +3910,236 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   transition: opacity 200ms ease-out;
 }
 .cursor-beacon-hint.is-visible { opacity: 1; }
+
+/* ===== 快捷命令管理（M2c Task 2） =====
+ * 面板复用设置页标题行/内容滚动语法与焦点陷阱；面板略宽以容纳
+ * 名称 + 命令摘要 + 描述 + 行内动作。全部颜色/字体走 token；0 圆角、
+ * 1px 线、深/浅主题共用。 */
+
+.overlay-panel.quick-commands-dialog {
+  width: min(680px, calc(100vw - 48px));
+  max-width: 680px;
+  height: min(680px, calc(100vh - 96px));
+  max-height: calc(100vh - 96px);
+  min-width: 0;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  border-radius: 0;
+}
+
+.quick-commands-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.quick-commands-new {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 12px;
+  font: 500 13px/1 var(--font-ui);
+}
+.quick-commands-new[aria-disabled='true'] {
+  background: var(--disabled-surface);
+  border-color: var(--line);
+  color: var(--disabled-text);
+  cursor: default;
+}
+.quick-commands-new[aria-disabled='true']:hover {
+  background: var(--disabled-surface);
+}
+
+.quick-commands-content { display: flex; flex-direction: column; }
+.quick-commands-content > * + * { margin-top: 10px; }
+
+.quick-commands-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--warn);
+  background: var(--panel);
+  font: 12px/1.6 var(--font-ui);
+  color: var(--text);
+}
+.quick-commands-banner-text { flex: 1; min-width: 0; }
+.quick-commands-banner-note {
+  flex-shrink: 0;
+  color: var(--note-text);
+}
+.quick-commands-reveal {
+  flex-shrink: 0;
+  width: auto;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  font: 12px var(--font-ui);
+}
+
+.quick-commands-summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font: 12px/1.5 var(--font-ui);
+  color: var(--note-text);
+}
+.quick-commands-limit { color: var(--warn); }
+
+.quick-commands-status {
+  margin: 0;
+  padding: 12px 0;
+  font: 13px/1.5 var(--font-ui);
+  color: var(--note-text);
+}
+
+.quick-commands-error-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.quick-commands-error-row .overlay-error { flex: 1; min-width: 0; }
+.quick-commands-retry {
+  flex-shrink: 0;
+  width: auto;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  font: 12px var(--font-ui);
+}
+
+.quick-commands-saved {
+  margin: 0;
+  font: 12px/1.5 var(--font-ui);
+  color: var(--green-text);
+}
+
+.quick-commands-empty {
+  margin: 0;
+  padding: 28px 0;
+  text-align: center;
+  font: 13px/1.6 var(--font-ui);
+  color: var(--dim-strong);
+}
+
+.quick-commands-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.quick-commands-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.quick-commands-row:last-child { border-bottom: none; }
+.quick-commands-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.quick-commands-name-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.quick-commands-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 13px/1.4 var(--font-ui);
+  color: var(--text);
+}
+.quick-commands-order {
+  flex-shrink: 0;
+  font: 11px/1.4 var(--font-mono);
+  color: var(--dim-strong);
+}
+.quick-commands-command {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 12px/1.5 var(--font-mono);
+  color: var(--dim-strong);
+}
+.quick-commands-description {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 12px/1.5 var(--font-ui);
+  color: var(--note-text);
+}
+.quick-commands-actions {
+  flex-shrink: 0;
+  display: flex;
+  gap: 2px;
+}
+.quick-commands-actions .row-btn {
+  width: 32px;
+  height: 32px;
+}
+.quick-commands-actions .row-btn[aria-disabled='true'] {
+  color: var(--disabled-text);
+  cursor: default;
+}
+.quick-commands-actions .row-btn[aria-disabled='true']:hover {
+  background: transparent;
+}
+.quick-commands-actions .quick-command-delete:hover {
+  color: var(--danger-text);
+}
+
+/* 新建/编辑表单（alertdialog）：名称 + 命令 textarea + 描述；命令/描述
+ * 等宽输入保留行结构，超过视口高度时面板内部滚动。 */
+.overlay-panel.quick-command-form {
+  width: min(560px, calc(100vw - 48px));
+  max-width: 560px;
+  max-height: calc(100vh - 96px);
+  min-width: 0;
+  gap: 12px;
+}
+.quick-command-form .btn:focus {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.quick-command-textarea {
+  min-height: 0;
+  padding: 8px 10px;
+  resize: vertical;
+  font: 12px/1.6 var(--font-mono);
+}
+.quick-command-textarea.quick-command-description-input {
+  font: 13px/1.6 var(--font-ui);
+}
+.field .quick-command-textarea[aria-invalid='true'] {
+  border-color: var(--danger-text);
+}
+.field .quick-command-textarea[aria-invalid='true']:focus {
+  border-color: var(--danger-text);
+  outline-color: var(--danger-text);
+}
+.quick-command-hint {
+  margin: 0;
+  font: 12px/1.5 var(--font-ui);
+  color: var(--note-text);
+}
+.quick-command-optional {
+  margin-left: 4px;
+  color: var(--dim-strong);
+  font-weight: 400;
+}
+

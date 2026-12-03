@@ -99,6 +99,8 @@ export interface SettingsDialogProps {
   open: boolean
   /** 关闭请求（关闭按钮/Esc/背板）。 */
   onClose: () => void
+  /** 打开快捷命令管理覆盖层（M2c Task 2）；缺省不渲染该分区入口。 */
+  onOpenQuickCommands?: () => void
 }
 
 /** 「关闭主窗口时」三选项（F3）：顺序=每次询问 → 最小化到系统托盘 → 直接
@@ -110,9 +112,18 @@ const WINDOW_CLOSE_OPTIONS: readonly { value: WindowCloseMode; labelKey: string 
 ]
 
 /** 设置覆盖层：关闭即卸载，避免草稿/异步状态跨会话残留。 */
-export default function SettingsDialog({ open, onClose }: SettingsDialogProps) {
+export default function SettingsDialog({
+  open,
+  onClose,
+  onOpenQuickCommands,
+}: SettingsDialogProps) {
   if (!open) return null
-  return <SettingsDialogPanel onClose={onClose} />
+  return (
+    <SettingsDialogPanel
+      onClose={onClose}
+      onOpenQuickCommands={onOpenQuickCommands}
+    />
+  )
 }
 
 interface SettingsSectionProps {
@@ -202,7 +213,13 @@ function parseBandwidthInput(raw: string): number | null {
   return isTransferBandwidth(value) ? value : null
 }
 
-function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
+function SettingsDialogPanel({
+  onClose,
+  onOpenQuickCommands,
+}: {
+  onClose: () => void
+  onOpenQuickCommands?: () => void
+}) {
   const { t } = useTranslation()
   const { theme, setTheme } = useTheme()
   const idSeed = useId()
@@ -1532,6 +1549,37 @@ function SettingsDialogPanel({ onClose }: { onClose: () => void }) {
               </div>
             </div>
           </SettingsSection>
+
+          {/* 快捷命令管理入口（M2c Task 2）：与管理覆盖层共用数据与文案；
+           * 设置页只提供稳定入口，不内嵌列表。 */}
+          {onOpenQuickCommands !== undefined && (
+            <SettingsSection
+              id="quickCommands"
+              title={t('quickCommands.title')}
+              effect={t('settings.effectImmediate')}
+            >
+              <div className="settings-row settings-row-block">
+                <div className="settings-row-text">
+                  <span className="settings-label">
+                    {t('settings.quickCommandsLabel')}
+                  </span>
+                  <p className="settings-description">
+                    {t('settings.quickCommandsHint')}
+                  </p>
+                </div>
+                <div className="settings-action-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary settings-action-primary"
+                    data-testid="settings-quick-commands-open"
+                    onClick={onOpenQuickCommands}
+                  >
+                    {t('settings.quickCommandsOpen')}
+                  </button>
+                </div>
+              </div>
+            </SettingsSection>
+          )}
 
           <SettingsSection
             id="transfer"

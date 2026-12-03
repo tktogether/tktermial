@@ -35,6 +35,7 @@ import {
   Sun,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react'
 import brandMark from './assets/brand-mark.svg'
 import BookmarkTree from './features/connections/BookmarkTree'
@@ -108,6 +109,7 @@ import { clearPersistedPopoutViewContexts } from './features/sftp/sftpViewContex
 import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
 import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
+import QuickCommandManager from './features/quick-commands/QuickCommandManager'
 import UpdateAutoCheck from './features/update/UpdateAutoCheck'
 import UpdateDialog from './features/update/UpdateDialog'
 import { useUpdateStore } from './features/update/updateStore'
@@ -177,6 +179,7 @@ type Overlay =
   | { type: 'newCredential' }
   | { type: 'editCredential'; credential: CredentialSummary }
   | { type: 'settings' }
+  | { type: 'quickCommands' }
 
 /** 指纹详情目标（S5）：host:port + 完整指纹（会话当前值或已记录值）。 */
 interface FingerprintTarget {
@@ -2482,6 +2485,18 @@ function AppShell() {
           >
             <KeyRound size={16} strokeWidth={1.5} />
           </button>
+          {/* 快捷命令管理入口（M2c Task 2）：默认浏览态可见，不依赖快捷键。 */}
+          <button
+            type="button"
+            className="icon-btn"
+            data-testid="quick-commands-open"
+            aria-label={t('quickCommands.open')}
+            title={t('quickCommands.open')}
+            aria-haspopup="dialog"
+            onClick={() => setOverlay({ type: 'quickCommands' })}
+          >
+            <Zap size={16} strokeWidth={1.5} />
+          </button>
           <button
             type="button"
             className="icon-btn"
@@ -3058,7 +3073,16 @@ function AppShell() {
        * 渲染在指纹确认/确认对话框之前：alertdialog 覆盖其上并优先处理
        * Esc 与焦点。 */}
       {overlay?.type === 'settings' && (
-        <SettingsDialog open onClose={() => setOverlay(null)} />
+        <SettingsDialog
+          open
+          onClose={() => setOverlay(null)}
+          onOpenQuickCommands={() => setOverlay({ type: 'quickCommands' })}
+        />
+      )}
+      {/* 快捷命令管理（M2c Task 2）：文件头/设置页入口打开；列表、表单、
+       * 删除确认与重排全部为应用内控件，无原生弹窗。 */}
+      {overlay?.type === 'quickCommands' && (
+        <QuickCommandManager open onClose={() => setOverlay(null)} />
       )}
       {/* 全局传输总览（F3 Task 2）：所有主机的活动/历史 + 逐项动作；
        * 打开时由 overview 队列挂载触发 reconcile；关闭不影响页签/传输。
