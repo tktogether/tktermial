@@ -55,7 +55,10 @@ use tk_core::ssh::{
     SshConfig, SshError, SshSession, TransferFingerprint,
 };
 use tk_core::model::{Bookmark, Group};
-use tk_core::store::{BookmarkStore, GroupStore, StoreError};
+use tk_core::store::{
+    BookmarkStore, GroupStore, QuickCommandStore, QuickCommandStoreError,
+    QuickCommandsRecoveryNotice, StoreError,
+};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -371,6 +374,8 @@ pub struct AppState {
     pub bookmarks: Arc<BookmarkStore>,
     /// 分组库。
     pub groups: Arc<GroupStore>,
+    /// 快捷命令库（独立文档 `quick_commands.json` 与独立写锁）。
+    pub quick_commands: Arc<QuickCommandStore>,
     /// 凭证库槽位（Mutex 串行化 unlock/create 竞态）。
     pub vault: Mutex<VaultSlot>,
     /// 修改主口令的连续失败限速状态（成功/重新解锁后清零）。
@@ -404,6 +409,12 @@ pub(crate) fn cred_error(e: CredError) -> AppError {
 
 /// `StoreError` → 命令层存储错误。
 pub(crate) fn store_error(e: tk_core::store::StoreError) -> AppError {
+    AppError::Store(e.to_string())
+}
+
+/// `QuickCommandStoreError` → 命令层存储错误（与 [`store_error`] 相同的
+/// 字符串序列化；结构化信息保留在 core 错误类型中）。
+pub(crate) fn quick_command_error(e: QuickCommandStoreError) -> AppError {
     AppError::Store(e.to_string())
 }
 
@@ -441,6 +452,26 @@ impl AppState {
             Err(e) => return Err(store_error(e)),
         };
         let groups = Arc::new(GroupStore::load(&bookmarks_path).map_err(store_error)?);
+        // 快捷命令独立文件：损坏时由 store 原样隔离为 `.bak-<ms>` 并以空列表
+        // 继续；未来版本以只读状态加载（命令写入返回错误，不隔离不覆写）。
+        // 日志只记备份文件名，不记路径/内容。
+        let quick_commands_path = data_dir.join("quick_commands.json");
+        let quick_commands = Arc::new(
+            QuickCommandStore::load(&quick_commands_path).map_err(quick_command_error)?,
+        );
+        if let Some(notice) = quick_commands.recovery_notice() {
+            log::warn!(
+                "quick_commands_recovery status=isolated backup={}",
+                notice.backup_file
+            );
+        }
+        if quick_commands.is_read_only() {
+            log::warn!(
+                "quick_commands status=read_only schema_version={} supported={}",
+                quick_commands.schema_version(),
+                tk_core::store::QUICK_COMMANDS_SCHEMA_VERSION
+            );
+        }
         let vault = if data_dir.join("vault.json").exists() {
             VaultSlot::Locked
         } else {
@@ -450,6 +481,7 @@ impl AppState {
             data_dir: data_dir.to_path_buf(),
             bookmarks,
             groups,
+            quick_commands,
             vault: Mutex::new(vault),
             master_rotation: Mutex::new(MasterRotationThrottle::default()),
             credential_reference_gate: Arc::new(RwLock::new(())),
@@ -464,6 +496,11 @@ impl AppState {
     /// 启动恢复通知（G2-01）：损坏书签被隔离时返回备份文件名/路径；否则 None。
     pub fn bookmarks_recovery_notice(&self) -> Option<BookmarksRecoveryNotice> {
         self.bookmarks_recovery.clone()
+    }
+
+    /// 启动恢复通知：快捷命令文件损坏被隔离时返回备份信息；否则 None。
+    pub fn quick_commands_recovery_notice(&self) -> Option<QuickCommandsRecoveryNotice> {
+        self.quick_commands.recovery_notice()
     }
 
     /// 装配会话服务（凭证库就绪后调用一次）。
@@ -9470,6 +9507,60 @@ mod unlock_tests {
         assert!(state.bookmarks_recovery_notice().is_none());
         assert!(state.bookmarks.list().is_empty());
         assert!(backup_names(&dir, "bookmarks.json.bak-").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 快捷命令损坏文件在启动时隔离：空列表 + 恢复通知，原文件原样备份。
+    #[test]
+    fn corrupt_quick_commands_are_isolated_on_startup_and_notice_reported() {
+        let dir = temp_dir("quick-commands-corrupt-startup");
+        let path = dir.join("quick_commands.json");
+        let corrupt = b"{\"commands\":[".to_vec();
+        std::fs::write(&path, &corrupt).expect("seed corrupt quick commands");
+
+        let state = AppState::init(&dir).expect("corrupt quick commands must not block startup");
+        assert!(state.quick_commands.list().is_empty());
+        let notice = state
+            .quick_commands_recovery_notice()
+            .expect("recovery notice for isolated file");
+        assert!(
+            notice.backup_file.starts_with("quick_commands.json.bak-"),
+            "backup name: {}",
+            notice.backup_file
+        );
+        assert_eq!(
+            Path::new(&notice.backup_path),
+            dir.join(&notice.backup_file),
+            "notice path points at the isolated backup"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(&notice.backup_file)).expect("read isolated backup"),
+            corrupt,
+            "isolated backup keeps the original bytes"
+        );
+        assert!(!path.exists(), "corrupt file moved aside");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 快捷命令未来版本：启动成功、只读、不隔离、不覆写。
+    #[test]
+    fn future_quick_commands_schema_loads_read_only_without_overwrite() {
+        let dir = temp_dir("quick-commands-future-startup");
+        let path = dir.join("quick_commands.json");
+        let future = br#"{"schema_version":2,"commands":{"future":"shape"}}"#.to_vec();
+        std::fs::write(&path, &future).expect("seed future quick commands");
+
+        let state = AppState::init(&dir).expect("future schema must not block startup");
+        assert!(state.quick_commands.is_read_only());
+        assert_eq!(state.quick_commands.schema_version(), 2);
+        assert!(state.quick_commands.list().is_empty());
+        assert!(state.quick_commands_recovery_notice().is_none());
+        assert!(backup_names(&dir, "quick_commands.json.bak-").is_empty());
+        assert_eq!(
+            std::fs::read(&path).expect("read future file"),
+            future,
+            "future file must not be overwritten"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

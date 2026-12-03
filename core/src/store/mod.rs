@@ -1,4 +1,4 @@
-//! 本地持久化层：书签与分组。
+//! 本地持久化层：书签、分组与快捷命令。
 //!
 //! 落盘策略（计划固定）：serde_json + 原子写（先写同目录临时文件并刷盘，
 //! 再 rename 覆盖目标文件），存储路径由调用方传入。
@@ -10,6 +10,9 @@
 //! 用旧内存副本把已置空的引用写回；两个 store 的全部变更与落盘都在同一
 //! 文档锁内完成，并发写盘不会互相覆盖（同时免去 save 的重复读盘）。
 //!
+//! 快捷命令使用独立文件 `quick_commands.json` 与独立文档/写锁，见
+//! [`quick_commands`]。
+//!
 //! 各 store 的统一语义：
 //! - `load`：文件缺失时得到空存储（首次启动引导）；文件存在但无法解析时
 //!   返回 [`StoreError::Corrupt`]；同进程内同路径重复加载复用已加载文档。
@@ -19,9 +22,16 @@
 
 mod bookmarks;
 mod groups;
+mod quick_commands;
 
 pub use bookmarks::BookmarkStore;
 pub use groups::GroupStore;
+pub use quick_commands::{
+    MAX_QUICK_COMMANDS, MAX_QUICK_COMMAND_CHARS, MAX_QUICK_COMMAND_DESCRIPTION_CHARS,
+    MAX_QUICK_COMMAND_NAME_CHARS, QUICK_COMMANDS_SCHEMA_VERSION, QuickCommandStore,
+    QuickCommandStoreError, QuickCommandValidationError, QuickCommandsRecoveryNotice,
+    validate_quick_command, validate_quick_commands,
+};
 
 use std::collections::HashMap;
 use std::io::Write;

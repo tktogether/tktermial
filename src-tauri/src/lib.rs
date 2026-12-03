@@ -144,6 +144,12 @@ pub fn run() {
       store_commands::groups_list,
       store_commands::groups_upsert,
       store_commands::groups_delete,
+      // 快捷命令（M2c B2-B1）：独立 quick_commands.json
+      store_commands::quick_commands_list,
+      store_commands::quick_commands_upsert,
+      store_commands::quick_commands_delete,
+      store_commands::quick_commands_reorder,
+      store_commands::quick_commands_recovery_notice,
       store_commands::credentials_list,
       store_commands::credentials_add,
       store_commands::credentials_update,

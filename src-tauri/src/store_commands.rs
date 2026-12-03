@@ -1,9 +1,11 @@
 //! Task 11：台账/目录/凭证库的 Tauri 薄封装命令（tk_core store 直通）。
 //!
-//! 业务逻辑一律在 tk_core（书签/分组共享 StoreDoc；凭证 age 加密库），本层
-//! 不新增语义：
+//! 业务逻辑一律在 tk_core（书签/分组共享 StoreDoc；快捷命令独立文档；
+//! 凭证 age 加密库），本层不新增语义：
 //! - 书签/分组：`BookmarkStore` / `GroupStore` 方法直通（upsert/delete 立即
 //!   原子落盘；id 由前端生成，编辑复用原 id）；
+//! - 快捷命令：`QuickCommandStore` 直通（校验/排序/损坏隔离/未来版本只读
+//!   均在 core；命令正文不写日志、不回传错误信息）；
 //! - 凭证：经 [`AppState`] 的 vault 槽位（解锁后可用）——`credentials_add`
 //!   后端生成 id（避免前端注入已存在 id 覆盖既有凭证），秘密仅本次上行写入
 //!   加密库；`credentials_list` 只回传 summary（名称 + 认证类别名），
@@ -11,10 +13,13 @@
 
 use tauri::State;
 use tk_core::credentials::{Credential, CredentialKind};
-use tk_core::model::{Bookmark, Group};
+use tk_core::model::{Bookmark, Group, QuickCommand};
+use tk_core::store::QuickCommandsRecoveryNotice;
 use zeroize::Zeroizing;
 
-use crate::commands::{AppState, CredentialDeleteResult, CredentialSummary, store_error};
+use crate::commands::{
+    AppState, CredentialDeleteResult, CredentialSummary, quick_command_error, store_error,
+};
 use crate::session::AppError;
 
 /// 凭证新增载荷：秘密仅本次保存上行（Password secret / Key pem + 可选
@@ -78,6 +83,62 @@ pub fn groups_upsert(group: Group, state: State<'_, AppState>) -> Result<(), App
 #[tauri::command]
 pub fn groups_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
     state.groups.delete(id).map_err(store_error)
+}
+
+// —— 快捷命令 ——
+
+/// 全部快捷命令（按 `sort_order` 升序；未来版本只读时为空列表）。
+#[tauri::command]
+pub fn quick_commands_list(state: State<'_, AppState>) -> Vec<QuickCommand> {
+    state.quick_commands.list()
+}
+
+/// 新增或按 id 覆盖快捷命令，并立即原子落盘。
+///
+/// 校验（名称/命令非空、长度上限、总条数、重名）由 core 完成；失败不写盘，
+/// 错误以既有 store 错误字符串返回。`sort_order` 由存储维护（新条目追加、
+/// 更新保留原位置）。
+#[tauri::command]
+pub fn quick_commands_upsert(
+    command: QuickCommand,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state
+        .quick_commands
+        .upsert(command)
+        .map_err(quick_command_error)
+}
+
+/// 按 id 删除快捷命令（幂等）；删除后 `sort_order` 连续化。
+#[tauri::command]
+pub fn quick_commands_delete(
+    id: uuid::Uuid,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state
+        .quick_commands
+        .delete(id)
+        .map_err(quick_command_error)
+}
+
+/// 按 id 顺序重排快捷命令；`ids` 必须与当前集合完全一致（否则拒绝且不写盘）。
+#[tauri::command]
+pub fn quick_commands_reorder(
+    ids: Vec<uuid::Uuid>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state
+        .quick_commands
+        .reorder(&ids)
+        .map_err(quick_command_error)
+}
+
+/// 启动时快捷命令文件损坏隔离的恢复通知（未隔离为 None）。
+#[tauri::command]
+pub fn quick_commands_recovery_notice(
+    state: State<'_, AppState>,
+) -> Option<QuickCommandsRecoveryNotice> {
+    state.quick_commands_recovery_notice()
 }
 
 // —— 凭证 ——
