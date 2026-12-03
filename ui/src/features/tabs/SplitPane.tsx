@@ -92,6 +92,9 @@ export default function SplitPane({
         return (
           <div
             key={tab.id}
+            id={`tabpanel-${tab.id}`}
+            role="tabpanel"
+            aria-labelledby={`tab-${tab.id}`}
             data-testid={`tab-body-${tab.id}`}
             className="tab-body"
             style={{

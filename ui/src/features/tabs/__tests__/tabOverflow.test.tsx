@@ -1,0 +1,458 @@
+//! 页签溢出（2026-12-03 spec §1；2026-12-04 裁定 U5/U8/U11）：
+//! 滚动条带 + 固定溢出按钮 + 独立非模态面板。
+//!
+//! 覆盖：徽标/精确 aria-label、面板宽度与 max-height、内部滚动、搜索过滤与
+//! aria-live 空态、当前项 aria-current、行内关闭/点击激活、实时更新、
+//! alertdialog 让位、搜索框键盘边界（Home/End 保持光标，ArrowDown/Enter/Tab
+//! 进列表）、IME、行键盘 Up/Down/Home/End/Enter/Delete、外部点击/Esc 回焦、
+//! 纯 deltaY 横滚、活动页签滚入可见、边缘渐变。
+
+import { beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import TabBar, { type TabBarProps } from '../TabBar'
+import { useWorkspace, type Tab } from '../../../stores/workspace'
+import { failureForCode, type SessionKind } from '../../terminal/session'
+import '../../../i18n'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+
+const SSH_KIND: SessionKind = { Ssh: { bookmark_id: 'bm-1' } }
+
+interface PaneSpec {
+  title: string
+  host?: string
+  kind?: SessionKind
+  status?: 'established' | 'failed' | 'disconnected'
+}
+
+function makeTabs(specs: PaneSpec[]): Array<{ tabId: string; paneId: string }> {
+  useWorkspace.setState({ tabs: [], activeTabId: null })
+  return specs.map((spec, index) => {
+    const { tabId, paneId } = useWorkspace.getState().openTab({
+      title: spec.title,
+      hostPort: spec.host ?? '10.0.0.1:22',
+      authLabel: '口令',
+      bookmarkId: null,
+      kind: spec.kind ?? SSH_KIND,
+    })
+    if (spec.status === 'failed') {
+      useWorkspace
+        .getState()
+        .setPaneFailed(tabId, paneId, failureForCode('timeout', 'ssh connect failed: timeout'))
+    } else {
+      useWorkspace.getState().setPaneSession(tabId, paneId, `s-${index}`)
+      if (spec.status === 'disconnected') {
+        useWorkspace
+          .getState()
+          .setPaneDisconnected(
+            tabId,
+            paneId,
+            failureForCode('remote_channel_closed', 'remote channel closed'),
+          )
+      }
+    }
+    return { tabId, paneId }
+  })
+}
+
+function currentTabs(): Tab[] {
+  return useWorkspace.getState().tabs
+}
+
+function renderBar(
+  overrides: Partial<TabBarProps> = {},
+  tabs: Tab[] = currentTabs(),
+  activeTabId: string | null = null,
+) {
+  return render(
+    <TabBar
+      tabs={tabs}
+      activeTabId={activeTabId}
+      onSelect={vi.fn()}
+      onClose={vi.fn()}
+      onReconnect={vi.fn()}
+      onCloseOthers={vi.fn()}
+      onCloseRight={vi.fn()}
+      {...overrides}
+    />,
+  )
+}
+
+const overflowButton = (): HTMLElement => screen.getByTestId('tab-overflow-btn')
+const panelElement = (): HTMLElement => screen.getByTestId('tab-overflow-panel')
+const rowButtons = (): HTMLButtonElement[] =>
+  Array.from(
+    screen
+      .getByTestId('tab-overflow-list')
+      .querySelectorAll<HTMLButtonElement>('.tab-overflow-main'),
+  )
+const openPanel = (): void => {
+  fireEvent.click(overflowButton())
+}
+
+let scrollCalls: HTMLElement[] = []
+
+beforeAll(() => {
+  // jsdom 不实现 scrollIntoView：记录调用元素按行为断言。
+  HTMLElement.prototype.scrollIntoView = vi.fn(function (this: HTMLElement) {
+    scrollCalls.push(this)
+  })
+})
+
+beforeEach(() => {
+  useWorkspace.setState({ tabs: [], activeTabId: null })
+  scrollCalls = []
+  vi.clearAllMocks()
+})
+
+afterEach(() => {
+  cleanup()
+})
+
+describe('溢出按钮与徽标', () => {
+  it('页签存在时始终显示；徽标精确计数（>99 为 99+），aria-label 含精确数', () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+    ])
+    const { unmount } = renderBar({}, currentTabs(), ids[0].tabId)
+    const button = overflowButton()
+    expect(button.getAttribute('aria-label')).toBe('全部页签，共 2 个页签')
+    expect(button.getAttribute('aria-haspopup')).toBe('dialog')
+    expect(button.getAttribute('aria-controls')).toBe('tab-overflow-panel')
+    expect(button.getAttribute('aria-expanded')).toBe('false')
+    expect(button.querySelector('.tab-count')?.textContent).toBe('2')
+    fireEvent.click(button)
+    expect(button.getAttribute('aria-expanded')).toBe('true')
+    unmount()
+
+    const many = makeTabs(
+      Array.from({ length: 100 }, (_, index) => ({ title: `t-${index}` })),
+    )
+    renderBar({}, currentTabs(), many[0].tabId)
+    const dense = overflowButton()
+    expect(dense.querySelector('.tab-count')?.textContent).toBe('99+')
+    expect(dense.getAttribute('aria-label')).toContain('100')
+  })
+})
+
+describe('溢出面板尺寸与搜索', () => {
+  it('30 个页签：320px 夹紧宽度、max-height 受限、列表内部滚动、搜索自动聚焦与过滤', () => {
+    const ids = makeTabs(
+      Array.from({ length: 30 }, (_, index) => ({
+        title: `web-${String(index + 1).padStart(2, '0')}`,
+      })),
+    )
+    const onSelect = vi.fn()
+    renderBar({ onSelect }, currentTabs(), ids[4].tabId)
+    openPanel()
+
+    // 非模态对话框（无 aria-modal），宽度按视口夹紧。
+    const panel = screen.getByRole('dialog', { name: '全部页签' })
+    expect(panel.hasAttribute('aria-modal')).toBe(false)
+    // jsdom 会把 calc() 归一为 "-8px + 100vw"；断言夹紧表达式本身。
+    expect(panel.style.width).toContain('min(320px')
+    expect(panel.style.width).toContain('100vw')
+    expect(panel.style.maxHeight).toBe('min(60vh, 480px)')
+    expect(screen.getByTestId('tab-overflow-list').className).toContain('tab-overflow-list')
+    expect(rowButtons()).toHaveLength(30)
+
+    const search = screen.getByTestId('tab-overflow-search')
+    expect(document.activeElement).toBe(search)
+
+    fireEvent.change(search, { target: { value: 'web-30' } })
+    expect(rowButtons()).toHaveLength(1)
+    expect(screen.getByTestId('tab-overflow-list').textContent).toContain('web-30')
+
+    // 主机同为主字段。
+    fireEvent.change(search, { target: { value: '10.0.0.1' } })
+    expect(rowButtons()).toHaveLength(30)
+
+    fireEvent.change(search, { target: { value: '无此页签' } })
+    expect(rowButtons()).toHaveLength(0)
+    const empty = screen.getByTestId('tab-overflow-empty')
+    expect(empty.textContent).toBe('没有匹配的页签')
+    expect(empty.getAttribute('aria-live')).toBe('polite')
+
+    fireEvent.change(search, { target: { value: 'web-30' } })
+    fireEvent.click(rowButtons()[0])
+    expect(onSelect).toHaveBeenCalledWith(ids[29].tabId)
+    expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
+    expect(document.activeElement).toBe(overflowButton())
+  })
+
+  it('页签数 ≤8 不显示搜索框；9 个起显示', () => {
+    const eight = makeTabs(
+      Array.from({ length: 8 }, (_, index) => ({ title: `web-${index + 1}` })),
+    )
+    const { unmount } = renderBar({}, currentTabs(), eight[0].tabId)
+    openPanel()
+    expect(screen.queryByTestId('tab-overflow-search')).toBeNull()
+    unmount()
+
+    const nine = makeTabs(
+      Array.from({ length: 9 }, (_, index) => ({ title: `web-${index + 1}` })),
+    )
+    renderBar({}, currentTabs(), nine[0].tabId)
+    openPanel()
+    expect(screen.getByTestId('tab-overflow-search')).toBeTruthy()
+  })
+})
+
+describe('溢出面板行与焦点', () => {
+  it('当前项高亮/aria-current/「当前」；打开时当前项滚入可见', () => {
+    const ids = makeTabs(
+      Array.from({ length: 30 }, (_, index) => ({ title: `web-${index + 1}` })),
+    )
+    scrollCalls = []
+    renderBar({}, currentTabs(), ids[10].tabId)
+    openPanel()
+
+    const rows = rowButtons()
+    expect(rows[10].getAttribute('aria-current')).toBe('true')
+    expect(rows[10].className).toContain('tab-overflow-main')
+    expect(rows[10].textContent).toContain('当前')
+    expect(rows[9].hasAttribute('aria-current')).toBe(false)
+    expect(scrollCalls).toContain(rows[10])
+  })
+
+  it('行尾关闭不激活且面板保留；点击行激活并关闭、回焦溢出按钮', () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+      { title: 'web-03' },
+    ])
+    const onSelect = vi.fn()
+    const onClose = vi.fn()
+    renderBar({ onSelect, onClose }, currentTabs(), ids[0].tabId)
+    openPanel()
+
+    const closeBtn = screen.getByTestId(`tab-overflow-close-${ids[2].tabId}`)
+    expect(closeBtn.getAttribute('aria-label')).toBe('关闭 web-03')
+    fireEvent.click(closeBtn)
+    expect(onClose).toHaveBeenCalledWith(ids[2].tabId)
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(panelElement()).toBeTruthy()
+
+    fireEvent.click(rowButtons()[1])
+    expect(onSelect).toHaveBeenCalledWith(ids[1].tabId)
+    expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
+    expect(document.activeElement).toBe(overflowButton())
+  })
+
+  it('面板打开期间页签集合变化时列表实时更新', () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+      { title: 'web-03' },
+    ])
+    const { rerender } = renderBar({}, currentTabs(), ids[0].tabId)
+    openPanel()
+    expect(rowButtons()).toHaveLength(3)
+
+    rerender(
+      <TabBar
+        tabs={currentTabs().filter((tab) => tab.id !== ids[1].tabId)}
+        activeTabId={ids[0].tabId}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+        onReconnect={vi.fn()}
+        onCloseOthers={vi.fn()}
+        onCloseRight={vi.fn()}
+      />,
+    )
+    expect(rowButtons()).toHaveLength(2)
+    expect(screen.getByTestId('tab-overflow-list').textContent).not.toContain('web-02')
+  })
+
+  it('alertdialog 打开时面板自动关闭', async () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+    ])
+    renderBar({}, currentTabs(), ids[0].tabId)
+    openPanel()
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'alertdialog')
+    document.body.appendChild(dialog)
+    await waitFor(() => expect(screen.queryByTestId('tab-overflow-panel')).toBeNull())
+    dialog.remove()
+  })
+
+  it('搜索框：Home/End/ArrowUp 保持光标；ArrowDown/Enter/Tab 进列表；IME 不处理', () => {
+    const ids = makeTabs(
+      Array.from({ length: 9 }, (_, index) => ({ title: `web-${index + 1}` })),
+    )
+    renderBar({}, currentTabs(), ids[0].tabId)
+    openPanel()
+    const search = screen.getByTestId('tab-overflow-search')
+    expect(document.activeElement).toBe(search)
+
+    for (const key of ['Home', 'End', 'ArrowUp']) {
+      const notBlocked = fireEvent.keyDown(search, { key })
+      expect(notBlocked).toBe(true)
+      expect(document.activeElement).toBe(search)
+    }
+
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(rowButtons()[0])
+
+    search.focus()
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(document.activeElement).toBe(rowButtons()[0])
+    expect(panelElement()).toBeTruthy()
+
+    search.focus()
+    const tabNotBlocked = fireEvent.keyDown(search, { key: 'Tab' })
+    expect(tabNotBlocked).toBe(false)
+    expect(document.activeElement).toBe(rowButtons()[0])
+
+    search.focus()
+    const imeNotBlocked = fireEvent.keyDown(search, { key: 'Enter', isComposing: true })
+    expect(imeNotBlocked).toBe(true)
+    expect(document.activeElement).toBe(search)
+  })
+
+  it('行键盘 Up/Down/Home/End/Enter；Delete 关闭聚焦行且面板保留', () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+      { title: 'web-03' },
+    ])
+    const onSelect = vi.fn()
+    const onClose = vi.fn()
+    renderBar({ onSelect, onClose }, currentTabs(), ids[0].tabId)
+    openPanel()
+    const rows = rowButtons()
+    expect(document.activeElement).toBe(rows[0])
+
+    fireEvent.keyDown(rows[0], { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(rows[1])
+    fireEvent.keyDown(rows[1], { key: 'End' })
+    expect(document.activeElement).toBe(rows[2])
+    fireEvent.keyDown(rows[2], { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(rows[0])
+    fireEvent.keyDown(rows[0], { key: 'End' })
+    expect(document.activeElement).toBe(rows[2])
+    fireEvent.keyDown(rows[2], { key: 'Home' })
+    expect(document.activeElement).toBe(rows[0])
+    fireEvent.keyDown(rows[0], { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(rows[2])
+
+    fireEvent.keyDown(rows[2], { key: 'Delete' })
+    expect(onClose).toHaveBeenCalledWith(ids[2].tabId)
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(panelElement()).toBeTruthy()
+
+    // Enter 激活当前聚焦行并关闭。
+    rowButtons()[1].focus()
+    fireEvent.keyDown(rowButtons()[1], { key: 'Enter' })
+    expect(onSelect).toHaveBeenCalledWith(ids[1].tabId)
+    expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
+  })
+
+  it('Esc 关闭回焦溢出按钮；外部点击关闭不激活', () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+    ])
+    const onSelect = vi.fn()
+    renderBar({ onSelect }, currentTabs(), ids[0].tabId)
+
+    openPanel()
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+    expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
+    expect(document.activeElement).toBe(overflowButton())
+
+    openPanel()
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByTestId('tab-overflow-panel')).toBeNull()
+    expect(onSelect).not.toHaveBeenCalled()
+  })
+
+  it('标题 title/ellipsis 回退：空标题用主机，再无则「未命名页签」', () => {
+    const ids = makeTabs([
+      { title: '', host: 'host-a:22' },
+      { title: '', host: '' },
+    ])
+    renderBar({}, currentTabs(), ids[0].tabId)
+    expect(screen.getByTestId(`tab-${ids[0].tabId}`).getAttribute('title')).toBe('host-a:22')
+    expect(screen.getByTestId(`tab-${ids[0].tabId}`).textContent).toContain('host-a:22')
+    expect(screen.getByTestId(`tab-${ids[1].tabId}`).getAttribute('title')).toBe('未命名页签')
+
+    fireEvent.click(overflowButton())
+    const rows = rowButtons()
+    expect(rows[0].getAttribute('title')).toBe('host-a:22')
+    expect(rows[1].getAttribute('title')).toBe('未命名页签')
+  })
+})
+
+describe('条带滚轮与滚动', () => {
+  it('纯 deltaY 转横滚并阻止默认；deltaX/Shift 与组合增量交原生', () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+    ])
+    renderBar({}, currentTabs(), ids[0].tabId)
+    const strip = screen.getByRole('tablist')
+
+    const notBlocked = fireEvent.wheel(strip, { deltaY: 120 })
+    expect(notBlocked).toBe(false)
+    expect(strip.scrollLeft).toBe(120)
+
+    const shiftNotBlocked = fireEvent.wheel(strip, { deltaY: 120, shiftKey: true })
+    expect(shiftNotBlocked).toBe(true)
+    expect(strip.scrollLeft).toBe(120)
+
+    const horizontal = fireEvent.wheel(strip, { deltaX: 40, deltaY: 0 })
+    expect(horizontal).toBe(true)
+
+    const mixed = fireEvent.wheel(strip, { deltaX: 20, deltaY: 30 })
+    expect(mixed).toBe(true)
+    expect(strip.scrollLeft).toBe(120)
+  })
+
+  it('活动页签变化时滚入可见（block/inline: nearest）', () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+    ])
+    const props = (activeTabId: string): TabBarProps => ({
+      tabs: currentTabs(),
+      activeTabId,
+      onSelect: vi.fn(),
+      onClose: vi.fn(),
+      onReconnect: vi.fn(),
+      onCloseOthers: vi.fn(),
+      onCloseRight: vi.fn(),
+    })
+    const { rerender } = render(<TabBar {...props(ids[0].tabId)} />)
+    const target = screen.getByTestId(`tab-${ids[1].tabId}`)
+    const scrollSpy = vi.fn()
+    target.scrollIntoView = scrollSpy
+
+    rerender(<TabBar {...props(ids[1].tabId)} />)
+    expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' })
+  })
+
+  it('条带可滚时显示边缘渐变提示', () => {
+    const ids = makeTabs([
+      { title: 'web-01' },
+      { title: 'web-02' },
+    ])
+    const { container } = renderBar({}, currentTabs(), ids[0].tabId)
+    const strip = screen.getByRole('tablist')
+    Object.defineProperty(strip, 'scrollWidth', { value: 900, configurable: true })
+    Object.defineProperty(strip, 'clientWidth', { value: 300, configurable: true })
+
+    fireEvent.scroll(strip)
+    expect(container.querySelector('.tab-strip-fade-right')).toBeTruthy()
+    expect(container.querySelector('.tab-strip-fade-left')).toBeNull()
+
+    strip.scrollLeft = 600
+    fireEvent.scroll(strip)
+    expect(container.querySelector('.tab-strip-fade-left')).toBeTruthy()
+    expect(container.querySelector('.tab-strip-fade-right')).toBeNull()
+  })
+})

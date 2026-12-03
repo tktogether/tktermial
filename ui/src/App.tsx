@@ -18,7 +18,7 @@
 //!   Ctrl/Cmd+\ 分屏（主区纵向二分）；输入框聚焦时仍生效，覆盖层打开时
 //!   不接管（表单优先）。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   ArrowRightLeft,
@@ -514,6 +514,16 @@ function AppShell() {
   const [convertBusy, setConvertBusy] = useState(false)
   const [convertError, setConvertError] = useState<string | null>(null)
   const [convertNotice, setConvertNotice] = useState<string | null>(null)
+  // 关闭其他/关闭右侧的批量确认（2026-12-03 spec §2；2026-12-04 裁定 U1）：
+  // App 持有意图快照（kind/anchor/targetIds）与 ConfirmDialog；TabBar 只发
+  // 意图。目标 >1 时先确认，1 个直接关闭；分屏页签按 1 个页签计。
+  const [batchClose, setBatchClose] = useState<{
+    kind: 'others' | 'right'
+    anchorTabId: string
+    targetIds: string[]
+  } | null>(null)
+  /** 批量关闭时锚点的右邻/左邻快照（U3：锚点意外不存在时右邻→左邻）。 */
+  const batchNeighborsRef = useRef<{ right: string | null; left: string | null } | null>(null)
   // 接通前预检拦截（S2）：未配置/悬空凭证 → 确认对话框 → 打开主机编辑表单，
   // 不创建页签。
   const [pendingConnectBlock, setPendingConnectBlock] = useState<{
@@ -1277,6 +1287,99 @@ function AppShell() {
       void closeSession(id).catch(() => {})
     }
   }, [cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts])
+
+  /** 焦点回页签（批量关闭取消/完成后）。 */
+  const focusTabElement = useCallback((tabId: string): void => {
+    document
+      .querySelector<HTMLElement>(`[data-tab-id="${tabId}"]`)
+      ?.focus({ preventScroll: true })
+  }, [])
+
+  /** 0 页签时焦点落台账筛选框（主区退回台账）。 */
+  const focusLedgerFilter = useCallback((): void => {
+    document.querySelector<HTMLInputElement>('.ledger-filter input')?.focus({ preventScroll: true })
+  }, [])
+
+  /** 批量关闭收尾（U3）：右键页签存活则激活它；无页签时焦点到台账筛选框。
+   * 若锚点不存在，store.closeTab 的邻居回退（右邻→末尾）已生效。 */
+  const settleAfterBatchClose = useCallback(
+    (anchorTabId: string): void => {
+      const state = useWorkspace.getState()
+      if (state.tabs.length === 0) {
+        focusLedgerFilter()
+        return
+      }
+      if (state.tabs.some((tab) => tab.id === anchorTabId)) {
+        state.activateTab(anchorTabId)
+        return
+      }
+      // 锚点已不存在（并发关闭等防御路径）：优先右邻、其次左邻。
+      const neighbors = batchNeighborsRef.current
+      const fallback = [neighbors?.right, neighbors?.left].find(
+        (id): id is string =>
+          typeof id === 'string' && state.tabs.some((tab) => tab.id === id),
+      )
+      if (fallback !== undefined) state.activateTab(fallback)
+    },
+    [focusLedgerFilter],
+  )
+
+  /** 按快照逐个关闭（U3：先关非活动目标、后关活动目标），全部走统一
+   * handleCloseTab（会话 close、指纹确认拒绝、传输解绑、定时器清理）。 */
+  const closeBatchNow = useCallback(
+    (anchorTabId: string, targetIds: string[]): void => {
+      const activeAtStart = useWorkspace.getState().activeTabId
+      const ordered = [...targetIds].sort(
+        (a, b) => (a === activeAtStart ? 1 : 0) - (b === activeAtStart ? 1 : 0),
+      )
+      for (const tabId of ordered) handleCloseTab(tabId)
+      settleAfterBatchClose(anchorTabId)
+    },
+    [handleCloseTab, settleAfterBatchClose],
+  )
+
+  /** 批量关闭意图入口：目标 >1 确认；1 个直接关闭；确认框打开期间幂等。 */
+  const requestCloseBatch = useCallback(
+    (kind: 'others' | 'right', anchorTabId: string, targetIds: string[]): void => {
+      if (targetIds.length === 0) return
+      if (batchClose !== null) return
+      const tabs = useWorkspace.getState().tabs
+      const anchorIndex = tabs.findIndex((tab) => tab.id === anchorTabId)
+      batchNeighborsRef.current = {
+        right: anchorIndex >= 0 ? (tabs[anchorIndex + 1]?.id ?? null) : null,
+        left: anchorIndex > 0 ? (tabs[anchorIndex - 1]?.id ?? null) : null,
+      }
+      if (targetIds.length === 1) {
+        closeBatchNow(anchorTabId, targetIds)
+        return
+      }
+      setBatchClose({ kind, anchorTabId, targetIds })
+    },
+    [batchClose, closeBatchNow],
+  )
+
+  /** 关闭其他页签：排除右键页签，其余全部作为批量目标。 */
+  const handleCloseOthers = useCallback(
+    (tabId: string): void => {
+      const targetIds = useWorkspace
+        .getState()
+        .tabs.filter((tab) => tab.id !== tabId)
+        .map((tab) => tab.id)
+      requestCloseBatch('others', tabId, targetIds)
+    },
+    [requestCloseBatch],
+  )
+
+  /** 关闭右侧页签：右键页签之后的全部页签。 */
+  const handleCloseRight = useCallback(
+    (tabId: string): void => {
+      const tabs = useWorkspace.getState().tabs
+      const index = tabs.findIndex((tab) => tab.id === tabId)
+      if (index === -1) return
+      requestCloseBatch('right', tabId, tabs.slice(index + 1).map((tab) => tab.id))
+    },
+    [requestCloseBatch],
+  )
 
   /** 关闭分屏 pane：另一 pane 的会话不受影响。S4：该 pane 的全部指纹确认
    * 逐条答复拒绝并移除（队列中其它 pane 的提示继续显示）。 */
@@ -2114,6 +2217,54 @@ function AppShell() {
     vaultStatus,
   ])
 
+  // 页签循环切换（2026-12-03 spec §1）：Ctrl+Tab / Ctrl+Shift+Tab。捕获阶段
+  // 监听并在命中时阻断传播——终端聚焦时同样生效，且不把 Tab 字符送进 pty；
+  // 与既有 Ctrl+N/T/W/\ 不冲突。切换后由 TabBar 将活动页签滚入可见。
+  // 监听只注册一次（页签状态与模态守卫在事件时读取），避免解锁重渲染的
+  // 监听换装窗口漏掉按键。
+  const tabCycleGuardRef = useRef({ overlay, overviewOpen, updatePromptOpen })
+  useEffect(() => {
+    tabCycleGuardRef.current = { overlay, overviewOpen, updatePromptOpen }
+  }, [overlay, overviewOpen, updatePromptOpen])
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== 'Tab' || !e.ctrlKey || e.altKey || e.metaKey) return
+      // IME 组合中让出：不把 Tab/方向键从输入法上下文截走。
+      if (e.isComposing) return
+      const state = useWorkspace.getState()
+      // 有页签即代表已解锁可用；单页签没有切换目标。
+      if (state.tabs.length < 2) return
+      const guard = tabCycleGuardRef.current
+      if (guard.updatePromptOpen || guard.overviewOpen) return
+      if (guard.overlay !== null) return
+      if (document.querySelector('[role="alertdialog"]') !== null) return
+      // 覆盖层（设置/凭证/传输总览等）以事件时的 DOM 为准，避免状态 ref 在
+      // 同一提交内尚未刷新的窗口期。
+      if (document.querySelector('.overlay-backdrop') !== null) return
+      e.preventDefault()
+      e.stopPropagation()
+      const index = state.tabs.findIndex((tab) => tab.id === state.activeTabId)
+      if (index === -1) return
+      const step = e.shiftKey ? -1 : 1
+      const next = state.tabs[(index + step + state.tabs.length) % state.tabs.length]
+      state.activateTab(next.id)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [])
+
+  // 最后一个页签关闭（含批量关闭/中键/关闭位/Ctrl+W）后，焦点落台账筛选框
+  //（2026-12-04 裁定 U3）：主区已退回台账，焦点不得留在已卸载的页签上。
+  const prevTabCountRef = useRef(tabs.length)
+  useLayoutEffect(() => {
+    if (prevTabCountRef.current > 0 && tabs.length === 0) {
+      document
+        .querySelector<HTMLInputElement>('.ledger-filter input')
+        ?.focus({ preventScroll: true })
+    }
+    prevTabCountRef.current = tabs.length
+  }, [tabs.length])
+
   // —— 渲染 ——
 
   const visibleRecoveryNotice = recoveryNoticeDismissed ? null : recoveryNotice
@@ -2346,6 +2497,12 @@ function AppShell() {
               activeTabId={activeTabId}
               onSelect={(tabId) => useWorkspace.getState().activateTab(tabId)}
               onClose={handleCloseTab}
+              onReconnect={(tabId) => {
+                const tab = useWorkspace.getState().tabs.find((t) => t.id === tabId)
+                if (tab !== undefined) reconnectPane(tabId, tab.activePaneId)
+              }}
+              onCloseOthers={handleCloseOthers}
+              onCloseRight={handleCloseRight}
             />
           )}
           {tabs.length > 0 ? (
@@ -2809,6 +2966,30 @@ function AppShell() {
         storedFingerprint={hostkeyPrompt?.stored_fingerprint ?? null}
         onAccept={() => resolveHostkeyPrompt(true, hostkeyPrompt?.token)}
         onReject={() => resolveHostkeyPrompt(false, hostkeyPrompt?.token)}
+      />
+      {/* 关闭其他/关闭右侧批量确认（2026-12-03 spec §2；裁定 U1–U3）：
+       * 目标 >1 才确认；取消回焦右键页签，确认后先关非活动目标、后关活动
+       * 目标，全部走 handleCloseTab 统一清理路径。 */}
+      <ConfirmDialog
+        open={batchClose !== null}
+        title={t('tabs.batchCloseTitle')}
+        message={t('tabs.batchCloseMessage', { count: batchClose?.targetIds.length ?? 0 })}
+        confirmLabel={t('tabs.batchCloseConfirm')}
+        onConfirm={() => {
+          const target = batchClose
+          setBatchClose(null)
+          if (target !== null) closeBatchNow(target.anchorTabId, target.targetIds)
+        }}
+        onCancel={() => {
+          const target = batchClose
+          setBatchClose(null)
+          if (target === null) return
+          if (useWorkspace.getState().tabs.some((tab) => tab.id === target.anchorTabId)) {
+            focusTabElement(target.anchorTabId)
+          } else if (useWorkspace.getState().tabs.length === 0) {
+            focusLedgerFilter()
+          }
+        }}
       />
       {/* 整理单主机凭证确认（H2b）：批量/单条共用；只加 owner 绑定，不复制
        * 或删除秘密，不改主机 credential_id；失败逐条汇总并保留共享。 */}

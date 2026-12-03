@@ -677,6 +677,7 @@ tr:hover .host-cell .copy-btn,
 /* ===== 会话页签行（32px，连接后出现） ===== */
 
 .tab-row {
+  position: relative;
   height: 32px;
   flex-shrink: 0;
   display: flex;
@@ -684,11 +685,45 @@ tr:hover .host-cell .copy-btn,
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
+/* 页签滚动条带（2026-12-03 spec §1）：横向滚动、隐藏滚动条；溢出按钮固定
+ * 在右侧。页签先收缩到 120px，再横向滚动。 */
+.tab-strip {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+.tab-strip::-webkit-scrollbar { display: none; }
+/* 条带可滚时的边缘渐变提示（无新颜色 token：--panel → 透明）。 */
+.tab-strip-fade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 20px;
+  pointer-events: none;
+}
+.tab-strip-fade-left {
+  left: 0;
+  background: linear-gradient(to right, var(--panel), transparent);
+}
+.tab-strip-fade-right {
+  right: 32px;
+  background: linear-gradient(to left, var(--panel), transparent);
+}
+/* 状态点/关闭位固定，宽度只由标签让位。 */
+.session-tab .ledger-status-dot,
+.tab-overflow-row .ledger-status-dot { flex-shrink: 0; }
 .session-tab {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 140px;
+  flex: 0 1 220px;
+  min-width: 120px;
+  max-width: 220px;
   padding: 0 12px;
   background: var(--cell);
   border-right: 1px solid var(--line);
@@ -701,6 +736,8 @@ tr:hover .host-cell .copy-btn,
 .session-tab.active { box-shadow: inset 0 2px 0 var(--accent); }
 .session-tab:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .tab-label {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -721,6 +758,149 @@ tr:hover .host-cell .copy-btn,
 .tab-close:hover { background: var(--sel); color: var(--text); }
 .session-tab .tab-close,
 .pane-minibar .tab-close { margin-left: auto; }
+
+/* 溢出按钮（2026-12-03 spec §1）：32px 方形，ChevronDown + 总数徽标；
+ * 始终在页签存在时显示（页签再多也保留全量入口）。 */
+.tab-overflow-btn {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 0;
+  background: var(--cell);
+  border: none;
+  border-left: 1px solid var(--line);
+  color: var(--dim);
+  cursor: pointer;
+  font: 11px/1 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+}
+.tab-overflow-btn:hover { background: var(--sel); color: var(--text); }
+.tab-overflow-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.tab-overflow-btn[aria-expanded='true'] { background: var(--sel); color: var(--text); }
+.tab-count { line-height: 1; }
+
+/* 溢出面板（独立于右键菜单，非模态对话框；2026-12-04 裁定 U5/U11）：
+ * fixed、z-index 30（低于 overlay 40/vault 50）；宽度 min(320px,100vw-8px)
+ * 由组件内联夹紧，max-height min(60vh,480px)，列表内部滚动——任何页签
+ * 数量都不撑出视口。 */
+.tab-overflow-panel {
+  position: fixed;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  background: var(--cell);
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 12px var(--shadow-color);
+}
+.tab-overflow-search {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  padding: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.tab-overflow-search-icon {
+  position: absolute;
+  left: 13px;
+  color: var(--dim);
+  pointer-events: none;
+}
+.tab-overflow-search-input {
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px 0 26px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 0;
+  font: 12px/1 var(--font-ui);
+}
+.tab-overflow-search-input:focus {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--focus-ring);
+}
+.tab-overflow-search-input::placeholder { color: var(--placeholder); }
+.tab-overflow-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 0;
+}
+.tab-overflow-row { display: flex; align-items: center; }
+.tab-overflow-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 6px 0 12px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tab-overflow-row:hover,
+.tab-overflow-row:focus-within { background: var(--sel); }
+.tab-overflow-main:focus { outline: none; }
+.tab-overflow-main:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+/* 当前页签：底色 + 左缘 accent 竖条（accent 仅作图形）。 */
+.tab-overflow-row.active { background: var(--sel); box-shadow: inset 2px 0 0 var(--accent); }
+.tab-overflow-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 13px/1 var(--font-mono);
+  color: var(--text);
+}
+.tab-overflow-host {
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 12px/1 var(--font-ui);
+  color: var(--dim);
+}
+.tab-overflow-current {
+  flex-shrink: 0;
+  font: 12px/1 var(--font-ui);
+  color: var(--dim-strong);
+}
+.tab-overflow-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-right: 6px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--dim);
+  cursor: pointer;
+}
+.tab-overflow-close:hover { background: var(--sel); color: var(--text); }
+.tab-overflow-close:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.tab-overflow-empty {
+  padding: 16px 12px;
+  text-align: center;
+  font: 12px/1.5 var(--font-ui);
+  color: var(--dim);
+}
 
 /* ===== 主区页签体与分屏（T12：CSS grid 二分，比例存内存） ===== */
 

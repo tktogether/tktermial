@@ -667,7 +667,9 @@ describe('自动重连（App 级）', () => {
     expect(timersBeforeClose).toBeGreaterThan(0)
 
     fireEvent.click(screen.getByRole('button', { name: '关闭会话' }))
-    expect(vi.getTimerCount()).toBeLessThan(timersBeforeClose)
+    // 2026-12-04：最后一个页签关闭后 App 把焦点交给台账筛选框（U3），焦点
+    // 迁移会新增 React 调度定时器，不再以“定时器计数下降”作代理断言；
+    // 直接验证行为——时点过后没有新的 session_open，页签已移除。
     await advance(3000)
     expect(sessionOpenCount()).toBe(0)
     expect(useWorkspace.getState().tabs.some((tab) => tab.id === tabId)).toBe(false)

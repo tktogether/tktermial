@@ -500,6 +500,9 @@ describe('TabBar 页签行', () => {
         activeTabId={a.tabId}
         onSelect={vi.fn()}
         onClose={vi.fn()}
+        onReconnect={vi.fn()}
+        onCloseOthers={vi.fn()}
+        onCloseRight={vi.fn()}
       />,
     )
 
@@ -527,6 +530,9 @@ describe('TabBar 页签行', () => {
         activeTabId={a.tabId}
         onSelect={onSelect}
         onClose={onClose}
+        onReconnect={vi.fn()}
+        onCloseOthers={vi.fn()}
+        onCloseRight={vi.fn()}
       />,
     )
 
@@ -552,6 +558,9 @@ describe('TabBar 页签行', () => {
         activeTabId={a.tabId}
         onSelect={onSelect}
         onClose={onClose}
+        onReconnect={vi.fn()}
+        onCloseOthers={vi.fn()}
+        onCloseRight={vi.fn()}
       />,
     )
 

@@ -1,0 +1,303 @@
+//! 页签键盘与 ARIA（2026-12-04 裁定 U4/U7）：
+//!
+//! - roving tabindex（活动 0、其余 -1）；ArrowLeft/Right/Home/End 移动并激活；
+//!   Delete 关闭；关闭位 tabIndex=-1；Shift+F10/菜单键打开右键菜单。
+//! - Ctrl+Tab / Ctrl+Shift+Tab 捕获阶段循环切换（terminal 聚焦时同样生效、
+//!   不向终端写入 Tab），首尾循环；IME/alertdialog/设置覆盖层打开时让出；
+//!   切换后活动页签滚入可见。
+
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { getVersion } from '@tauri-apps/api/app'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { downloadDir } from '@tauri-apps/api/path'
+import TabBar, { type TabBarProps } from '../TabBar'
+import SplitPane from '../SplitPane'
+import { useWorkspace, type Tab } from '../../../stores/workspace'
+import '../../../i18n'
+import { installBackend, renderApp, renderAppEmpty, seedTabs } from './tabAppHarness'
+
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+vi.mock('@tauri-apps/api/path', () => ({
+  downloadDir: vi.fn(),
+  homeDir: vi.fn().mockResolvedValue('/home/user'),
+}))
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    options: Record<string, unknown> = {}
+    loadAddon = vi.fn()
+    open = vi.fn()
+    write = vi.fn()
+    onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    onResize = vi.fn().mockReturnValue({ dispose: vi.fn() })
+    attachCustomKeyEventHandler = vi.fn()
+    hasSelection = vi.fn().mockReturnValue(false)
+    getSelection = vi.fn().mockReturnValue('')
+    clearSelection = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    fit = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class {
+    onContextLoss = vi.fn()
+    dispose = vi.fn()
+  },
+}))
+
+const invokeMock = vi.mocked(invoke)
+const listenMock = vi.mocked(listen)
+const getVersionMock = vi.mocked(getVersion)
+const downloadDirMock = vi.mocked(downloadDir)
+
+function makeTabs(titles: string[]): Array<{ tabId: string; paneId: string }> {
+  useWorkspace.setState({ tabs: [], activeTabId: null })
+  return titles.map((title, index) => {
+    const { tabId, paneId } = useWorkspace.getState().openTab({
+      title,
+      hostPort: '10.0.0.1:22',
+      authLabel: '口令',
+      bookmarkId: null,
+      kind: { Ssh: { bookmark_id: 'bm-1' } },
+    })
+    useWorkspace.getState().setPaneSession(tabId, paneId, String(201 + index))
+    return { tabId, paneId }
+  })
+}
+
+function renderBar(
+  tabs: Tab[],
+  activeTabId: string | null,
+  overrides: Partial<TabBarProps> = {},
+) {
+  return render(
+    <TabBar
+      tabs={tabs}
+      activeTabId={activeTabId}
+      onSelect={vi.fn()}
+      onClose={vi.fn()}
+      onReconnect={vi.fn()}
+      onCloseOthers={vi.fn()}
+      onCloseRight={vi.fn()}
+      {...overrides}
+    />,
+  )
+}
+
+let scrollCalls: HTMLElement[] = []
+
+beforeAll(() => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  HTMLElement.prototype.scrollIntoView = vi.fn(function (this: HTMLElement) {
+    scrollCalls.push(this)
+  })
+})
+
+beforeEach(() => {
+  useWorkspace.setState({ tabs: [], activeTabId: null })
+  scrollCalls = []
+  window.localStorage.clear()
+  invokeMock.mockReset()
+  listenMock.mockReset()
+  listenMock.mockImplementation((async () => () => {}) as never)
+  getVersionMock.mockReset()
+  getVersionMock.mockResolvedValue('0.1.0')
+  downloadDirMock.mockReset()
+  downloadDirMock.mockResolvedValue('/home/user/Downloads')
+  installBackend(invokeMock)
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    },
+  )
+})
+
+afterEach(() => {
+  cleanup()
+  window.localStorage.clear()
+  vi.unstubAllGlobals()
+})
+
+describe('页签 roving tabindex 与方向键', () => {
+  it('活动页签 tabIndex=0、其余 -1；aria-controls 指向 tabpanel', () => {
+    const ids = makeTabs(['web-01', 'web-02', 'web-03'])
+    renderBar(useWorkspace.getState().tabs, ids[1].tabId)
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs[1].getAttribute('tabindex')).toBe('0')
+    expect(tabs[0].getAttribute('tabindex')).toBe('-1')
+    expect(tabs[2].getAttribute('tabindex')).toBe('-1')
+    expect(tabs[1].getAttribute('aria-controls')).toBe(`tabpanel-${ids[1].tabId}`)
+  })
+
+  it('ArrowRight/Left 循环、Home/End 移动并激活；关闭位 tabIndex=-1', () => {
+    const ids = makeTabs(['web-01', 'web-02', 'web-03'])
+    const onSelect = vi.fn()
+    renderBar(useWorkspace.getState().tabs, ids[1].tabId, { onSelect })
+    const tabs = screen.getAllByRole('tab')
+
+    fireEvent.keyDown(tabs[1], { key: 'ArrowRight' })
+    expect(onSelect).toHaveBeenLastCalledWith(ids[2].tabId)
+    expect(document.activeElement).toBe(tabs[2])
+
+    fireEvent.keyDown(tabs[2], { key: 'ArrowRight' })
+    expect(onSelect).toHaveBeenLastCalledWith(ids[0].tabId)
+    expect(document.activeElement).toBe(tabs[0])
+
+    fireEvent.keyDown(tabs[0], { key: 'ArrowLeft' })
+    expect(onSelect).toHaveBeenLastCalledWith(ids[2].tabId)
+
+    fireEvent.keyDown(tabs[2], { key: 'Home' })
+    expect(onSelect).toHaveBeenLastCalledWith(ids[0].tabId)
+    fireEvent.keyDown(tabs[0], { key: 'End' })
+    expect(onSelect).toHaveBeenLastCalledWith(ids[2].tabId)
+
+    for (const tab of tabs) {
+      const close = tab.querySelector('.tab-close') as HTMLButtonElement
+      expect(close.getAttribute('tabindex')).toBe('-1')
+    }
+  })
+
+  it('Delete 关闭聚焦页签；关闭位键盘焦点仍可原生激活', () => {
+    const ids = makeTabs(['web-01', 'web-02'])
+    const onClose = vi.fn()
+    const onSelect = vi.fn()
+    renderBar(useWorkspace.getState().tabs, ids[0].tabId, { onSelect, onClose })
+    const tabs = screen.getAllByRole('tab')
+
+    fireEvent.keyDown(tabs[1], { key: 'Delete' })
+    expect(onClose).toHaveBeenCalledWith(ids[1].tabId)
+    expect(onSelect).not.toHaveBeenCalled()
+
+    const close = tabs[1].querySelector('.tab-close') as HTMLButtonElement
+    close.focus()
+    const notBlocked = fireEvent.keyDown(close, { key: 'Enter' })
+    expect(notBlocked).toBe(true)
+    expect(onSelect).not.toHaveBeenCalled()
+  })
+
+  it('Shift+F10 与菜单键打开右键菜单并锚定页签，Esc 回焦页签', () => {
+    const ids = makeTabs(['web-01', 'web-02'])
+    renderBar(useWorkspace.getState().tabs, ids[0].tabId)
+    const tab = screen.getByTestId(`tab-${ids[1].tabId}`)
+
+    fireEvent.keyDown(tab, { key: 'F10', shiftKey: true })
+    const menu = screen.getByRole('menu')
+    expect(within(menu).getAllByRole('menuitem').length).toBeGreaterThan(0)
+    fireEvent.keyDown(menu, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(tab)
+
+    fireEvent.keyDown(tab, { key: 'ContextMenu' })
+    expect(screen.getByRole('menu')).toBeTruthy()
+  })
+
+  it('SplitPane 页签体为 tabpanel 并关联页签 id', () => {
+    const ids = makeTabs(['web-01'])
+    renderBar(useWorkspace.getState().tabs, ids[0].tabId)
+    render(
+      <SplitPane
+        tabs={useWorkspace.getState().tabs}
+        activeTabId={ids[0].tabId}
+        onActivatePane={vi.fn()}
+        onClosePane={vi.fn()}
+        onSessionClosed={vi.fn()}
+        onRatioChange={vi.fn()}
+      />,
+    )
+    const panel = screen.getByRole('tabpanel')
+    expect(panel.getAttribute('id')).toBe(`tabpanel-${ids[0].tabId}`)
+    expect(panel.getAttribute('aria-labelledby')).toBe(`tab-${ids[0].tabId}`)
+  })
+})
+
+describe('Ctrl+Tab / Ctrl+Shift+Tab（App 级）', () => {
+  it('终端区域聚焦时循环切换、首尾循环、阻止默认且不写终端', async () => {
+    const ids = seedTabs(['web-01', 'web-02', 'web-03'])
+    await renderApp()
+    const terminalArea = screen.getByTestId(`tab-body-${ids[0].tabId}`)
+
+    const notBlocked = fireEvent.keyDown(terminalArea, { key: 'Tab', ctrlKey: true })
+    expect(notBlocked).toBe(false)
+    expect(useWorkspace.getState().activeTabId).toBe(ids[1].tabId)
+    // 切换后活动页签滚入可见。
+    expect(
+      scrollCalls.some((element) => element.dataset.tabId === ids[1].tabId),
+    ).toBe(true)
+
+    fireEvent.keyDown(terminalArea, { key: 'Tab', ctrlKey: true })
+    expect(useWorkspace.getState().activeTabId).toBe(ids[2].tabId)
+    fireEvent.keyDown(terminalArea, { key: 'Tab', ctrlKey: true })
+    expect(useWorkspace.getState().activeTabId).toBe(ids[0].tabId)
+
+    fireEvent.keyDown(terminalArea, { key: 'Tab', ctrlKey: true, shiftKey: true })
+    expect(useWorkspace.getState().activeTabId).toBe(ids[2].tabId)
+
+    // 终端不得收到按键：没有任何 session_write。
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === 'session_write'),
+    ).toHaveLength(0)
+  })
+
+  it('0/1 页签边界：不接管、不阻止默认', async () => {
+    await renderAppEmpty()
+    const zeroBlocked = fireEvent.keyDown(document.body, { key: 'Tab', ctrlKey: true })
+    expect(zeroBlocked).toBe(true)
+    expect(useWorkspace.getState().activeTabId).toBeNull()
+
+    cleanup()
+    seedTabs(['solo'])
+    await renderApp()
+    const oneBlocked = fireEvent.keyDown(document.body, { key: 'Tab', ctrlKey: true })
+    expect(oneBlocked).toBe(true)
+    expect(useWorkspace.getState().activeTabId).toBe(useWorkspace.getState().tabs[0].id)
+  })
+
+  it('IME 组合中让出', async () => {
+    const ids = seedTabs(['web-01', 'web-02'])
+    await renderApp()
+    const notBlocked = fireEvent.keyDown(document.body, {
+      key: 'Tab',
+      ctrlKey: true,
+      isComposing: true,
+    })
+    expect(notBlocked).toBe(true)
+    expect(useWorkspace.getState().activeTabId).toBe(ids[0].tabId)
+  })
+
+  it('设置覆盖层打开时让出', async () => {
+    const ids = seedTabs(['web-01', 'web-02'])
+    await renderApp()
+    fireEvent.click(screen.getByTestId('settings-open'))
+    await screen.findByRole('dialog', { name: '设置' })
+    // 设置页焦点陷阱会接管 Tab 的默认行为；此处只断言 Ctrl+Tab 不切换页签。
+    fireEvent.keyDown(document.body, { key: 'Tab', ctrlKey: true })
+    expect(useWorkspace.getState().activeTabId).toBe(ids[0].tabId)
+  })
+
+  it('alertdialog 打开时让出', async () => {
+    const ids = seedTabs(['web-01', 'web-02', 'web-03'])
+    await renderApp()
+    fireEvent.contextMenu(screen.getByTestId(`tab-${ids[2].tabId}`), {
+      clientX: 200,
+      clientY: 52,
+    })
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '关闭其他' }))
+    await screen.findByRole('alertdialog')
+
+    const activeBefore = useWorkspace.getState().activeTabId
+    const notBlocked = fireEvent.keyDown(document.body, { key: 'Tab', ctrlKey: true })
+    expect(notBlocked).toBe(true)
+    expect(useWorkspace.getState().activeTabId).toBe(activeBefore)
+  })
+})

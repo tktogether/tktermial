@@ -778,7 +778,23 @@
     "skippedSpecialCount": "跳过特殊文件 {{count}}"
   },
   "tabs": {
-    "label": "会话页签"
+    "label": "会话页签",
+    "overflow": "全部页签",
+    "panelLabel": "全部页签",
+    "count": "共 {{count}} 个页签",
+    "current": "当前",
+    "reconnect": "重新连接",
+    "copyName": "复制名称",
+    "copyHost": "复制主机地址",
+    "closeOthers": "关闭其他",
+    "closeRight": "关闭右侧",
+    "untitled": "未命名页签",
+    "searchPlaceholder": "按标题或主机搜索",
+    "searchEmpty": "没有匹配的页签",
+    "closeTabLabel": "关闭 {{title}}",
+    "batchCloseTitle": "关闭多个页签",
+    "batchCloseMessage": "将关闭 {{count}} 个页签（含分屏）及其终端会话，终端输出与传输将停止。",
+    "batchCloseConfirm": "关闭"
   },
   "transfer": {
     "directionUpload": "上传",
