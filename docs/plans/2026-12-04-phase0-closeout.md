@@ -57,3 +57,10 @@
 ## 顺序/门禁
 
 T0 → T1 → T2a → T2b → T3；T2 发现 Important/Foundation 先修；计划评审已闭环；不并行实现。
+
+## 2026-12-04 安全复审裁定（H2b-1 / F1）
+
+- R-B2-A-13：H2b-1 原始范围（`connection_test` 单次调用 owner/目标一致性、校验先于秘密使用、脱敏）已关闭。复审发现的 F1-R1/R2（`bookmarks_upsert` 可改写 owner 书签 host/port/username，进而让 `connection_test`/`session_open` 把 host-owned 凭证用于攻击者主机；被攻陷 WebView 的多步绕过）不在 B2-A 内闭环，登记为 **SEC-1（Foundation，阻塞 M3 完成）**：设计并实现“host-owned 目标绑定持久化 + 目标变更需原生确认/重新输入秘密”，覆盖 `connection_test` 与 `session_open`，补 `bookmarks_upsert` 改写回归；在完成前不得宣称 host-owned 凭证可抵御被攻陷 WebView。
+- F1-R3（目标校验未要求 `bookmark.credential_id == Some(id)`）并入 SEC-1。
+- F2 测试顺序用例（目标不匹配 + 索引缺失）并入 SEC-1；F3 既有 `tcp_keepalive` 挂起登记测试稳定任务。
+- T1 可在 SEC-1 设计前执行；T2b 远程验收不得把 host-owned 凭证目标绑定列为 PASS，保持 ⚠️。
