@@ -73,7 +73,7 @@ const downloadDirMock = vi.mocked(downloadDir)
 let backendCommands: QuickCommand[] = []
 
 function installBackend(): void {
-  invokeMock.mockImplementation(async (command: string) => {
+  invokeMock.mockImplementation(async (command: string, args?: unknown) => {
     switch (command) {
       case 'vault_status':
         return { status: 'unlocked' }
@@ -87,8 +87,42 @@ function installBackend(): void {
         return 'pwsh'
       case 'session_open':
         return 7
+      case 'quick_commands_status':
+        return { schemaVersion: 1, readOnly: false }
       case 'quick_commands_list':
-        return backendCommands
+        return backendCommands.map((item) => ({ ...item }))
+      case 'quick_commands_upsert': {
+        // 与 core 同语义：末尾 CR/LF 归一、按 id 覆盖并保持位置、新条目追加。
+        const command = (args as { command: QuickCommand }).command
+        const normalized: QuickCommand = {
+          ...command,
+          command: command.command.replace(/[\r\n]+$/, ''),
+        }
+        const index = backendCommands.findIndex((item) => item.id === normalized.id)
+        if (index >= 0) {
+          backendCommands[index] = {
+            ...normalized,
+            sort_order: backendCommands[index].sort_order,
+          }
+        } else {
+          backendCommands.push({ ...normalized, sort_order: backendCommands.length })
+        }
+        return undefined
+      }
+      case 'quick_commands_delete': {
+        const id = (args as { id: string }).id
+        backendCommands = backendCommands.filter((item) => item.id !== id)
+        return undefined
+      }
+      case 'quick_commands_reorder': {
+        const ids = (args as { ids: string[] }).ids
+        const byId = new Map(backendCommands.map((item) => [item.id, item]))
+        backendCommands = ids.map((id, index) => ({
+          ...(byId.get(id) as QuickCommand),
+          sort_order: index,
+        }))
+        return undefined
+      }
       case 'remote_list':
       case 'local_list':
       case 'local_list_roots':
@@ -176,6 +210,16 @@ async function openPaletteViaButton(): Promise<HTMLElement> {
   fireEvent.click(button)
   await screen.findByTestId('quick-command-palette')
   return button
+}
+
+/** 列表可见顺序（名称列），用于断言管理器修改后的面板顺序。 */
+function optionNames(): string[] {
+  return screen
+    .getAllByRole('option')
+    .map(
+      (option) =>
+        option.querySelector('.quick-command-palette-name')?.textContent ?? '',
+    )
 }
 
 describe('可见入口与快捷键', () => {
@@ -500,5 +544,305 @@ describe('App 内发送流程', () => {
       const container = screen.getByTestId(`pane-terminal-${seeded[0].paneId}`)
       expect(container.contains(document.activeElement)).toBe(true)
     })
+  })
+})
+
+/** 管理器表单新建一条命令（真实 DOM 输入 + 提交）。 */
+async function createCommandInManager(
+  name: string,
+  commandText: string,
+): Promise<void> {
+  await screen.findByTestId('quick-commands-count')
+  fireEvent.click(screen.getByTestId('quick-commands-new'))
+  await screen.findByTestId('quick-command-form')
+  fireEvent.change(screen.getByTestId('quick-command-name'), {
+    target: { value: name },
+  })
+  fireEvent.change(screen.getByTestId('quick-command-command'), {
+    target: { value: commandText },
+  })
+  fireEvent.click(screen.getByTestId('quick-command-save'))
+  await waitFor(() =>
+    expect(screen.queryByTestId('quick-command-form')).toBeNull(),
+  )
+}
+
+describe('管理 → 面板数据一致性（T4 集成）', () => {
+  it('新建/编辑/重排/删除后重新打开面板，读取最新列表与顺序', async () => {
+    backendCommands = [
+      {
+        id: 'q1',
+        name: '甲',
+        command: 'echo a',
+        description: null,
+        sort_order: 0,
+      },
+      {
+        id: 'q2',
+        name: '乙',
+        command: 'echo b',
+        description: null,
+        sort_order: 1,
+      },
+    ]
+    render(<App />)
+    await screen.findByRole('button', { name: '命令面板' })
+
+    // 首次打开读取后端列表与顺序。
+    fireEvent.click(screen.getByTestId('quick-command-palette-open'))
+    await screen.findByTestId('quick-command-option-q1')
+    expect(optionNames()).toEqual(['甲', '乙'])
+    fireEvent.click(screen.getByTestId('quick-command-palette-close'))
+    await waitFor(() => expect(paletteOpen()).toBe(false))
+
+    // 管理器新建「丙」。
+    fireEvent.click(screen.getByTestId('quick-commands-open'))
+    await screen.findByTestId('quick-commands-dialog')
+    await createCommandInManager('丙', 'echo c')
+    await waitFor(() =>
+      expect(backendCommands.some((item) => item.name === '丙')).toBe(true),
+    )
+    const created = backendCommands.find((item) => item.name === '丙')
+    expect(created).toBeDefined()
+
+    // 管理器编辑「乙」→「乙改」。
+    fireEvent.click(screen.getByTestId('quick-command-edit-q2'))
+    await screen.findByTestId('quick-command-form')
+    fireEvent.change(screen.getByTestId('quick-command-name'), {
+      target: { value: '乙改' },
+    })
+    fireEvent.click(screen.getByTestId('quick-command-save'))
+    await waitFor(() =>
+      expect(backendCommands.find((item) => item.id === 'q2')?.name).toBe('乙改'),
+    )
+
+    // 重排：丙上移到乙改之前，提交完整 id 集合。
+    fireEvent.click(screen.getByTestId(`quick-command-up-${created?.id}`))
+    await waitFor(() =>
+      expect(backendCommands.map((item) => item.id)).toEqual([
+        'q1',
+        created?.id,
+        'q2',
+      ]),
+    )
+
+    // 删除「甲」。
+    fireEvent.click(screen.getByTestId('quick-command-delete-q1'))
+    const confirm = await screen.findByRole('alertdialog')
+    fireEvent.click(within(confirm).getByRole('button', { name: '删除' }))
+    await waitFor(() =>
+      expect(backendCommands.some((item) => item.id === 'q1')).toBe(false),
+    )
+
+    // 关闭管理器后重新打开面板：新建/编辑/删除/顺序均反映存储最新值。
+    fireEvent.click(screen.getByTestId('quick-commands-close'))
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-commands-dialog')).toBeNull(),
+    )
+    fireEvent.click(screen.getByTestId('quick-command-palette-open'))
+    await screen.findByTestId(`quick-command-option-${created?.id}`)
+    expect(optionNames()).toEqual(['丙', '乙改'])
+    expect(screen.queryByTestId('quick-command-option-q1')).toBeNull()
+    expect(backendCommands.map((item) => item.name)).toEqual(['丙', '乙改'])
+  })
+
+  it('面板空态 CTA 打开管理器；关闭管理器后焦点回到可见入口而非 body', async () => {
+    render(<App />)
+    const paletteEntry = await screen.findByTestId('quick-command-palette-open')
+    // 真实指针/键盘激活都会先聚焦按钮（测试环境 fireEvent.click 不移动焦点）。
+    paletteEntry.focus()
+    fireEvent.click(paletteEntry)
+    await screen.findByTestId('quick-command-palette-empty')
+    const cta = screen.getByTestId('quick-command-palette-open-manager')
+    cta.focus()
+    fireEvent.click(cta)
+
+    await screen.findByTestId('quick-commands-dialog')
+    expect(paletteOpen()).toBe(false)
+
+    fireEvent.click(screen.getByTestId('quick-commands-close'))
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-commands-dialog')).toBeNull(),
+    )
+    // 产品裁定：CTA 不返回面板（面板保持关闭）；焦点归可见文件头入口。
+    expect(paletteOpen()).toBe(false)
+    expect(document.activeElement).not.toBe(document.body)
+    expect(
+      document.activeElement?.getAttribute('data-testid'),
+    ).toBe('quick-command-palette-open')
+  })
+})
+
+describe('管理器保存 → 面板发送（T4 集成）', () => {
+  it('多行 + 多变量命令：保存去末尾换行，发送 payload 精确单个 \\r', async () => {
+    const readText = vi.fn().mockResolvedValue('clip')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText },
+    })
+    const seeded = seedTabs(['web-01'])
+    render(<App />)
+    await screen.findAllByRole('tab')
+
+    // 管理器中保存两行、两个剪贴板变量的命令；textarea 按 HTML 规范把
+    // CRLF 归一为 LF，末尾换行仍应被保存路径去除。
+    fireEvent.click(await screen.findByTestId('quick-commands-open'))
+    await screen.findByTestId('quick-commands-dialog')
+    await createCommandInManager(
+      '两行粘贴',
+      'echo {{clipboard}}\r\necho {{clipboard}}\r\n',
+    )
+    await waitFor(() => expect(backendCommands).toHaveLength(1))
+    const saved = backendCommands[0]
+    expect(saved.command).toBe('echo {{clipboard}}\necho {{clipboard}}')
+
+    fireEvent.click(screen.getByTestId('quick-commands-close'))
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-commands-dialog')).toBeNull(),
+    )
+
+    // 面板发送：多行确认摘要不含展开内容，确认后写入单个 \r 终止符。
+    fireEvent.click(screen.getByTestId('quick-command-palette-open'))
+    fireEvent.click(await screen.findByTestId(`quick-command-option-${saved.id}`))
+    const confirm = await screen.findByRole('alertdialog')
+    const summary = confirm.textContent ?? ''
+    expect(summary).toContain('2')
+    expect(summary).toContain('web-01')
+    expect(summary).not.toContain('clip')
+    fireEvent.click(within(confirm).getByRole('button', { name: '发送' }))
+
+    await waitFor(() => expect(paletteOpen()).toBe(false))
+    expect(writes()).toEqual([
+      { id: 101, text: 'echo clip\necho clip\r' },
+    ])
+    expect(readText).toHaveBeenCalledTimes(1)
+    await waitFor(() => {
+      const container = screen.getByTestId(`pane-terminal-${seeded[0].paneId}`)
+      expect(container.contains(document.activeElement)).toBe(true)
+    })
+    delete (navigator as { clipboard?: unknown }).clipboard
+  })
+})
+
+describe('面板与更新提示层级（T4 集成）', () => {
+  it('提示在面板之上；Esc 只关提示，面板保留并回焦搜索', async () => {
+    backendCommands = [
+      {
+        id: 'q1',
+        name: '查看日期',
+        command: 'date +%F',
+        description: null,
+        sort_order: 0,
+      },
+    ]
+    seedTabs(['web-01'])
+    render(<App />)
+    await screen.findAllByRole('tab')
+    await openPaletteViaButton()
+    const search = screen.getByTestId('quick-command-palette-search')
+    await waitFor(() => expect(document.activeElement).toBe(search))
+
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '9.9.9',
+          notes: '测试更新',
+          date: null,
+          download: vi.fn(async () => {}),
+          install: vi.fn(async () => {}),
+          close: vi.fn(async () => {}),
+        },
+        progress: null,
+        error: null,
+        promptOpen: true,
+      })
+    })
+
+    const updateDialog = await waitFor(() => {
+      const element = document.querySelector('.update-dialog')
+      expect(element).not.toBeNull()
+      return element as HTMLElement
+    })
+    const updateBackdrop = updateDialog.closest('.overlay-backdrop') as HTMLElement
+    const paletteBackdrop = screen
+      .getByTestId('quick-command-palette')
+      .closest('.overlay-backdrop') as HTMLElement
+    // 更新提示 55 高于面板基础层 40（背板使用内联 55）。
+    expect(updateBackdrop.style.zIndex).toBe('55')
+    expect(paletteBackdrop.style.zIndex).toBe('')
+
+    // 焦点归提示，Tab 在提示内循环；面板保持挂载。
+    await waitFor(() =>
+      expect(updateDialog.contains(document.activeElement)).toBe(true),
+    )
+    for (let step = 0; step < 4; step += 1) {
+      fireEvent.keyDown(document.activeElement ?? updateDialog, { key: 'Tab' })
+    }
+    expect(updateDialog.contains(document.activeElement)).toBe(true)
+    expect(paletteOpen()).toBe(true)
+
+    // Esc 只关更新提示；面板保留并把焦点还给搜索框。
+    fireEvent.keyDown(document.activeElement ?? updateDialog, { key: 'Escape' })
+    await waitFor(() =>
+      expect(document.querySelector('.update-dialog')).toBeNull(),
+    )
+    expect(paletteOpen()).toBe(true)
+    expect(screen.getByTestId('quick-command-option-q1')).toBeTruthy()
+    await waitFor(() => expect(document.activeElement).toBe(search))
+  })
+})
+
+describe('会话生命周期（T4 集成）', () => {
+  it('切换页签/关闭页签后重新打开面板：发送目标始终为当前活动页签', async () => {
+    backendCommands = [
+      {
+        id: 'q1',
+        name: '问候',
+        command: 'echo hi',
+        description: null,
+        sort_order: 0,
+      },
+    ]
+    const seeded = seedTabs(['web-01', 'web-02'])
+    render(<App />)
+    await screen.findAllByRole('tab')
+
+    // 活动页签 1：session 101。
+    await openPaletteViaButton()
+    await screen.findByTestId('quick-command-option-q1')
+    fireEvent.click(screen.getByTestId('quick-command-option-q1'))
+    await waitFor(() =>
+      expect(writes()).toEqual([{ id: 101, text: 'echo hi\r' }]),
+    )
+
+    // 切换到页签 2 后重新打开：目标为 session 102，旧页签不再写入。
+    act(() => {
+      useWorkspace.getState().activateTab(seeded[1].tabId)
+    })
+    fireEvent.click(screen.getByTestId('quick-command-palette-open'))
+    await screen.findByTestId('quick-command-option-q1')
+    fireEvent.click(screen.getByTestId('quick-command-option-q1'))
+    await waitFor(() =>
+      expect(writes()).toEqual([
+        { id: 101, text: 'echo hi\r' },
+        { id: 102, text: 'echo hi\r' },
+      ]),
+    )
+
+    // 关闭页签 2 后活动页签回到 1：再次发送只写 session 101。
+    act(() => {
+      useWorkspace.getState().closeTab(seeded[1].tabId)
+    })
+    fireEvent.click(screen.getByTestId('quick-command-palette-open'))
+    fireEvent.click(await screen.findByTestId('quick-command-option-q1'))
+    await waitFor(() =>
+      expect(writes()).toEqual([
+        { id: 101, text: 'echo hi\r' },
+        { id: 102, text: 'echo hi\r' },
+        { id: 101, text: 'echo hi\r' },
+      ]),
+    )
+    expect(useWorkspace.getState().tabs).toHaveLength(1)
   })
 })
