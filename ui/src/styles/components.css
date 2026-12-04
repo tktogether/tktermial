@@ -3948,6 +3948,14 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .quick-commands-new[aria-disabled='true']:hover {
   background: var(--disabled-surface);
 }
+/* 写入进行中锁定右上关闭（与 Esc/背板一致）；禁用色但不改 44px 目标。 */
+.quick-commands-dialog .settings-dialog-close[aria-disabled='true'] {
+  color: var(--disabled-text);
+  cursor: default;
+}
+.quick-commands-dialog .settings-dialog-close[aria-disabled='true']:hover {
+  background: transparent;
+}
 
 .quick-commands-content { display: flex; flex-direction: column; }
 .quick-commands-content > * + * { margin-top: 10px; }
@@ -4098,6 +4106,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .quick-commands-actions .row-btn[aria-disabled='true']:hover {
   background: transparent;
+  /* 禁用态保持禁用文字色：删除钮的悬停 danger 色不得覆盖（QC-03）。 */
+  color: var(--disabled-text);
 }
 .quick-commands-actions .quick-command-delete:hover {
   color: var(--danger-text);
@@ -4142,4 +4152,3 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--dim-strong);
   font-weight: 400;
 }
-

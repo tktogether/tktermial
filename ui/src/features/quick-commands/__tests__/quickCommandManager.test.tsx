@@ -48,6 +48,8 @@ interface BackendOptions {
     Record<'status' | 'list' | 'upsert' | 'delete' | 'reorder' | 'reveal', unknown>
   >
   onceFail?: Partial<Record<'status' | 'list', unknown>>
+  /** 写入调用挂起（busy 期间行为测试）；调用已登记后等待。 */
+  before?: Partial<Record<'upsert' | 'delete' | 'reorder', Promise<void>>>
 }
 
 interface BackendCalls {
@@ -98,6 +100,7 @@ function installBackend(options: BackendOptions = {}) {
           if (options.fail?.upsert !== undefined) throw options.fail.upsert
           const command = (args as { command: QuickCommand }).command
           calls.upsert.push({ ...command })
+          await options.before?.upsert
           const index = rows.findIndex((item) => item.id === command.id)
           if (index >= 0) {
             rows[index] = { ...command, sort_order: rows[index].sort_order }
@@ -110,6 +113,7 @@ function installBackend(options: BackendOptions = {}) {
           if (options.fail?.delete !== undefined) throw options.fail.delete
           const id = (args as { id: string }).id
           calls.delete.push(id)
+          await options.before?.delete
           const index = rows.findIndex((item) => item.id === id)
           if (index >= 0) rows.splice(index, 1)
           rows.forEach((item, position) => {
@@ -121,6 +125,7 @@ function installBackend(options: BackendOptions = {}) {
           if (options.fail?.reorder !== undefined) throw options.fail.reorder
           const ids = (args as { ids: string[] }).ids
           calls.reorder.push([...ids])
+          await options.before?.reorder
           const byId = new Map(rows.map((item) => [item.id, item]))
           const next = ids
             .map((id) => byId.get(id))
@@ -149,6 +154,22 @@ function renderManager() {
   const onClose = vi.fn()
   render(<QuickCommandManager open onClose={onClose} />)
   return { onClose }
+}
+
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve(value: T): void
+  reject(error: unknown): void
+}
+
+function deferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
 
 function textOf(testId: string): string {
@@ -358,6 +379,82 @@ describe('新建与编辑', () => {
     expect(document.activeElement).toBe(descriptionInput)
     expect(descriptionInput.getAttribute('aria-invalid')).toBe('true')
   })
+
+  it('表单 Tab/Shift+Tab 在顶层对话框内循环，背景按钮不可达（QC-01）', async () => {
+    installBackend({ rows: [row('a', '甲', 'echo a')] })
+    renderManager()
+    await screen.findByTestId('quick-command-row-a')
+
+    const editButton = screen.getByTestId('quick-command-edit-a')
+    editButton.focus()
+    fireEvent.click(editButton)
+    const form = screen.getByTestId('quick-command-form')
+    const nameInput = screen.getByTestId('quick-command-name')
+    const commandInput = screen.getByTestId('quick-command-command')
+    const descriptionInput = screen.getByTestId('quick-command-description')
+    const cancelButton = within(form).getByRole('button', { name: '取消' })
+    const saveButton = screen.getByTestId('quick-command-save')
+    expect(document.activeElement).toBe(nameInput)
+
+    // 顺序：名称 → 命令 → 描述 → 取消 → 保存 → 回到名称。
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(commandInput)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(descriptionInput)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancelButton)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(saveButton)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(nameInput)
+
+    // Shift+Tab 从首项回末项；焦点始终留在表单内。
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(saveButton)
+    expect(form.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(screen.getByTestId('quick-commands-new'))
+
+    // 取消关闭后焦点回入口（编辑按钮）。
+    fireEvent.click(cancelButton)
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-command-form')).toBeNull(),
+    )
+    expect(document.activeElement).toBe(editButton)
+  })
+
+  it('保存进行中锁定 Esc 与取消，完成后关闭表单（QC-04）', async () => {
+    const gate = deferred<void>()
+    const { calls } = installBackend({
+      rows: [],
+      before: { upsert: gate.promise },
+    })
+    renderManager()
+    await screen.findByTestId('quick-commands-empty')
+
+    fireEvent.click(screen.getByTestId('quick-commands-new'))
+    fireEvent.change(screen.getByTestId('quick-command-name'), {
+      target: { value: '部署' },
+    })
+    fireEvent.change(screen.getByTestId('quick-command-command'), {
+      target: { value: 'echo 1' },
+    })
+    fireEvent.click(screen.getByTestId('quick-command-save'))
+    await waitFor(() => expect(calls.upsert).toHaveLength(1))
+
+    const form = screen.getByTestId('quick-command-form')
+    const cancelButton = within(form).getByRole('button', { name: '取消' })
+    expect(cancelButton.getAttribute('aria-disabled')).toBe('true')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.getByTestId('quick-command-form')).toBeTruthy()
+    fireEvent.click(cancelButton)
+    expect(screen.getByTestId('quick-command-form')).toBeTruthy()
+
+    gate.resolve()
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-command-form')).toBeNull(),
+    )
+    expect(await screen.findByText('部署')).toBeTruthy()
+  })
 })
 
 describe('删除与重排', () => {
@@ -382,6 +479,127 @@ describe('删除与重排', () => {
     await screen.findByTestId('quick-commands-status-message')
     expect(textOf('quick-commands-status-message')).toContain('已删除「部署」。')
     expect(screen.queryByTestId('quick-command-row-c1')).toBeNull()
+  })
+
+  it('删除确认 Tab/Shift+Tab 在 alertdialog 内循环，关闭回入口（QC-01）', async () => {
+    installBackend({ rows: [row('c1', '部署', 'echo 1')] })
+    renderManager()
+    await screen.findByTestId('quick-command-row-c1')
+
+    const deleteButton = screen.getByTestId('quick-command-delete-c1')
+    deleteButton.focus()
+    fireEvent.click(deleteButton)
+    const dialog = screen.getByRole('alertdialog', { name: '删除快捷命令' })
+    const cancelButton = within(dialog).getByRole('button', { name: '取消' })
+    const confirmButton = within(dialog).getByRole('button', { name: '删除' })
+    expect(document.activeElement).toBe(cancelButton)
+
+    // Tab 从末项回首项；Shift+Tab 从首项回末项；焦点不离开顶层对话框。
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(confirmButton)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancelButton)
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(confirmButton)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(screen.getByTestId('quick-commands-new'))
+
+    fireEvent.click(cancelButton)
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(document.activeElement).toBe(deleteButton)
+  })
+
+  it('删除进行中锁定右上关闭与 Esc，完成后恢复（QC-04）', async () => {
+    const gate = deferred<void>()
+    const { calls } = installBackend({
+      rows: [row('c1', '部署', 'echo 1')],
+      before: { delete: gate.promise },
+    })
+    const { onClose } = renderManager()
+    await screen.findByTestId('quick-command-row-c1')
+
+    fireEvent.click(screen.getByTestId('quick-command-delete-c1'))
+    fireEvent.click(
+      within(screen.getByRole('alertdialog', { name: '删除快捷命令' })).getByRole(
+        'button',
+        { name: '删除' },
+      ),
+    )
+    await waitFor(() => expect(calls.delete).toEqual(['c1']))
+
+    const closeButton = screen.getByTestId('quick-commands-close')
+    expect(closeButton.getAttribute('aria-disabled')).toBe('true')
+    fireEvent.click(closeButton)
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onClose).not.toHaveBeenCalled()
+
+    gate.resolve()
+    await waitFor(() =>
+      expect(closeButton.getAttribute('aria-disabled')).toBeNull(),
+    )
+    fireEvent.click(closeButton)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('重排进行中锁定关闭，完成后恢复（QC-04）', async () => {
+    const gate = deferred<void>()
+    const { calls } = installBackend({
+      rows: [row('a', '甲', 'echo a'), row('b', '乙', 'echo b', null, 1)],
+      before: { reorder: gate.promise },
+    })
+    const { onClose } = renderManager()
+    await screen.findByTestId('quick-command-row-a')
+
+    fireEvent.click(screen.getByTestId('quick-command-down-a'))
+    await waitFor(() => expect(calls.reorder).toHaveLength(1))
+    const closeButton = screen.getByTestId('quick-commands-close')
+    expect(closeButton.getAttribute('aria-disabled')).toBe('true')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.click(closeButton)
+    expect(onClose).not.toHaveBeenCalled()
+
+    gate.resolve()
+    await waitFor(() =>
+      expect(closeButton.getAttribute('aria-disabled')).toBeNull(),
+    )
+    fireEvent.click(closeButton)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('更新提示打开时表单与删除确认 Esc 让出，不关闭下层（QC-05）', async () => {
+    const { calls } = installBackend({
+      rows: [row('a', '甲', 'echo a')],
+    })
+    renderManager()
+    await screen.findByTestId('quick-command-row-a')
+
+    const prompt = document.createElement('div')
+    prompt.className = 'update-dialog'
+
+    // 表单：更新提示打开期间 Esc 不关闭表单；移除后恢复。
+    fireEvent.click(screen.getByTestId('quick-command-edit-a'))
+    expect(screen.getByTestId('quick-command-form')).toBeTruthy()
+    document.body.append(prompt)
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.getByTestId('quick-command-form')).toBeTruthy()
+    prompt.remove()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-command-form')).toBeNull(),
+    )
+
+    // 删除确认：同样让出；移除后 Esc 取消确认框且管理面板保持。
+    fireEvent.click(screen.getByTestId('quick-command-delete-a'))
+    const dialog = screen.getByRole('alertdialog', { name: '删除快捷命令' })
+    document.body.append(prompt)
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.getByRole('alertdialog', { name: '删除快捷命令' })).toBeTruthy()
+    prompt.remove()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(dialog.isConnected).toBe(false)
+    expect(screen.getByTestId('quick-commands-dialog')).toBeTruthy()
+    expect(calls.delete).toHaveLength(0)
   })
 
   it('上/下移提交完整 id 集合；首尾方向不可用', async () => {

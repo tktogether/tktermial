@@ -12,9 +12,19 @@ const css = readFileSync(
   join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
   'utf-8',
 )
+const tokensCss = readFileSync(
+  join(import.meta.dirname, '..', '..', '..', 'styles', 'tokens.css'),
+  'utf-8',
+)
 
 const sectionStart = css.indexOf('===== 快捷命令管理（M2c Task 2）')
 const section = sectionStart === -1 ? '' : css.slice(sectionStart)
+
+function tokenNames(block: string): Set<string> {
+  return new Set(
+    Array.from(block.matchAll(/(--[a-z0-9-]+)\s*:/g), (match) => match[1]),
+  )
+}
 
 describe('快捷命令管理样式', () => {
   it('面板宽高按视口约束、零内边距、内部滚动', () => {
@@ -26,6 +36,52 @@ describe('快捷命令管理样式', () => {
     expect(rule).toContain('padding: 0')
     expect(rule).toContain('overflow: hidden')
     expect(rule).toContain('border-radius: 0')
+  })
+
+  it('1024×640 视口：面板 680×544、表单宽 560（QC-06）', () => {
+    const dialogRule =
+      section.match(/\.overlay-panel\.quick-commands-dialog\s*\{[^}]*\}/)?.[0] ?? ''
+    const width = dialogRule.match(
+      /width:\s*min\((\d+)px, calc\(100vw - (\d+)px\)\)/,
+    )
+    const height = dialogRule.match(
+      /height:\s*min\((\d+)px, calc\(100vh - (\d+)px\)\)/,
+    )
+    expect(width).not.toBeNull()
+    expect(height).not.toBeNull()
+    // 1024 宽下 100vw-48=976 > 680；640 高下 100vh-96=544 < 680。
+    expect(Math.min(Number(width?.[1]), 1024 - Number(width?.[2]))).toBe(680)
+    expect(Math.min(Number(height?.[1]), 640 - Number(height?.[2]))).toBe(544)
+
+    const formRule =
+      section.match(/\.overlay-panel\.quick-command-form\s*\{[^}]*\}/)?.[0] ?? ''
+    const formWidth = formRule.match(
+      /width:\s*min\((\d+)px, calc\(100vw - (\d+)px\)\)/,
+    )
+    expect(formWidth).not.toBeNull()
+    expect(Math.min(Number(formWidth?.[1]), 1024 - Number(formWidth?.[2]))).toBe(560)
+  })
+
+  it('深浅主题：该段引用的每个 token 在两套主题均有定义（QC-06）', () => {
+    const darkBlock = tokensCss.match(/:root\s*\{([\s\S]*?)\n\}/)?.[1] ?? ''
+    const lightBlock =
+      tokensCss.match(/\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/)?.[1] ?? ''
+    const dark = tokenNames(darkBlock)
+    const light = tokenNames(lightBlock)
+    expect(dark.size).toBeGreaterThan(10)
+    expect(light.size).toBeGreaterThan(10)
+
+    const used = new Set(
+      Array.from(
+        section.matchAll(/var\((--[a-z0-9-]+)\)/g),
+        (match) => match[1],
+      ),
+    )
+    expect(used.size).toBeGreaterThan(5)
+    for (const token of used) {
+      expect(dark.has(token), `暗色缺少 ${token}`).toBe(true)
+      expect(light.has(token), `浅色缺少 ${token}`).toBe(true)
+    }
   })
 
   it('新建按钮 32px；aria-disabled 使用禁用面/文字 token', () => {
@@ -60,7 +116,7 @@ describe('快捷命令管理样式', () => {
     )
   })
 
-  it('行内动作 32px；aria-disabled 保持禁用文字色且无悬停底色', () => {
+  it('行内动作 32px；aria-disabled 保持禁用文字色且无悬停底色（QC-03）', () => {
     expect(section).toMatch(
       /\.quick-commands-actions \.row-btn\s*\{[^}]*width:\s*32px[^}]*height:\s*32px/,
     )
@@ -69,8 +125,25 @@ describe('快捷命令管理样式', () => {
         /\.quick-commands-actions \.row-btn\[aria-disabled='true'\]\s*\{[^}]*\}/,
       )?.[0] ?? ''
     expect(disabled).toContain('var(--disabled-text)')
+    const disabledHover =
+      section.match(
+        /\.quick-commands-actions \.row-btn\[aria-disabled='true'\]:hover\s*\{[^}]*\}/,
+      )?.[0] ?? ''
+    expect(disabledHover).toContain('background: transparent')
+    // 删除钮悬停 danger 色只作用于启用态；禁用态保持禁用文字色。
+    expect(disabledHover).toContain('color: var(--disabled-text)')
+    expect(disabledHover).not.toContain('var(--danger-text)')
     expect(section).toMatch(
-      /\.quick-commands-actions \.row-btn\[aria-disabled='true'\]:hover\s*\{[^}]*background:\s*transparent/,
+      /\.quick-commands-actions \.quick-command-delete:hover\s*\{[^}]*color:\s*var\(--danger-text\)/,
+    )
+  })
+
+  it('写入进行中右上关闭锁定为禁用色（QC-04）', () => {
+    expect(section).toMatch(
+      /\.quick-commands-dialog \.settings-dialog-close\[aria-disabled='true'\]\s*\{[^}]*color:\s*var\(--disabled-text\)/,
+    )
+    expect(section).toMatch(
+      /\.quick-commands-dialog \.settings-dialog-close\[aria-disabled='true'\]:hover\s*\{[^}]*background:\s*transparent/,
     )
   })
 
@@ -88,5 +161,10 @@ describe('快捷命令管理样式', () => {
 
   it('该段样式无硬编码十六进制颜色', () => {
     expect(section).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+  })
+
+  it('components.css 末尾无多余空行（git diff --check）（QC-06）', () => {
+    expect(css.endsWith('\n')).toBe(true)
+    expect(css.endsWith('\n\n')).toBe(false)
   })
 })

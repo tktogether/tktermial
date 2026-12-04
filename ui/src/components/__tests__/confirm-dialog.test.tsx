@@ -9,7 +9,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import ConfirmDialog from '../ConfirmDialog'
 import '../../i18n'
 
@@ -64,6 +64,40 @@ describe('ConfirmDialog 确认对话框', () => {
     expect(onCancel).toHaveBeenCalledTimes(1)
     expect(onConfirm).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: '删除' }).className).toContain('btn-danger')
+  })
+
+  it('Tab/Shift+Tab 在顶层 alertdialog 内循环（QC-01）', () => {
+    renderDialog()
+    const dialog = screen.getByRole('alertdialog')
+    const cancelButton = within(dialog).getByRole('button', { name: '取消' })
+    const confirmButton = within(dialog).getByRole('button', { name: '删除' })
+    expect(document.activeElement).toBe(cancelButton)
+
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(confirmButton)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancelButton)
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(confirmButton)
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(cancelButton)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+  })
+
+  it('更新提示打开时 Esc 让出；移除后恢复取消（QC-05）', () => {
+    const onCancel = vi.fn()
+    renderDialog({ onCancel })
+    const prompt = document.createElement('div')
+    prompt.className = 'update-dialog'
+    document.body.append(prompt)
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(screen.getByRole('alertdialog')).toBeTruthy()
+
+    prompt.remove()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onCancel).toHaveBeenCalledTimes(1)
   })
 
   it('CSS：对话框所有按钮 :focus 显 1px focus-ring 描边，环统一外移 2px 落面板底（复审 R2-2/R3 M5）', () => {

@@ -113,32 +113,39 @@ afterEach(() => {
 })
 
 describe('快捷命令入口', () => {
-  it('默认浏览态文件头按钮可见并按 aria-label 打开管理覆盖层', async () => {
+  it('默认浏览态文件头按钮按可见语义/aria 可见可点，关闭后回焦（QC-02）', async () => {
     render(<App />)
 
-    const headerButton = await screen.findByTestId('quick-commands-open')
-    expect(headerButton.getAttribute('aria-label')).toBe('快捷命令')
-    expect((headerButton as HTMLButtonElement).disabled).toBe(false)
+    const headerButton = await screen.findByRole('button', { name: '快捷命令' })
     expect(headerButton.getAttribute('aria-haspopup')).toBe('dialog')
+    expect((headerButton as HTMLButtonElement).disabled).toBe(false)
 
+    headerButton.focus()
     fireEvent.click(headerButton)
     const dialog = await screen.findByTestId('quick-commands-dialog')
     expect(dialog.getAttribute('role')).toBe('dialog')
     expect(within(dialog).getByTestId('quick-commands-close')).toBeTruthy()
     expect(await screen.findByTestId('quick-commands-empty')).toBeTruthy()
+
+    fireEvent.click(within(dialog).getByTestId('quick-commands-close'))
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-commands-dialog')).toBeNull(),
+    )
+    await waitFor(() => expect(document.activeElement).toBe(headerButton))
   })
 
   it('设置页「快捷命令」分区提供入口并切换到管理覆盖层', async () => {
     render(<App />)
-    await screen.findByTestId('quick-commands-open')
+    await screen.findByRole('button', { name: '快捷命令' })
 
     fireEvent.click(screen.getByTestId('settings-open'))
     const settings = await screen.findByTestId('settings-dialog')
     expect(settings).toBeTruthy()
     const section = screen.getByTestId('settings-section-quickCommands')
     expect(section.textContent).toContain('快捷命令')
+    const entry = within(section).getByRole('button', { name: '管理快捷命令' })
 
-    fireEvent.click(screen.getByTestId('settings-quick-commands-open'))
+    fireEvent.click(entry)
     expect(await screen.findByTestId('quick-commands-dialog')).toBeTruthy()
     await waitFor(() =>
       expect(screen.queryByTestId('settings-dialog')).toBeNull(),

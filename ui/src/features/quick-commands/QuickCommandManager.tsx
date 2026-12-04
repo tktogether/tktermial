@@ -29,7 +29,8 @@ import { useTranslation } from 'react-i18next'
 import { ArrowDown, ArrowUp, Pencil, Plus, Trash2, X } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
-import { useAlertDialogLayer } from '../../components/alertDialogStack'
+import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
+import { isUpdatePromptOpen } from '../../components/updatePromptGuard'
 import { useModalFocusTrap } from '../../components/useModalFocusTrap'
 import { useUpdateStore } from '../update/updateStore'
 import {
@@ -172,12 +173,14 @@ function QuickCommandManagerPanel({ onClose }: { onClose: () => void }) {
   }, [atLimit, readOnly, statusReady])
 
   // Esc 关闭：中文输入法组合中不关闭；alertdialog（表单/删除确认）打开时
-  // 让出；更新提示层打开时让出（Esc 归更新对话框的“稍后”）。
+  // 让出；写入进行中（删除/重排）锁定关闭；更新提示层打开时让出（Esc 归
+  // 更新对话框的“稍后”）。
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.isComposing) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
       if (updatePromptOpen) return
+      if (busyRef.current) return
       event.preventDefault()
       onCloseRef.current()
     }
@@ -350,7 +353,11 @@ function QuickCommandManagerPanel({ onClose }: { onClose: () => void }) {
                 data-testid="quick-commands-close"
                 aria-label={t('quickCommands.close')}
                 title={t('quickCommands.close')}
-                onClick={onClose}
+                aria-disabled={busy || undefined}
+                onClick={() => {
+                  if (busyRef.current) return
+                  onClose()
+                }}
               >
                 <X size={16} strokeWidth={1.5} />
               </button>
@@ -661,7 +668,11 @@ function QuickCommandForm({
   onCancel,
 }: QuickCommandFormProps) {
   const { t } = useTranslation()
-  const { isTop, zIndex } = useAlertDialogLayer(true)
+  const formRef = useRef<HTMLFormElement>(null)
+  const { isTop, zIndex } = useAlertDialogFocusTrap({
+    open: true,
+    panelRef: formRef,
+  })
   const idSeed = useId()
   const nameId = `${idSeed}-name`
   const commandId = `${idSeed}-command`
@@ -696,13 +707,14 @@ function QuickCommandForm({
     }
   }, [])
 
-  // 顶层期间初始焦点落名称输入；Esc = 取消（busy/IME 除外）。
+  // 顶层期间初始焦点落名称输入；Esc = 取消（busy/IME/更新提示打开时除外）。
   useEffect(() => {
     if (!isTop) return
     nameRef.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.isComposing) return
       if (busyRef.current) return
+      if (isUpdatePromptOpen()) return
       cancelRef.current()
     }
     window.addEventListener('keydown', onKey)
@@ -786,6 +798,7 @@ function QuickCommandForm({
       locked={busy}
     >
       <form
+        ref={formRef}
         role="alertdialog"
         aria-modal="true"
         aria-label={title}
@@ -793,6 +806,7 @@ function QuickCommandForm({
         data-testid="quick-command-form"
         noValidate
         style={{ zIndex }}
+        tabIndex={-1}
         onSubmit={submit}
         onKeyDown={(event) => {
           // 输入法组合态 Enter 交给输入法（不提交）；其余 Enter/Ctrl/Meta/Alt

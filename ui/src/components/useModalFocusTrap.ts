@@ -13,10 +13,9 @@
 //! 项（`element.tabIndex < 0`），避免隐藏单选破坏循环边界。
 
 import { useEffect, useRef, type RefObject } from 'react'
+import { getFocusableElements, trapTabKey } from './focusTrap'
 
-/** 面板内可聚焦控件（与 TransferOverview 同一语法）。 */
-export const MODAL_FOCUSABLE_SELECTOR =
-  'button:not([disabled]), select:not([disabled]), textarea:not([disabled]), input:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+export { MODAL_FOCUSABLE_SELECTOR } from './focusTrap'
 
 export interface ModalFocusTrapOptions {
   /** 陷阱是否启用（面板挂载期间传 true）。 */
@@ -44,13 +43,8 @@ export function useModalFocusTrap({
         : null
     let active = true
 
-    const focusableElements = (): HTMLElement[] => {
-      const panel = panelRef.current
-      if (panel === null) return []
-      return Array.from(
-        panel.querySelectorAll<HTMLElement>(MODAL_FOCUSABLE_SELECTOR),
-      ).filter((element) => element.tabIndex >= 0)
-    }
+    const focusableElements = (): HTMLElement[] =>
+      getFocusableElements(panelRef.current)
     const focusFirst = (): void => {
       const first =
         initialFocusRef?.current ?? focusableElements()[0] ?? panelRef.current
@@ -104,26 +98,15 @@ export function useModalFocusTrap({
       if (event.key !== 'Tab') return
       // alertdialog 自己处理 Tab；设置页不拦截。
       if (hasAlertDialog()) return
-      const items = focusableElements()
-      if (items.length === 0) {
+      // 完全接管 Tab/Shift+Tab：公共工具按可聚焦列表前后移动并在首尾循环。
+      // 不依赖浏览器原生 Tab 顺序，保证 roving tabindex / 焦点外逃收回等
+      // 场景在各环境（含无原生 Tab 导航的测试环境）一致。
+      const panel = panelRef.current
+      if (panel === null) {
         event.preventDefault()
-        panelRef.current?.focus()
         return
       }
-      const current = document.activeElement
-      const index = current instanceof HTMLElement ? items.indexOf(current) : -1
-      if (index === -1) {
-        event.preventDefault()
-        ;(event.shiftKey ? items[items.length - 1] : items[0]).focus()
-        return
-      }
-      // 完全接管 Tab/Shift+Tab：按可聚焦列表前后移动并在首尾循环。不依赖
-      // 浏览器原生 Tab 顺序，保证 roving tabindex / 焦点外逃收回等场景在
-      // 各环境（含无原生 Tab 导航的测试环境）一致。
-      event.preventDefault()
-      const step = event.shiftKey ? -1 : 1
-      const nextIndex = (index + step + items.length) % items.length
-      items[nextIndex].focus()
+      trapTabKey(event, panel)
     }
     // 焦点被移除/失焦到 body（relatedTarget=null）时立即回到面板；在同一
     // 面板内正常切换（relatedTarget 在面板内）不干预。
