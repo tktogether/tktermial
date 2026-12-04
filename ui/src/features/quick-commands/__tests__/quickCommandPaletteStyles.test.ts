@@ -43,15 +43,29 @@ describe('命令面板样式', () => {
     expect(Math.min(Number(width?.[1]), 1024 - Number(width?.[2]))).toBe(600)
   })
 
-  it('内容区内部滚动，标题/搜索/提示固定', () => {
+  it('内容区内部滚动，标题/搜索/底栏固定；错误位于滚动区外的底栏（F2）', () => {
     expect(section).toMatch(
       /\.quick-command-palette-body\s*\{[^}]*overflow-y:\s*auto/,
     )
     expect(section).toMatch(
-      /\.quick-command-palette-hint\s*\{[^}]*border-top:\s*1px solid var\(--line\)/,
+      /\.quick-command-palette-footer\s*\{[^}]*border-top:\s*1px solid var\(--line\)/,
     )
+    const hintRule =
+      section.match(/\.quick-command-palette-hint\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(hintRule).not.toContain('border-top')
     expect(section).toMatch(
       /\.quick-command-palette-search\s*\{[^}]*border-bottom:\s*1px solid var\(--line\)/,
+    )
+  })
+
+  it('搜索行有可见焦点环（F3）；关闭按钮 44px（Minor 4）', () => {
+    const focusRule =
+      section.match(/\.quick-command-palette-search:focus-within\s*\{[^}]*\}/)?.[0] ??
+      ''
+    expect(focusRule).toContain('outline: 1px solid var(--focus-ring)')
+    expect(focusRule).toContain('outline-offset: -1px')
+    expect(section).toMatch(
+      /\.quick-command-palette-close\s*\{[^}]*width:\s*44px[^}]*height:\s*44px/,
     )
   })
 

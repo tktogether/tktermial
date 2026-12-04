@@ -35,10 +35,13 @@ export type QuickCommandVariableErrorCode =
   | 'clipboard_failed'
   | 'expanded_too_long'
 
-/** 错误携带变量名/片段：语法类为变量名，剪贴板类为 `clipboard`。 */
+/** 错误携带变量名/片段：语法类为变量名，剪贴板类为 `clipboard`。
+ * `position`（1 基字符位置）仅用于未闭合变量等需要定位的错误，避免把
+ * 命令尾部整段带入提示。 */
 export interface QuickCommandVariableError {
   code: QuickCommandVariableErrorCode
   name: string
+  position?: number
 }
 
 /** 解析出的变量出现（`end` 为右开区间）。 */
@@ -118,7 +121,9 @@ export function parseQuickCommandVariables(
           ok: false,
           error: {
             code: 'unterminated_variable',
-            name: displayName(source.slice(index)),
+            // 固定占位 + 起始位置：不把命令尾部（可能含敏感内容）带入提示。
+            name: '{{',
+            position: index + 1,
           },
         }
       }

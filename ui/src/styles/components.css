@@ -4155,8 +4155,9 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 
 /* ===== 命令面板（M2c Task 3） =====
  * 顶部对齐的搜索面板（区别于居中的管理/设置覆盖层）；宽度按视口收缩，
- * 1024 宽视口为 600px；内容区内部滚动，标题/搜索/提示固定。全部颜色/字体
- * 走 token，深/浅主题共用；0 圆角、1px 线。 */
+ * 1024 宽视口为 600px；内容区内部滚动，标题/搜索/底栏固定；错误在固定
+ * 底栏内（不随列表滚动）。全部颜色/字体走 token，深/浅主题共用；0 圆角、
+ * 1px 线。 */
 
 .overlay-panel.quick-command-palette {
   width: min(600px, calc(100vw - 48px));
@@ -4180,8 +4181,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   border-bottom: 1px solid var(--line);
 }
 .quick-command-palette-close {
-  width: 32px;
-  height: 32px;
+  width: 44px;
+  height: 44px;
 }
 
 .quick-command-palette-search {
@@ -4191,6 +4192,11 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   padding: 10px 16px;
   border-bottom: 1px solid var(--line);
   color: var(--note-text);
+}
+/* 搜索行承载可见焦点环（输入框自身去边框/描边，F3）：初始聚焦即可见。 */
+.quick-command-palette-search:focus-within {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
 }
 .quick-command-palette-search-input {
   flex: 1;
@@ -4333,14 +4339,18 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   min-width: 0;
 }
 .quick-command-palette-error {
-  margin: 6px 8px 0;
+  margin: 8px 16px 0;
+}
+
+.quick-command-palette-footer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--line);
 }
 
 .quick-command-palette-hint {
   flex-shrink: 0;
   margin: 0;
   padding: 7px 16px;
-  border-top: 1px solid var(--line);
   font: 11px/1.4 var(--font-ui);
   color: var(--dim-strong);
 }

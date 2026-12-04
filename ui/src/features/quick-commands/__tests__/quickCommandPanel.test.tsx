@@ -25,6 +25,10 @@ vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   readText: vi.fn(),
   writeText: vi.fn(),
 }))
+const clipboardRead = vi.hoisted(() => vi.fn())
+vi.mock('../../terminal/clipboard', () => ({
+  readClipboardTextResult: clipboardRead,
+}))
 
 const invokeMock = vi.mocked(invoke)
 
@@ -51,6 +55,15 @@ const COMMANDS: QuickCommand[] = [
 function installBackend(commands: QuickCommand[] = COMMANDS): void {
   invokeMock.mockImplementation(async (rawCommand: string) => {
     if (rawCommand === 'quick_commands_list') return commands
+    return undefined
+  })
+}
+
+/** 列表正常、session_write 失败（长列表错误可见性用例）。 */
+function installBackendWithWriteError(commands: QuickCommand[]): void {
+  invokeMock.mockImplementation(async (rawCommand: string) => {
+    if (rawCommand === 'quick_commands_list') return commands
+    if (rawCommand === 'session_write') throw new Error('session not found: 101')
     return undefined
   })
 }
@@ -102,6 +115,7 @@ function renderPanel(overrides: {
 beforeEach(() => {
   vi.clearAllMocks()
   useWorkspace.setState({ tabs: [], activeTabId: null })
+  clipboardRead.mockResolvedValue({ ok: true, text: 'clip' })
   installBackend()
 })
 
@@ -119,7 +133,18 @@ describe('列表与搜索', () => {
     expect(screen.getByText('date +%F')).toBeTruthy()
     expect(screen.getByText('打印当前日期')).toBeTruthy()
 
+    // 截断文本补 title（与管理器一致，Minor 1）。
+    expect(screen.getByText('查看日期').getAttribute('title')).toBe('查看日期')
+    expect(screen.getByText('date +%F').getAttribute('title')).toBe('date +%F')
+    expect(screen.getByText('打印当前日期').getAttribute('title')).toBe(
+      '打印当前日期',
+    )
+    // listbox 下 li 为 role=none，option 直接构成可访问子树（Minor 5）。
+    const option = screen.getByTestId('quick-command-option-q1')
+    expect(option.parentElement?.getAttribute('role')).toBe('none')
+
     const search = screen.getByTestId('quick-command-palette-search')
+    expect(search.getAttribute('aria-expanded')).toBe('true')
     fireEvent.change(search, { target: { value: '重启' } })
     expect(screen.getByText('重启服务')).toBeTruthy()
     expect(screen.queryByText('查看日期')).toBeNull()
@@ -130,6 +155,7 @@ describe('列表与搜索', () => {
 
     fireEvent.change(search, { target: { value: '不存在' } })
     expect(screen.getByTestId('quick-command-palette-no-match')).toBeTruthy()
+    expect(search.getAttribute('aria-expanded')).toBe('false')
   })
 
   it('打开时聚焦搜索框；当前项 aria-current 与 aria-activedescendant 同步', async () => {
@@ -179,9 +205,8 @@ describe('列表与搜索', () => {
       return undefined
     })
     renderPanel()
-    expect(
-      await screen.findByTestId('quick-command-palette-load-error'),
-    ).toBeTruthy()
+    const loadError = await screen.findByTestId('quick-command-palette-load-error')
+    expect(loadError.getAttribute('role')).toBe('alert')
 
     installBackend()
     fireEvent.click(screen.getByTestId('quick-command-palette-retry'))
@@ -224,6 +249,29 @@ describe('会话状态守卫', () => {
     ).toBe('活动会话未建立')
   })
 
+  it('活动会话失败（failed）：条目禁用并说明原因', async () => {
+    const target = seedEstablished({ sessionId: '101' })
+    act(() => {
+      useWorkspace.getState().setPaneFailed(target.tabId, target.paneId, {
+        code: 'generic',
+        summary: 'session failed',
+        detail: 'boom',
+      })
+    })
+    renderPanel()
+    await screen.findByTestId('quick-command-palette-list')
+    expect(
+      screen.getByTestId('quick-command-option-q1').getAttribute('aria-disabled'),
+    ).toBe('true')
+    expect(
+      screen.getByTestId('quick-command-palette-target-reason').textContent,
+    ).toBe('活动会话未建立')
+    fireEvent.keyDown(screen.getByTestId('quick-command-palette-search'), {
+      key: 'Enter',
+    })
+    expect(writes()).toHaveLength(0)
+  })
+
   it('本机会话（已建立）允许发送', async () => {
     seedEstablished({ sessionId: '202', title: '本机', local: true })
     const onSent = vi.fn()
@@ -238,6 +286,19 @@ describe('会话状态守卫', () => {
       paneId: expect.any(String),
       sessionId: '202',
     })
+  })
+
+  it('面板级 {{clipboard}} 成功展开且只读取一次', async () => {
+    seedEstablished({ sessionId: '303' })
+    installBackend([command('q1', '粘贴两次', 'echo {{clipboard}} {{clipboard}}')])
+    clipboardRead.mockResolvedValue({ ok: true, text: 'clip' })
+    renderPanel()
+    await screen.findByTestId('quick-command-palette-list')
+
+    fireEvent.click(screen.getByTestId('quick-command-option-q1'))
+    await waitFor(() => expect(writes()).toHaveLength(1))
+    expect(writes()[0]).toEqual({ id: 303, text: 'echo clip clip\r' })
+    expect(clipboardRead).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -309,6 +370,33 @@ describe('发送契约', () => {
     expect(error.getAttribute('title')).toContain('session not found')
     expect(onSent).not.toHaveBeenCalled()
     expect(screen.getByTestId('quick-command-palette')).toBeTruthy()
+    // F2：错误位于滚动列表之外（固定底栏），不随列表滚出可视区。
+    expect(
+      document.querySelector('.quick-command-palette-body')?.contains(error),
+    ).toBe(false)
+    expect(error.closest('.quick-command-palette-footer')).not.toBeNull()
+  })
+
+  it('长列表（60 条）发送失败：错误在滚动容器之外，始终可见', async () => {
+    seedEstablished({ sessionId: '101' })
+    const many = Array.from({ length: 60 }, (_, index) =>
+      command(`q${index}`, `命令 ${index}`, `echo ${index}`),
+    )
+    installBackendWithWriteError(many)
+    renderPanel()
+    const list = await screen.findByTestId('quick-command-palette-list')
+    expect(within(list).getAllByRole('option')).toHaveLength(60)
+
+    fireEvent.click(screen.getByTestId('quick-command-option-q59'))
+    const error = await screen.findByTestId('quick-command-palette-error')
+    const body = document.querySelector('.quick-command-palette-body')
+    expect(body).not.toBeNull()
+    expect(body?.contains(error)).toBe(false)
+    expect(error.closest('.quick-command-palette-footer')).not.toBeNull()
+    // 错误节点位于面板内，且不由列表滚动区承载。
+    expect(
+      screen.getByTestId('quick-command-palette').contains(error),
+    ).toBe(true)
   })
 
   it('活动会话在发送前变化：拒绝发送且不写入任何会话', async () => {
@@ -371,6 +459,25 @@ describe('发送契约', () => {
     const dialog = await screen.findByRole('alertdialog')
     act(() => {
       useWorkspace.getState().closeTab(target.tabId)
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: '发送' }))
+
+    const error = await screen.findByTestId('quick-command-palette-error')
+    expect(error.textContent).toBe('活动会话已变化，命令未发送。')
+    expect(writes()).toHaveLength(0)
+  })
+
+  it('同一 pane 重连（sessionId 变化）：拒绝发送，不写入新会话', async () => {
+    const target = seedEstablished({ sessionId: '101' })
+    installBackend([command('q1', '两行', 'echo one\necho two')])
+    renderPanel()
+    await screen.findByTestId('quick-command-palette-list')
+
+    fireEvent.click(screen.getByTestId('quick-command-option-q1'))
+    const dialog = await screen.findByRole('alertdialog')
+    act(() => {
+      useWorkspace.getState().setPaneNegotiating(target.tabId, target.paneId)
+      useWorkspace.getState().setPaneSession(target.tabId, target.paneId, '999')
     })
     fireEvent.click(within(dialog).getByRole('button', { name: '发送' }))
 

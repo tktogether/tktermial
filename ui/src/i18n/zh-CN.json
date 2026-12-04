@@ -248,7 +248,7 @@
     "errorSpacedVariable": "变量「{{name}}」的语法无效：变量名不能包含空格。",
     "errorLiteralBrace": "命令包含不支持的字面大括号「{{name}}」；变量必须使用受支持的写法。",
     "errorUnsupportedEscape": "命令包含不支持的转义「{{name}}」。",
-    "errorUnterminatedVariable": "变量语法不完整：「{{name}}」。",
+    "errorUnterminatedVariable": "变量语法不完整：第 {{position}} 个字符开始的变量缺少结束标记。",
     "errorClipboardEmpty": "剪贴板没有可用的文本，无法展开剪贴板变量。",
     "errorClipboardFailed": "剪贴板读取失败，无法展开剪贴板变量。",
     "errorTooLong": "命令展开后超过 8000 个字符，无法发送。"
@@ -343,7 +343,8 @@
     "ctxOpenLink": "打开链接",
     "ctxCopyLink": "复制链接地址",
     "ctxMenuLabel": "终端操作菜单",
-    "ctxDisconnect": "断开连接"
+    "ctxDisconnect": "断开连接",
+    "hostLabel": "终端输入区"
   },
   "vault": {
     "createTitle": "创建凭证库口令",

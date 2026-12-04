@@ -117,6 +117,7 @@ import SettingsDialog from './features/settings/SettingsDialog'
 import QuickCommandManager from './features/quick-commands/QuickCommandManager'
 import QuickCommandPanel from './features/quick-commands/QuickCommandPanel'
 import { focusPaneTerminal } from './features/terminal/terminalFocus'
+import { notifyQuickCommandPaletteOpen } from './components/quickCommandPaletteGuard'
 import UpdateAutoCheck from './features/update/UpdateAutoCheck'
 import UpdateDialog from './features/update/UpdateDialog'
 import { useUpdateStore } from './features/update/updateStore'
@@ -506,6 +507,12 @@ function AppShell() {
   // paletteFocusPaneRef 记录目标 pane，关闭后回焦该终端。
   const [paletteOpen, setPaletteOpen] = useState(false)
   const paletteFocusPaneRef = useRef<string | null>(null)
+  /** 打开命令面板前先通知三类右键菜单关闭并回焦来源（F1）；按钮与快捷键
+   * 共用，避免 60 层菜单覆盖 40 层面板或截获 Esc。 */
+  const openPalette = useCallback((): void => {
+    notifyQuickCommandPaletteOpen()
+    setPaletteOpen(true)
+  }, [])
   // 待确认清理的遗留随主机凭证（H2b R3）：点击行内动作只打开确认，确认后
   // 才按 owner 执行清理（危险、初始焦点取消、Esc/背板不执行）。
   const [pendingOrphanCleanup, setPendingOrphanCleanup] = useState<CredentialSummary | null>(
@@ -2327,15 +2334,16 @@ function AppShell() {
       if (guard.updatePromptOpen || guard.overviewOpen || guard.overlay !== null) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
       if (document.querySelector('.overlay-backdrop') !== null) return
-      // SFTP 面板展开态让出（其文件浏览器有独立键盘上下文）。
+      // SFTP 面板展开态让出（其文件浏览器有独立键盘上下文）。仅快捷键
+      // 让出；文件头「命令面板」按钮仍可打开——可见入口不得无反馈失效。
       if (document.querySelector('.sftp-panel:not(.collapsed)') !== null) return
       event.preventDefault()
       event.stopPropagation()
-      setPaletteOpen(true)
+      openPalette()
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [])
+  }, [openPalette])
 
   // 面板关闭后回焦：发送成功（paletteFocusPaneRef 已记录目标 pane）→ 聚焦
   // 该 pane 终端；普通关闭（Esc/按钮）由面板焦点陷阱归还入口控件。
@@ -2354,9 +2362,10 @@ function AppShell() {
       if (vaultStatus !== 'unlocked') return
       // 更新提示层打开时全局键位全部让出（Esc/Enter 归提示层）。
       if (updatePromptOpen) return
-      // 命令面板打开时背景快捷键不穿透（面板自身已阻断冒泡，此处兜底
-      // 焦点逃逸到 body 的情况；Esc 只由面板关闭）。
-      if (paletteOpen) return
+      // 命令面板打开时背景快捷键不穿透（面板自身已阻断冒泡，此处以 DOM
+      // 兜底焦点逃逸到 body 的情况；不用渲染闭包，避免打开到 effect 重挂
+      // 之间的窗口穿透；Esc 只由面板关闭）。
+      if (document.querySelector('.quick-command-palette') !== null) return
       // 确认对话框打开时不接管全局键位（对话框内 Enter/Esc 归对话框；
       // 焦点意外落在层外时本守卫兜底）。焦点在对话框内时对话框已阻断
       // 冒泡，本守卫主要覆盖焦点逃逸的边缘情况。
@@ -2405,7 +2414,6 @@ function AppShell() {
     openLocal,
     overlay,
     overviewOpen,
-    paletteOpen,
     runTitleAction,
     splitActive,
     updatePromptOpen,
@@ -2417,10 +2425,10 @@ function AppShell() {
   // 与既有 Ctrl+N/T/W/\ 不冲突。切换后由 TabBar 将活动页签滚入可见。
   // 监听只注册一次（页签状态与模态守卫在事件时读取），避免解锁重渲染的
   // 监听换装窗口漏掉按键。
-  const tabCycleGuardRef = useRef({ overlay, overviewOpen, updatePromptOpen, paletteOpen })
+  const tabCycleGuardRef = useRef({ overlay, overviewOpen, updatePromptOpen })
   useEffect(() => {
-    tabCycleGuardRef.current = { overlay, overviewOpen, updatePromptOpen, paletteOpen }
-  }, [overlay, overviewOpen, paletteOpen, updatePromptOpen])
+    tabCycleGuardRef.current = { overlay, overviewOpen, updatePromptOpen }
+  }, [overlay, overviewOpen, updatePromptOpen])
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Tab' || !e.ctrlKey || e.altKey || e.metaKey) return
@@ -2428,7 +2436,9 @@ function AppShell() {
       if (e.isComposing) return
       const state = useWorkspace.getState()
       const guard = tabCycleGuardRef.current
-      if (guard.updatePromptOpen || guard.overviewOpen || guard.paletteOpen) return
+      if (guard.updatePromptOpen || guard.overviewOpen) return
+      // 命令面板打开时以事件时 DOM 为准（渲染闭包可能滞后一帧）。
+      if (document.querySelector('.quick-command-palette') !== null) return
       if (guard.overlay !== null) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
       // 覆盖层（设置/凭证/传输总览等）以事件时的 DOM 为准，避免状态 ref 在
@@ -2596,7 +2606,7 @@ function AppShell() {
             aria-label={t('quickCommandPalette.open')}
             title={t('quickCommandPalette.open')}
             aria-haspopup="dialog"
-            onClick={() => setPaletteOpen(true)}
+            onClick={openPalette}
           >
             <Command size={16} strokeWidth={1.5} />
           </button>

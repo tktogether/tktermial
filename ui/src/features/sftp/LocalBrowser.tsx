@@ -144,6 +144,7 @@ import { SFTP_ROW_HEIGHT, useVirtualList } from './virtualList'
 import { isUpdatePromptOpen } from '../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../components/alertDialogStack'
 import { UPDATE_PROMPT_OPEN_EVENT } from '../../components/updatePromptGuard'
+import { QUICK_COMMAND_PALETTE_OPEN_EVENT } from '../../components/quickCommandPaletteGuard'
 
 export interface LocalBrowserProps {
   /** 视图上下文键（缺省 default；用于路径/排序/滚动隔离）。 */
@@ -563,18 +564,29 @@ function LocalBrowserView({
     const onAlertDialogOpen = (): void => close(true)
     // N-09：更新提示打开时关闭并回焦来源。
     const onUpdatePromptOpen = (): void => close(true)
+    // M2c Task 3 F1：命令面板（40）打开时关闭本地文件菜单并回焦来源行，
+    // 避免 60 层菜单覆盖面板或截获 Esc。
+    const onQuickCommandPaletteOpen = (): void => close(true)
     const onResize = (): void => close(false)
     window.addEventListener('click', onClick)
     window.addEventListener('resize', onResize)
     window.addEventListener('keydown', onKey)
     window.addEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
     window.addEventListener(UPDATE_PROMPT_OPEN_EVENT, onUpdatePromptOpen)
+    window.addEventListener(
+      QUICK_COMMAND_PALETTE_OPEN_EVENT,
+      onQuickCommandPaletteOpen,
+    )
     return () => {
       window.removeEventListener('click', onClick)
       window.removeEventListener('resize', onResize)
       window.removeEventListener('keydown', onKey)
       window.removeEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
       window.removeEventListener(UPDATE_PROMPT_OPEN_EVENT, onUpdatePromptOpen)
+      window.removeEventListener(
+        QUICK_COMMAND_PALETTE_OPEN_EVENT,
+        onQuickCommandPaletteOpen,
+      )
     }
   }, [menu])
 

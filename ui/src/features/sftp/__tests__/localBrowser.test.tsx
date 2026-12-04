@@ -32,6 +32,7 @@ import { useSftpViewContextStore } from '../sftpViewContext'
 import UpdateDialog from '../../update/UpdateDialog'
 import { useUpdateStore } from '../../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../../components/alertDialogStack'
+import { QUICK_COMMAND_PALETTE_OPEN_EVENT } from '../../../components/quickCommandPaletteGuard'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
@@ -1594,6 +1595,22 @@ describe('本地右键菜单（N-06/N-09/N-10）', () => {
       window.dispatchEvent(
         new CustomEvent(ALERT_DIALOG_OPEN_EVENT, { detail: { kind: null } }),
       )
+    })
+
+    expect(container.querySelector('.ctx-menu')).toBeNull()
+    expect(document.activeElement).toBe(rowOf('a.txt'))
+  })
+
+  it('命令面板打开事件关闭菜单并回焦来源行（M2c Task 3 F1）', async () => {
+    localListMock.mockResolvedValueOnce([fileEntry('a.txt', 10)])
+    const { container } = renderLocal()
+    await screen.findByTestId('local-entry-a.txt')
+
+    fireEvent.contextMenu(rowOf('a.txt'))
+    expect(container.querySelector('.ctx-menu')).toBeTruthy()
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(QUICK_COMMAND_PALETTE_OPEN_EVENT))
     })
 
     expect(container.querySelector('.ctx-menu')).toBeNull()

@@ -55,6 +55,7 @@ import { handleLinkActivation, isHttpLink, setTerminalLinkHover } from './termin
 import { isUpdatePromptOpen } from '../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../components/alertDialogStack'
 import { UPDATE_PROMPT_OPEN_EVENT } from '../../components/updatePromptGuard'
+import { QUICK_COMMAND_PALETTE_OPEN_EVENT } from '../../components/quickCommandPaletteGuard'
 import {
   pasteToSession,
   readClipboardText,
@@ -269,6 +270,9 @@ export default function TerminalView({
     const onAlertDialogOpen = (): void => closeCtxMenu(true)
     // N-09：更新提示（55）打开时同样关闭菜单并回焦终端，避免 60/55 并存。
     const onUpdatePromptOpen = (): void => closeCtxMenu(true)
+    // M2c Task 3 F1：命令面板（40）打开时关闭自绘菜单并回焦终端，避免
+    // 60 层菜单覆盖面板或截获 Esc。
+    const onQuickCommandPaletteOpen = (): void => closeCtxMenu(true)
     // N-09：提示已打开时菜单不打开（打开即关闭），焦点回终端。
     if (isUpdatePromptOpen()) {
       onUpdatePromptOpen()
@@ -282,6 +286,7 @@ export default function TerminalView({
     window.addEventListener('keydown', onKey, true)
     window.addEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
     window.addEventListener(UPDATE_PROMPT_OPEN_EVENT, onUpdatePromptOpen)
+    window.addEventListener(QUICK_COMMAND_PALETTE_OPEN_EVENT, onQuickCommandPaletteOpen)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('contextmenu', onContextMenuOutside, true)
@@ -291,6 +296,10 @@ export default function TerminalView({
       window.removeEventListener('keydown', onKey, true)
       window.removeEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
       window.removeEventListener(UPDATE_PROMPT_OPEN_EVENT, onUpdatePromptOpen)
+      window.removeEventListener(
+        QUICK_COMMAND_PALETTE_OPEN_EVENT,
+        onQuickCommandPaletteOpen,
+      )
     }
   }, [active, ctxMenu, closeCtxMenu])
 
@@ -891,6 +900,7 @@ export default function TerminalView({
         ref={hostRef}
         className="terminal-host"
         tabIndex={-1}
+        aria-label={t('terminal.hostLabel')}
         style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}
       />
     </div>

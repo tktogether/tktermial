@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react'
 import ContextMenu, { type ContextMenuEntry } from '../ContextMenu'
 import { ALERT_DIALOG_OPEN_EVENT } from '../alertDialogStack'
+import { QUICK_COMMAND_PALETTE_OPEN_EVENT } from '../quickCommandPaletteGuard'
 import UpdateDialog from '../../features/update/UpdateDialog'
 import { useUpdateStore } from '../../features/update/updateStore'
 import '../../i18n'
@@ -315,6 +316,20 @@ describe('ContextMenu 共享右键菜单', () => {
           detail: { kind: null },
         }),
       )
+    })
+
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: '来源' }),
+    )
+  })
+
+  it('命令面板打开事件关闭菜单并回焦来源元素（M2c Task 3 F1）', () => {
+    render(<Host entries={entriesOf(['甲'])} />)
+    expect(screen.getByRole('menu')).toBeTruthy()
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(QUICK_COMMAND_PALETTE_OPEN_EVENT))
     })
 
     expect(screen.queryByRole('menu')).toBeNull()

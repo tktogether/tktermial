@@ -301,7 +301,13 @@ function QuickCommandPanelContent({
       if (!resolved.ok) {
         setPanelError({
           key: quickCommandVariableErrorKey(resolved.error.code),
-          params: { name: resolved.error.name },
+          params:
+            resolved.error.position === undefined
+              ? { name: resolved.error.name }
+              : {
+                  name: resolved.error.name,
+                  position: String(resolved.error.position),
+                },
         })
         return
       }
@@ -439,7 +445,7 @@ function QuickCommandPanelContent({
               role="combobox"
               className="input quick-command-palette-search-input"
               aria-label={t('quickCommandPalette.searchLabel')}
-              aria-expanded
+              aria-expanded={loadState === 'ready' && filtered.length > 0}
               aria-autocomplete="list"
               aria-controls={listId}
               aria-activedescendant={
@@ -474,6 +480,7 @@ function QuickCommandPanelContent({
               <div className="quick-command-palette-error-row">
                 <p
                   className="overlay-error"
+                  role="alert"
                   data-testid="quick-command-palette-load-error"
                 >
                   {t('quickCommandPalette.loadFailed')}
@@ -537,8 +544,13 @@ function QuickCommandPanelContent({
                   {filtered.map((item, index) => {
                     const active = index === clampedIndex
                     const disabled = !canSend || busy
+                    const summary = commandSummary(item.command)
                     return (
-                      <li key={item.id} className="quick-command-palette-item">
+                      <li
+                        key={item.id}
+                        className="quick-command-palette-item"
+                        role="none"
+                      >
                         <button
                           type="button"
                           id={optionId(item.id)}
@@ -555,17 +567,27 @@ function QuickCommandPanelContent({
                             void sendCommand(item)
                           }}
                         >
-                          <span className="quick-command-palette-name">
+                          <span
+                            className="quick-command-palette-name"
+                            title={item.name}
+                          >
                             {item.name}
                           </span>
-                          <code className="quick-command-palette-command">
-                            {commandSummary(item.command) ||
-                              t('quickCommands.commandEmpty')}
+                          <code
+                            className="quick-command-palette-command"
+                            title={summary}
+                          >
+                            {summary === ''
+                              ? t('quickCommands.commandEmpty')
+                              : summary}
                           </code>
                           {item.description !== null &&
                             item.description !== undefined &&
                             item.description !== '' && (
-                              <span className="quick-command-palette-description">
+                              <span
+                                className="quick-command-palette-description"
+                                title={item.description}
+                              >
                                 {item.description}
                               </span>
                             )}
@@ -576,7 +598,10 @@ function QuickCommandPanelContent({
                 </ul>
               </>
             )}
+          </div>
 
+          {/* 固定底栏：错误不随列表滚动（F2），长列表下始终可见。 */}
+          <footer className="quick-command-palette-footer">
             {panelError !== null && (
               <p
                 className="overlay-error quick-command-palette-error"
@@ -587,13 +612,12 @@ function QuickCommandPanelContent({
                 {t(panelError.key, panelError.params ?? {})}
               </p>
             )}
-          </div>
-
-          <p className="quick-command-palette-hint">
-            {busy
-              ? t('quickCommandPalette.sending')
-              : t('quickCommandPalette.hint')}
-          </p>
+            <p className="quick-command-palette-hint">
+              {busy
+                ? t('quickCommandPalette.sending')
+                : t('quickCommandPalette.hint')}
+            </p>
+          </footer>
         </div>
       </OverlayBackdrop>
 

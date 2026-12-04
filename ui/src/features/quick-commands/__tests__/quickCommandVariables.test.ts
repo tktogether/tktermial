@@ -49,6 +49,18 @@ describe('语法校验', () => {
     })
   })
 
+  it('大小写敏感：{{CLIPBOARD}} 同样拒绝（不读取剪贴板）', async () => {
+    const clipboard = vi.fn().mockResolvedValue('secret')
+    const result = await resolveQuickCommandVariables('echo {{CLIPBOARD}}', {
+      clipboard,
+    })
+    expect(result).toEqual({
+      ok: false,
+      error: { code: 'unknown_variable', name: 'CLIPBOARD' },
+    })
+    expect(clipboard).not.toHaveBeenCalled()
+  })
+
   it('拒绝含空格的变量并携带原样变量名', () => {
     const result = parseQuickCommandVariables('echo {{ date }}')
     expect(result).toEqual({
@@ -88,11 +100,18 @@ describe('语法校验', () => {
     })
   })
 
-  it('拒绝未闭合变量', () => {
+  it('拒绝未闭合变量：固定占位 + 起始位置，不包含命令尾部', () => {
     expect(parseQuickCommandVariables('echo {{date')).toEqual({
       ok: false,
-      error: { code: 'unterminated_variable', name: '{{date' },
+      error: { code: 'unterminated_variable', name: '{{', position: 6 },
     })
+    // 尾部（可能含敏感内容）不得进入错误载荷。
+    const sensitive = parseQuickCommandVariables('echo {{token=SECRET-VALUE')
+    expect(sensitive).toEqual({
+      ok: false,
+      error: { code: 'unterminated_variable', name: '{{', position: 6 },
+    })
+    expect(JSON.stringify(sensitive)).not.toContain('SECRET-VALUE')
   })
 
   it('拒绝不支持的转义', () => {
@@ -256,6 +275,16 @@ describe('展开求值', () => {
     expect(crlf.ok).toBe(true)
     if (!crlf.ok) return
     expect(crlf.value.lineCount).toBe(3)
+
+    // 单独 CR（旧式 Mac 行尾）同样按换行处理。
+    const cr = await resolveQuickCommandVariables('echo {{clipboard}}', {
+      clipboard: vi.fn().mockResolvedValue('one\rtwo'),
+    })
+    expect(cr.ok).toBe(true)
+    if (!cr.ok) return
+    expect(cr.value.text).toBe('echo one\rtwo')
+    expect(cr.value.multiline).toBe(true)
+    expect(cr.value.lineCount).toBe(2)
   })
 
   it('展开后超过 8000 字符拒绝，等于上限允许', async () => {
@@ -274,10 +303,18 @@ describe('展开求值', () => {
   })
 
   it('超长按 Unicode 字符计数（emoji 不按 UTF-16 双单元放大）', async () => {
-    const result = await resolveQuickCommandVariables('{{clipboard}}', {
+    const exact = await resolveQuickCommandVariables('{{clipboard}}', {
       clipboard: vi.fn().mockResolvedValue('🚀'.repeat(8000)),
     })
-    expect(result.ok).toBe(true)
+    expect(exact.ok).toBe(true)
+
+    const over = await resolveQuickCommandVariables('{{clipboard}}', {
+      clipboard: vi.fn().mockResolvedValue('🚀'.repeat(8001)),
+    })
+    expect(over).toEqual({
+      ok: false,
+      error: { code: 'expanded_too_long', name: 'clipboard' },
+    })
   })
 
   it('未知变量在任何副作用前拒绝，不返回半解析文本', async () => {

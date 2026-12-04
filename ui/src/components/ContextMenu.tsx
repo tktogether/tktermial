@@ -30,6 +30,7 @@ import {
   isUpdatePromptOpen,
   UPDATE_PROMPT_OPEN_EVENT,
 } from './updatePromptGuard'
+import { QUICK_COMMAND_PALETTE_OPEN_EVENT } from './quickCommandPaletteGuard'
 
 /** 菜单条目：文案 + 动作；danger=删除类，disabled=当前不可用（跳过键盘焦点）。 */
 export interface ContextMenuEntry {
@@ -120,6 +121,25 @@ export default function ContextMenu({
     window.addEventListener(UPDATE_PROMPT_OPEN_EVENT, closeForUpdatePrompt)
     return () =>
       window.removeEventListener(UPDATE_PROMPT_OPEN_EVENT, closeForUpdatePrompt)
+  }, [open, onClose, restoreFocus])
+
+  // M2c Task 3 F1：命令面板（z=40）打开时，菜单（z=60）不得覆盖面板或
+  // 截获 Esc；关闭并回焦来源（面板随后聚焦搜索框）。
+  useEffect(() => {
+    if (!open) return
+    const closeForQuickCommandPalette = (): void => {
+      restoreFocus()
+      onClose()
+    }
+    window.addEventListener(
+      QUICK_COMMAND_PALETTE_OPEN_EVENT,
+      closeForQuickCommandPalette,
+    )
+    return () =>
+      window.removeEventListener(
+        QUICK_COMMAND_PALETTE_OPEN_EVENT,
+        closeForQuickCommandPalette,
+      )
   }, [open, onClose, restoreFocus])
 
   // 打开/换锚点：按实际菜单尺寸在近右/下窗沿翻转并夹紧视口。

@@ -10,9 +10,13 @@ import { quickCommandVariableErrorKey } from '../quickCommandVariables'
 
 const zh = JSON.parse(
   readFileSync(join(import.meta.dirname, '..', '..', '..', 'i18n', 'zh-CN.json'), 'utf-8'),
-) as { quickCommandPalette?: Record<string, string> }
+) as {
+  quickCommandPalette?: Record<string, string>
+  terminal?: Record<string, string>
+}
 
 const palette = zh.quickCommandPalette ?? {}
+const terminal = zh.terminal ?? {}
 
 const REQUIRED_KEYS = [
   'title',
@@ -79,5 +83,11 @@ describe('命令面板 i18n', () => {
   it('多行确认文案含行数与目标插值，不含命令内容占位', () => {
     expect(palette.multilineMessage).toContain('{{lines}}')
     expect(palette.multilineMessage).toContain('{{target}}')
+  })
+
+  it('未闭合变量提示使用位置插值（不插值命令尾部）；终端容器有可访问名称', () => {
+    expect(palette.errorUnterminatedVariable).toContain('{{position}}')
+    expect(palette.errorUnterminatedVariable).not.toContain('{{name}}')
+    expect(terminal.hostLabel).toBeTruthy()
   })
 })

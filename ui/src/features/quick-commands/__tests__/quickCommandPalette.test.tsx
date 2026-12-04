@@ -298,6 +298,67 @@ describe('可见入口与快捷键', () => {
     expect(paletteOpen()).toBe(false)
   })
 
+  it('右键菜单打开时 Ctrl+Shift+P：菜单先关闭，面板打开并聚焦搜索（F1）', async () => {
+    const seeded = seedTabs(['web-01'])
+    render(<App />)
+    await screen.findAllByRole('tab')
+    const host = screen
+      .getByTestId(`pane-terminal-${seeded[0].paneId}`)
+      .querySelector('.terminal-host') as HTMLElement
+
+    await waitFor(() => {
+      fireEvent.contextMenu(host)
+      expect(document.querySelector('.ctx-menu')).not.toBeNull()
+    })
+
+    const event = pressCtrlShiftP(document.body)
+    expect(event.defaultPrevented).toBe(true)
+    expect(document.querySelector('.ctx-menu')).toBeNull()
+    expect(paletteOpen()).toBe(true)
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByTestId('quick-command-palette-search'),
+      ),
+    )
+  })
+
+  it('面板已打开时再按 Ctrl+Shift+P：只吞掉组合键，不重复打开', async () => {
+    seedTabs(['web-01'])
+    render(<App />)
+    await screen.findAllByRole('tab')
+    await openPaletteViaButton()
+    const search = screen.getByTestId('quick-command-palette-search')
+    await waitFor(() => expect(document.activeElement).toBe(search))
+
+    const event = pressCtrlShiftP(document.body)
+    expect(event.defaultPrevented).toBe(true)
+    expect(screen.getAllByTestId('quick-command-palette')).toHaveLength(1)
+    expect(document.activeElement).toBe(search)
+  })
+
+  it('普通 Esc 关闭后回焦终端（快捷键从终端打开）', async () => {
+    const seeded = seedTabs(['web-01'])
+    render(<App />)
+    await screen.findAllByRole('tab')
+    const host = screen
+      .getByTestId(`pane-terminal-${seeded[0].paneId}`)
+      .querySelector('.terminal-host') as HTMLElement
+    expect(host.getAttribute('aria-label')).toBe('终端输入区')
+    host.focus()
+    expect(document.activeElement).toBe(host)
+
+    pressCtrlShiftP(host)
+    const search = await screen.findByTestId('quick-command-palette-search')
+    await waitFor(() => expect(document.activeElement).toBe(search))
+
+    fireEvent.keyDown(search, { key: 'Escape' })
+    await waitFor(() => expect(paletteOpen()).toBe(false))
+    await waitFor(() => {
+      const container = screen.getByTestId(`pane-terminal-${seeded[0].paneId}`)
+      expect(container.contains(document.activeElement)).toBe(true)
+    })
+  })
+
   it('面板打开时背景 Ctrl+N/T/W/Enter 不穿透；Esc 只关面板', async () => {
     const seeded = seedTabs(['web-01', 'web-02'])
     render(<App />)
