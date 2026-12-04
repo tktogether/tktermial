@@ -525,11 +525,22 @@ function LocalBrowserView({
       if (isUpdatePromptOpen()) return
       close('trigger')
     }
+    // M2c Task 3 复审：命令面板打开时关闭盘符菜单并回焦触发按钮（与 Esc
+    // 同一关闭语义），避免 60 层菜单位于面板之上残留。
+    const onQuickCommandPaletteOpen = (): void => close('trigger')
     window.addEventListener('mousedown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
+    window.addEventListener(
+      QUICK_COMMAND_PALETTE_OPEN_EVENT,
+      onQuickCommandPaletteOpen,
+    )
     return () => {
       window.removeEventListener('mousedown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener(
+        QUICK_COMMAND_PALETTE_OPEN_EVENT,
+        onQuickCommandPaletteOpen,
+      )
     }
   }, [rootsOpen])
   // 右键菜单打开期间：点击任意处 / Esc / 窗口尺寸变化关闭（同远端的行菜单）。

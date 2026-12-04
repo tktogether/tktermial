@@ -112,6 +112,16 @@ describe('语法校验', () => {
       error: { code: 'unterminated_variable', name: '{{', position: 6 },
     })
     expect(JSON.stringify(sensitive)).not.toContain('SECRET-VALUE')
+
+    // 位置按码点计数：emoji 前缀记 1 个字符（与 8000 上限语义一致）。
+    expect(parseQuickCommandVariables('🚀 {{date')).toEqual({
+      ok: false,
+      error: { code: 'unterminated_variable', name: '{{', position: 3 },
+    })
+    expect(parseQuickCommandVariables('中文🚀 {{date')).toEqual({
+      ok: false,
+      error: { code: 'unterminated_variable', name: '{{', position: 5 },
+    })
   })
 
   it('拒绝不支持的转义', () => {

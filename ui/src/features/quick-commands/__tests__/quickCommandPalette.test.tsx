@@ -89,6 +89,10 @@ function installBackend(): void {
         return 7
       case 'quick_commands_list':
         return backendCommands
+      case 'remote_list':
+      case 'local_list':
+      case 'local_list_roots':
+        return []
       default:
         return undefined
     }
@@ -110,6 +114,8 @@ function paletteOpen(): boolean {
 
 beforeAll(() => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  // 远端目录树 reveal 效果（jsdom 无布局）。
+  HTMLElement.prototype.scrollIntoView = vi.fn()
 })
 
 beforeEach(() => {
@@ -298,6 +304,30 @@ describe('可见入口与快捷键', () => {
     expect(paletteOpen()).toBe(false)
   })
 
+  it('SFTP 目录树打开 + 面板打开：Esc 只关面板，树保持打开（复审裁定）', async () => {
+    seedTabs(['web-01'])
+    render(<App />)
+    await screen.findAllByRole('tab')
+    fireEvent.keyDown(document.body, { key: 'F', ctrlKey: true, shiftKey: true })
+    await waitFor(() =>
+      expect(document.querySelector('.sftp-panel:not(.collapsed)')).not.toBeNull(),
+    )
+    // 工具栏「目录树」入口（远端会话已建立）。
+    fireEvent.click(await screen.findByRole('button', { name: '目录树' }))
+    const tree = await screen.findByTestId('remote-tree-panel')
+
+    // 键盘激活文件头按钮（无 mousedown）：树保持打开，面板叠加其上。
+    fireEvent.click(screen.getByTestId('quick-command-palette-open'))
+    const search = await screen.findByTestId('quick-command-palette-search')
+    await waitFor(() => expect(document.activeElement).toBe(search))
+
+    fireEvent.keyDown(search, { key: 'Escape' })
+    await waitFor(() => expect(paletteOpen()).toBe(false))
+    // 裁定：Esc 只关面板；树保持原状（面板关闭后回到原树）。
+    expect(tree.isConnected).toBe(true)
+    expect(screen.getByTestId('remote-tree-panel')).toBe(tree)
+  })
+
   it('右键菜单打开时 Ctrl+Shift+P：菜单先关闭，面板打开并聚焦搜索（F1）', async () => {
     const seeded = seedTabs(['web-01'])
     render(<App />)
@@ -344,6 +374,7 @@ describe('可见入口与快捷键', () => {
       .getByTestId(`pane-terminal-${seeded[0].paneId}`)
       .querySelector('.terminal-host') as HTMLElement
     expect(host.getAttribute('aria-label')).toBe('终端输入区')
+    expect(host.getAttribute('role')).toBe('group')
     host.focus()
     expect(document.activeElement).toBe(host)
 

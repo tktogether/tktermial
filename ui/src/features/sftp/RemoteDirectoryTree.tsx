@@ -32,6 +32,7 @@ import { isSafeEntryName, joinRemotePath } from './dragDrop'
 import { sortDirectoryEntries } from './sorting'
 import { listRemoteDirectory } from './transferApi'
 import { isUpdatePromptOpen } from '../update/updateStore'
+import { isQuickCommandPaletteOpen } from '../../components/quickCommandPaletteGuard'
 
 /** 远端根路径（树的固定根节点）。 */
 const ROOT_PATH = '/'
@@ -361,9 +362,13 @@ export default function RemoteDirectoryTree({
   }, [])
 
   // Esc / 点外关闭；焦点返回入口按钮由父组件 onClose 统一执行。
+  // M2c Task 3 复审：命令面板/覆盖层打开期间让出——Esc 归面板（只关面板），
+  // 树保持打开（面板关闭后回到原树）；点外也不关闭树，避免面板内交互
+  // 误关背景树。
   useEffect(() => {
     const handleMouseDown = (event: MouseEvent): void => {
       if (isUpdatePromptOpen()) return
+      if (isQuickCommandPaletteOpen()) return
       const target = event.target
       if (!(target instanceof Element)) return
       if (panelRef.current?.contains(target) === true) return
@@ -375,6 +380,10 @@ export default function RemoteDirectoryTree({
       if (event.key !== 'Escape') return
       // 系统级更新提示优先：不关闭树、不拦截事件。
       if (isUpdatePromptOpen()) return
+      // 命令面板/alertdialog/覆盖层打开时让出 Esc（事件时 DOM 判断）。
+      if (isQuickCommandPaletteOpen()) return
+      if (document.querySelector('[role="alertdialog"]') !== null) return
+      if (document.querySelector('.overlay-backdrop') !== null) return
       event.stopPropagation()
       onCloseRef.current()
     }

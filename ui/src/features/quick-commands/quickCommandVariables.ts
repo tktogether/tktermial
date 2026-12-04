@@ -85,6 +85,11 @@ function displayName(name: string): string {
     : name
 }
 
+/** 1 基码点位置（与 8000 字符上限的 Unicode 计数语义一致；emoji 记 1）。 */
+function codePointPosition(source: string, index: number): number {
+  return Array.from(source.slice(0, index)).length + 1
+}
+
 function isVariableName(value: string): value is QuickCommandVariableName {
   return (QUICK_COMMAND_VARIABLES as readonly string[]).includes(value)
 }
@@ -121,9 +126,9 @@ export function parseQuickCommandVariables(
           ok: false,
           error: {
             code: 'unterminated_variable',
-            // 固定占位 + 起始位置：不把命令尾部（可能含敏感内容）带入提示。
+            // 固定占位 + 码点位置：不把命令尾部（可能含敏感内容）带入提示。
             name: '{{',
-            position: index + 1,
+            position: codePointPosition(source, index),
           },
         }
       }

@@ -3205,6 +3205,9 @@ function AppShell() {
           open
           onClose={() => setPaletteOpen(false)}
           onOpenManager={() => {
+            // 产品决策（T3 复审裁定）：空态 CTA 不返回面板——关闭面板后
+            // 打开管理器，管理器关闭时焦点回来源入口，与直接打开管理器
+            // 一致；本设计暂不实现"返回面板"。
             setPaletteOpen(false)
             setOverlay({ type: 'quickCommands' })
           }}

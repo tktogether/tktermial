@@ -894,11 +894,13 @@ export default function TerminalView({
       {/* 终端容器（fix wave B2）：顶部 8px 留白防首行字形被上缘裁切；
        * fit addon 以容器 computed height 减 .xterm 自身 padding 计行数，
        * 配套的 .terminal-host .xterm 底部对称留白见 components.css。
-       * tabIndex=-1：命令面板发送成功后的程序化回焦目标（xterm 桩/未就绪
-       * 环境无 helper textarea 时聚焦容器本身，不进 Tab 顺序）。 */}
+       * role=group + tabIndex=-1：命令面板发送成功后的程序化回焦目标
+       * （xterm 桩/未就绪环境无 helper textarea 时聚焦容器本身，不进
+       * Tab 顺序；组名提供可访问语义）。 */}
       <div
         ref={hostRef}
         className="terminal-host"
+        role="group"
         tabIndex={-1}
         aria-label={t('terminal.hostLabel')}
         style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}

@@ -1247,6 +1247,21 @@ describe('盘符菜单与路径输入（F5 Task 0）', () => {
     expect(screen.queryByTestId('local-root-menu')).toBeNull()
   })
 
+  it('命令面板打开事件关闭盘符菜单并回焦触发按钮（M2c Task 3 复审）', async () => {
+    renderLocal()
+    await screen.findByTestId('local-empty')
+    const trigger = rootButton()
+    fireEvent.click(trigger)
+    await screen.findByTestId('local-root-menu')
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(QUICK_COMMAND_PALETTE_OPEN_EVENT))
+    })
+
+    expect(screen.queryByTestId('local-root-menu')).toBeNull()
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
+  })
+
   it('R1-M8：盘符加载中保留当前列表；空列表与格式错误有专用状态', async () => {
     localListMock.mockResolvedValue([fileEntry('a.txt', 3)])
     const pendingRoots = deferred<Array<{ name: string; path: string }>>()
