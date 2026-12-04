@@ -26,6 +26,10 @@ import {
   type RefObject,
 } from 'react'
 import { ALERT_DIALOG_OPEN_EVENT } from './alertDialogStack'
+import {
+  isUpdatePromptOpen,
+  UPDATE_PROMPT_OPEN_EVENT,
+} from './updatePromptGuard'
 
 /** 菜单条目：文案 + 动作；danger=删除类，disabled=当前不可用（跳过键盘焦点）。 */
 export interface ContextMenuEntry {
@@ -98,6 +102,24 @@ export default function ContextMenu({
     window.addEventListener(ALERT_DIALOG_OPEN_EVENT, closeForAlertDialog)
     return () =>
       window.removeEventListener(ALERT_DIALOG_OPEN_EVENT, closeForAlertDialog)
+  }, [open, onClose, restoreFocus])
+
+  // N-09：更新提示（z=55）为系统级顶层，右键菜单（z=60）不得与其并存。
+  // 提示已打开时菜单不打开（立即关闭），提示随后打开时关闭并回焦来源。
+  useEffect(() => {
+    if (!open) return
+    if (isUpdatePromptOpen()) {
+      restoreFocus()
+      onClose()
+      return
+    }
+    const closeForUpdatePrompt = (): void => {
+      restoreFocus()
+      onClose()
+    }
+    window.addEventListener(UPDATE_PROMPT_OPEN_EVENT, closeForUpdatePrompt)
+    return () =>
+      window.removeEventListener(UPDATE_PROMPT_OPEN_EVENT, closeForUpdatePrompt)
   }, [open, onClose, restoreFocus])
 
   // 打开/换锚点：按实际菜单尺寸在近右/下窗沿翻转并夹紧视口。

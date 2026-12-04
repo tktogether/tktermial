@@ -143,6 +143,7 @@ import {
 import { SFTP_ROW_HEIGHT, useVirtualList } from './virtualList'
 import { isUpdatePromptOpen } from '../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../components/alertDialogStack'
+import { UPDATE_PROMPT_OPEN_EVENT } from '../../components/updatePromptGuard'
 
 export interface LocalBrowserProps {
   /** 视图上下文键（缺省 default；用于路径/排序/滚动隔离）。 */
@@ -397,6 +398,9 @@ function LocalBrowserView({
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null)
   // 右键菜单与“在资源管理器中显示”失败提示（F5 Task 3）。
   const [menu, setMenu] = useState<{ x: number; y: number; entry: LocalEntry } | null>(null)
+  // 右键菜单来源行：关闭（alertdialog / 更新提示 / Esc）后回焦该行，
+  // 与共享 ContextMenu 的 returnFocusRef 契约一致（N-10）。
+  const menuTriggerRef = useRef<HTMLElement | null>(null)
   const [revealNotice, setRevealNotice] = useState<DropNotice | null>(null)
   // 只读属性（F5 Task 4）：进行中的路径与失败提示。切换为乐观更新，
   // 失败时恢复原状态并显示后端原因（非 Windows 明确不支持）。
@@ -528,30 +532,49 @@ function LocalBrowserView({
     }
   }, [rootsOpen])
   // 右键菜单打开期间：点击任意处 / Esc / 窗口尺寸变化关闭（同远端的行菜单）。
+  // N-09/N-10：更新提示或 alertdialog 打开时关闭并回焦来源行（记录触发元素），
+  // 避免 60 层菜单与更新提示/后开对话框并存造成焦点分裂。
   useEffect(() => {
     if (menu === null) return
-    const close = (): void => setMenu(null)
+    const close = (restoreFocus: boolean): void => {
+      setMenu(null)
+      if (!restoreFocus) return
+      const trigger = menuTriggerRef.current
+      if (trigger !== null && trigger.isConnected) {
+        trigger.focus({ preventScroll: true })
+      }
+    }
+    // 更新提示已打开时菜单不打开（打开即关闭），焦点回来源行。
+    if (isUpdatePromptOpen()) {
+      close(true)
+      return
+    }
     const onClick = (): void => {
       // 系统级更新提示打开时，点击提示层不关闭下层菜单。
       if (isUpdatePromptOpen()) return
-      close()
+      close(false)
     }
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       if (isUpdatePromptOpen()) return
-      close()
+      close(true)
     }
-    // N-06：alertdialog 打开时关闭菜单（60 层不得覆盖后开层）。
-    const onAlertDialogOpen = (): void => close()
+    // N-06：alertdialog 打开时关闭菜单（60 层不得覆盖后开层）并回焦来源。
+    const onAlertDialogOpen = (): void => close(true)
+    // N-09：更新提示打开时关闭并回焦来源。
+    const onUpdatePromptOpen = (): void => close(true)
+    const onResize = (): void => close(false)
     window.addEventListener('click', onClick)
-    window.addEventListener('resize', close)
+    window.addEventListener('resize', onResize)
     window.addEventListener('keydown', onKey)
     window.addEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
+    window.addEventListener(UPDATE_PROMPT_OPEN_EVENT, onUpdatePromptOpen)
     return () => {
       window.removeEventListener('click', onClick)
-      window.removeEventListener('resize', close)
+      window.removeEventListener('resize', onResize)
       window.removeEventListener('keydown', onKey)
       window.removeEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
+      window.removeEventListener(UPDATE_PROMPT_OPEN_EVENT, onUpdatePromptOpen)
     }
   }, [menu])
 
@@ -1409,6 +1432,9 @@ function LocalBrowserView({
   const rowMenu = (entry: LocalEntry, event: ReactMouseEvent): void => {
     event.preventDefault()
     event.stopPropagation()
+    // N-10：记录菜单来源行，关闭（alertdialog/更新提示/Esc）后回焦该行。
+    menuTriggerRef.current =
+      event.currentTarget instanceof HTMLElement ? event.currentTarget : null
     // 菜单宽约 160px、高约 120px（两项）：窄栏/靠右靠下时夹到窗口内。
     setMenu({
       x: Math.min(event.clientX, Math.max(0, window.innerWidth - 160)),
@@ -1502,6 +1528,8 @@ function LocalBrowserView({
         data-is-symlink={entry.is_symlink === true ? '1' : '0'}
         data-readonly={isReadonly ? '1' : '0'}
         data-selected={selected ? '1' : '0'}
+        // N-10：行可编程聚焦（不进入 Tab 顺序），右键菜单关闭后回焦来源行。
+        tabIndex={-1}
         // 内部拖拽源（Pointer Events）：文件行可拖到远端；目录行越过阈值
         // 提示不支持并取消。交互控件（复选框等）上的按下由 pointerDrag 忽略。
         onPointerDown={(event) => startInternalDrag(entry, event)}

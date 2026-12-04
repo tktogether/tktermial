@@ -50,10 +50,12 @@ export default function ConfirmDialog({
   // 打开且位于顶层期间：初始焦点落取消按钮（破坏性动作默认安全侧）；
   // Esc = 取消。N-05 裁定：更新提示系统级优先，提示打开时本层让出 Esc
   // 与焦点（Tab 由焦点陷阱统一让出）。被上层覆盖时不抢焦点、不响应 Esc。
+  // N-08：Esc 监听始终注册——更新提示可能先于本对话框打开（异步指纹/冲突
+  // 提示），注册不得因提示状态缺席；按键时再判断提示层，提示关闭后自动恢复
+  // Esc（不把提示状态放进依赖）。初始焦点仍让给已打开的更新提示。
   useEffect(() => {
     if (!open || !isTop) return
-    if (isUpdatePromptOpen()) return
-    cancelRef.current?.focus()
+    if (!isUpdatePromptOpen()) cancelRef.current?.focus()
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
       if (isUpdatePromptOpen()) return

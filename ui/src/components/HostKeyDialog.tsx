@@ -110,9 +110,9 @@ export default function HostKeyDialog({
     if (!open || !isTop) return
     // 队列推进到下一提示时焦点回到[取消]（初始焦点契约，S4）；非顶层
     // 不抢焦点（最终评审 R2）。N-05：更新提示系统级优先，打开期间让出
-    // 焦点与 Esc。
-    if (isUpdatePromptOpen()) return
-    cancelRef.current?.focus()
+    // 焦点与 Esc。N-08：Esc 监听始终注册（提示可能先于本提示打开），
+    // 按键时再判断提示层，提示关闭后 Esc 自动恢复。
+    if (!isUpdatePromptOpen()) cancelRef.current?.focus()
     const onKey = (e: KeyboardEvent): void => {
       // Esc 长按的自动重复不得连续拒绝多条提示（S4 评审 E-1）。
       if (e.key !== 'Escape' || e.repeat) return

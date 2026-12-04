@@ -29,6 +29,8 @@ import {
 } from '../transferApi'
 import { deleteLocalParts, protectedPartPaths, scanLocalParts } from '../partCleanup'
 import { useSftpViewContextStore } from '../sftpViewContext'
+import UpdateDialog from '../../update/UpdateDialog'
+import { useUpdateStore } from '../../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../../components/alertDialogStack'
 import '../../../i18n'
 
@@ -169,6 +171,9 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   cleanup()
+  act(() => {
+    useUpdateStore.setState(useUpdateStore.getInitialState(), true)
+  })
 })
 
 describe('本地列表渲染（默认名称升序，目录与文件混排）', () => {
@@ -1576,8 +1581,8 @@ describe('盘符菜单与路径输入（F5 Task 0）', () => {
   })
 })
 
-describe('本地右键菜单（N-06）', () => {
-  it('alertdialog 打开时关闭菜单', async () => {
+describe('本地右键菜单（N-06/N-09/N-10）', () => {
+  it('alertdialog 打开时关闭菜单并回焦来源行（N-10）', async () => {
     localListMock.mockResolvedValueOnce([fileEntry('a.txt', 10)])
     const { container } = renderLocal()
     await screen.findByTestId('local-entry-a.txt')
@@ -1592,5 +1597,104 @@ describe('本地右键菜单（N-06）', () => {
     })
 
     expect(container.querySelector('.ctx-menu')).toBeNull()
+    expect(document.activeElement).toBe(rowOf('a.txt'))
+  })
+
+  it('CloseAsk 登记（kind=closeAsk）同样关闭菜单并回焦来源行（N-10）', async () => {
+    localListMock.mockResolvedValueOnce([fileEntry('a.txt', 10)])
+    const { container } = renderLocal()
+    await screen.findByTestId('local-entry-a.txt')
+
+    fireEvent.contextMenu(rowOf('a.txt'))
+    expect(container.querySelector('.ctx-menu')).toBeTruthy()
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(ALERT_DIALOG_OPEN_EVENT, {
+          detail: { kind: 'closeAsk' },
+        }),
+      )
+    })
+
+    expect(container.querySelector('.ctx-menu')).toBeNull()
+    expect(document.activeElement).toBe(rowOf('a.txt'))
+  })
+
+  it('更新提示打开时关闭菜单并回焦来源行；提示关闭后来源仍是焦点（N-09）', async () => {
+    localListMock.mockResolvedValueOnce([fileEntry('a.txt', 10)])
+    const { container } = render(
+      <>
+        <LocalBrowser sessionId={7} />
+        <UpdateDialog />
+      </>,
+    )
+    await screen.findByTestId('local-entry-a.txt')
+
+    fireEvent.contextMenu(rowOf('a.txt'))
+    expect(container.querySelector('.ctx-menu')).toBeTruthy()
+
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '1.4.0',
+          notes: null,
+          date: null,
+          download: async () => {},
+          install: async () => {},
+          close: async () => {},
+        },
+        progress: null,
+        error: null,
+        lastCheckedAt: null,
+        lastResult: null,
+        manual: true,
+        promptOpen: true,
+      })
+    })
+    await screen.findByRole('dialog', { name: '软件更新' })
+
+    // 菜单与提示不并存；提示拥有的焦点在关闭后回落到来源行。
+    expect(container.querySelector('.ctx-menu')).toBeNull()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '软件更新' })).toBeNull(),
+    )
+    expect(document.activeElement).toBe(rowOf('a.txt'))
+  })
+
+  it('更新提示已打开时本地菜单不打开（打开即关闭，N-09）', async () => {
+    localListMock.mockResolvedValueOnce([fileEntry('a.txt', 10)])
+    const { container } = render(
+      <>
+        <LocalBrowser sessionId={7} />
+        <UpdateDialog />
+      </>,
+    )
+    await screen.findByTestId('local-entry-a.txt')
+
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '1.4.0',
+          notes: null,
+          date: null,
+          download: async () => {},
+          install: async () => {},
+          close: async () => {},
+        },
+        progress: null,
+        error: null,
+        lastCheckedAt: null,
+        lastResult: null,
+        manual: true,
+        promptOpen: true,
+      })
+    })
+    await screen.findByRole('dialog', { name: '软件更新' })
+
+    fireEvent.contextMenu(rowOf('a.txt'))
+    await waitFor(() => expect(container.querySelector('.ctx-menu')).toBeNull())
   })
 })

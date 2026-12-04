@@ -15,6 +15,7 @@
 import { useEffect, useId, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
+import { notifyUpdatePromptOpen } from '../../components/updatePromptGuard'
 import { useModalFocusTrap } from '../../components/useModalFocusTrap'
 import { useWorkspace } from '../../stores/workspace'
 import { useUpdateStore, type UpdateStoreState } from './updateStore'
@@ -101,6 +102,14 @@ export default function UpdateDialog() {
     phase !== 'checking' &&
     phase !== 'up-to-date'
   const locked = phase === 'downloading' || phase === 'installing'
+
+  // N-09：提示可见即派发“更新提示打开”事件，固定 60 层右键菜单监听后
+  // 关闭并回焦来源。必须声明在 useModalFocusTrap 之前：菜单先把焦点还给
+  // 来源，焦点陷阱随后记录入口并接管焦点；提示关闭时入口仍是来源元素。
+  useEffect(() => {
+    if (!visible) return
+    notifyUpdatePromptOpen()
+  }, [visible])
 
   useModalFocusTrap({
     open: visible,

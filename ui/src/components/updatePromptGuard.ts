@@ -8,6 +8,23 @@
 /** 更新提示面板选择器（`UpdateDialog` 的稳定类名）。 */
 export const UPDATE_PROMPT_SELECTOR = '.update-dialog'
 
+/**
+ * 更新提示打开事件（N-09）：更新提示（z=55）成为系统级顶层时在 window 派发，
+ * 固定 60 层右键菜单（共享 ContextMenu、终端自绘菜单、本地文件菜单）监听后
+ * 关闭并回焦各自来源，避免 60 菜单与 55 提示并存造成焦点分裂。
+ *
+ * 与 alertdialog-open 事件分开：alertdialog 打开不关闭更新提示（更新提示
+ * 优先），更新提示打开也不应关闭 CloseAsk（60 高于 55，由 CloseAsk 自己
+ * 通过 `.close-ask-dialog` 让 UpdateDialog 让出）。
+ */
+export const UPDATE_PROMPT_OPEN_EVENT = 'tk-update-prompt-open'
+
+/** 派发“更新提示已打开”事件（`UpdateDialog` 在提示可见时调用）。 */
+export function notifyUpdatePromptOpen(): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(UPDATE_PROMPT_OPEN_EVENT))
+}
+
 /** 更新提示是否打开（available/downloading/installing/error 任一态）。 */
 export function isUpdatePromptOpen(): boolean {
   if (typeof document === 'undefined') return false

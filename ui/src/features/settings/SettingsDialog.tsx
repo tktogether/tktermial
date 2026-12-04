@@ -2644,12 +2644,14 @@ function MasterPassphraseDialog({
   })
 
   // 初始焦点落第一个输入框；仅顶层处理 Esc。N-05：更新提示系统级优先，
-  // 打开期间让出焦点与 Esc。
+  // 打开期间让出焦点与 Esc。N-08：Esc 监听始终注册（提示可能先于本对话框
+  // 打开），按键时再判断提示层；提示关闭后 Esc 自动恢复。
   useEffect(() => {
     if (!isTop) return
-    if (isUpdatePromptOpen()) return
-    currentRef.current?.focus()
-    newRef.current?.focus()
+    if (!isUpdatePromptOpen()) {
+      currentRef.current?.focus()
+      newRef.current?.focus()
+    }
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.isComposing) return
       if (isUpdatePromptOpen()) return

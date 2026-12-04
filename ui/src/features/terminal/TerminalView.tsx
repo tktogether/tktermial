@@ -54,6 +54,7 @@ import { pickRenderer } from './renderer'
 import { handleLinkActivation, isHttpLink, setTerminalLinkHover } from './terminalLinks'
 import { isUpdatePromptOpen } from '../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../components/alertDialogStack'
+import { UPDATE_PROMPT_OPEN_EVENT } from '../../components/updatePromptGuard'
 import {
   pasteToSession,
   readClipboardText,
@@ -266,6 +267,13 @@ export default function TerminalView({
     }
     // N-06：alertdialog 打开时关闭菜单并回焦终端（60 层不得覆盖后开层）。
     const onAlertDialogOpen = (): void => closeCtxMenu(true)
+    // N-09：更新提示（55）打开时同样关闭菜单并回焦终端，避免 60/55 并存。
+    const onUpdatePromptOpen = (): void => closeCtxMenu(true)
+    // N-09：提示已打开时菜单不打开（打开即关闭），焦点回终端。
+    if (isUpdatePromptOpen()) {
+      onUpdatePromptOpen()
+      return
+    }
     window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('contextmenu', onContextMenuOutside, true)
     window.addEventListener('scroll', onScroll, true)
@@ -273,6 +281,7 @@ export default function TerminalView({
     window.addEventListener('click', onClick)
     window.addEventListener('keydown', onKey, true)
     window.addEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
+    window.addEventListener(UPDATE_PROMPT_OPEN_EVENT, onUpdatePromptOpen)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('contextmenu', onContextMenuOutside, true)
@@ -281,6 +290,7 @@ export default function TerminalView({
       window.removeEventListener('click', onClick)
       window.removeEventListener('keydown', onKey, true)
       window.removeEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
+      window.removeEventListener(UPDATE_PROMPT_OPEN_EVENT, onUpdatePromptOpen)
     }
   }, [active, ctxMenu, closeCtxMenu])
 

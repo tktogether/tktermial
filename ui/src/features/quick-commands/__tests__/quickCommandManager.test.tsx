@@ -939,6 +939,36 @@ describe('更新提示叠层（N-05 裁定：更新提示系统级优先）', ()
     )
   })
 
+  it('更新提示先开、快捷表单后开：提示关闭后 Esc 关闭表单（N-08）', async () => {
+    installBackend({ rows: [row('a', '甲', 'echo a')] })
+    renderManagerWithUpdatePrompt()
+    await screen.findByTestId('quick-command-row-a')
+
+    // 提示先打开，再把表单叠上来（模拟提示已存在时的用户操作）。
+    showUpdatePrompt()
+    await screen.findByText('发现新版本 1.4.0')
+    fireEvent.click(screen.getByTestId('quick-command-edit-a'))
+    const form = screen.getByTestId('quick-command-form')
+    expect(form).toBeTruthy()
+    // 提示打开期间表单不抢初始焦点。
+    expect(document.activeElement).not.toBe(
+      screen.getByTestId('quick-command-name'),
+    )
+
+    // Esc 只关闭提示，表单保留。
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByText('发现新版本 1.4.0')).toBeNull(),
+    )
+    expect(screen.getByTestId('quick-command-form')).toBeTruthy()
+
+    // 提示关闭后 Esc 监听仍在：关闭表单。
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-command-form')).toBeNull(),
+    )
+  })
+
   it('删除确认：更新提示接管焦点/Tab/Esc；关闭后焦点回确认框', async () => {
     installBackend({ rows: [row('a', '甲', 'echo a')] })
     renderManagerWithUpdatePrompt()

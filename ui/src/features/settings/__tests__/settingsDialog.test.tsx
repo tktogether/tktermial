@@ -2696,6 +2696,72 @@ describe('安全分区：修改主口令', () => {
     fireEvent.keyDown(window, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
   })
+
+  it('更新提示先开、设置主口令对话框后开：提示关闭后 Esc 关闭对话框（N-08）', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        return { status: 'unlocked', key_source: 'machine' }
+      }
+      return undefined
+    })
+    render(
+      <ThemeProvider>
+        <Harness onClose={() => {}} />
+        <UpdateDialog />
+      </ThemeProvider>,
+    )
+    const opener = screen.getByTestId('settings-opener') as HTMLButtonElement
+    opener.focus()
+    fireEvent.click(opener)
+    await waitFor(() =>
+      expect(
+        within(security()).getByTestId('settings-vault-key-source').textContent,
+      ).toContain('Windows 账户加密'),
+    )
+
+    // 提示先打开，再打开主口令对话框（提示已存在时对话框才登记）。
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '1.4.0',
+          notes: null,
+          date: null,
+          download: vi.fn(async () => {}),
+          install: vi.fn(async () => {}),
+          close: vi.fn(async () => {}),
+        },
+        progress: null,
+        error: null,
+        lastCheckedAt: null,
+        lastResult: null,
+        manual: true,
+        promptOpen: true,
+      })
+    })
+    await screen.findByRole('dialog', { name: '软件更新' })
+    fireEvent.click(within(security()).getByTestId('settings-set-master'))
+    expect(
+      screen.getByRole('alertdialog', { name: '设置主口令' }),
+    ).toBeTruthy()
+
+    // 提示期间 Esc 只关闭提示，主口令对话框保留。
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '软件更新' })).toBeNull(),
+    )
+    expect(
+      screen.getByRole('alertdialog', { name: '设置主口令' }),
+    ).toBeTruthy()
+
+    // 提示关闭后 Esc 恢复：关闭主口令对话框。
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('alertdialog', { name: '设置主口令' }),
+      ).toBeNull(),
+    )
+  })
 })
 
 describe('安全分区：备份列表', () => {

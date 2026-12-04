@@ -107,10 +107,11 @@ export default function ConflictDialog({
 
   // 顶层：初始焦点在跳过（安全侧）；Esc = 跳过（立即生效）。被上层覆盖
   // 时不响应。N-05：更新提示系统级优先，打开期间让出焦点与 Esc。
+  // N-08：Esc 监听始终注册（提示可能先于本对话框打开），按键时再判断
+  // 提示层；提示关闭后 Esc 自动恢复。
   useEffect(() => {
     if (!open || !isTop) return
-    if (isUpdatePromptOpen()) return
-    skipRef.current?.focus()
+    if (!isUpdatePromptOpen()) skipRef.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       if (isUpdatePromptOpen()) return

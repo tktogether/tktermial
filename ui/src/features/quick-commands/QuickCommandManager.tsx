@@ -709,10 +709,11 @@ function QuickCommandForm({
 
   // 顶层期间初始焦点落名称输入；Esc = 取消（busy/IME 除外）。N-05：更新
   // 提示系统级优先，提示打开时本层让出 Esc（Tab 由共享陷阱让出）。
+  // N-08：Esc 监听始终注册（提示可能先于本表单打开），按键时再判断提示层；
+  // 提示关闭后 Esc 自动恢复。
   useEffect(() => {
     if (!isTop) return
-    if (isUpdatePromptOpen()) return
-    nameRef.current?.focus()
+    if (!isUpdatePromptOpen()) nameRef.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.isComposing) return
       if (busyRef.current) return

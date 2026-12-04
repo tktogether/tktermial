@@ -4,9 +4,35 @@
 
 import { useRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react'
 import ContextMenu, { type ContextMenuEntry } from '../ContextMenu'
 import { ALERT_DIALOG_OPEN_EVENT } from '../alertDialogStack'
+import UpdateDialog from '../../features/update/UpdateDialog'
+import { useUpdateStore } from '../../features/update/updateStore'
+import '../../i18n'
+
+/** 打开可 Esc 关闭的更新提示（available 态）。 */
+function showUpdatePrompt(): void {
+  act(() => {
+    useUpdateStore.setState({
+      phase: 'available',
+      info: {
+        version: '1.4.0',
+        notes: null,
+        date: null,
+        download: async () => {},
+        install: async () => {},
+        close: async () => {},
+      },
+      progress: null,
+      error: null,
+      lastCheckedAt: null,
+      lastResult: null,
+      manual: true,
+      promptOpen: true,
+    })
+  })
+}
 
 function Host(props: {
   entries: ContextMenuEntry[]
@@ -80,6 +106,9 @@ function TriggerHost() {
 
 afterEach(() => {
   cleanup()
+  act(() => {
+    useUpdateStore.setState(useUpdateStore.getInitialState(), true)
+  })
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -292,5 +321,44 @@ describe('ContextMenu 共享右键菜单', () => {
     expect(document.activeElement).toBe(
       screen.getByRole('button', { name: '来源' }),
     )
+  })
+
+  it('更新提示打开时关闭菜单并回焦来源；关闭提示后来源仍是焦点（N-09）', async () => {
+    render(
+      <>
+        <Host entries={entriesOf(['甲'])} />
+        <UpdateDialog />
+      </>,
+    )
+    const menu = screen.getByRole('menu')
+    // 菜单打开聚焦首项（焦点分裂的起点）。
+    expect(menu.contains(document.activeElement)).toBe(true)
+
+    showUpdatePrompt()
+    await screen.findByRole('dialog', { name: '软件更新' })
+
+    // 55 提示与 60 菜单不并存；菜单关闭路径已把焦点交还来源。
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: '下载并安装' }),
+    )
+
+    // 提示关闭后入口归位：焦点回到菜单来源。
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '软件更新' })).toBeNull(),
+    )
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: '来源' }),
+    )
+  })
+
+  it('更新提示已打开时菜单不打开（打开即关闭，N-09）', async () => {
+    render(<UpdateDialog />)
+    showUpdatePrompt()
+    await screen.findByRole('dialog', { name: '软件更新' })
+
+    render(<Host entries={entriesOf(['甲'])} />)
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
   })
 })

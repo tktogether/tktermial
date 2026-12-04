@@ -20,6 +20,8 @@ import {
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
 import TerminalView from '../TerminalView'
 import { failureForCode, type SessionFailure } from '../session'
+import UpdateDialog from '../../update/UpdateDialog'
+import { useUpdateStore } from '../../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../../components/alertDialogStack'
 import '../../../i18n'
 
@@ -190,6 +192,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  act(() => {
+    useUpdateStore.setState(useUpdateStore.getInitialState(), true)
+  })
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
 })
 
@@ -722,5 +727,84 @@ describe('T2 终端链接右键', () => {
 
     expect(view.container.querySelector('.ctx-menu')).toBeNull()
     expect(term.focus).toHaveBeenCalledTimes(1)
+  })
+
+  it('更新提示打开时关闭终端右键菜单并回焦终端（N-09）', async () => {
+    const view = render(
+      <>
+        <TerminalView sessionId="7" kind={SSH_KIND} onClose={vi.fn()} />
+        <UpdateDialog />
+      </>,
+    )
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
+    })
+    const host = hostOf(view.container)
+    const term = harness.terminals[0]
+    fireEvent.contextMenu(host)
+    expect(menuIn(view.container)).toBeTruthy()
+    term.focus.mockClear()
+
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '1.4.0',
+          notes: null,
+          date: null,
+          download: async () => {},
+          install: async () => {},
+          close: async () => {},
+        },
+        progress: null,
+        error: null,
+        lastCheckedAt: null,
+        lastResult: null,
+        manual: true,
+        promptOpen: true,
+      })
+    })
+
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+    expect(term.focus).toHaveBeenCalledTimes(1)
+  })
+
+  it('更新提示已打开时终端右键菜单不打开（打开即关闭，N-09）', async () => {
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '1.4.0',
+          notes: null,
+          date: null,
+          download: async () => {},
+          install: async () => {},
+          close: async () => {},
+        },
+        progress: null,
+        error: null,
+        lastCheckedAt: null,
+        lastResult: null,
+        manual: true,
+        promptOpen: true,
+      })
+    })
+
+    const view = render(
+      <>
+        <TerminalView sessionId="7" kind={SSH_KIND} onClose={vi.fn()} />
+        <UpdateDialog />
+      </>,
+    )
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('session_attach', { id: 7 })
+    })
+    const host = hostOf(view.container)
+    const term = harness.terminals[0]
+    fireEvent.contextMenu(host)
+    await waitFor(() =>
+      expect(view.container.querySelector('.ctx-menu')).toBeNull(),
+    )
+    expect(term.focus).toHaveBeenCalled()
   })
 })
