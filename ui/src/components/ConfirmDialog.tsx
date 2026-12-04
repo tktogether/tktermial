@@ -13,7 +13,6 @@
 import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlertDialogFocusTrap } from './useAlertDialogFocusTrap'
-import { isUpdatePromptOpen } from './updatePromptGuard'
 
 export interface ConfirmDialogProps {
   open: boolean
@@ -48,14 +47,14 @@ export default function ConfirmDialog({
   const cancelRef = useRef<HTMLButtonElement>(null)
 
   // 打开且位于顶层期间：初始焦点落取消按钮（破坏性动作默认安全侧）；
-  // Esc = 取消；更新提示打开时让出（不关闭下层确认框）。被上层覆盖时不
-  // 抢焦点、不响应 Esc。
+  // Esc = 取消。N-01 裁定：顶层 alertdialog 优先于更新提示（更新提示自身
+  // 对 alertdialog 让出 Esc/焦点），本层不因更新提示打开而让出。被上层
+  // 覆盖时不抢焦点、不响应 Esc。
   useEffect(() => {
     if (!open || !isTop) return
     cancelRef.current?.focus()
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
-      if (isUpdatePromptOpen()) return
       onCancel()
     }
     window.addEventListener('keydown', onKey)

@@ -40,7 +40,7 @@ import { Minus, Plus, X } from 'lucide-react'
 import brandMark from '../../assets/brand-mark.svg'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import ConfirmDialog from '../../components/ConfirmDialog'
-import { useAlertDialogLayer } from '../../components/alertDialogStack'
+import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
 import { useModalFocusTrap } from '../../components/useModalFocusTrap'
 import { useTheme } from '../../theme/theme-utils'
 import {
@@ -2623,7 +2623,12 @@ function MasterPassphraseDialog({
   onCancel: () => void
 }) {
   const { t } = useTranslation()
-  const { isTop, zIndex } = useAlertDialogLayer(true)
+  const masterPanelRef = useRef<HTMLFormElement>(null)
+  // 顶层仲裁（N-03）：共享 alertdialog 焦点陷阱负责 Tab/关闭回焦。
+  const { isTop, zIndex } = useAlertDialogFocusTrap({
+    open: true,
+    panelRef: masterPanelRef,
+  })
   const currentRef = useRef<HTMLInputElement>(null)
   const newRef = useRef<HTMLInputElement>(null)
   const confirmRef = useRef<HTMLInputElement>(null)
@@ -2702,11 +2707,13 @@ function MasterPassphraseDialog({
       onMouseDown={(e) => e.preventDefault()}
     >
       <form
+        ref={masterPanelRef}
         role="alertdialog"
         aria-modal="true"
         aria-label={kind === 'set' ? t('settings.setMaster') : t('settings.removeMaster')}
         className="overlay-panel confirm-dialog master-dialog"
         noValidate
+        tabIndex={-1}
         onSubmit={submit}
         onKeyDown={(e) => {
           // 阻断全局快捷键冒泡（App Enter/Ctrl+N 等不在对话框内接管）；

@@ -195,20 +195,20 @@ describe('CloseAskDialog 关闭询问对话框', () => {
         </div>
       )
     }
-    // 本对话框先登记（栈序 0 → 60）；probe 后登记（栈序 1 → 41）。
+    // 本对话框先登记（栈序 0 → 60）；probe 后登记（栈序 1 → 46）。
     const first = renderDialog()
     const backdrops = () => document.querySelectorAll('.overlay-backdrop')
     expect(backdrops()[0]!.getAttribute('style')).toContain('z-index: 60')
     const { unmount: unmountProbe } = render(<ProbeLayer />)
     expect(backdrops()[0]!.getAttribute('style')).toContain('z-index: 60')
-    expect(backdrops()[1]!.getAttribute('style')).toContain('z-index: 41')
+    expect(backdrops()[1]!.getAttribute('style')).toContain('z-index: 46')
     unmountProbe()
     first.unmount()
     cleanup()
-    // 反向：本对话框后登记（栈序 1 → 61），仍高于 vault(50) 与 probe(40)。
+    // 反向：本对话框后登记（栈序 1 → 61），仍高于 vault(50) 与 probe(45)。
     const probe = render(<ProbeLayer />)
     const dialog = renderDialog()
-    expect(backdrops()[0]!.getAttribute('style')).toContain('z-index: 40')
+    expect(backdrops()[0]!.getAttribute('style')).toContain('z-index: 45')
     expect(backdrops()[1]!.getAttribute('style')).toContain('z-index: 61')
     dialog.unmount()
     probe.unmount()

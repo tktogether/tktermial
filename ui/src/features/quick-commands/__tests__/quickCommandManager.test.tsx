@@ -6,10 +6,20 @@
 //!
 //! 断言使用纯 DOM 属性/文本（项目未引入 jest-dom matcher）。
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import QuickCommandManager from '../QuickCommandManager'
+import UpdateDialog from '../../update/UpdateDialog'
+import { useUpdateStore } from '../../update/updateStore'
 import {
   commandSummary,
   parseQuickCommandError,
@@ -156,6 +166,41 @@ function renderManager() {
   return { onClose }
 }
 
+/** 真实更新提示 + 管理覆盖层（N-01 叠层裁定测试）。 */
+function renderManagerWithUpdatePrompt() {
+  const onClose = vi.fn()
+  render(
+    <>
+      <QuickCommandManager open onClose={onClose} />
+      <UpdateDialog />
+    </>,
+  )
+  return { onClose }
+}
+
+/** 打开真实更新提示（available 态，可 Esc 关闭）。 */
+function showUpdatePrompt(): void {
+  act(() => {
+    useUpdateStore.setState({
+      phase: 'available',
+      info: {
+        version: '1.4.0',
+        notes: '修复若干问题。',
+        date: '2026-12-01',
+        download: async () => {},
+        install: async () => {},
+        close: async () => {},
+      },
+      progress: null,
+      error: null,
+      lastCheckedAt: null,
+      lastResult: null,
+      manual: true,
+      promptOpen: true,
+    })
+  })
+}
+
 interface Deferred<T> {
   promise: Promise<T>
   resolve(value: T): void
@@ -184,10 +229,16 @@ function listRowIds(): string[] {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  act(() => {
+    useUpdateStore.setState(useUpdateStore.getInitialState(), true)
+  })
 })
 
 afterEach(() => {
   cleanup()
+  act(() => {
+    useUpdateStore.setState(useUpdateStore.getInitialState(), true)
+  })
 })
 
 describe('加载、列表与状态', () => {
@@ -397,8 +448,12 @@ describe('新建与编辑', () => {
     expect(document.activeElement).toBe(nameInput)
 
     // 顺序：名称 → 命令 → 描述 → 取消 → 保存 → 回到名称。
+    // N-02：表单 Tab 焦点使用默认滚动（不传 preventScroll）。
+    const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus')
     fireEvent.keyDown(window, { key: 'Tab' })
     expect(document.activeElement).toBe(commandInput)
+    expect(focusSpy.mock.calls.at(-1)).toEqual([])
+    focusSpy.mockRestore()
     fireEvent.keyDown(window, { key: 'Tab' })
     expect(document.activeElement).toBe(descriptionInput)
     fireEvent.keyDown(window, { key: 'Tab' })
@@ -564,42 +619,6 @@ describe('删除与重排', () => {
     )
     fireEvent.click(closeButton)
     expect(onClose).toHaveBeenCalledTimes(1)
-  })
-
-  it('更新提示打开时表单与删除确认 Esc 让出，不关闭下层（QC-05）', async () => {
-    const { calls } = installBackend({
-      rows: [row('a', '甲', 'echo a')],
-    })
-    renderManager()
-    await screen.findByTestId('quick-command-row-a')
-
-    const prompt = document.createElement('div')
-    prompt.className = 'update-dialog'
-
-    // 表单：更新提示打开期间 Esc 不关闭表单；移除后恢复。
-    fireEvent.click(screen.getByTestId('quick-command-edit-a'))
-    expect(screen.getByTestId('quick-command-form')).toBeTruthy()
-    document.body.append(prompt)
-    fireEvent.keyDown(window, { key: 'Escape' })
-    expect(screen.getByTestId('quick-command-form')).toBeTruthy()
-    prompt.remove()
-    fireEvent.keyDown(window, { key: 'Escape' })
-    await waitFor(() =>
-      expect(screen.queryByTestId('quick-command-form')).toBeNull(),
-    )
-
-    // 删除确认：同样让出；移除后 Esc 取消确认框且管理面板保持。
-    fireEvent.click(screen.getByTestId('quick-command-delete-a'))
-    const dialog = screen.getByRole('alertdialog', { name: '删除快捷命令' })
-    document.body.append(prompt)
-    fireEvent.keyDown(window, { key: 'Escape' })
-    expect(screen.getByRole('alertdialog', { name: '删除快捷命令' })).toBeTruthy()
-    prompt.remove()
-    fireEvent.keyDown(window, { key: 'Escape' })
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
-    expect(dialog.isConnected).toBe(false)
-    expect(screen.getByTestId('quick-commands-dialog')).toBeTruthy()
-    expect(calls.delete).toHaveLength(0)
   })
 
   it('上/下移提交完整 id 集合；首尾方向不可用', async () => {
@@ -870,5 +889,73 @@ describe('校验与错误码映射', () => {
       code: 'unknown',
       field: null,
     })
+  })
+})
+
+describe('更新提示与 alertdialog 叠层（N-01 裁定：alertdialog 优先）', () => {
+  it('快捷表单：Tab/Esc 只作用于表单，更新提示保持；表单关闭后 Esc 归更新提示', async () => {
+    installBackend({ rows: [row('a', '甲', 'echo a')] })
+    const { onClose } = renderManagerWithUpdatePrompt()
+    await screen.findByTestId('quick-command-row-a')
+
+    const editButton = screen.getByTestId('quick-command-edit-a')
+    editButton.focus()
+    fireEvent.click(editButton)
+    const form = screen.getByTestId('quick-command-form')
+    showUpdatePrompt()
+    const updateText = await screen.findByText('发现新版本 1.4.0')
+    const updateBackdrop = document.querySelector('.update-dialog')
+      ?.parentElement as HTMLElement
+    expect(updateBackdrop.classList.contains('overlay-backdrop')).toBe(true)
+    // 视觉层级与逻辑顶层一致：alertdialog 背板 45 > 更新提示 40 系。
+    expect((form.parentElement as HTMLElement).style.zIndex).toBe('45')
+
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(form.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(
+      screen.getByTestId('quick-commands-new'),
+    )
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-command-form')).toBeNull(),
+    )
+    expect(updateText.isConnected).toBe(true)
+    expect(screen.getByText('发现新版本 1.4.0')).toBeTruthy()
+    expect(onClose).not.toHaveBeenCalled()
+
+    // 无 alertdialog 后 Esc 归更新提示（其既有让出语义恢复）。
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByText('发现新版本 1.4.0')).toBeNull(),
+    )
+  })
+
+  it('删除确认：Tab 循环确认框，Esc 关闭确认框且更新提示保持', async () => {
+    installBackend({ rows: [row('a', '甲', 'echo a')] })
+    renderManagerWithUpdatePrompt()
+    await screen.findByTestId('quick-command-row-a')
+
+    fireEvent.click(screen.getByTestId('quick-command-delete-a'))
+    const dialog = screen.getByRole('alertdialog', { name: '删除快捷命令' })
+    const cancelButton = within(dialog).getByRole('button', { name: '取消' })
+    const confirmButton = within(dialog).getByRole('button', { name: '删除' })
+    showUpdatePrompt()
+    await screen.findByText('发现新版本 1.4.0')
+    expect(document.activeElement).toBe(cancelButton)
+
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(confirmButton)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancelButton)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(
+      screen.getByTestId('quick-commands-new'),
+    )
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(screen.getByText('发现新版本 1.4.0')).toBeTruthy()
+    expect(screen.getByTestId('quick-commands-dialog')).toBeTruthy()
   })
 })

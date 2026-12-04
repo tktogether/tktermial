@@ -1926,6 +1926,16 @@ describe('焦点与关闭协议', () => {
     outside.remove()
   })
 
+  it('Tab 焦点使用默认滚动（不预防滚动，N-02）', () => {
+    openDialog()
+    const close = screen.getByTestId('settings-close')
+    close.focus()
+    const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus')
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(focusSpy.mock.calls.at(-1)).toEqual([])
+    focusSpy.mockRestore()
+  })
+
   it('Esc 关闭并回入口；isComposing 时不关闭', () => {
     const { opener, onClose } = openDialog()
     fireEvent.keyDown(window, { key: 'Escape', isComposing: true })
@@ -2578,6 +2588,41 @@ describe('安全分区：修改主口令', () => {
         within(security()).getByTestId('settings-change-master-status').textContent,
       ).toBe('主口令已修改，下次请使用新口令。'),
     )
+  })
+
+  it('设置主口令对话框：Tab/Shift+Tab 在顶层对话框内循环（N-03）', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        return { status: 'unlocked', key_source: 'machine' }
+      }
+      return undefined
+    })
+    openDialog()
+    await waitFor(() =>
+      expect(
+        within(security()).getByTestId('settings-vault-key-source').textContent,
+      ).toContain('Windows 账户加密'),
+    )
+    fireEvent.click(within(security()).getByTestId('settings-set-master'))
+
+    const dialog = await screen.findByRole('alertdialog')
+    const newInput = within(dialog).getByLabelText('新主口令')
+    const confirmInput = within(dialog).getByLabelText('确认新主口令')
+    const cancelButton = within(dialog).getByRole('button', { name: '取消' })
+    const submitButton = within(dialog).getByRole('button', { name: '设置主口令' })
+    expect(document.activeElement).toBe(newInput)
+
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(confirmInput)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancelButton)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(submitButton)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(newInput)
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(submitButton)
+    expect(dialog.contains(document.activeElement)).toBe(true)
   })
 })
 

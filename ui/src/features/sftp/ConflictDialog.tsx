@@ -14,7 +14,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useAlertDialogLayer } from '../../components/alertDialogStack'
+import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
 import type { ConflictStrategy } from './transferApi'
 
 /** 新冲突实例输入闸门时长（C1：350-500ms 区间）。 */
@@ -56,8 +56,10 @@ export default function ConflictDialog({
   armWindowMs = CONFLICT_ARM_WINDOW_MS,
 }: ConflictDialogProps) {
   const { t } = useTranslation()
-  // 顶层仲裁：与 ConfirmDialog/HostKeyDialog 共用登记栈。
-  const { isTop, zIndex } = useAlertDialogLayer(open)
+  // 顶层仲裁（N-03）：与 ConfirmDialog/HostKeyDialog 共用登记栈；只有顶层
+  // 接管 Tab/焦点与 Esc。
+  const panelRef = useRef<HTMLDivElement>(null)
+  const { isTop, zIndex } = useAlertDialogFocusTrap({ open, panelRef })
   const skipRef = useRef<HTMLButtonElement>(null)
   // 最新回调引用：监听器无需随每次渲染重设（父组件通常传内联函数）。
   const resolveRef = useRef(onResolve)
@@ -141,11 +143,13 @@ export default function ConflictDialog({
       }}
     >
       <div
+        ref={panelRef}
         role="alertdialog"
         aria-modal="true"
         aria-label={title}
         className="overlay-panel confirm-dialog conflict-dialog"
         data-testid="conflict-dialog"
+        tabIndex={-1}
         onKeyDown={(event) => {
           // 非顶层不参与键盘动作（阻断原生按钮激活与全局快捷键冒泡）。
           if (!isTop) {

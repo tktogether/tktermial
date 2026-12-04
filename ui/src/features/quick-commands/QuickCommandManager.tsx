@@ -30,7 +30,6 @@ import { ArrowDown, ArrowUp, Pencil, Plus, Trash2, X } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
-import { isUpdatePromptOpen } from '../../components/updatePromptGuard'
 import { useModalFocusTrap } from '../../components/useModalFocusTrap'
 import { useUpdateStore } from '../update/updateStore'
 import {
@@ -707,14 +706,14 @@ function QuickCommandForm({
     }
   }, [])
 
-  // 顶层期间初始焦点落名称输入；Esc = 取消（busy/IME/更新提示打开时除外）。
+  // 顶层期间初始焦点落名称输入；Esc = 取消（busy/IME 除外）。N-01 裁定：
+  // 顶层 alertdialog 优先于更新提示，不因更新提示打开而让出。
   useEffect(() => {
     if (!isTop) return
     nameRef.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.isComposing) return
       if (busyRef.current) return
-      if (isUpdatePromptOpen()) return
       cancelRef.current()
     }
     window.addEventListener('keydown', onKey)
@@ -796,6 +795,7 @@ function QuickCommandForm({
         onCancel()
       }}
       locked={busy}
+      zIndex={zIndex}
     >
       <form
         ref={formRef}
@@ -805,7 +805,6 @@ function QuickCommandForm({
         className="overlay-panel quick-command-form"
         data-testid="quick-command-form"
         noValidate
-        style={{ zIndex }}
         tabIndex={-1}
         onSubmit={submit}
         onKeyDown={(event) => {

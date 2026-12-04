@@ -7,7 +7,11 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useState } from 'react'
 import RemoteBrowser from '../RemoteBrowser'
+import DeleteReconcileDialog, {
+  type DeleteReconcileState,
+} from '../DeleteReconcileDialog'
 import {
   listRemoteDirectory,
   removeRemote,
@@ -410,5 +414,74 @@ describe('远端目录删除失败对账', () => {
       ),
     )
     expect(trigger.isConnected).toBe(false)
+  })
+})
+
+describe('DeleteReconcileDialog 焦点陷阱（N-03）', () => {
+  function readyState(): DeleteReconcileState {
+    return {
+      path: '/docs',
+      error: 'permission denied',
+      phase: 'ready',
+      targetExists: true,
+      typeChanged: false,
+      retryable: true,
+      remainingKnown: true,
+      remaining: [],
+      truncated: false,
+      listingError: null,
+    }
+  }
+
+  it('顶层 Tab/Shift+Tab 在关闭/重试间循环，背景不可达', () => {
+    render(
+      <DeleteReconcileDialog
+        state={readyState()}
+        onRetry={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    )
+    const dialog = screen.getByTestId('remote-delete-reconcile')
+    const close = screen.getByTestId('delete-reconcile-close')
+    const retry = screen.getByTestId('delete-reconcile-retry')
+    expect(document.activeElement).toBe(close)
+
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(retry)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(close)
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(retry)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+  })
+
+  it('关闭回焦入口（仅顶层）', () => {
+    function Harness() {
+      const [state, setState] = useState<DeleteReconcileState | null>(null)
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="reconcile-opener"
+            onClick={() => setState(readyState())}
+          >
+            打开
+          </button>
+          <DeleteReconcileDialog
+            state={state}
+            onRetry={vi.fn()}
+            onClose={() => setState(null)}
+          />
+        </>
+      )
+    }
+    render(<Harness />)
+    const opener = screen.getByTestId('reconcile-opener')
+    opener.focus()
+    fireEvent.click(opener)
+    const close = screen.getByTestId('delete-reconcile-close')
+    fireEvent.click(close)
+    expect(screen.queryByTestId('remote-delete-reconcile')).toBeNull()
+    expect(document.activeElement).toBe(opener)
   })
 })

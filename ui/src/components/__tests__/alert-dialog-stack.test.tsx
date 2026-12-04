@@ -70,6 +70,14 @@ describe('alertdialog 顶层仲裁', () => {
     const hostkeyDialog = screen.getByRole('alertdialog', { name: HOSTKEY_NAME })
     expect(document.activeElement).toBe(cancelButton(hostkeyDialog))
     expect(backdropZ(hostkeyDialog)).toBeGreaterThan(backdropZ(confirmDialog))
+    // N-03：只有顶层接管 Tab；下层确认框按钮不可达。
+    const hostkeyAccept = within(hostkeyDialog).getByRole('button', {
+      name: '信任并连接',
+    })
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(hostkeyAccept)
+    expect(hostkeyDialog.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(cancelButton(confirmDialog))
 
     // 一次 Esc 只作用于顶层指纹弹窗；下层确认框不得 resolve/action。
     fireEvent.keyDown(window, { key: 'Escape' })
@@ -187,9 +195,68 @@ describe('alertdialog 顶层仲裁', () => {
     )
     const confirmDialog = screen.getByRole('alertdialog', { name: CONFIRM_NAME })
     expect(document.activeElement).toBe(cancelButton(confirmDialog))
-    expect(backdropZ(confirmDialog)).toBe(40)
+    expect(backdropZ(confirmDialog)).toBe(45)
+    // 下层回到顶层后恢复 Tab 循环（N-03）。
+    const confirmButton = within(confirmDialog).getByRole('button', { name: '删除' })
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(confirmButton)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancelButton(confirmDialog))
 
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('下层关闭不抢顶层焦点（N-03：回焦仅在关闭层仍为顶层时）', () => {
+    const onAccept = vi.fn()
+    const onReject = vi.fn()
+    const onConfirm = vi.fn()
+    const onCancel = vi.fn()
+    const confirm = (open: boolean) => (
+      <ConfirmDialog
+        open={open}
+        title={CONFIRM_NAME}
+        message="删除凭证「共用凭证」？"
+        onConfirm={onConfirm}
+        onCancel={onCancel}
+      />
+    )
+    const hostkey = (open: boolean) => (
+      <HostKeyDialog
+        open={open}
+        promptToken="stack-prompt"
+        host="测试环境"
+        port={21002}
+        fingerprint="SHA256:StackedFingerprint"
+        onAccept={onAccept}
+        onReject={onReject}
+      />
+    )
+
+    const view = render(
+      <>
+        {confirm(true)}
+        {hostkey(false)}
+      </>,
+    )
+    view.rerender(
+      <>
+        {confirm(true)}
+        {hostkey(true)}
+      </>,
+    )
+    const hostkeyDialog = screen.getByRole('alertdialog', { name: HOSTKEY_NAME })
+    expect(document.activeElement).toBe(cancelButton(hostkeyDialog))
+
+    // 下层确认框关闭（open=false）时上层指纹弹窗保持顶层：焦点不得被
+    // 下层回焦逻辑拉出（若误回焦会落到 body/入口，不再位于上层对话框内）。
+    view.rerender(
+      <>
+        {confirm(false)}
+        {hostkey(true)}
+      </>,
+    )
+    expect(screen.getByRole('alertdialog', { name: HOSTKEY_NAME })).toBeTruthy()
+    expect(hostkeyDialog.contains(document.activeElement)).toBe(true)
   })
 })

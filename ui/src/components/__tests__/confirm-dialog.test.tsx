@@ -84,20 +84,15 @@ describe('ConfirmDialog 确认对话框', () => {
     expect(dialog.contains(document.activeElement)).toBe(true)
   })
 
-  it('更新提示打开时 Esc 让出；移除后恢复取消（QC-05）', () => {
-    const onCancel = vi.fn()
-    renderDialog({ onCancel })
-    const prompt = document.createElement('div')
-    prompt.className = 'update-dialog'
-    document.body.append(prompt)
-
-    fireEvent.keyDown(window, { key: 'Escape' })
-    expect(onCancel).not.toHaveBeenCalled()
-    expect(screen.getByRole('alertdialog')).toBeTruthy()
-
-    prompt.remove()
-    fireEvent.keyDown(window, { key: 'Escape' })
-    expect(onCancel).toHaveBeenCalledTimes(1)
+  it('Ctrl/Alt/Cmd+Tab 不拦截（应用级快捷键，N-04）', () => {
+    renderDialog()
+    for (const modifier of ['ctrlKey', 'altKey', 'metaKey'] as const) {
+      const notPrevented = fireEvent.keyDown(window, {
+        key: 'Tab',
+        [modifier]: true,
+      })
+      expect(notPrevented, modifier).toBe(true)
+    }
   })
 
   it('CSS：对话框所有按钮 :focus 显 1px focus-ring 描边，环统一外移 2px 落面板底（复审 R2-2/R3 M5）', () => {

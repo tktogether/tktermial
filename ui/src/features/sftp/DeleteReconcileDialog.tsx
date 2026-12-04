@@ -10,9 +10,10 @@
 //!
 //! 复用 ConfirmDialog 的面板语法；重试为危险动作，初始焦点在关闭按钮。
 
-import { useCallback, useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useAlertDialogLayer } from '../../components/alertDialogStack'
+import { getFocusableElements } from '../../components/focusTrap'
+import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
 
 export type DeleteReconcilePhase = 'reconciling' | 'ready' | 'retrying'
 
@@ -47,23 +48,18 @@ export interface DeleteReconcileDialogProps {
   onClose: () => void
 }
 
-/** 可聚焦控件（排除 disabled 与面板自身 tabindex=-1）。 */
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-
-function focusableElements(panel: HTMLElement | null): HTMLElement[] {
-  if (panel === null) return []
-  return Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
-}
-
 export default function DeleteReconcileDialog({
   state,
   onRetry,
   onClose,
 }: DeleteReconcileDialogProps) {
   const { t } = useTranslation()
-  const { isTop, zIndex } = useAlertDialogLayer(state !== null)
   const panelRef = useRef<HTMLDivElement>(null)
+  // 顶层仲裁（N-03）：共享 alertdialog 焦点陷阱负责 Tab/关闭回焦。
+  const { isTop, zIndex } = useAlertDialogFocusTrap({
+    open: state !== null,
+    panelRef,
+  })
   const closeRef = useRef<HTMLButtonElement>(null)
   const open = state !== null
   const phase = state?.phase
@@ -74,7 +70,7 @@ export default function DeleteReconcileDialog({
   const focusFirstAvailable = useCallback((): void => {
     const panel = panelRef.current
     if (panel === null) return
-    const items = focusableElements(panel)
+    const items = getFocusableElements(panel)
     if (items.length > 0) {
       items[0].focus()
       return
@@ -121,31 +117,6 @@ export default function DeleteReconcileDialog({
   const targetExistsAttr =
     state.targetExists === null ? 'unknown' : state.targetExists ? '1' : '0'
 
-  /** Tab 在对话框内循环；无可聚焦控件时焦点留在面板。 */
-  const trapFocus = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
-    if (event.key !== 'Tab') return
-    const panel = panelRef.current
-    const focusables = focusableElements(panel)
-    if (focusables.length === 0) {
-      event.preventDefault()
-      panel?.focus()
-      return
-    }
-    const first = focusables[0]
-    const last = focusables[focusables.length - 1]
-    const active = document.activeElement
-    if (active === panel || active === null || !panel?.contains(active)) {
-      event.preventDefault()
-      ;(event.shiftKey ? last : first).focus()
-    } else if (event.shiftKey && active === first) {
-      event.preventDefault()
-      last.focus()
-    } else if (!event.shiftKey && active === last) {
-      event.preventDefault()
-      first.focus()
-    }
-  }
-
   return (
     <div
       className="overlay-backdrop"
@@ -166,7 +137,8 @@ export default function DeleteReconcileDialog({
         data-type-changed={state.typeChanged ? '1' : '0'}
         data-remaining-known={state.remainingKnown ? '1' : '0'}
         onKeyDown={(event) => {
-          trapFocus(event)
+          // Tab 由共享 alertdialog 焦点陷阱接管（顶层才生效）；这里只阻断
+          // Enter/组合键冒泡至全局快捷键。
           if (event.key === 'Enter' || event.ctrlKey || event.metaKey || event.altKey) {
             event.stopPropagation()
           }

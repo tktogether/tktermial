@@ -134,11 +134,13 @@ describe('快捷命令入口', () => {
     await waitFor(() => expect(document.activeElement).toBe(headerButton))
   })
 
-  it('设置页「快捷命令」分区提供入口并切换到管理覆盖层', async () => {
+  it('设置页「快捷命令」分区提供入口，关闭后回焦文件头设置入口（N-04）', async () => {
     render(<App />)
     await screen.findByRole('button', { name: '快捷命令' })
 
-    fireEvent.click(screen.getByTestId('settings-open'))
+    const settingsButton = screen.getByTestId('settings-open')
+    settingsButton.focus()
+    fireEvent.click(settingsButton)
     const settings = await screen.findByTestId('settings-dialog')
     expect(settings).toBeTruthy()
     const section = screen.getByTestId('settings-section-quickCommands')
@@ -146,11 +148,17 @@ describe('快捷命令入口', () => {
     const entry = within(section).getByRole('button', { name: '管理快捷命令' })
 
     fireEvent.click(entry)
-    expect(await screen.findByTestId('quick-commands-dialog')).toBeTruthy()
+    const manager = await screen.findByTestId('quick-commands-dialog')
     await waitFor(() =>
       expect(screen.queryByTestId('settings-dialog')).toBeNull(),
     )
     expect(headerButtonCount()).toBe(1)
+
+    fireEvent.click(within(manager).getByTestId('quick-commands-close'))
+    await waitFor(() =>
+      expect(screen.queryByTestId('quick-commands-dialog')).toBeNull(),
+    )
+    await waitFor(() => expect(document.activeElement).toBe(settingsButton))
   })
 })
 

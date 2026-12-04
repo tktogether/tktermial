@@ -41,13 +41,13 @@ const CLOSE_ASK_FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 /**
- * 背板 z 抬升（评审 I-1）：useAlertDialogLayer 以 .overlay-backdrop(40) 为
- * 基准，而本对话框必须压住 vault 覆盖层(50)与更新提示/总览层（40 系、DOM
- * 靠后）——在栈序之上整体 +20（60+index），不调低任何既有层；.ctx-menu 同
- * 为 60 但右键菜单与模态对话框不并存。Esc/键盘顶层仲裁仍走同一登记栈，
- * 不受偏移影响。
+ * 背板 z 抬升（评审 I-1；N-01 基准调整）：useAlertDialogLayer 基准已由 40
+ * 上调为 45（顶层 alertdialog 优先于 40 系更新提示/设置/总览），本对话框
+ * 仍需压住 vault 覆盖层(50)——在栈序之上整体 +15（60+index），保持既有
+ * "60 起、不调低任何层"的契约；.ctx-menu 同为 60 但右键菜单与模态对话框
+ * 不并存。Esc/键盘顶层仲裁仍走同一登记栈，不受偏移影响。
  */
-const CLOSE_ASK_Z_OFFSET = 20
+const CLOSE_ASK_Z_OFFSET = 15
 
 export default function CloseAskDialog({
   open,

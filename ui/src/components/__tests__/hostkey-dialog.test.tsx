@@ -4,7 +4,8 @@
 //!   更新）、取消初始焦点、Esc=取消、Tab 顺序取消→复选框→更新。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { useState } from 'react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import HostKeyDialog from '../HostKeyDialog'
 import '../../i18n'
 
@@ -125,5 +126,79 @@ describe('HostKeyDialog 指纹变更确认', () => {
     )
     expect(screen.getByRole('checkbox')).toHaveProperty('checked', false)
     expect(screen.getByRole('button', { name: '更新记录并连接' })).toHaveProperty('disabled', true)
+  })
+})
+
+describe('HostKeyDialog 焦点陷阱（N-03）', () => {
+  it('首连顶层 Tab/Shift+Tab 在取消/信任间循环，背景不可达', () => {
+    renderDialog()
+    const dialog = screen.getByRole('alertdialog')
+    const cancel = within(dialog).getByRole('button', { name: '取消' })
+    const accept = within(dialog).getByRole('button', { name: '信任并连接' })
+    expect(document.activeElement).toBe(cancel)
+
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(accept)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancel)
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(accept)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+  })
+
+  it('变更模式：禁用更新不参与循环；勾选后取消→复选框→更新→取消', () => {
+    renderChanged()
+    const dialog = screen.getByRole('alertdialog')
+    const cancel = within(dialog).getByRole('button', { name: '取消并断开' })
+    const checkbox = within(dialog).getByRole('checkbox')
+    const update = within(dialog).getByRole('button', { name: '更新记录并连接' })
+    expect(document.activeElement).toBe(cancel)
+
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(checkbox)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancel)
+
+    fireEvent.click(checkbox)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(checkbox)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(update)
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(document.activeElement).toBe(cancel)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+  })
+
+  it('关闭回焦入口（仅顶层）', () => {
+    function Harness() {
+      const [open, setOpen] = useState(false)
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="hostkey-opener"
+            onClick={() => setOpen(true)}
+          >
+            打开
+          </button>
+          <HostKeyDialog
+            open={open}
+            host="测试环境"
+            port={21002}
+            fingerprint="SHA256:AbCdEf0123456789+/xyz="
+            onAccept={() => setOpen(false)}
+            onReject={() => setOpen(false)}
+          />
+        </>
+      )
+    }
+    render(<Harness />)
+    const opener = screen.getByTestId('hostkey-opener')
+    opener.focus()
+    fireEvent.click(opener)
+    const dialog = screen.getByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(document.activeElement).toBe(opener)
   })
 })

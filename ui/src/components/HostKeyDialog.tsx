@@ -11,7 +11,7 @@
 
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useAlertDialogLayer } from './alertDialogStack'
+import { useAlertDialogFocusTrap } from './useAlertDialogFocusTrap'
 
 export interface HostKeyDialogProps {
   open: boolean
@@ -42,10 +42,11 @@ export default function HostKeyDialog({
   onReject,
 }: HostKeyDialogProps) {
   const { t } = useTranslation()
-  // 顶层仲裁（最终评审 R2）：只有最顶层处理初始焦点与 Esc；层级同时用于
-  // 背板 z-index，保证后到的指纹确认覆盖先开的确认框。
-  const { isTop, zIndex } = useAlertDialogLayer(open)
+  // 顶层仲裁（最终评审 R2/N-03）：只有最顶层处理初始焦点、Esc 与 Tab 循环；
+  // 层级同时用于背板 z-index，保证后到的指纹确认覆盖先开的确认框。
   const cancelRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const { isTop, zIndex } = useAlertDialogFocusTrap({ open, panelRef })
   // onReject 经 ref 转发：回调身份变化不触发重新聚焦/重复监听。
   const onRejectRef = useRef(onReject)
   useEffect(() => {
@@ -131,10 +132,12 @@ export default function HostKeyDialog({
       onMouseDown={(e) => e.preventDefault()}
     >
       <div
+        ref={panelRef}
         role="alertdialog"
         aria-modal="true"
         aria-label={title}
         className={`overlay-panel confirm-dialog hostkey-dialog${changed ? ' hostkey-dialog-changed' : ''}`}
+        tabIndex={-1}
         onKeyDown={(e) => {
           // 非顶层不参与键盘动作：阻断 Enter/Space 的原生按钮激活与全局
           // 快捷键冒泡，避免焦点残留时触发被遮盖的按钮（最终评审 R2）。
