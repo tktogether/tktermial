@@ -390,6 +390,18 @@ export default function TerminalView({
     // Ctrl+Shift+C 无选区=拦截不误发。
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true
+      // Ctrl+Shift+P 归 App 命令面板（M2c Task 3）：终端一律不处理，即便
+      // 上层捕获监听未生效也不得把字母 P（或控制序列）写入 pty。
+      if (
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        e.key.toLowerCase() === 'p'
+      ) {
+        e.preventDefault()
+        return false
+      }
       // Ctrl+Tab / Ctrl+Shift+Tab 归 App 页签循环（U7）：终端一律不处理，
       // 即便事件未被上层捕获也不得把 Tab/Shift+Tab 写入 pty。
       if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === 'Tab') {
@@ -872,8 +884,15 @@ export default function TerminalView({
       )}
       {/* 终端容器（fix wave B2）：顶部 8px 留白防首行字形被上缘裁切；
        * fit addon 以容器 computed height 减 .xterm 自身 padding 计行数，
-       * 配套的 .terminal-host .xterm 底部对称留白见 components.css。 */}
-      <div ref={hostRef} className="terminal-host" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }} />
+       * 配套的 .terminal-host .xterm 底部对称留白见 components.css。
+       * tabIndex=-1：命令面板发送成功后的程序化回焦目标（xterm 桩/未就绪
+       * 环境无 helper textarea 时聚焦容器本身，不进 Tab 顺序）。 */}
+      <div
+        ref={hostRef}
+        className="terminal-host"
+        tabIndex={-1}
+        style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}
+      />
     </div>
   )
 }

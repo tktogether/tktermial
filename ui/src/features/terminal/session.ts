@@ -319,14 +319,25 @@ export async function closeSession(sessionId: string): Promise<void> {
   await invoke('session_close', { id: toSessionIdNumber(sessionId) })
 }
 
-/** 直写会话输入（Round 4：PSReadLine 历史预测注入用——不经 xterm 输入通路，
- * 直接 session_write 上行一行命令文本）。会话不存在（已关闭）时按无操作处理。 */
-export async function writeSessionText(sessionId: string, text: string): Promise<void> {
+/**
+ * 直写会话输入并**不吞错**（M2c Task 3：命令面板发送失败必须可见，不得
+ * 静默当作成功）。调用方负责展示本地化原因并保留界面。
+ */
+export async function writeSessionTextStrict(
+  sessionId: string,
+  text: string,
+): Promise<void> {
   const bytes = TEXT_ENCODER.encode(text)
   await invoke('session_write', {
     id: toSessionIdNumber(sessionId),
     data: Array.from(bytes),
-  }).catch(() => {})
+  })
+}
+
+/** 直写会话输入（Round 4：PSReadLine 历史预测注入用——不经 xterm 输入通路，
+ * 直接 session_write 上行一行命令文本）。会话不存在（已关闭）时按无操作处理。 */
+export async function writeSessionText(sessionId: string, text: string): Promise<void> {
+  await writeSessionTextStrict(sessionId, text).catch(() => {})
 }
 
 /** 事件 payload 规整为 Uint8Array：Tauri JSON 事件送达数字数组，兼容 Uint8Array。 */

@@ -22,6 +22,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from 'react-i18next'
 import {
   ArrowRightLeft,
+  Command,
   KeyRound,
   ListChecks,
   Maximize2,
@@ -114,6 +115,8 @@ import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
 import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
 import QuickCommandManager from './features/quick-commands/QuickCommandManager'
+import QuickCommandPanel from './features/quick-commands/QuickCommandPanel'
+import { focusPaneTerminal } from './features/terminal/terminalFocus'
 import UpdateAutoCheck from './features/update/UpdateAutoCheck'
 import UpdateDialog from './features/update/UpdateDialog'
 import { useUpdateStore } from './features/update/updateStore'
@@ -499,6 +502,10 @@ function AppShell() {
   // 全局传输总览（F3 Task 2）：主窗 header 入口；独立状态，关闭不影响
   // 页签/会话/传输。popout 走 App 顶层路由，不渲染本入口。
   const [overviewOpen, setOverviewOpen] = useState(false)
+  // 命令面板（M2c Task 3）：Ctrl+Shift+P 或文件头图标打开；发送成功由
+  // paletteFocusPaneRef 记录目标 pane，关闭后回焦该终端。
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const paletteFocusPaneRef = useRef<string | null>(null)
   // 待确认清理的遗留随主机凭证（H2b R3）：点击行内动作只打开确认，确认后
   // 才按 owner 执行清理（危险、初始焦点取消、Esc/背板不执行）。
   const [pendingOrphanCleanup, setPendingOrphanCleanup] = useState<CredentialSummary | null>(
@@ -2283,6 +2290,63 @@ function AppShell() {
     [refresh],
   )
 
+  // —— 命令面板快捷键（M2c Task 3）——
+  // 捕获阶段拦截 Ctrl/Cmd+Shift+P：preventDefault + stopPropagation，终端
+  // xterm 与全局页签快捷键都收不到；面板打开时再次按下只吞掉组合键。
+  // 守卫（让出而不阻止默认）：IME 组合、alertdialog、更新提示、设置/总览/
+  // 管理器覆盖层、SFTP 面板展开态——这些场景有自己的焦点与 Esc 契约。
+  // 监听只注册一次、守卫值经 layout effect 同步：DOM 已提交即读到最新状态
+  //（避免卸载/解锁提交与 effect 换装窗口漏判）。
+  const paletteGuardRef = useRef({
+    overlay,
+    overviewOpen,
+    updatePromptOpen,
+    paletteOpen,
+  })
+  useLayoutEffect(() => {
+    paletteGuardRef.current = {
+      overlay,
+      overviewOpen,
+      updatePromptOpen,
+      paletteOpen,
+    }
+  }, [overlay, overviewOpen, paletteOpen, updatePromptOpen])
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key.toLowerCase() !== 'p') return
+      if (!(event.ctrlKey || event.metaKey) || !event.shiftKey || event.altKey) return
+      if (event.isComposing) return
+      const guard = paletteGuardRef.current
+      if (guard.paletteOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
+      // 未解锁/解锁中不接管（口令覆盖层不是 .overlay-backdrop）。
+      if (document.querySelector('.vault-overlay') !== null) return
+      if (guard.updatePromptOpen || guard.overviewOpen || guard.overlay !== null) return
+      if (document.querySelector('[role="alertdialog"]') !== null) return
+      if (document.querySelector('.overlay-backdrop') !== null) return
+      // SFTP 面板展开态让出（其文件浏览器有独立键盘上下文）。
+      if (document.querySelector('.sftp-panel:not(.collapsed)') !== null) return
+      event.preventDefault()
+      event.stopPropagation()
+      setPaletteOpen(true)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [])
+
+  // 面板关闭后回焦：发送成功（paletteFocusPaneRef 已记录目标 pane）→ 聚焦
+  // 该 pane 终端；普通关闭（Esc/按钮）由面板焦点陷阱归还入口控件。
+  useEffect(() => {
+    if (paletteOpen) return
+    const paneId = paletteFocusPaneRef.current
+    if (paneId === null) return
+    paletteFocusPaneRef.current = null
+    focusPaneTerminal(paneId)
+  }, [paletteOpen])
+
   // —— 全局键位：Ctrl+N 新建书签；页签快捷键（T12）；Enter = 图签动作位 ——
 
   useEffect(() => {
@@ -2290,6 +2354,9 @@ function AppShell() {
       if (vaultStatus !== 'unlocked') return
       // 更新提示层打开时全局键位全部让出（Esc/Enter 归提示层）。
       if (updatePromptOpen) return
+      // 命令面板打开时背景快捷键不穿透（面板自身已阻断冒泡，此处兜底
+      // 焦点逃逸到 body 的情况；Esc 只由面板关闭）。
+      if (paletteOpen) return
       // 确认对话框打开时不接管全局键位（对话框内 Enter/Esc 归对话框；
       // 焦点意外落在层外时本守卫兜底）。焦点在对话框内时对话框已阻断
       // 冒泡，本守卫主要覆盖焦点逃逸的边缘情况。
@@ -2338,6 +2405,7 @@ function AppShell() {
     openLocal,
     overlay,
     overviewOpen,
+    paletteOpen,
     runTitleAction,
     splitActive,
     updatePromptOpen,
@@ -2349,10 +2417,10 @@ function AppShell() {
   // 与既有 Ctrl+N/T/W/\ 不冲突。切换后由 TabBar 将活动页签滚入可见。
   // 监听只注册一次（页签状态与模态守卫在事件时读取），避免解锁重渲染的
   // 监听换装窗口漏掉按键。
-  const tabCycleGuardRef = useRef({ overlay, overviewOpen, updatePromptOpen })
+  const tabCycleGuardRef = useRef({ overlay, overviewOpen, updatePromptOpen, paletteOpen })
   useEffect(() => {
-    tabCycleGuardRef.current = { overlay, overviewOpen, updatePromptOpen }
-  }, [overlay, overviewOpen, updatePromptOpen])
+    tabCycleGuardRef.current = { overlay, overviewOpen, updatePromptOpen, paletteOpen }
+  }, [overlay, overviewOpen, paletteOpen, updatePromptOpen])
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Tab' || !e.ctrlKey || e.altKey || e.metaKey) return
@@ -2360,7 +2428,7 @@ function AppShell() {
       if (e.isComposing) return
       const state = useWorkspace.getState()
       const guard = tabCycleGuardRef.current
-      if (guard.updatePromptOpen || guard.overviewOpen) return
+      if (guard.updatePromptOpen || guard.overviewOpen || guard.paletteOpen) return
       if (guard.overlay !== null) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
       // 覆盖层（设置/凭证/传输总览等）以事件时的 DOM 为准，避免状态 ref 在
@@ -2518,6 +2586,19 @@ function AppShell() {
             onClick={() => setOverlay({ type: 'quickCommands' })}
           >
             <Zap size={16} strokeWidth={1.5} />
+          </button>
+          {/* 命令面板入口（M2c Task 3）：默认浏览态可见；Ctrl+Shift+P 加速。
+           * 发送目标永远是当前活动会话，不由按钮建立连接。 */}
+          <button
+            type="button"
+            className="icon-btn"
+            data-testid="quick-command-palette-open"
+            aria-label={t('quickCommandPalette.open')}
+            title={t('quickCommandPalette.open')}
+            aria-haspopup="dialog"
+            onClick={() => setPaletteOpen(true)}
+          >
+            <Command size={16} strokeWidth={1.5} />
           </button>
           <button
             type="button"
@@ -3105,6 +3186,23 @@ function AppShell() {
        * 删除确认与重排全部为应用内控件，无原生弹窗。 */}
       {overlay?.type === 'quickCommands' && (
         <QuickCommandManager open onClose={() => setOverlay(null)} />
+      )}
+      {/* 命令面板（M2c Task 3）：搜索并发送到活动会话；变量解析、多行确认
+       * 与发送契约在面板内完成。空态 CTA 切换到管理器覆盖层。发送成功后
+       * 记录目标 pane，关闭后回焦该终端。 */}
+      {paletteOpen && (
+        <QuickCommandPanel
+          open
+          onClose={() => setPaletteOpen(false)}
+          onOpenManager={() => {
+            setPaletteOpen(false)
+            setOverlay({ type: 'quickCommands' })
+          }}
+          onSent={(target) => {
+            paletteFocusPaneRef.current = target.paneId
+            setPaletteOpen(false)
+          }}
+        />
       )}
       {/* 全局传输总览（F3 Task 2）：所有主机的活动/历史 + 逐项动作；
        * 打开时由 overview 队列挂载触发 reconcile；关闭不影响页签/传输。

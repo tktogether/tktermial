@@ -4152,3 +4152,201 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--dim-strong);
   font-weight: 400;
 }
+
+/* ===== 命令面板（M2c Task 3） =====
+ * 顶部对齐的搜索面板（区别于居中的管理/设置覆盖层）；宽度按视口收缩，
+ * 1024 宽视口为 600px；内容区内部滚动，标题/搜索/提示固定。全部颜色/字体
+ * 走 token，深/浅主题共用；0 圆角、1px 线。 */
+
+.overlay-panel.quick-command-palette {
+  width: min(600px, calc(100vw - 48px));
+  max-width: 600px;
+  max-height: calc(100vh - 144px);
+  min-width: 0;
+  align-self: flex-start;
+  margin-top: 72px;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  border-radius: 0;
+}
+
+.quick-command-palette-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 8px 8px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.quick-command-palette-close {
+  width: 32px;
+  height: 32px;
+}
+
+.quick-command-palette-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--note-text);
+}
+.quick-command-palette-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: 13px/1.4 var(--font-ui);
+  color: var(--text);
+}
+.quick-command-palette-search-input:focus {
+  outline: none;
+}
+.quick-command-palette-search-input::placeholder {
+  color: var(--dim-strong);
+}
+
+.quick-command-palette-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 8px 10px;
+}
+
+.quick-command-palette-note {
+  margin: 0 0 6px;
+  padding: 6px 8px;
+  border-left: 3px solid var(--warn);
+  background: var(--panel);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--text);
+}
+
+.quick-command-palette-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.quick-command-palette-item {
+  margin: 0;
+  padding: 0;
+}
+.quick-command-palette-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+}
+.quick-command-palette-option:hover {
+  background: var(--panel);
+}
+.quick-command-palette-option[aria-current='true'] {
+  border-color: var(--focus-ring);
+  background: var(--panel);
+}
+.quick-command-palette-option[aria-disabled='true'] {
+  color: var(--disabled-text);
+  cursor: default;
+}
+.quick-command-palette-option[aria-disabled='true']:hover {
+  background: transparent;
+}
+.quick-command-palette-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 13px/1.4 var(--font-ui);
+}
+.quick-command-palette-command {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 12px/1.5 var(--font-mono);
+  color: var(--dim-strong);
+}
+.quick-command-palette-description {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 12px/1.5 var(--font-ui);
+  color: var(--note-text);
+}
+.quick-command-palette-option[aria-disabled='true'] .quick-command-palette-command,
+.quick-command-palette-option[aria-disabled='true'] .quick-command-palette-description {
+  color: var(--disabled-text);
+}
+
+.quick-command-palette-status {
+  margin: 0;
+  padding: 12px 8px;
+  font: 13px/1.5 var(--font-ui);
+  color: var(--note-text);
+}
+.quick-command-palette-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 28px 8px;
+  text-align: center;
+  font: 13px/1.6 var(--font-ui);
+  color: var(--dim-strong);
+}
+.quick-command-palette-empty p {
+  margin: 0;
+}
+.quick-command-palette-open-manager,
+.quick-command-palette-retry {
+  width: auto;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  font: 12px var(--font-ui);
+}
+.quick-command-palette-error-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+}
+.quick-command-palette-error-row .overlay-error {
+  flex: 1;
+  min-width: 0;
+}
+.quick-command-palette-error {
+  margin: 6px 8px 0;
+}
+
+.quick-command-palette-hint {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 7px 16px;
+  border-top: 1px solid var(--line);
+  font: 11px/1.4 var(--font-ui);
+  color: var(--dim-strong);
+}
+
+.quick-command-palette-option:focus-visible,
+.quick-command-palette-close:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}

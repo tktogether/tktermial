@@ -12,24 +12,35 @@ function hasTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
-/** 读取剪贴板文本；不可用或无文本返回 null。 */
-export async function readClipboardText(): Promise<string | null> {
+/** 剪贴板读取结果：区分“成功但为空/非文本”与“读取失败”（M2c Task 3：
+ * 命令面板变量展开需要把空剪贴板与读取失败分别提示）。 */
+export type ClipboardReadResult =
+  | { ok: true; text: string | null }
+  | { ok: false }
+
+/** 读取剪贴板文本并保留失败分类（不吞掉插件/浏览器异常）。 */
+export async function readClipboardTextResult(): Promise<ClipboardReadResult> {
   if (hasTauri()) {
     try {
       const text = await pluginReadText()
-      // 插件返回 null（剪贴板空/非文本）视为无内容。
-      return typeof text === 'string' && text.length > 0 ? text : null
+      return { ok: true, text: typeof text === 'string' && text.length > 0 ? text : null }
     } catch {
-      // Tauri 下插件失败（权限/版本）直接视为无内容：不回退 Web API。
-      return null
+      // Tauri 下插件失败（权限/版本）：不回退 Web API（避免原生权限提示）。
+      return { ok: false }
     }
   }
   try {
     const text = await navigator.clipboard.readText()
-    return text.length > 0 ? text : null
+    return { ok: true, text: text.length > 0 ? text : null }
   } catch {
-    return null
+    return { ok: false }
   }
+}
+
+/** 读取剪贴板文本；不可用或无文本返回 null。 */
+export async function readClipboardText(): Promise<string | null> {
+  const result = await readClipboardTextResult()
+  return result.ok ? result.text : null
 }
 
 /** 写入剪贴板文本（复制选区）；失败按无操作处理。 */
