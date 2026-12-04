@@ -25,6 +25,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from 'react'
+import { ALERT_DIALOG_OPEN_EVENT } from './alertDialogStack'
 
 /** 菜单条目：文案 + 动作；danger=删除类，disabled=当前不可用（跳过键盘焦点）。 */
 export interface ContextMenuEntry {
@@ -85,6 +86,19 @@ export default function ContextMenu({
       target.focus({ preventScroll: true })
     }
   }, [returnFocusRef])
+
+  // N-06：alertdialog 打开时关闭任意右键菜单（60 层不得覆盖后开的
+  // alertdialog），并回焦来源元素；关闭路径与 Esc 一致。
+  useEffect(() => {
+    if (!open) return
+    const closeForAlertDialog = (): void => {
+      restoreFocus()
+      onClose()
+    }
+    window.addEventListener(ALERT_DIALOG_OPEN_EVENT, closeForAlertDialog)
+    return () =>
+      window.removeEventListener(ALERT_DIALOG_OPEN_EVENT, closeForAlertDialog)
+  }, [open, onClose, restoreFocus])
 
   // 打开/换锚点：按实际菜单尺寸在近右/下窗沿翻转并夹紧视口。
   useLayoutEffect(() => {

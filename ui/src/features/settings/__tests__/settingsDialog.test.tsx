@@ -2624,6 +2624,78 @@ describe('安全分区：修改主口令', () => {
     expect(document.activeElement).toBe(submitButton)
     expect(dialog.contains(document.activeElement)).toBe(true)
   })
+
+  it('设置页嵌套确认 + 更新提示：更新提示接管焦点/Esc（N-05/N-07）', async () => {
+    render(
+      <ThemeProvider>
+        <Harness onClose={() => {}} />
+        <UpdateDialog />
+      </ThemeProvider>,
+    )
+    const opener = screen.getByTestId('settings-opener') as HTMLButtonElement
+    opener.focus()
+    fireEvent.click(opener)
+
+    fireEvent.change(currentInput(), { target: { value: 'current-passphrase' } })
+    fireEvent.change(newInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.change(confirmInput(), { target: { value: 'next-passphrase-1' } })
+    fireEvent.click(submit())
+    const confirmDialog = await screen.findByRole('alertdialog', {
+      name: '修改主口令',
+    })
+    const cancelButton = within(confirmDialog).getByRole('button', {
+      name: '取消',
+    })
+    expect(document.activeElement).toBe(cancelButton)
+
+    act(() => {
+      useUpdateStore.setState({
+        phase: 'available',
+        info: {
+          version: '1.4.0',
+          notes: null,
+          date: null,
+          download: async () => {},
+          install: async () => {},
+          close: async () => {},
+        },
+        progress: null,
+        error: null,
+        lastCheckedAt: null,
+        lastResult: null,
+        manual: true,
+        promptOpen: true,
+      })
+    })
+    const updateDialog = await screen.findByRole('dialog', { name: '软件更新' })
+    const download = within(updateDialog).getByRole('button', {
+      name: '下载并安装',
+    })
+    expect(document.activeElement).toBe(download)
+    expect(
+      (updateDialog.parentElement as HTMLElement).style.zIndex,
+    ).toBe('55')
+    expect(
+      (confirmDialog.parentElement as HTMLElement).style.zIndex,
+    ).toBe('45')
+
+    // 更新提示优先：Tab 只在提示内；Esc 只关闭提示，嵌套确认保留并回焦。
+    fireEvent.keyDown(window, { key: 'Tab' })
+    expect(updateDialog.contains(document.activeElement)).toBe(true)
+    expect(confirmDialog.contains(document.activeElement)).toBe(false)
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '软件更新' })).toBeNull(),
+    )
+    expect(screen.getByRole('alertdialog', { name: '修改主口令' })).toBeTruthy()
+    await waitFor(() =>
+      expect(confirmDialog.contains(document.activeElement)).toBe(true),
+    )
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+  })
 })
 
 describe('安全分区：备份列表', () => {

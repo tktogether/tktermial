@@ -6,6 +6,7 @@ import { useRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import ContextMenu, { type ContextMenuEntry } from '../ContextMenu'
+import { ALERT_DIALOG_OPEN_EVENT } from '../alertDialogStack'
 
 function Host(props: {
   entries: ContextMenuEntry[]
@@ -273,5 +274,23 @@ describe('ContextMenu 共享右键菜单', () => {
     )
     const item = within(screen.getByRole('menu')).getByRole('menuitem', { name: '下载' })
     expect(item.getAttribute('aria-describedby')).toBe('reason-1')
+  })
+
+  it('alertdialog 打开时关闭菜单并回焦来源元素（N-06）', () => {
+    render(<Host entries={entriesOf(['甲'])} />)
+    expect(screen.getByRole('menu')).toBeTruthy()
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(ALERT_DIALOG_OPEN_EVENT, {
+          detail: { kind: null },
+        }),
+      )
+    })
+
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: '来源' }),
+    )
   })
 })

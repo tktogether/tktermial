@@ -14,6 +14,7 @@ import { useCallback, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { getFocusableElements } from '../../components/focusTrap'
 import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
+import { isUpdatePromptOpen } from '../../components/updatePromptGuard'
 
 export type DeleteReconcilePhase = 'reconciling' | 'ready' | 'retrying'
 
@@ -80,8 +81,10 @@ export default function DeleteReconcileDialog({
 
   // 打开与阶段变化（reconciling → ready/retrying）都把焦点放进对话框：
   // 不能只依赖 [open,isTop]（打开时关闭按钮可能因阶段禁用/后续阶段无焦点）。
+  // N-05：更新提示系统级优先，打开期间不抢焦点。
   useEffect(() => {
     if (!open || !isTop) return
+    if (isUpdatePromptOpen()) return
     focusFirstAvailable()
   }, [open, isTop, phase, focusFirstAvailable])
 
@@ -89,6 +92,7 @@ export default function DeleteReconcileDialog({
     if (!open || !isTop) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
+      if (isUpdatePromptOpen()) return
       event.stopPropagation()
       // 只有重试进行中不关闭；reconciling 关闭由父层作废晚到结果。
       if (retrying) return

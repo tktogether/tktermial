@@ -29,6 +29,7 @@ import {
 } from '../transferApi'
 import { deleteLocalParts, protectedPartPaths, scanLocalParts } from '../partCleanup'
 import { useSftpViewContextStore } from '../sftpViewContext'
+import { ALERT_DIALOG_OPEN_EVENT } from '../../../components/alertDialogStack'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
@@ -1572,5 +1573,24 @@ describe('盘符菜单与路径输入（F5 Task 0）', () => {
     // 有保存路径直接加载，不再解析 homeDir。
     expect(homeMock).toHaveBeenCalledTimes(2)
     expect(localListMock.mock.calls.at(-1)).toEqual(['D:/Work'])
+  })
+})
+
+describe('本地右键菜单（N-06）', () => {
+  it('alertdialog 打开时关闭菜单', async () => {
+    localListMock.mockResolvedValueOnce([fileEntry('a.txt', 10)])
+    const { container } = renderLocal()
+    await screen.findByTestId('local-entry-a.txt')
+
+    fireEvent.contextMenu(rowOf('a.txt'))
+    expect(container.querySelector('.ctx-menu')).toBeTruthy()
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(ALERT_DIALOG_OPEN_EVENT, { detail: { kind: null } }),
+      )
+    })
+
+    expect(container.querySelector('.ctx-menu')).toBeNull()
   })
 })

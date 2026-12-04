@@ -41,6 +41,7 @@ import brandMark from '../../assets/brand-mark.svg'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
+import { isUpdatePromptOpen } from '../../components/updatePromptGuard'
 import { useModalFocusTrap } from '../../components/useModalFocusTrap'
 import { useTheme } from '../../theme/theme-utils'
 import {
@@ -2642,13 +2643,16 @@ function MasterPassphraseDialog({
     cancelRef.current = onCancel
   })
 
-  // 初始焦点落第一个输入框；仅顶层处理 Esc（与 ConfirmDialog 同纪律）。
+  // 初始焦点落第一个输入框；仅顶层处理 Esc。N-05：更新提示系统级优先，
+  // 打开期间让出焦点与 Esc。
   useEffect(() => {
     if (!isTop) return
+    if (isUpdatePromptOpen()) return
     currentRef.current?.focus()
     newRef.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.isComposing) return
+      if (isUpdatePromptOpen()) return
       cancelRef.current()
     }
     window.addEventListener('keydown', onKey)

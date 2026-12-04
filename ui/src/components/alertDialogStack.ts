@@ -6,16 +6,28 @@
 
 import { useLayoutEffect, useState } from 'react'
 
-/** 与 .overlay-backdrop 的基准 z-index 对齐后上移（N-01 裁定）。
+/** 与 .overlay-backdrop 的基准 z-index 对齐后上移（N-05 层级矩阵）。
  *
- * 层级裁定：**顶层 alertdialog 优先于更新提示**（沿用 UpdateDialog 对
- * alertdialog 让出 Esc/焦点的既有语义）。更新提示与设置/总览同属 40 系；
- * alertdialog 基准取 45（+栈序），保证无论 DOM 渲染顺序如何都压在更新
- * 提示之上，同时仍低于 vault 覆盖层(50)与关闭询问(60+偏移)。 */
+ * 固定层级：内容 < 设置/总览 40 < alertdialog 45 < vault 50 < 更新提示 55
+ * < CloseAsk/右键菜单 60。alertdialog 基准取 45（+栈序），高于 40 系覆盖层、
+ * 低于 vault/更新提示；更新提示打开时由 UpdateDialog 接管焦点/Esc（下层
+ * alertdialog 通过 `isUpdatePromptOpen` 让出）。 */
 const BASE_Z_INDEX = 45
 let nextLayerId = 0
 const openLayers: number[] = []
 const listeners = new Set<() => void>()
+
+/**
+ * alertdialog 打开事件（N-06）：任何 alertdialog 登记时在 window 派发，
+ * 用于关闭更高固定层（CloseAsk=60、右键菜单=60），避免它们覆盖后开的
+ * alertdialog。`detail.kind` 供监听方识别自身（CloseAsk 传 'closeAsk'
+ * 以避免登记时关闭自己）。
+ */
+export const ALERT_DIALOG_OPEN_EVENT = 'tk-alert-dialog-open'
+
+export interface AlertDialogOpenEventDetail {
+  kind: string | null
+}
 
 function notify(): void {
   for (const listener of listeners) listener()
@@ -36,8 +48,15 @@ function layerState(layerId: number): AlertDialogLayer {
   }
 }
 
-/** 打开期间登记一个 alertdialog 层；返回实时层级状态。 */
-export function useAlertDialogLayer(open: boolean): AlertDialogLayer {
+/** 打开期间登记一个 alertdialog 层；返回实时层级状态。
+ *
+ * `kind` 为可选的调用方标识（如 CloseAsk 传 'closeAsk'），随打开事件派发，
+ * 供固定 60 层监听方忽略自身登记（N-06）。
+ */
+export function useAlertDialogLayer(
+  open: boolean,
+  kind?: string,
+): AlertDialogLayer {
   const [layerId] = useState(() => {
     nextLayerId += 1
     return nextLayerId
@@ -51,13 +70,20 @@ export function useAlertDialogLayer(open: boolean): AlertDialogLayer {
     listeners.add(update)
     openLayers.push(layerId)
     notify()
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent<AlertDialogOpenEventDetail>(ALERT_DIALOG_OPEN_EVENT, {
+          detail: { kind: kind ?? null },
+        }),
+      )
+    }
     return () => {
       const index = openLayers.indexOf(layerId)
       if (index >= 0) openLayers.splice(index, 1)
       listeners.delete(update)
       notify()
     }
-  }, [open, layerId])
+  }, [open, layerId, kind])
 
   return layer
 }

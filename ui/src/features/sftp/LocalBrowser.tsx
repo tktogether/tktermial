@@ -142,6 +142,7 @@ import {
 } from './directoryTransfer'
 import { SFTP_ROW_HEIGHT, useVirtualList } from './virtualList'
 import { isUpdatePromptOpen } from '../update/updateStore'
+import { ALERT_DIALOG_OPEN_EVENT } from '../../components/alertDialogStack'
 
 export interface LocalBrowserProps {
   /** 视图上下文键（缺省 default；用于路径/排序/滚动隔离）。 */
@@ -540,13 +541,17 @@ function LocalBrowserView({
       if (isUpdatePromptOpen()) return
       close()
     }
+    // N-06：alertdialog 打开时关闭菜单（60 层不得覆盖后开层）。
+    const onAlertDialogOpen = (): void => close()
     window.addEventListener('click', onClick)
     window.addEventListener('resize', close)
     window.addEventListener('keydown', onKey)
+    window.addEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
     return () => {
       window.removeEventListener('click', onClick)
       window.removeEventListener('resize', close)
       window.removeEventListener('keydown', onKey)
+      window.removeEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
     }
   }, [menu])
 

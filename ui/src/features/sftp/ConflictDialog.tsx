@@ -15,6 +15,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
+import { isUpdatePromptOpen } from '../../components/updatePromptGuard'
 import type { ConflictStrategy } from './transferApi'
 
 /** 新冲突实例输入闸门时长（C1：350-500ms 区间）。 */
@@ -105,15 +106,16 @@ export default function ConflictDialog({
   }
 
   // 顶层：初始焦点在跳过（安全侧）；Esc = 跳过（立即生效）。被上层覆盖
-  // 时不响应。
+  // 时不响应。N-05：更新提示系统级优先，打开期间让出焦点与 Esc。
   useEffect(() => {
     if (!open || !isTop) return
+    if (isUpdatePromptOpen()) return
     skipRef.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        choose('skip', { immediate: true, allowBatch: false })
-      }
+      if (event.key !== 'Escape') return
+      if (isUpdatePromptOpen()) return
+      event.preventDefault()
+      choose('skip', { immediate: true, allowBatch: false })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)

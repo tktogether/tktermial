@@ -23,6 +23,13 @@ import type { UpdateErrorCode } from './updateClient'
 /** 更新说明最大字符数（按 Unicode 码点计；超出截断）。 */
 const UPDATE_NOTES_MAX_CHARS = 4000
 
+/**
+ * 更新提示容器层级（N-05 裁定）：内容 < 设置/总览 40 < alertdialog 45 <
+ * vault 50 < 更新提示 55 < CloseAsk/右键菜单 60。更新提示打开期间为系统级
+ * 顶层，接管 Tab/Esc/焦点；下层 alertdialog 让出。
+ */
+export const UPDATE_PROMPT_Z_INDEX = 55
+
 /** 活动会话状态：协商中与已建立（安装会关闭它们）。 */
 const ACTIVE_SESSION_STATUSES = new Set(['negotiating', 'established'])
 
@@ -99,6 +106,11 @@ export default function UpdateDialog() {
     open: visible,
     panelRef,
     initialFocusRef: primaryRef,
+    // N-05：更新提示为系统级顶层（z=55），即使存在 alertdialog 也由本层
+    // 接管焦点/Tab；下层 alertdialog 通过 isUpdatePromptOpen 让出。
+    // CloseAsk/右键菜单固定 60 层高于更新提示：CloseAsk 打开时仍让出。
+    yieldToAlertDialogs: false,
+    yieldSelector: '.close-ask-dialog',
   })
 
   // 进入下载/安装后原主按钮卸载或禁用：焦点收回面板，避免落到 body。
@@ -107,13 +119,15 @@ export default function UpdateDialog() {
     panelRef.current?.focus()
   }, [locked])
 
-  // Esc：可关闭状态等同“稍后”；下载/安装中无效；alertdialog 打开时让出。
+  // Esc：可关闭状态等同“稍后”；下载/安装中无效。N-05：更新提示系统级
+  // 优先，存在 alertdialog 时同样处理（下层已让出）；CloseAsk(60) 高于
+  // 更新提示(55)，其打开时让出。
   useEffect(() => {
     if (!visible || !isDismissable(phase)) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       if (event.isComposing) return
-      if (document.querySelector('[role="alertdialog"]') !== null) return
+      if (document.querySelector('.close-ask-dialog') !== null) return
       event.preventDefault()
       useUpdateStore.getState().dismiss()
     }
@@ -178,7 +192,11 @@ export default function UpdateDialog() {
       : 0
 
   return (
-    <OverlayBackdrop onCancel={dismiss} locked={locked}>
+    <OverlayBackdrop
+      onCancel={dismiss}
+      locked={locked}
+      zIndex={UPDATE_PROMPT_Z_INDEX}
+    >
       <div
         ref={panelRef}
         className="overlay-panel update-dialog"

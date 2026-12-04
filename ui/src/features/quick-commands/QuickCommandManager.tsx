@@ -30,6 +30,7 @@ import { ArrowDown, ArrowUp, Pencil, Plus, Trash2, X } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
+import { isUpdatePromptOpen } from '../../components/updatePromptGuard'
 import { useModalFocusTrap } from '../../components/useModalFocusTrap'
 import { useUpdateStore } from '../update/updateStore'
 import {
@@ -706,14 +707,16 @@ function QuickCommandForm({
     }
   }, [])
 
-  // 顶层期间初始焦点落名称输入；Esc = 取消（busy/IME 除外）。N-01 裁定：
-  // 顶层 alertdialog 优先于更新提示，不因更新提示打开而让出。
+  // 顶层期间初始焦点落名称输入；Esc = 取消（busy/IME 除外）。N-05：更新
+  // 提示系统级优先，提示打开时本层让出 Esc（Tab 由共享陷阱让出）。
   useEffect(() => {
     if (!isTop) return
+    if (isUpdatePromptOpen()) return
     nameRef.current?.focus()
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.isComposing) return
       if (busyRef.current) return
+      if (isUpdatePromptOpen()) return
       cancelRef.current()
     }
     window.addEventListener('keydown', onKey)

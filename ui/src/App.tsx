@@ -46,6 +46,10 @@ import { persistBookmark, OwnedCleanupError } from './features/connections/save'
 import LedgerTable, { type LedgerStatus } from './features/connections/LedgerTable'
 import { formatLastConnected } from './features/connections/time-format'
 import ConfirmDialog from './components/ConfirmDialog'
+import {
+  ALERT_DIALOG_OPEN_EVENT,
+  type AlertDialogOpenEventDetail,
+} from './components/alertDialogStack'
 import HostKeyDialog from './components/HostKeyDialog'
 import OverlayBackdrop from './components/OverlayBackdrop'
 import {
@@ -335,7 +339,12 @@ export function WindowCloseController() {
         const un = await win.onCloseRequested((event) => {
           applyWindowCloseRequest(event, {
             hide: () => hideWithTray(),
-            onAsk: () => setCloseAskOpen(true),
+            onAsk: () => {
+              // N-06：alertdialog 打开时不再叠加 CloseAsk（60 层会覆盖后开
+              // 的 alertdialog）；按取消处理，窗口保留。
+              if (document.querySelector('[role="alertdialog"]') !== null) return
+              setCloseAskOpen(true)
+            },
           })
         })
         if (disposed) un()
@@ -354,6 +363,19 @@ export function WindowCloseController() {
   useEffect(() => {
     void setTrayEnabled(closeMode === 'tray')
   }, [closeMode])
+
+  // N-06：任意 alertdialog 打开时关闭 CloseAsk（按取消处理，不托盘/不退出）；
+  // CloseAsk 自身登记（kind='closeAsk'）不触发自我关闭。
+  useEffect(() => {
+    const onAlertDialogOpen = (event: Event): void => {
+      const detail = (event as CustomEvent<AlertDialogOpenEventDetail>).detail
+      if (detail?.kind === 'closeAsk') return
+      setCloseAskOpen(false)
+    }
+    window.addEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
+    return () =>
+      window.removeEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
+  }, [])
 
   const handleCloseAskTray = useCallback(
     (remember: boolean) => {

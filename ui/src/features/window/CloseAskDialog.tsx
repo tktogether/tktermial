@@ -41,11 +41,11 @@ const CLOSE_ASK_FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 /**
- * 背板 z 抬升（评审 I-1；N-01 基准调整）：useAlertDialogLayer 基准已由 40
- * 上调为 45（顶层 alertdialog 优先于 40 系更新提示/设置/总览），本对话框
- * 仍需压住 vault 覆盖层(50)——在栈序之上整体 +15（60+index），保持既有
- * "60 起、不调低任何层"的契约；.ctx-menu 同为 60 但右键菜单与模态对话框
- * 不并存。Esc/键盘顶层仲裁仍走同一登记栈，不受偏移影响。
+ * 背板 z 抬升（评审 I-1；N-05 层级矩阵）：useAlertDialogLayer 基准 45，
+ * 本对话框整体 +15（60+index），固定在 CloseAsk/右键菜单 60 层——高于
+ * vault(50) 与更新提示(55)，并保持既有"60 起、不调低任何层"的契约。
+ * N-06：alertdialog 打开时本层由监听方立即关闭（按取消处理），避免 60 层
+ * 覆盖后开的 alertdialog；Esc/键盘顶层仲裁仍走同一登记栈。
  */
 const CLOSE_ASK_Z_OFFSET = 15
 
@@ -60,7 +60,7 @@ export default function CloseAskDialog({
   const titleId = useId()
   // 顶层仲裁：与 ConfirmDialog/HostKeyDialog 共用登记栈；只有顶层处理初始
   // 焦点与 Esc，层级同时用于背板 z-index。
-  const { isTop, zIndex } = useAlertDialogLayer(open)
+  const { isTop, zIndex } = useAlertDialogLayer(open, 'closeAsk')
   const trayRef = useRef<HTMLButtonElement>(null)
   const cancelRef = useRef<HTMLButtonElement>(null)
   const exitRef = useRef<HTMLButtonElement>(null)

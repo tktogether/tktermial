@@ -24,6 +24,12 @@ export interface ModalFocusTrapOptions {
   panelRef: RefObject<HTMLElement | null>
   /** 初始焦点目标（由调用方指定；设置页为当前选中的主题单选）。 */
   initialFocusRef?: RefObject<HTMLElement | null>
+  /** alertdialog 打开时是否让出焦点/Tab（默认 true）。更新提示为系统级
+   * 顶层（N-05，z=55），传 false：即使存在 alertdialog 也由本层接管焦点。 */
+  yieldToAlertDialogs?: boolean
+  /** 额外的让出选择器（最高固定层，如 CloseAsk 60 > 更新提示 55）：
+   * 命中时本层让出焦点/Tab，优先级高于 yieldToAlertDialogs。 */
+  yieldSelector?: string
 }
 
 /** 在 `open` 期间启用模态焦点陷阱；卸载时归还入口焦点。 */
@@ -31,6 +37,8 @@ export function useModalFocusTrap({
   open,
   panelRef,
   initialFocusRef,
+  yieldToAlertDialogs = true,
+  yieldSelector,
 }: ModalFocusTrapOptions): void {
   // 最后焦点元素跨 effect 重跑保留（如更新提示打开→关闭）：重跑时优先归还
   // 该元素而不是回初始焦点，避免滚动位置跳回顶部。alertdialog 回焦复用同一值。
@@ -50,8 +58,15 @@ export function useModalFocusTrap({
         initialFocusRef?.current ?? focusableElements()[0] ?? panelRef.current
       first?.focus()
     }
-    const hasAlertDialog = (): boolean =>
-      document.querySelector('[role="alertdialog"]') !== null
+    const hasAlertDialog = (): boolean => {
+      if (yieldSelector !== undefined) {
+        return document.querySelector(yieldSelector) !== null
+      }
+      return (
+        yieldToAlertDialogs &&
+        document.querySelector('[role="alertdialog"]') !== null
+      )
+    }
 
     // alertdialog 关闭后的回焦目标：设置页内最后一个实际获得焦点的元素。
     let alertDialogSeen = hasAlertDialog()
@@ -159,5 +174,5 @@ export function useModalFocusTrap({
       // 入口仍挂载时归还焦点；入口已被移除时保持现状（不落到终端）。
       if (opener !== null && opener.isConnected) opener.focus()
     }
-  }, [initialFocusRef, open, panelRef])
+  }, [initialFocusRef, open, panelRef, yieldSelector, yieldToAlertDialogs])
 }

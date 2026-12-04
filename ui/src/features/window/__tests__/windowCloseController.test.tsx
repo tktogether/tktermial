@@ -13,6 +13,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WindowCloseController } from '../../../App'
+import ConfirmDialog from '../../../components/ConfirmDialog'
 import {
   WINDOW_CLOSE_STORAGE_KEY,
   useWindowCloseSettings,
@@ -385,6 +386,54 @@ describe('WindowCloseController 关闭拦截与托盘同步', () => {
     expect(useUpdateStore.getState().promptOpen).toBe(true)
     expect(useUpdateStore.getState().phase).toBe('available')
     expect(hideWindowMock).not.toHaveBeenCalled()
+  })
+
+  it('alertdialog 打开时关闭 CloseAsk（按取消处理，不托盘/不退出，N-06）', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    await fireCloseRequest()
+    expect(
+      screen.getByRole('alertdialog', { name: '关闭主窗口' }),
+    ).toBeTruthy()
+
+    render(
+      <ConfirmDialog
+        open
+        title="删除确认"
+        message="删除这台主机？"
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    )
+
+    await waitFor(() =>
+      expect(screen.queryByRole('alertdialog', { name: '关闭主窗口' })).toBeNull(),
+    )
+    expect(screen.getByRole('alertdialog', { name: '删除确认' })).toBeTruthy()
+    expect(hideWindowMock).not.toHaveBeenCalled()
+    expect(destroyWindowMock).not.toHaveBeenCalled()
+    expect(destroyWindowApiMock).not.toHaveBeenCalled()
+  })
+
+  it('alertdialog 打开时收到关闭请求：不叠加 CloseAsk（按取消，窗口保留，N-06）', async () => {
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+    render(
+      <ConfirmDialog
+        open
+        title="删除确认"
+        message="删除这台主机？"
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    )
+
+    const { preventDefault } = await fireCloseRequest()
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('alertdialog', { name: '关闭主窗口' })).toBeNull()
+    expect(screen.getByRole('alertdialog', { name: '删除确认' })).toBeTruthy()
+    expect(hideWindowMock).not.toHaveBeenCalled()
+    expect(destroyWindowApiMock).not.toHaveBeenCalled()
   })
 
   it('非 Tauri 环境（无 __TAURI_INTERNALS__）：不注册关闭监听（托盘开关守卫另测）', async () => {

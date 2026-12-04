@@ -20,6 +20,7 @@ import {
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
 import TerminalView from '../TerminalView'
 import { failureForCode, type SessionFailure } from '../session'
+import { ALERT_DIALOG_OPEN_EVENT } from '../../../components/alertDialogStack'
 import '../../../i18n'
 
 const harness = vi.hoisted(() => ({
@@ -703,5 +704,23 @@ describe('T2 终端链接右键', () => {
     )
     expect(term.clear).toHaveBeenCalledTimes(1)
     expect(view.container.querySelector('.ctx-menu')).toBeNull()
+  })
+
+  it('alertdialog 打开时关闭终端右键菜单并回焦终端（N-06）', async () => {
+    const view = await renderTerminal()
+    const host = hostOf(view.container)
+    const term = harness.terminals[0]
+    fireEvent.contextMenu(host)
+    expect(menuIn(view.container)).toBeTruthy()
+    term.focus.mockClear()
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(ALERT_DIALOG_OPEN_EVENT, { detail: { kind: null } }),
+      )
+    })
+
+    expect(view.container.querySelector('.ctx-menu')).toBeNull()
+    expect(term.focus).toHaveBeenCalledTimes(1)
   })
 })
