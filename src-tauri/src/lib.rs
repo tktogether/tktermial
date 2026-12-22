@@ -1,6 +1,7 @@
 use commands::AppState;
 use tauri::Manager;
 
+pub mod app_lock;
 pub mod commands;
 pub mod file_picker;
 pub mod import_export_commands;
@@ -53,6 +54,10 @@ pub fn run() {
       state.install_tunnels(app.handle().clone());
       // 原生目标确认（SEC-1 Task 3）：Windows 装配 Win32 MessageBoxW，非 Windows fail closed。
       state.install_confirmation(app.handle().clone());
+      // 托盘「锁定应用」菜单项句柄（M3 B4 I6）：与 app_lock 锁完全解耦。
+      app.manage(tray::TrayLockItem::default());
+      // 本地应用锁空闲巡检与状态广播句柄（M3 B4）。
+      state.install_app_lock(app.handle().clone());
       app.manage(state);
       // 弹出窗口槽位（F1 Task 2）：固定标签窗口当前绑定的 sessionId。
       app.manage(commands::SftpPopoutSlot::default());
@@ -186,6 +191,19 @@ pub fn run() {
       // Win32 系统文件选择器（M2c B2-B2 D-IE-1 = A）：零新第三方依赖
       file_picker::pick_import_file,
       file_picker::pick_export_file,
+      // 本地应用锁 / 锁屏（M3 B4 / M3b-1）：12 命令（8 白名单 + 4 门禁配置写）
+      commands::app_lock_status,
+      commands::app_lock_enable,
+      commands::app_lock_unlock,
+      commands::app_lock_lock,
+      commands::app_lock_activity,
+      commands::app_lock_change_passphrase,
+      commands::app_lock_disable,
+      commands::app_lock_update_settings,
+      commands::app_lock_reset_with_vault_master,
+      commands::app_lock_reset_destructive,
+      commands::app_lock_focus_main,
+      commands::app_lock_set_update_busy,
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

@@ -216,7 +216,7 @@ describe('TotpEditorSection', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: '复制验证码' }))
     await waitFor(() => {
-      expect(writeClipboardMock).toHaveBeenCalledWith('123456')
+      expect(writeClipboardMock).toHaveBeenCalledWith('123456', { sensitive: true })
       expect(screen.getByText('已复制')).toBeTruthy()
     })
     expect(navClipSpy).not.toHaveBeenCalled()

@@ -145,6 +145,7 @@ import {
 import { SFTP_ROW_HEIGHT, useVirtualList } from './virtualList'
 import { isUpdatePromptOpen } from '../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../components/alertDialogStack'
+import { APP_LOCK_UI_CLOSE_EVENT } from '../appLock/api'
 import { UPDATE_PROMPT_OPEN_EVENT } from '../../components/updatePromptGuard'
 import { QUICK_COMMAND_PALETTE_OPEN_EVENT } from '../../components/quickCommandPaletteGuard'
 
@@ -599,6 +600,7 @@ function LocalBrowserView({
     // M2c Task 3 F1：命令面板（40）打开时关闭本地文件菜单并回焦来源行，
     // 避免 60 层菜单覆盖面板或截获 Esc。
     const onQuickCommandPaletteOpen = (): void => close(true)
+    const onAppLockUiClose = (): void => close(false)
     const onResize = (): void => close(false)
     window.addEventListener('click', onClick)
     window.addEventListener('resize', onResize)
@@ -609,6 +611,7 @@ function LocalBrowserView({
       QUICK_COMMAND_PALETTE_OPEN_EVENT,
       onQuickCommandPaletteOpen,
     )
+    window.addEventListener(APP_LOCK_UI_CLOSE_EVENT, onAppLockUiClose)
     return () => {
       window.removeEventListener('click', onClick)
       window.removeEventListener('resize', onResize)
@@ -619,6 +622,7 @@ function LocalBrowserView({
         QUICK_COMMAND_PALETTE_OPEN_EVENT,
         onQuickCommandPaletteOpen,
       )
+      window.removeEventListener(APP_LOCK_UI_CLOSE_EVENT, onAppLockUiClose)
     }
   }, [menu])
 

@@ -26,6 +26,7 @@ import {
   type RefObject,
 } from 'react'
 import { ALERT_DIALOG_OPEN_EVENT } from './alertDialogStack'
+import { APP_LOCK_UI_CLOSE_EVENT } from '../features/appLock/api'
 import {
   isUpdatePromptOpen,
   UPDATE_PROMPT_OPEN_EVENT,
@@ -101,8 +102,11 @@ export default function ContextMenu({
       onClose()
     }
     window.addEventListener(ALERT_DIALOG_OPEN_EVENT, closeForAlertDialog)
-    return () =>
+    window.addEventListener(APP_LOCK_UI_CLOSE_EVENT, closeForAlertDialog)
+    return () => {
       window.removeEventListener(ALERT_DIALOG_OPEN_EVENT, closeForAlertDialog)
+      window.removeEventListener(APP_LOCK_UI_CLOSE_EVENT, closeForAlertDialog)
+    }
   }, [open, onClose, restoreFocus])
 
   // N-09：更新提示（z=55）为系统级顶层，右键菜单（z=60）不得与其并存。

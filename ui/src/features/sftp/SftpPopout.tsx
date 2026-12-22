@@ -22,7 +22,7 @@
 //! - 两窗口前端 store 独立：关闭本窗口不回写主窗口状态（跨窗口实时同步
 //!   留给 F3 全局总览；本任务只保证后端传输服务为权威）。
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { listen } from '@tauri-apps/api/event'
 import { Maximize2, Minus, Minimize2, X } from 'lucide-react'
@@ -41,6 +41,9 @@ import {
 } from '../../platform/windowControls'
 import { useRestoreRepaint } from '../../platform/terminalRestore'
 import type { SessionFailure } from '../terminal/session'
+import AppLockOverlay from '../appLock/AppLockOverlay'
+import { APP_LOCK_CHANGED_EVENT, isAppLockStatusDto, type AppLockStatusDto } from '../appLock/api'
+import { installAppLockActivityReporter, useAppLockStore } from '../appLock/appLockStore'
 
 /** 弹出窗口不接收 Tauri 拖放事件：仅对含 `Files` 的 HTML5 拖放阻止默认
  * 导航（避免把 WebView 导航到 file://），不拦截文本/URL 拖放；F5 R2，
@@ -124,6 +127,12 @@ function PopoutHeader({ label }: { label?: string }) {
 export default function SftpPopout({ context }: SftpPopoutProps) {
   const { t } = useTranslation()
   const { sessionId, hostId, label } = context
+  const appLockStatus = useAppLockStore((s) => s.status)
+  const appLockHydrated = useAppLockStore((s) => s.hydrated)
+  const appLockLoadError = useAppLockStore((s) => s.loadError)
+  const appLocked = appLockStatus?.locked === true
+  const prevLockedRef = useRef(appLocked)
+  const hasTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
   // 系统拖放兜底：popout 不接收 Tauri 拖放事件，HTML5 默认导航必须阻止。
   usePopoutDropGuard()
   // 弹出窗口独立视图上下文：不继承主窗口；同一窗口的会话号决定 key。
@@ -143,6 +152,55 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
   useTransferEvents()
   // 弹出窗口最小化→还原的首帧重绘防御（与 AppShell 同一钩子）。
   useRestoreRepaint()
+
+  // M3 B4（C2）：挂载即查询应用锁状态（防闪现主机名），订阅变更事件与前台对账，
+  // 并在未锁定时 15s 节流上报交互活动。
+  useEffect(() => {
+    const store = useAppLockStore.getState()
+    void store.refreshStatus()
+    const stopActivity = installAppLockActivityReporter()
+
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') {
+        void useAppLockStore.getState().refreshStatus()
+      }
+    }
+    const onFocus = (): void => {
+      void useAppLockStore.getState().refreshStatus()
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
+
+    let disposed = false
+    let unlistenLock: (() => void) | null = null
+    void listen<AppLockStatusDto>(APP_LOCK_CHANGED_EVENT, (event) => {
+      if (isAppLockStatusDto(event.payload)) {
+        useAppLockStore.getState().applyStatus(event.payload)
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlistenLock = fn
+      })
+      .catch(() => {})
+
+    return () => {
+      disposed = true
+      unlistenLock?.()
+      stopActivity()
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
+
+  // 解锁后恢复显示并主动调用 transfer_list 对账（I4）。
+  useEffect(() => {
+    const wasLocked = prevLockedRef.current
+    prevLockedRef.current = appLocked
+    if (wasLocked && !appLocked) {
+      void useTransferStore.getState().reconcile()
+    }
+  }, [appLocked])
 
   // 滚动持久化为 leading+trailing 节流；窗口关闭/隐藏前补写最后一次滚动
   // 位置，避免丢失关闭前 100ms 内的滚动。卸载清理同样 flush（测试与路由
@@ -197,24 +255,109 @@ export default function SftpPopout({ context }: SftpPopoutProps) {
     }
   }, [hostId, sessionId])
 
-  return (
-    <div className="popout-root" data-testid="sftp-popout">
-      <PopoutHeader label={label} />
-      <div className="popout-body">
-        <SftpContent
-          contextKey={contextKey}
-          hostId={hostId}
-          sessionId={sessionId}
-          phase={disconnected === null ? 'ready' : 'disconnected'}
-          disconnectDetail={disconnected?.detail ?? undefined}
-          disconnectedText={t('sftp.popoutDisconnected')}
-          closeLabel={t('sftp.popoutCloseAction')}
-          onClosePane={() => void closeWindow()}
-          readOnlyHistory
-          disableRemoteReveal
-        />
+  if (hasTauri && !appLockHydrated) {
+    return (
+      <div
+        className="app-lock-overlay is-popout"
+        role="status"
+        aria-live="polite"
+        data-testid="sftp-popout-loading"
+      >
+        <span className="vault-drag-strip" data-tauri-drag-region aria-hidden="true" />
+        <div className="vault-window-controls">
+          <button
+            type="button"
+            className="icon-btn app-lock-win-btn"
+            aria-label={t('app.windowMinimize')}
+            title={t('app.windowMinimize')}
+            onClick={() => void minimizeWindow()}
+          >
+            <Minus size={16} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn app-lock-win-btn"
+            aria-label={t('app.windowClose')}
+            title={t('app.windowClose')}
+            onClick={() => void closeWindow()}
+          >
+            <X size={16} strokeWidth={1.5} />
+          </button>
+        </div>
       </div>
-    </div>
+    )
+  }
+
+  if (hasTauri && appLockLoadError) {
+    return (
+      <div
+        className="app-lock-overlay is-popout"
+        role="dialog"
+        aria-modal="true"
+        data-testid="app-lock-overlay"
+      >
+        <span className="vault-drag-strip" data-tauri-drag-region aria-hidden="true" />
+        <div className="vault-window-controls">
+          <button
+            type="button"
+            className="icon-btn app-lock-win-btn"
+            aria-label={t('app.windowMinimize')}
+            title={t('app.windowMinimize')}
+            onClick={() => void minimizeWindow()}
+          >
+            <Minus size={16} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn app-lock-win-btn"
+            aria-label={t('app.windowClose')}
+            title={t('app.windowClose')}
+            onClick={() => void closeWindow()}
+          >
+            <X size={16} strokeWidth={1.5} />
+          </button>
+        </div>
+        <div className="app-lock-card is-popout">
+          <p className="app-lock-subtitle">{t('appLock.statusLoadError')}</p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void useAppLockStore.getState().refreshStatus()}
+          >
+            {t('appLock.statusRetry')}
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <>
+      <div
+        className="popout-root"
+        data-testid="sftp-popout"
+        inert={appLocked || undefined}
+        aria-hidden={appLocked ? 'true' : undefined}
+        style={appLocked ? { visibility: 'hidden' } : undefined}
+      >
+        <PopoutHeader label={label} />
+        <div className="popout-body">
+          <SftpContent
+            contextKey={contextKey}
+            hostId={hostId}
+            sessionId={sessionId}
+            phase={disconnected === null ? 'ready' : 'disconnected'}
+            disconnectDetail={disconnected?.detail ?? undefined}
+            disconnectedText={t('sftp.popoutDisconnected')}
+            closeLabel={t('sftp.popoutCloseAction')}
+            onClosePane={() => void closeWindow()}
+            readOnlyHistory
+            disableRemoteReveal
+          />
+        </div>
+      </div>
+      {appLocked && <AppLockOverlay variant="popout" />}
+    </>
   )
 }
 

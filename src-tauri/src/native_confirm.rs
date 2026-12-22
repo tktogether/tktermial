@@ -148,6 +148,12 @@ impl ConfirmationService {
         }
     }
 
+    /// 当前是否有原生确认对话框（`MessageBoxW`）正在阻塞展示中。
+    /// 用于本地应用锁空闲巡检暂缓自动锁屏（不阻断手动锁定）。
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
     fn try_acquire(&self) -> Option<InFlightGuard> {
         self.in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

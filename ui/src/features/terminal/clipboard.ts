@@ -6,6 +6,10 @@
 //! 终端交互。
 
 import { readText as pluginReadText, writeText as pluginWriteText } from '@tauri-apps/plugin-clipboard-manager'
+import {
+  clearSensitiveClipboardOwned,
+  markSensitiveClipboardOwned,
+} from '../appLock/sensitiveClipboard'
 
 /** 是否在 Tauri 运行时（插件可用性探测：非 Tauri 环境直接走 Web API）。 */
 function hasTauri(): boolean {
@@ -43,20 +47,53 @@ export async function readClipboardText(): Promise<string | null> {
   return result.ok ? result.text : null
 }
 
-/** 写入剪贴板文本（复制选区）；失败按无操作处理。 */
-export async function writeClipboardText(text: string): Promise<boolean> {
+/** 写入剪贴板文本（复制选区）；失败按无操作处理。
+ * `options.sensitive === true` 时原子登记 60s 自有敏感剪贴板标记；
+ * 普通非敏感复制成功后立即清除该标记（M3 B4 I-2）。 */
+export async function writeClipboardText(
+  text: string,
+  options?: { sensitive?: boolean },
+): Promise<boolean> {
   if (text.length === 0) return false
+  let ok = false
   if (hasTauri()) {
     try {
       await pluginWriteText(text)
-      return true
+      ok = true
     } catch {
       // Tauri 下插件失败直接返回 false：不回退 Web API（避免原生权限弹窗）。
+      ok = false
+    }
+  } else {
+    try {
+      await navigator.clipboard.writeText(text)
+      ok = true
+    } catch {
+      ok = false
+    }
+  }
+  if (ok) {
+    if (options?.sensitive === true) {
+      markSensitiveClipboardOwned()
+    } else {
+      clearSensitiveClipboardOwned()
+    }
+  }
+  return ok
+}
+
+/** 覆写清空剪贴板（仅用于锁屏时清理 60s 窗口内的自有 TOTP 验证码复制）。 */
+export async function clearClipboardText(): Promise<boolean> {
+  if (hasTauri()) {
+    try {
+      await pluginWriteText('')
+      return true
+    } catch {
       return false
     }
   }
   try {
-    await navigator.clipboard.writeText(text)
+    await navigator.clipboard.writeText('')
     return true
   } catch {
     return false

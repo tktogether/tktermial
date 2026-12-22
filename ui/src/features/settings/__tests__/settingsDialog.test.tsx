@@ -346,7 +346,7 @@ describe('默认渲染与分区范围', () => {
     const headings = content
       .getAllByRole('heading', { level: 3 })
       .map((heading) => heading.textContent)
-    expect(headings).toEqual(['外观', '终端', '传输', '窗口', '下载', '历史', '安全', '关于'])
+    expect(headings).toEqual(['外观', '终端', '传输', '窗口', '下载', '历史', '安全', '应用锁', '关于'])
     expect(dialog().getAttribute('role')).toBe('dialog')
     expect(dialog().getAttribute('aria-modal')).toBe('true')
     expect(dialog().getAttribute('aria-labelledby')).toBeTruthy()
@@ -2429,7 +2429,8 @@ describe('安全分区：修改主口令', () => {
     const headings = within(dialog())
       .getAllByRole('heading', { level: 3 })
       .map((heading) => heading.textContent)
-    expect(headings.indexOf('安全')).toBe(headings.indexOf('关于') - 1)
+    expect(headings.indexOf('安全')).toBe(headings.indexOf('应用锁') - 1)
+    expect(headings.indexOf('应用锁')).toBe(headings.indexOf('关于') - 1)
   })
 
   it('成功：调用 vault_change_master（camelCase），清空字段并显示成功状态', async () => {

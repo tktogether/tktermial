@@ -294,7 +294,7 @@ export default function TotpEditorSection({
     const gen = copyRequestGenRef.current + 1
     const reqScopeKey = previewScopeKey
     copyRequestGenRef.current = gen
-    void writeClipboardText(preview.code).then((ok) => {
+    void writeClipboardText(preview.code, { sensitive: true }).then((ok) => {
       if (
         !mountedRef.current ||
         activeScopeRef.current !== reqScopeKey ||

@@ -56,6 +56,7 @@ import { isUpdatePromptOpen } from '../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../components/alertDialogStack'
 import { UPDATE_PROMPT_OPEN_EVENT } from '../../components/updatePromptGuard'
 import { QUICK_COMMAND_PALETTE_OPEN_EVENT } from '../../components/quickCommandPaletteGuard'
+import { APP_LOCK_UI_CLOSE_EVENT } from '../appLock/api'
 import {
   pasteToSession,
   readClipboardText,
@@ -273,6 +274,7 @@ export default function TerminalView({
     // M2c Task 3 F1：命令面板（40）打开时关闭自绘菜单并回焦终端，避免
     // 60 层菜单覆盖面板或截获 Esc。
     const onQuickCommandPaletteOpen = (): void => closeCtxMenu(true)
+    const onAppLockUiClose = (): void => closeCtxMenu(false)
     // N-09：提示已打开时菜单不打开（打开即关闭），焦点回终端。
     if (isUpdatePromptOpen()) {
       onUpdatePromptOpen()
@@ -287,6 +289,7 @@ export default function TerminalView({
     window.addEventListener(ALERT_DIALOG_OPEN_EVENT, onAlertDialogOpen)
     window.addEventListener(UPDATE_PROMPT_OPEN_EVENT, onUpdatePromptOpen)
     window.addEventListener(QUICK_COMMAND_PALETTE_OPEN_EVENT, onQuickCommandPaletteOpen)
+    window.addEventListener(APP_LOCK_UI_CLOSE_EVENT, onAppLockUiClose)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('contextmenu', onContextMenuOutside, true)
@@ -300,6 +303,7 @@ export default function TerminalView({
         QUICK_COMMAND_PALETTE_OPEN_EVENT,
         onQuickCommandPaletteOpen,
       )
+      window.removeEventListener(APP_LOCK_UI_CLOSE_EVENT, onAppLockUiClose)
     }
   }, [active, ctxMenu, closeCtxMenu])
 
@@ -420,6 +424,19 @@ export default function TerminalView({
         !e.metaKey &&
         !e.isComposing &&
         e.key.toLowerCase() === 'u'
+      ) {
+        e.preventDefault()
+        return false
+      }
+      // Ctrl+Shift+L 归应用锁快捷键（M3 B4 I8）：终端一律不处理，防止向
+      // PTY 写入 0x0C 清屏字节；严格保留纯 Ctrl+L 清屏。
+      if (
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.isComposing &&
+        e.key.toLowerCase() === 'l'
       ) {
         e.preventDefault()
         return false

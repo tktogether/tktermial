@@ -32,11 +32,13 @@ use tauri::{
 pub const TRAY_ID: &str = "tktermial-tray";
 
 /// 菜单项 id。
-const MENU_OPEN_ID: &str = "open-main";
-const MENU_EXIT_ID: &str = "exit-app";
+pub const MENU_OPEN_ID: &str = "open-main";
+pub const MENU_LOCK_ID: &str = "lock-app";
+pub const MENU_EXIT_ID: &str = "exit-app";
 
 /// 右键菜单文案（zh-CN 常量，见模块注释）。
 pub const MENU_OPEN_LABEL: &str = "打开主窗口";
+pub const MENU_LOCK_LABEL: &str = "锁定应用";
 pub const MENU_EXIT_LABEL: &str = "退出 TKtermial";
 
 /// 托盘悬浮提示。
@@ -62,18 +64,53 @@ pub fn tray_action(currently_enabled: bool, requested: bool) -> TrayAction {
   }
 }
 
+/// 由应用锁状态快照计算托盘「锁定应用」菜单项是否可点击。
+/// 仅在已启用且未锁定时允许点击；未启用或已锁定时置灰可见。
+pub fn lock_menu_enabled(app_lock_enabled: bool, app_locked: bool) -> bool {
+  app_lock_enabled && !app_locked
+}
+
 /// 按请求开关同步托盘：创建/移除/幂等 no-op。
-pub fn sync_tray(app: &AppHandle, enabled: bool) -> Result<(), String> {
+///
+/// 创建托盘时使用调用方预先采集的 `app_lock_enabled` / `app_locked` 快照
+/// 初始化 `MENU_LOCK_ID` 的启用态；严禁在调用本函数时持有 `app_lock` 内部锁。
+pub fn sync_tray(
+  app: &AppHandle,
+  enabled: bool,
+  lock_enabled: bool,
+) -> Result<(), String> {
   let exists = app.tray_by_id(TRAY_ID).is_some();
   match tray_action(exists, enabled) {
-    TrayAction::Create => build_tray(app).map_err(|error| error.to_string()),
+    TrayAction::Create => build_tray(app, lock_enabled).map_err(|error| error.to_string()),
     TrayAction::Remove => {
       remove_tray(app);
       Ok(())
     }
-    TrayAction::Noop => Ok(()),
+    TrayAction::Noop => {
+      if exists {
+        sync_tray_lock_item(app, lock_enabled);
+      }
+      Ok(())
+    }
   }
 }
+
+/// 动态更新托盘右键菜单中「锁定应用」的启用态（托盘不存在时安全 no-op）。
+///
+/// 严禁在持有 `app_lock` 内部锁时调用本函数（避免与 `muda` 主线程派发死锁）。
+pub fn sync_tray_lock_item(app: &AppHandle, lock_item_enabled: bool) {
+  use tauri::Manager as _;
+  if let Some(item) = app
+    .try_state::<TrayLockItem>()
+    .and_then(|holder| holder.0.lock().ok().and_then(|g| g.clone()))
+  {
+    let _ = item.set_enabled(lock_item_enabled);
+  }
+}
+
+/// 保存托盘「锁定应用」菜单项句柄供锁状态切换时动态置灰/恢复。
+#[derive(Default)]
+pub struct TrayLockItem(std::sync::Mutex<Option<MenuItem<tauri::Wry>>>);
 
 /// 显示并聚焦主窗（托盘左键与「打开主窗口」共用；与单实例回调一致）。
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
@@ -93,16 +130,28 @@ pub fn exit_from_tray<R: Runtime>(app: &AppHandle<R>) {
 
 /// 移除托盘（存在才移除；释放返回的 TrayIcon 即销毁系统托盘图标）。
 fn remove_tray<R: Runtime>(app: &AppHandle<R>) {
+  if let Some(holder) = app.try_state::<TrayLockItem>()
+    && let Ok(mut guard) = holder.0.lock()
+  {
+    *guard = None;
+  }
   if let Some(tray) = app.remove_tray_by_id(TRAY_ID) {
     drop(tray);
   }
 }
 
 /// 创建托盘（图标/菜单/事件绑定；调用方已保证当前无同 id 托盘）。
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+fn build_tray(app: &AppHandle, lock_item_enabled: bool) -> tauri::Result<()> {
   let open_item = MenuItem::with_id(app, MENU_OPEN_ID, MENU_OPEN_LABEL, true, None::<&str>)?;
+  let lock_item = MenuItem::with_id(
+    app,
+    MENU_LOCK_ID,
+    MENU_LOCK_LABEL,
+    lock_item_enabled,
+    None::<&str>,
+  )?;
   let exit_item = MenuItem::with_id(app, MENU_EXIT_ID, MENU_EXIT_LABEL, true, None::<&str>)?;
-  let menu = Menu::with_items(app, &[&open_item, &exit_item])?;
+  let menu = Menu::with_items(app, &[&open_item, &lock_item, &exit_item])?;
   TrayIconBuilder::with_id(TRAY_ID)
     .icon(tauri::include_image!("icons/32x32.png"))
     .tooltip(TRAY_TOOLTIP)
@@ -111,6 +160,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     .show_menu_on_left_click(false)
     .on_menu_event(|app, event| match event.id().as_ref() {
       MENU_OPEN_ID => show_main_window(app),
+      MENU_LOCK_ID => {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+          let state = app.state::<crate::commands::AppState>();
+          let _ = crate::commands::perform_app_lock_from_tray(&app, state.inner()).await;
+        });
+      }
       MENU_EXIT_ID => exit_from_tray(app),
       _ => {}
     })
@@ -126,12 +182,21 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
       }
     })
     .build(app)?;
+  // M-1：仅在托盘创建成功后保存句柄，避免 build 失败残留失效菜单项。
+  if let Some(holder) = app.try_state::<TrayLockItem>()
+    && let Ok(mut guard) = holder.0.lock()
+  {
+    *guard = Some(lock_item);
+  }
   Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-  use super::{MENU_EXIT_LABEL, MENU_OPEN_LABEL, TRAY_ID, TrayAction, tray_action};
+  use super::{
+    MENU_EXIT_ID, MENU_EXIT_LABEL, MENU_LOCK_ID, MENU_LOCK_LABEL, MENU_OPEN_ID, MENU_OPEN_LABEL,
+    TRAY_ID, TrayAction, lock_menu_enabled, tray_action,
+  };
 
   /// 四象限矩阵：请求与当前状态一致时不动作（幂等），不一致时创建/移除。
   #[test]
@@ -152,11 +217,21 @@ mod tests {
     assert_eq!(re_enabled, TrayAction::Create);
   }
 
-  /// 菜单文案契约（design F3）：zh-CN 固定两项目，防止被误改。
+  /// 菜单文案契约（design F3 + M3 B4 I6）：zh-CN 固定三项，未启用/已锁定置灰。
   #[test]
-  fn tray_menu_labels_follow_design() {
+  fn tray_menu_labels_and_lock_initial_state_follow_design() {
+    assert_eq!(MENU_OPEN_ID, "open-main");
+    assert_eq!(MENU_LOCK_ID, "lock-app");
+    assert_eq!(MENU_EXIT_ID, "exit-app");
     assert_eq!(MENU_OPEN_LABEL, "打开主窗口");
+    assert_eq!(MENU_LOCK_LABEL, "锁定应用");
     assert_eq!(MENU_EXIT_LABEL, "退出 TKtermial");
     assert!(!TRAY_ID.is_empty());
+
+    // 未启用或已锁定时置灰（false）；仅已启用且未锁定时可点击（true）。
+    assert!(!lock_menu_enabled(false, false));
+    assert!(!lock_menu_enabled(false, true));
+    assert!(!lock_menu_enabled(true, true));
+    assert!(lock_menu_enabled(true, false));
   }
 }

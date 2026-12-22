@@ -29,6 +29,8 @@ import {
 } from '../transferHistory'
 import type { SessionFailure } from '../../terminal/session'
 import { useSftpViewContextStore, clearPersistedPopoutViewContexts, POPOUT_VIEW_STORAGE_KEY } from '../sftpViewContext'
+import { useAppLockStore } from '../../appLock/appLockStore'
+import { createUnlockedFallbackStatus } from '../../appLock/api'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -158,6 +160,8 @@ beforeEach(() => {
   window.localStorage.clear()
   // 视图上下文为模块级内存状态：同一 popout:42 键在测试间复位。
   useSftpViewContextStore.getState().reset()
+  useAppLockStore.getState().resetForTest()
+  useAppLockStore.getState().applyStatus(createUnlockedFallbackStatus())
   clearInjected()
   listeners.clear()
   // windowControls 在非 Tauri 环境降级为无操作；测试需要窗口控制调用，
@@ -190,6 +194,7 @@ beforeEach(() => {
 
   invokeMock.mockReset()
   invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'app_lock_status') return createUnlockedFallbackStatus()
     if (command === 'remote_list') return []
     if (command === 'local_list_dir') return { entries: [], partial: false, skippedCount: 0 }
     if (command === 'transfer_list') return []
@@ -258,6 +263,7 @@ describe('SftpPopout：标题栏与共享内容', () => {
       if (command === 'remote_list') {
         return [{ name: 'a.txt', path: '/a.txt', is_dir: false, size: 1 }]
       }
+      if (command === 'app_lock_status') return createUnlockedFallbackStatus()
       if (command === 'local_list_dir') return { entries: [], partial: false, skippedCount: 0 }
       if (command === 'transfer_list') return []
       return undefined
@@ -380,7 +386,8 @@ describe('SftpPopout：恢复重绘与单写者持久化', () => {
     }
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'transfer_list') return [backendRow]
-      if (command === 'remote_list') return []
+      if (command === 'app_lock_status') return createUnlockedFallbackStatus()
+    if (command === 'remote_list') return []
     if (command === 'local_list_dir') return { entries: [], partial: false, skippedCount: 0 }
       return undefined
     })
@@ -442,7 +449,8 @@ describe('SftpPopout：恢复重绘与单写者持久化', () => {
     }
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'transfer_list') return [doneRow]
-      if (command === 'remote_list') return []
+      if (command === 'app_lock_status') return createUnlockedFallbackStatus()
+    if (command === 'remote_list') return []
     if (command === 'local_list_dir') return { entries: [], partial: false, skippedCount: 0 }
       return undefined
     })

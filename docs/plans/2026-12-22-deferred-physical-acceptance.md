@@ -46,6 +46,14 @@
   - [ ] 设置页真实像素、长路径、`alertdialog` 叠放与关闭回焦；
   - [ ] 浅 / 深双主题最终逐屏视觉对比度终检。
 
+### 6. M3 B4（M3b-1）— `LOCK-W3` / `LOCK-W7` 物理硬件与桌面项
+- 关联报告：[2026-12-22-m3-b4-app-lock-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-22-m3-b4-app-lock-report.md)
+- 已通过部分：自动化隔离验收已闭环 `LOCK-W1`（含真实 loopback SSH PTY `Ctrl+Shift+L` 零 `0x0C`）、`LOCK-W2`（10 命令 `app_locked` 门禁）、`LOCK-W4`（5 次错密 `15s` 退避与重启抗性）、`LOCK-W5`（模式 A / 模式 B `Missing` / 损坏 `vault.json` 降级）、`LOCK-W6`（`SftpPopout` 全根与 Win32 `GetWindowTextW` 静态 `"TKTERMINAL"` 双遮蔽）、`LOCK-W8`（损坏 `app_lock.json` fail closed 不覆写 + 深/浅主题 + `1024×680` 窄窗）、`LOCK-W3` 策略收紧/放宽与前后台对账、`LOCK-W7` `CloseAskDialog` `z=75` 叠放与模态守卫。
+- **待补测步骤**：
+  - [ ] `LOCK-W3`：启用空闲自动锁定（`5` 分钟）后令系统进入物理 Windows 睡眠 / Modern Standby 并唤醒，确认唤醒瞬间对账立即锁定不闪屏、解锁后传输/隧道对账正常；
+  - [ ] `LOCK-W7`：锁定态下物理鼠标右键点击系统托盘图标，确认「锁定应用」置灰可见且「退出 TKtermial」可直接退出；
+  - [ ] `LOCK-W7`：触发原生 Win32 `MessageBoxW` 在途期间空闲超时不抢占自动锁屏、物理键鼠确认/取消后行为正常，且挂起 `TwoFactorPromptDialog` 时锁屏自动取消无错误 toast（物理 UI 复核）。
+
 ---
 
 ## 二、外部真实 OpenSSH 主机 B 补测项

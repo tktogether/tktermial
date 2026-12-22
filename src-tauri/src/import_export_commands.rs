@@ -302,6 +302,9 @@ pub fn export_bookmarks_to_path(
     overwrite: bool,
     state: State<'_, AppState>,
 ) -> Result<ExportResult, ImportExportError> {
+    if state.ensure_unlocked().is_err() {
+        return Err(ImportExportError::new("app_locked"));
+    }
     export_bookmarks_to_path_impl(&state, &path, overwrite)
 }
 
@@ -311,6 +314,9 @@ pub fn import_bookmarks_preview(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<ImportPreview, ImportExportError> {
+    if state.ensure_unlocked().is_err() {
+        return Err(ImportExportError::new("app_locked"));
+    }
     import_bookmarks_preview_impl(&state, &path)
 }
 
@@ -320,6 +326,9 @@ pub fn import_bookmarks_commit(
     request: ImportCommitRequest,
     state: State<'_, AppState>,
 ) -> Result<ImportCommitResult, ImportExportError> {
+    if state.ensure_unlocked().is_err() {
+        return Err(ImportExportError::new("app_locked"));
+    }
     import_bookmarks_commit_impl(&state, request)
 }
 

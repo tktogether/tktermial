@@ -158,8 +158,9 @@ pub enum CredentialInputKind {
 
 /// 全部书签（插入顺序）。
 #[tauri::command]
-pub fn bookmarks_list(state: State<'_, AppState>) -> Vec<Bookmark> {
-    state.bookmarks.list()
+pub fn bookmarks_list(state: State<'_, AppState>) -> Result<Vec<Bookmark>, AppError> {
+    state.ensure_unlocked()?;
+    Ok(state.bookmarks.list())
 }
 
 /// 新增或按 id 覆盖书签，并立即原子落盘。
@@ -169,6 +170,7 @@ pub fn bookmarks_list(state: State<'_, AppState>) -> Vec<Bookmark> {
 /// 共享生命周期域锁，防止删除窗口内写回旧引用）。
 #[tauri::command]
 pub fn bookmarks_upsert(bookmark: Bookmark, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     state.upsert_bookmark_validated(bookmark)
 }
 
@@ -178,12 +180,14 @@ pub async fn bookmarks_upsert_confirmed_target(
     bookmark: Bookmark,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     state.bookmarks_upsert_confirmed_target(bookmark).await
 }
 
 /// 按 id 删除书签（幂等）。
 #[tauri::command]
 pub fn bookmarks_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     state.bookmarks.delete(id).map_err(store_error)
 }
 
@@ -191,19 +195,22 @@ pub fn bookmarks_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<()
 
 /// 全部分组（插入顺序；`parent_id` 嵌套）。
 #[tauri::command]
-pub fn groups_list(state: State<'_, AppState>) -> Vec<Group> {
-    state.groups.list()
+pub fn groups_list(state: State<'_, AppState>) -> Result<Vec<Group>, AppError> {
+    state.ensure_unlocked()?;
+    Ok(state.groups.list())
 }
 
 /// 新增或按 id 覆盖分组，并立即原子落盘。
 #[tauri::command]
 pub fn groups_upsert(group: Group, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     state.groups.upsert(group).map_err(store_error)
 }
 
 /// 按 id 删除分组（组内书签的 `group_id` 由 core 置空；幂等）。
 #[tauri::command]
 pub fn groups_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     state.groups.delete(id).map_err(store_error)
 }
 
@@ -213,6 +220,7 @@ pub fn groups_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), A
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuickCommandErrorCode {
+    AppLocked,
     EmptyName,
     EmptyCommand,
     NameTooLong,
@@ -359,16 +367,18 @@ impl From<QuickCommandStoreError> for QuickCommandsError {
 
 /// 全部快捷命令（按 `sort_order` 升序；只读时为空列表）。数组契约不变。
 #[tauri::command]
-pub fn quick_commands_list(state: State<'_, AppState>) -> Vec<QuickCommand> {
-    state.quick_commands.list()
+pub fn quick_commands_list(state: State<'_, AppState>) -> Result<Vec<QuickCommand>, AppError> {
+    state.ensure_unlocked()?;
+    Ok(state.quick_commands.list())
 }
 
 /// 快捷命令状态：`{schemaVersion, readOnly, corruptionNotice?}`。
 /// 未来版本/隔离失败时 UI 据此禁用编辑；`corruptionNotice` 含备份文件名/路径
 /// 或 `quarantineFailed`。
 #[tauri::command]
-pub fn quick_commands_status(state: State<'_, AppState>) -> QuickCommandsStatus {
-    state.quick_commands.status()
+pub fn quick_commands_status(state: State<'_, AppState>) -> Result<QuickCommandsStatus, AppError> {
+    state.ensure_unlocked()?;
+    Ok(state.quick_commands.status())
 }
 
 /// 新增或按 id 覆盖快捷命令，并立即原子落盘。
@@ -381,6 +391,9 @@ pub fn quick_commands_upsert(
     command: QuickCommand,
     state: State<'_, AppState>,
 ) -> Result<(), QuickCommandsError> {
+    if state.ensure_unlocked().is_err() {
+        return Err(QuickCommandsError::new(QuickCommandErrorCode::AppLocked));
+    }
     state.quick_commands.upsert(command).map_err(Into::into)
 }
 
@@ -390,6 +403,9 @@ pub fn quick_commands_delete(
     id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<(), QuickCommandsError> {
+    if state.ensure_unlocked().is_err() {
+        return Err(QuickCommandsError::new(QuickCommandErrorCode::AppLocked));
+    }
     state.quick_commands.delete(id).map_err(Into::into)
 }
 
@@ -399,6 +415,9 @@ pub fn quick_commands_reorder(
     ids: Vec<uuid::Uuid>,
     state: State<'_, AppState>,
 ) -> Result<(), QuickCommandsError> {
+    if state.ensure_unlocked().is_err() {
+        return Err(QuickCommandsError::new(QuickCommandErrorCode::AppLocked));
+    }
     state.quick_commands.reorder(&ids).map_err(Into::into)
 }
 
@@ -420,6 +439,7 @@ fn into_core_kind(kind: CredentialInputKind) -> CredentialKind {
 /// 凭证列表：**不含任何秘密字段**（秘密仅保存时写入，永不回传前端）。
 #[tauri::command]
 pub fn credentials_list(state: State<'_, AppState>) -> Result<Vec<CredentialSummary>, AppError> {
+    state.ensure_unlocked()?;
     state.vault_list()
 }
 
@@ -430,6 +450,7 @@ pub fn credentials_add(
     credential: CredentialInput,
     state: State<'_, AppState>,
 ) -> Result<uuid::Uuid, AppError> {
+    state.ensure_unlocked()?;
     let owner = validate_credential_owner_target(credential.owner_bookmark_id, credential.target)?;
     let totp = match credential.totp {
         None => None,
@@ -461,6 +482,7 @@ pub fn credentials_update(
     totp: Option<TotpInput>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let totp_update = match totp {
         None => TotpUpdate::Keep,
         Some(input) => resolve_totp_input(input)?,
@@ -479,6 +501,7 @@ pub fn credentials_update(
 ///（先解除全部引用、后删凭证，S2）。
 #[tauri::command]
 pub fn credentials_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     state.vault_delete(id).map(|_removed| ())
 }
 
@@ -491,6 +514,7 @@ pub fn credentials_delete_with_cleanup(
     id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<CredentialDeleteResult, AppError> {
+    state.ensure_unlocked()?;
     state.vault_delete_with_cleanup(id)
 }
 
@@ -502,6 +526,7 @@ pub async fn credentials_convert_to_host(
     owner_bookmark_id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<CredentialSummary, AppError> {
+    state.ensure_unlocked()?;
     state.vault_convert_to_host(id, owner_bookmark_id).await
 }
 
@@ -512,6 +537,7 @@ pub fn credentials_delete_owned_for_bookmark(
     bookmark_id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<bool, AppError> {
+    state.ensure_unlocked()?;
     state.vault_delete_owned_for_bookmark(bookmark_id)
 }
 
@@ -523,6 +549,7 @@ mod quick_command_error_tests {
     #[test]
     fn all_error_codes_have_stable_wire_names() {
         let cases = [
+            (QuickCommandErrorCode::AppLocked, "app_locked"),
             (QuickCommandErrorCode::EmptyName, "empty_name"),
             (QuickCommandErrorCode::EmptyCommand, "empty_command"),
             (QuickCommandErrorCode::NameTooLong, "name_too_long"),

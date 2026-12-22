@@ -34,6 +34,8 @@ export interface CloseAskDialogProps {
   onExit: (remember: boolean) => void
   /** Esc / X = 取消本次关闭（窗口保留，下次再问）。 */
   onCancel: () => void
+  /** 锁屏覆盖层（z=70）激活时将询问层抬升至 z=75（防关闭死锁，I5）。 */
+  lockOverlayActive?: boolean
 }
 
 /** 面板内可聚焦控件（与 useModalFocusTrap 同一语法；禁用项不参与循环）。 */
@@ -55,6 +57,7 @@ export default function CloseAskDialog({
   onTray,
   onExit,
   onCancel,
+  lockOverlayActive = false,
 }: CloseAskDialogProps) {
   const { t } = useTranslation()
   const titleId = useId()
@@ -156,7 +159,7 @@ export default function CloseAskDialog({
   return (
     <div
       className="overlay-backdrop"
-      style={{ zIndex: zIndex + CLOSE_ASK_Z_OFFSET }}
+      style={{ zIndex: lockOverlayActive ? Math.max(zIndex + CLOSE_ASK_Z_OFFSET, 75) : zIndex + CLOSE_ASK_Z_OFFSET }}
       // 点击背板不转移焦点（焦点保持在对话框按钮上，Enter 语义稳定），
       // 背板点击不关闭（显式按钮/Esc/X 三条路径）。
       onMouseDown={(e) => e.preventDefault()}

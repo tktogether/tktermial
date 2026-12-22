@@ -1,5 +1,6 @@
 //! TKtermial 平台无关业务核心。
 
+pub mod app_lock;
 pub mod credential_target;
 pub mod credentials;
 pub mod import_export;

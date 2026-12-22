@@ -704,7 +704,7 @@ fn unique_tmp_path(path: &Path) -> std::io::Result<PathBuf> {
 /// 原子写入：先以 `create_new` 写同目录唯一临时文件并刷盘，再 rename 覆盖目标
 /// （同目录保证同一卷，rename 在 Windows 上亦可覆盖既有文件）。任一失败都尽力
 /// 删除本次创建的临时文件，磁盘不留 `.tmp` 残留。
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = unique_tmp_path(path)?;
     // 临时名已被占用时直接失败（不覆盖他人文件，也无需清理）。
     let mut file = std::fs::OpenOptions::new()

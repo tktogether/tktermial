@@ -630,6 +630,20 @@ impl TunnelManager {
         }
     }
 
+    /// 幂等停止所有会话的全部隧道（应用锁联动锁库 / 破坏性重置使用）。
+    pub async fn stop_all(&self) {
+        let ids: Vec<SessionId> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        for id in ids {
+            self.stop_session(id).await;
+        }
+    }
+
     /// 幂等停止指定会话全部隧道：释放本机端口并带 3s 超时取消远程转发。
     ///
     /// 若另一调用方正在停止同一会话，本调用将等待该关闭屏障完成（仍受 3s 单条超时约束），

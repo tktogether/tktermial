@@ -68,6 +68,13 @@ use zeroize::Zeroizing;
 use crate::local_fs::{
     LocalDirListingDto, LocalProbeDto, LocalRootDto, WriteProbeError, WriteProbeFailure,
 };
+use crate::app_lock::{
+    APP_LOCK_CHANGED_EVENT, APP_LOCK_STATIC_POPOUT_TITLE, AppLockController, AppLockError,
+    AppLockErrorCode, AppLockStatusDto, EmitGate, LockOutputBuffer, VaultRecoverySnapshot,
+    backup_and_remove_app_lock_if_exists, check_passphrase_input_len, create_enabled_file_blocking,
+    is_confirm_text_valid, is_valid_idle_timeout, save_app_lock_ensuring_parent,
+    settings_change_requires_passphrase, verify_passphrase_blocking,
+};
 use crate::native_confirm::{
     ConfirmationService, TargetBindingAuditAction, TargetBindingAuditResult,
     TargetConfirmationAction, TargetConfirmationOutcome, TargetConfirmationRequest,
@@ -152,6 +159,8 @@ pub enum VaultErrorCode {
     /// 口令尝试限速锁定中（修改/移除主口令连续失败后 60 秒窗口）；输入保留
     /// 可重试，锁定到期后恢复。
     Throttled,
+    /// 应用处于锁定状态（M3 B4 Fail-Closed IPC 门禁），线格式固定 `"app_locked"`。
+    AppLocked,
     /// 未分类的内部错误（兜底，前端按通用失败显示）。
     Internal,
 }
@@ -178,6 +187,7 @@ impl VaultErrorCode {
             Self::MachineKeyUnavailable => "machine_key_unavailable",
             Self::InvalidState => "invalid_state",
             Self::Throttled => "throttled",
+            Self::AppLocked => "app_locked",
             Self::Internal => "internal",
         }
     }
@@ -197,6 +207,11 @@ impl VaultError {
             VaultErrorCode::WeakPassphrase,
             "weak passphrase: must be between 12 and 1024 characters",
         )
+    }
+
+    /// 锁定态门禁拒绝。
+    fn app_locked() -> Self {
+        Self::new(VaultErrorCode::AppLocked, "app_locked")
     }
 
     /// 槽位状态不允许（未解锁/未创建）。
@@ -325,6 +340,24 @@ fn build_hostkey_reporter(
     emit: HostKeyEmitter,
     token: String,
     pending: Arc<Mutex<HashMap<String, PendingHostKey>>>,
+    locked_flag: Arc<AtomicBool>,
+) -> HostKeyReporter {
+    build_hostkey_reporter_inner(
+        emit,
+        token,
+        pending,
+        locked_flag,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn build_hostkey_reporter_inner(
+    emit: HostKeyEmitter,
+    token: String,
+    pending: Arc<Mutex<HashMap<String, PendingHostKey>>>,
+    locked_flag: Arc<AtomicBool>,
+    #[cfg(test)] after_insert_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> HostKeyReporter {
     Arc::new(move |info: HostKeyInfo| -> std::pin::Pin<
         Box<dyn std::future::Future<Output = bool> + Send>,
@@ -332,9 +365,17 @@ fn build_hostkey_reporter(
         let emit = Arc::clone(&emit);
         let token = token.clone();
         let pending = Arc::clone(&pending);
+        let locked_flag = Arc::clone(&locked_flag);
+        #[cfg(test)]
+        let hook = after_insert_hook.clone();
         Box::pin(async move {
+            if locked_flag.load(Ordering::Acquire) {
+                return false;
+            }
             if !info.needs_confirm {
-                if let Err(e) = emit(&info) {
+                if !locked_flag.load(Ordering::Acquire)
+                    && let Err(e) = emit(&info)
+                {
                     log::warn!("emit hostkey info event failed: {e}");
                 }
                 return true;
@@ -355,6 +396,14 @@ fn build_hostkey_reporter(
                 pending: Arc::clone(&pending),
                 token: token.clone(),
             };
+            #[cfg(test)]
+            if let Some(ref f) = hook {
+                f();
+            }
+            // I3：插入 pending 后、emit 前二次检查锁定状态，防并发锁定后泄漏弹窗。
+            if locked_flag.load(Ordering::Acquire) {
+                return false;
+            }
             if let Err(e) = emit(&info) {
                 log::warn!("emit hostkey event failed: {e}");
                 return false;
@@ -415,6 +464,24 @@ fn build_two_factor_reporter(
     emit: TwoFactorEmitter,
     token: String,
     pending: Arc<Mutex<HashMap<String, PendingTwoFactor>>>,
+    locked_flag: Arc<AtomicBool>,
+) -> TwoFactorReporter {
+    build_two_factor_reporter_inner(
+        emit,
+        token,
+        pending,
+        locked_flag,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn build_two_factor_reporter_inner(
+    emit: TwoFactorEmitter,
+    token: String,
+    pending: Arc<Mutex<HashMap<String, PendingTwoFactor>>>,
+    locked_flag: Arc<AtomicBool>,
+    #[cfg(test)] after_insert_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> TwoFactorReporter {
     Arc::new(
         move |info: TwoFactorPromptInfo,
@@ -425,7 +492,13 @@ fn build_two_factor_reporter(
             let emit = Arc::clone(&emit);
             let token = token.clone();
             let pending = Arc::clone(&pending);
+            let locked_flag = Arc::clone(&locked_flag);
+            #[cfg(test)]
+            let hook = after_insert_hook.clone();
             Box::pin(async move {
+                if locked_flag.load(Ordering::Acquire) {
+                    return TwoFactorDecision::Cancel;
+                }
                 let challenge_id = info.challenge_id;
                 let payload = TwoFactorEventPayload::from_info(
                     token.clone(),
@@ -448,6 +521,14 @@ fn build_two_factor_reporter(
                     token,
                     challenge_id,
                 };
+                #[cfg(test)]
+                if let Some(ref f) = hook {
+                    f();
+                }
+                // I3：插入 pending 后、emit 前二次检查锁定状态，防并发锁定后泄漏 2FA 弹窗。
+                if locked_flag.load(Ordering::Acquire) {
+                    return TwoFactorDecision::Cancel;
+                }
                 if let Err(e) = emit(&payload) {
                     log::warn!("emit two-factor event failed: {e}");
                     return TwoFactorDecision::Cancel;
@@ -589,6 +670,14 @@ pub struct AppState {
     bookmarks_recovery: Option<BookmarksRecoveryNotice>,
     /// SEC-1 Task 3 原生目标确认服务（生产装配 Win32，测试默认 fail-closed 替身）。
     confirmation: RwLock<Arc<ConfirmationService>>,
+    /// M3 B4 本地应用锁控制器（权威 `app_locked` 状态、共享单飞与退避、双时钟空闲）。
+    pub app_lock: Arc<AppLockController>,
+    /// M3 B4 单串行输出闸门（锁定时切换 `Buffering`，解锁 FIFO 冲刷后切回 `Live`）。
+    pub emit_gate: Arc<tokio::sync::Mutex<EmitGate>>,
+    /// M3 B4 状态迁移串行锁（C-2）：串行化锁/解锁、EmitGate 切换、副窗 OS 标题
+    /// 遮蔽/恢复、托盘刷新、状态事件广播与变异命令最终落盘提交。
+    /// 锁序：`verify_in_flight` -> `app_lock_transition` -> `emit_gate` -> `app_lock.runtime`。
+    pub app_lock_transition: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// `CredError` → 命令层存储错误（Display 原文透传，前端按文案分类，
@@ -667,6 +756,12 @@ impl AppState {
         } else {
             VaultSlot::Missing
         };
+        let app_lock = Arc::new(AppLockController::load_from_disk(data_dir));
+        let initial_gate = if app_lock.is_locked() {
+            EmitGate::Buffering(LockOutputBuffer::default())
+        } else {
+            EmitGate::Live
+        };
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             bookmarks,
@@ -683,6 +778,9 @@ impl AppState {
             two_factor_pending: Arc::new(Mutex::new(HashMap::new())),
             bookmarks_recovery,
             confirmation: RwLock::new(Arc::new(ConfirmationService::unavailable())),
+            app_lock,
+            emit_gate: Arc::new(tokio::sync::Mutex::new(initial_gate)),
+            app_lock_transition: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -695,6 +793,124 @@ impl AppState {
         let state = Self::init(data_dir)?;
         state.set_confirmation_for_test(confirmation);
         Ok(state)
+    }
+
+    /// 锁定态门禁检查：锁定返回 `Err(AppError::Locked)`（线格式 `"app_locked"`）。
+    pub fn ensure_unlocked(&self) -> Result<(), AppError> {
+        self.app_lock.ensure_unlocked()
+    }
+
+    /// 无锁快速查询当前是否处于应用锁定态。
+    pub fn is_app_locked(&self) -> bool {
+        self.app_lock.is_locked()
+    }
+
+    /// 采集凭证库与忘记口令恢复模式快照（不持有 `app_lock` 内部锁）。
+    pub fn vault_recovery_snapshot(&self) -> VaultRecoverySnapshot {
+        let slot = self.vault.lock().expect("vault slot poisoned");
+        let (vault_state, has_vault_master, vault_corrupt, recovery_mode) = match &*slot {
+            VaultSlot::Missing => ("missing", false, false, "destructive"),
+            VaultSlot::Unlocked { store, .. } => {
+                if store.is_machine_bound() {
+                    ("unlocked", false, false, "destructive")
+                } else {
+                    ("unlocked", true, false, "master_password")
+                }
+            }
+            VaultSlot::Locked => {
+                let vault_path = self.data_dir.join("vault.json");
+                match sniff_vault_envelope(&vault_path) {
+                    Ok(true) => ("locked", false, false, "destructive"),
+                    Ok(false) => ("locked", true, false, "master_password"),
+                    Err(_) => ("locked", false, true, "destructive"),
+                }
+            }
+        };
+        VaultRecoverySnapshot {
+            vault_state,
+            has_vault_master,
+            vault_corrupt,
+            recovery_mode,
+        }
+    }
+
+    /// 采集 `AppLockStatusDto`（零秘密、零主机名、零用户名、零路径）。
+    pub fn app_lock_status_dto(&self) -> AppLockStatusDto {
+        let vault = self.vault_recovery_snapshot();
+        self.app_lock.status_snapshot(vault, Instant::now())
+    }
+
+    /// 启动双时钟空闲自动锁屏巡检任务（5s 周期，`max(mono, wall)`；
+    /// `MessageBoxW` 在途或 `UpdateDialog` 安装期暂缓自动锁）。
+    pub fn install_app_lock(&self, app: AppHandle) {
+        tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(crate::app_lock::APP_LOCK_IDLE_POLL_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // 跳过立即触发的首拍，避免刚启动就无意义巡检。
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(state) = app.try_state::<AppState>() else {
+                    continue;
+                };
+                let confirm_in_flight = state.confirmation().is_in_flight();
+                if state.app_lock.should_auto_lock(
+                    Instant::now(),
+                    now_unix_millis(),
+                    confirm_in_flight,
+                ) {
+                    let _ = perform_app_lock(&app, state.inner()).await;
+                }
+            }
+        });
+    }
+
+    /// 取消并清空全部挂起的 HostKey 与 2FA 交互提示（锁屏/破坏性重置使用）。
+    pub(crate) fn cancel_pending_prompts(&self) {
+        {
+            let mut map = self.hostkey_pending.lock().expect("hostkey pending poisoned");
+            map.clear();
+        }
+        let pending_2fa: Vec<PendingTwoFactor> = {
+            let mut map = self
+                .two_factor_pending
+                .lock()
+                .expect("two-factor pending poisoned");
+            map.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in pending_2fa {
+            let _ = entry.sender.send(TwoFactorDecision::Cancel);
+        }
+    }
+
+    /// 关闭全部会话、暂停活跃传输、停止全部隧道、锁回凭证库并清空 `service`。
+    /// 严禁在持有 `app_lock`、`emit_gate`、`vault` 或 `service` 锁期间 `await`。
+    pub(crate) async fn lock_vault_and_teardown(&self) {
+        if let Some(tunnels) = self.tunnels() {
+            tunnels.stop_all().await;
+        }
+        let taken_service = {
+            let mut guard = self.service.write().expect("service lock poisoned");
+            guard.take()
+        };
+        if let Some(service) = taken_service {
+            service.close_all().await;
+        }
+        if let Some(transfers) = self.transfers() {
+            for item in transfers.list() {
+                if matches!(
+                    item.state,
+                    crate::transfers::TransferState::Queued
+                        | crate::transfers::TransferState::Running
+                ) {
+                    let _ = transfers.pause(item.id);
+                }
+            }
+        }
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        if matches!(&*slot, VaultSlot::Unlocked { .. }) {
+            *slot = VaultSlot::Locked;
+        }
     }
 
     /// 装配生产原生确认服务（Tauri setup 调用一次）。
@@ -765,6 +981,7 @@ impl AppState {
             Arc::clone(&self.service),
             Arc::clone(&self.download_fingerprints),
             Arc::clone(&bandwidth),
+            self.app_lock.locked_flag(),
         );
         *self
             .transfers
@@ -783,7 +1000,12 @@ impl AppState {
 
     /// 装配端口转发隧道管理器（M2b，Tauri setup 调用一次）。
     pub fn install_tunnels(&self, app: AppHandle) {
+        let locked_flag = self.app_lock.locked_flag();
         let emitter: TunnelEventEmitter = Arc::new(move |snapshot| {
+            // I4：锁定态停发 tunnel://status 事件，解锁后由前端 reconcile。
+            if locked_flag.load(Ordering::Acquire) {
+                return;
+            }
             let _ = app.emit(TUNNEL_STATUS_EVENT, snapshot);
         });
         *self.tunnels.write().expect("tunnels lock poisoned") =
@@ -2198,6 +2420,8 @@ impl AppState {
         }
 
         // Stage 3 & Stage 4: 重新获取 gate.write -> vault，TOCTOU 复核后“绑定先落盘、书签后写”。
+        // R-LOCK-4 / TOCTOU：Win32 MessageBoxW 在途期间若用户手动锁定，返回后拒绝写盘。
+        self.ensure_unlocked()?;
         let _gate = self
             .credential_reference_gate
             .write()
@@ -2205,6 +2429,7 @@ impl AppState {
         let mut slot = self.vault.lock().expect("vault slot poisoned");
         let mut force_lock = false;
         let outcome_res: Result<(), AppError> = (|| {
+            self.ensure_unlocked()?;
             let VaultSlot::Unlocked { store, index } = &*slot else {
                 log_target_binding_audit(
                     audit_action,
@@ -2850,6 +3075,8 @@ impl AppState {
         }
 
         // Stage 3 & Stage 4: 重新加 gate.write -> vault 做 TOCTOU 复核并落盘。
+        // R-LOCK-4 / TOCTOU：Win32 MessageBoxW 在途期间若用户手动锁定，返回后拒绝写盘。
+        self.ensure_unlocked()?;
         let _gate = self
             .credential_reference_gate
             .write()
@@ -2857,6 +3084,7 @@ impl AppState {
         let mut slot = self.vault.lock().expect("vault slot poisoned");
         let mut rollback_failure = None;
         let result: Result<CredentialSummary, AppError> = {
+            self.ensure_unlocked()?;
             let VaultSlot::Unlocked { store, index } = &*slot else {
                 log_target_binding_audit(
                     audit_action,
@@ -3631,6 +3859,9 @@ pub fn vault_status(state: State<'_, AppState>) -> VaultStatus {
 /// 解锁既有凭证库：结构化错误（口令错误/损坏/IO/需要显式迁移）。
 #[tauri::command]
 pub fn vault_unlock(password: Zeroizing<String>, state: State<'_, AppState>) -> Result<(), VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     state.vault_unlock(password.as_str())
 }
 
@@ -3642,6 +3873,9 @@ pub fn vault_create(
     password: Option<Zeroizing<String>>,
     state: State<'_, AppState>,
 ) -> Result<(), VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     match password {
         None => state.vault_create_machine(),
         Some(password) => state.vault_create(password.as_str()),
@@ -3654,6 +3888,9 @@ pub fn vault_migrate_legacy(
     new_password: Zeroizing<String>,
     state: State<'_, AppState>,
 ) -> Result<(), VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     state.vault_migrate_legacy(new_password.as_str())
 }
 
@@ -3664,6 +3901,9 @@ pub fn vault_change_master(
     new_password: Zeroizing<String>,
     state: State<'_, AppState>,
 ) -> Result<(), VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     state.vault_change_master(current_password.as_str(), new_password.as_str())
 }
 
@@ -3671,6 +3911,9 @@ pub fn vault_change_master(
 /// （不适用口令限速，后端仅记录日志）。
 #[tauri::command]
 pub fn vault_unlock_machine(state: State<'_, AppState>) -> Result<(), VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     state.vault_unlock_machine()
 }
 
@@ -3680,6 +3923,9 @@ pub fn vault_set_master(
     new_password: Zeroizing<String>,
     state: State<'_, AppState>,
 ) -> Result<(), VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     state.vault_set_master(new_password.as_str())
 }
 
@@ -3689,6 +3935,9 @@ pub fn vault_remove_master(
     current_password: Zeroizing<String>,
     state: State<'_, AppState>,
 ) -> Result<(), VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     state.vault_remove_master(current_password.as_str())
 }
 
@@ -3701,6 +3950,9 @@ pub fn vault_rebuild(
     create_machine: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<VaultRebuildResult, VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     state.vault_rebuild_with_format(
         new_password.as_deref().map(String::as_str),
         create_machine.unwrap_or(false),
@@ -3710,6 +3962,9 @@ pub fn vault_rebuild(
 /// 列出数据目录中的备份文件（普通文件，按修改时间降序）。
 #[tauri::command]
 pub fn vault_list_backups(state: State<'_, AppState>) -> Result<Vec<VaultBackupInfo>, VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     state.vault_list_backups()
 }
 
@@ -3719,6 +3974,9 @@ pub fn vault_delete_backup(
     name: String,
     state: State<'_, AppState>,
 ) -> Result<(), VaultError> {
+    if state.is_app_locked() {
+        return Err(VaultError::app_locked());
+    }
     state.vault_delete_backup(&name)
 }
 
@@ -3727,12 +3985,14 @@ pub fn vault_delete_backup(
 pub fn vault_diagnose_bindings(
     state: State<'_, AppState>,
 ) -> Result<VaultBindingDiagnostics, AppError> {
+    state.ensure_unlocked()?;
     state.vault_diagnose_bindings()
 }
 
 /// SEC-1 F-8：注册的孤儿 host-owned 清理薄封装（内部按 `gate.write -> vault` 加锁）。
 #[tauri::command]
 pub fn cleanup_orphan_host_bindings(state: State<'_, AppState>) -> Result<usize, AppError> {
+    state.ensure_unlocked()?;
     state.vault_cleanup_orphan_host_bindings()
 }
 
@@ -3742,6 +4002,7 @@ pub fn vault_cleanup_inert_bindings(
     ids: Vec<uuid::Uuid>,
     state: State<'_, AppState>,
 ) -> Result<usize, AppError> {
+    state.ensure_unlocked()?;
     state.vault_cleanup_inert_bindings(ids)
 }
 
@@ -3751,6 +4012,7 @@ pub fn vault_delete_missing_owned(
     id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<CredentialDeleteResult, AppError> {
+    state.ensure_unlocked()?;
     state.vault_delete_missing_owned(id)
 }
 
@@ -3759,8 +4021,9 @@ pub fn vault_delete_missing_owned(
 #[tauri::command]
 pub fn bookmarks_recovery_notice(
     state: State<'_, AppState>,
-) -> Option<BookmarksRecoveryNotice> {
-    state.bookmarks_recovery_notice()
+) -> Result<Option<BookmarksRecoveryNotice>, AppError> {
+    state.ensure_unlocked()?;
+    Ok(state.bookmarks_recovery_notice())
 }
 
 // —— 主机指纹记录（S5：展示/清除/损坏文件重建） ——
@@ -3768,6 +4031,7 @@ pub fn bookmarks_recovery_notice(
 /// 全部 known_hosts 记录（`{host, port, fingerprint}`）；文件损坏返回错误。
 #[tauri::command]
 pub fn known_hosts_list(state: State<'_, AppState>) -> Result<Vec<KnownHostEntry>, AppError> {
+    state.ensure_unlocked()?;
     state.known_hosts_list()
 }
 
@@ -3778,12 +4042,14 @@ pub fn known_hosts_forget(
     port: u16,
     state: State<'_, AppState>,
 ) -> Result<bool, AppError> {
+    state.ensure_unlocked()?;
     state.known_hosts_forget(&host, port)
 }
 
 /// 重建记录文件（清空全部指纹记录，保留注释头；危险操作，调用方须确认）。
 #[tauri::command]
 pub fn known_hosts_reset(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     state.known_hosts_reset()
 }
 
@@ -4257,14 +4523,24 @@ fn spawn_emitter(
     mut rx: mpsc::Receiver<SessionEvent>,
     transfers: Option<Arc<TransferService>>,
     tunnels: Option<Arc<TunnelManager>>,
+    emit_gate: Arc<tokio::sync::Mutex<EmitGate>>,
 ) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
             match event {
                 SessionEvent::Output(data) => {
-                    let _ = app.emit(&format!("session://output/{id}"), data);
+                    let mut gate = emit_gate.lock().await;
+                    match &mut *gate {
+                        EmitGate::Live => {
+                            let _ = app.emit(&format!("session://output/{id}"), data);
+                        }
+                        EmitGate::Buffering(buf) => {
+                            buf.push_output(id, data);
+                        }
+                    }
                 }
                 SessionEvent::Closed(failure) => {
+                    // I2：Closed 后台副作用在 emit_gate 锁外立即执行，防死锁。
                     if let Some(transfers) = &transfers {
                         transfers.on_session_closed(id);
                     }
@@ -4274,9 +4550,17 @@ fn spawn_emitter(
                             tunnels.stop_session(id).await;
                         });
                     }
-                    // S6：载荷为结构化对象 {code,summary,detail}；UI 按 code
-                    // 本地化摘要，detail 保留原文（title/日志）。
-                    let _ = app.emit(&format!("session://closed/{id}"), failure);
+                    let mut gate = emit_gate.lock().await;
+                    match &mut *gate {
+                        EmitGate::Live => {
+                            // S6：载荷为结构化对象 {code,summary,detail}；UI 按 code
+                            // 本地化摘要，detail 保留原文（title/日志）。
+                            let _ = app.emit(&format!("session://closed/{id}"), failure);
+                        }
+                        EmitGate::Buffering(buf) => {
+                            buf.push_closed(id, failure);
+                        }
+                    }
                     break;
                 }
             }
@@ -4311,11 +4595,14 @@ pub async fn session_open(
     progress_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SessionId, AppError> {
+    state.ensure_unlocked()?;
     require_hostkey_channel(&kind, &progress_token)?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     // 传输服务（Task 4）：Closed 事件挂接 on_session_closed；未装配时仅跳过。
     let transfers = state.transfers();
     let tunnels = state.tunnels();
+    let locked_flag = state.app_lock.locked_flag();
+    let emit_gate = Arc::clone(&state.emit_gate);
     // M2b：在 move `kind` 之前提取 SSH 书签 id。
     let ssh_bookmark_id = match &kind {
         SessionKind::Ssh { bookmark_id } => Some(*bookmark_id),
@@ -4336,6 +4623,7 @@ pub async fn session_open(
             emit,
             token.clone(),
             Arc::clone(&state.hostkey_pending),
+            Arc::clone(&locked_flag),
         )
     });
     // 交互式 2FA 回调（M3 B3 / C2）：复用同一 progress_token 发送 session://2fa/{token}。
@@ -4348,6 +4636,7 @@ pub async fn session_open(
             emit,
             token.clone(),
             Arc::clone(&state.two_factor_pending),
+            Arc::clone(&locked_flag),
         )
     });
     // S4：SSH 连接超时拆分为服务层的“活动时间预算 30s + 指纹确认独立期限
@@ -4373,10 +4662,26 @@ pub async fn session_open(
     // 成败都冲刷已产生的阶段标记（失败时前端过程条保留各阶段状态与错误落点）。
     if let Some(token) = progress_token {
         while let Ok(mark) = progress_rx.try_recv() {
-            let _ = app.emit(&format!("session://progress/{token}"), mark);
+            // M-3：每次发射前重新读取锁定标志，缩小并发锁屏泄漏窗口。
+            if !locked_flag.load(Ordering::Acquire) {
+                let _ = app.emit(&format!("session://progress/{token}"), mark);
+            }
         }
     }
     let (id, rx) = result?;
+    // I-2：open_with_2fa 返回后复核会话服务槽位身份与锁定态，防联动锁库/替换竞态残留会话。
+    let service_still_current = state
+        .service()
+        .is_some_and(|current| Arc::ptr_eq(&current, &service));
+    let locked_with_vault_teardown = locked_flag.load(Ordering::Acquire)
+        && state
+            .app_lock
+            .current_file()
+            .is_some_and(|f| f.lock_vault_on_lock);
+    if !service_still_current || locked_with_vault_teardown {
+        let _ = service.close(id).await;
+        return Err(AppError::Locked);
+    }
     // M2b：必须在 spawn_emitter 之前同步登记并启动会话隧道，消除连接刚建立即
     // 断开时 Closed 早于 start_session 到达的竞态；书签若在连接期被删除则仅跳过
     // 规则启动，不使已建立的 SSH 会话失败。
@@ -4404,15 +4709,12 @@ pub async fn session_open(
             }
         }
     }
-    spawn_emitter(app, id, rx, transfers, tunnels);
+    spawn_emitter(app, id, rx, transfers, tunnels, emit_gate);
     Ok(id)
 }
 
-/// 本机 shell 探测（Round 10 D）：图签"主机:端口"格显示 shell 完整路径/
-/// 版本标识。Windows：PATH 中 pwsh（PowerShell 7）优先，回退系统
-/// WindowsPowerShell 5.1；Unix：$SHELL。探测失败回退通用文案。
-#[tauri::command]
-pub fn shell_probe() -> String {
+/// 本机 shell 探测纯实现（供命令层与单测复用）。
+pub(crate) fn shell_probe_impl() -> String {
     if cfg!(windows) {
         let pwsh = find_in_path("pwsh.exe");
         if let Some(path) = pwsh {
@@ -4428,6 +4730,15 @@ pub fn shell_probe() -> String {
         return "PowerShell".into();
     }
     std::env::var("SHELL").unwrap_or_else(|_| "shell".into())
+}
+
+/// 本机 shell 探测（Round 10 D）：图签"主机:端口"格显示 shell 完整路径/
+/// 版本标识。Windows：PATH 中 pwsh（PowerShell 7）优先，回退系统
+/// WindowsPowerShell 5.1；Unix：$SHELL。探测失败回退通用文案。
+#[tauri::command]
+pub fn shell_probe(state: State<'_, AppState>) -> Result<String, AppError> {
+    state.ensure_unlocked()?;
+    Ok(shell_probe_impl())
 }
 
 /// 在 PATH 中查找可执行文件（Windows 语义：逐目录探测 <name>）。
@@ -4451,6 +4762,7 @@ pub fn session_hostkey_respond(
     accept: bool,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let entry = take_hostkey_pending(&state.hostkey_pending, &token)?;
     // 审计：host/port/类别/决定/时间/送达；指纹值非秘密，不含认证材料。
     // delivered=false 表示等待方已被连接失败/超时丢弃（决定未生效）。
@@ -4482,6 +4794,7 @@ pub fn session_two_factor_respond(
     use_saved_totp_index: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     resolve_two_factor_pending(
         &state.two_factor_pending,
         &token,
@@ -4504,9 +4817,8 @@ pub struct TotpUriMetadata {
     pub weak_secret_warning: bool,
 }
 
-/// 解析 `otpauth://totp/...` URI 并返回非秘密元数据与弱密钥警告（不落盘、不回传秘密）。
-#[tauri::command]
-pub fn totp_parse_uri(uri: String) -> Result<TotpUriMetadata, AppError> {
+/// `totp_parse_uri` 纯实现（供命令层与单测复用）。
+pub(crate) fn totp_parse_uri_impl(uri: String) -> Result<TotpUriMetadata, AppError> {
     let uri = Zeroizing::new(uri);
     let parsed = parse_otpauth_uri(&uri).map_err(|e| AppError::Store(e.to_string()))?;
     Ok(TotpUriMetadata {
@@ -4518,6 +4830,16 @@ pub fn totp_parse_uri(uri: String) -> Result<TotpUriMetadata, AppError> {
         bit_length: parsed.config.secret.len() * 8,
         weak_secret_warning: parsed.weak_secret_warning,
     })
+}
+
+/// 解析 `otpauth://totp/...` URI 并返回非秘密元数据与弱密钥警告（不落盘、不回传秘密）。
+#[tauri::command]
+pub fn totp_parse_uri(
+    uri: String,
+    state: State<'_, AppState>,
+) -> Result<TotpUriMetadata, AppError> {
+    state.ensure_unlocked()?;
+    totp_parse_uri_impl(uri)
 }
 
 /// `totp_preview_code` 返回值（手写脱敏 `Debug`，绝不打印 `code`）。
@@ -4621,6 +4943,7 @@ pub fn totp_preview_code(
     id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<TotpPreviewResult, AppError> {
+    state.ensure_unlocked()?;
     state.totp_preview_code(id)
 }
 
@@ -4637,6 +4960,7 @@ fn now_unix_millis() -> u64 {
 /// 时为无操作（幂等）。
 #[tauri::command]
 pub async fn session_attach(id: SessionId, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     service.attach(id);
     Ok(())
@@ -4649,6 +4973,7 @@ pub async fn session_write(
     data: Vec<u8>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     service.write(id, data).await
 }
@@ -4661,6 +4986,7 @@ pub async fn session_resize(
     rows: u16,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     service.resize(id, cols, rows).await
 }
@@ -4670,6 +4996,7 @@ pub async fn session_resize(
 /// 调用 `on_session_closed`（与 Closed 事件挂接幂等）。
 #[tauri::command]
 pub async fn session_close(id: SessionId, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     // M2b：必须先停止该会话全部隧道（带 3s 超时发 cancel_tcpip_forward 并释放
     // 本地监听 socket），再断开 SSH 连接；顺序相反将导致取消请求无法送达服务器。
@@ -4691,6 +5018,7 @@ pub fn tunnel_list(
     session_id: SessionId,
     state: State<'_, AppState>,
 ) -> Result<Vec<TunnelStatusSnapshot>, AppError> {
+    state.ensure_unlocked()?;
     let Some(tunnels) = state.tunnels() else {
         return Ok(Vec::new());
     };
@@ -4704,6 +5032,7 @@ pub async fn tunnel_restart(
     rule_id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let tunnels = state
         .tunnels()
         .ok_or_else(|| AppError::Tunnel("tunnel manager not initialized".into()))?;
@@ -4717,6 +5046,7 @@ pub async fn tunnel_stop(
     rule_id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let Some(tunnels) = state.tunnels() else {
         return Ok(());
     };
@@ -4918,6 +5248,7 @@ pub async fn connection_test(
     auth: ConnectionTestAuth,
     state: State<'_, AppState>,
 ) -> Result<ConnectionTestResult, AppError> {
+    state.ensure_unlocked()?;
     connection_test_with_state(state.inner(), host, port, username, auth).await
 }
 
@@ -6679,28 +7010,35 @@ fn transfer_hooks(
     service_slot: Arc<RwLock<Option<Arc<SessionService>>>>,
     download_fingerprints: DownloadFingerprints,
     bandwidth: Arc<BandwidthLimiter>,
+    locked_flag: Arc<AtomicBool>,
 ) -> TransferHooks {
     let emit_app = app.clone();
-    let emit: EventEmitter = Arc::new(move |event| match event {
-        TransferEvent::Progress {
-            id,
-            bytes_done,
-            size,
-            speed_bps,
-        } => {
-            let payload = TransferProgressPayload {
+    let emit: EventEmitter = Arc::new(move |event| {
+        // I4：锁定态停发 transfer://progress/{id} 与 transfer://done/{id}，解锁后由前端 reconcile。
+        if locked_flag.load(Ordering::Acquire) {
+            return;
+        }
+        match event {
+            TransferEvent::Progress {
+                id,
                 bytes_done,
                 size,
                 speed_bps,
-            };
-            if let Err(e) = emit_app.emit(&progress_event_name(id), payload) {
-                log::warn!("emit transfer progress {id} failed: {e}");
+            } => {
+                let payload = TransferProgressPayload {
+                    bytes_done,
+                    size,
+                    speed_bps,
+                };
+                if let Err(e) = emit_app.emit(&progress_event_name(id), payload) {
+                    log::warn!("emit transfer progress {id} failed: {e}");
+                }
             }
-        }
-        TransferEvent::Done { id, ok, error } => {
-            let payload = TransferDonePayload { ok, error };
-            if let Err(e) = emit_app.emit(&done_event_name(id), payload) {
-                log::warn!("emit transfer done {id} failed: {e}");
+            TransferEvent::Done { id, ok, error } => {
+                let payload = TransferDonePayload { ok, error };
+                if let Err(e) = emit_app.emit(&done_event_name(id), payload) {
+                    log::warn!("emit transfer done {id} failed: {e}");
+                }
             }
         }
     });
@@ -7095,6 +7433,7 @@ pub async fn transfer_add(
     jobs: Vec<TransferJob>,
     state: State<'_, AppState>,
 ) -> Result<Vec<TransferAddResult>, AppError> {
+    state.ensure_unlocked()?;
     let transfers = require_transfers(&state)?;
     let mut sftp_sessions: HashMap<u64, Arc<SftpSession>> = HashMap::new();
     let mut prepared = Vec::with_capacity(jobs.len());
@@ -7182,16 +7521,18 @@ pub async fn transfer_add(
 
 /// 队列快照（按任务 id 升序）。
 #[tauri::command]
-pub fn transfer_list(state: State<'_, AppState>) -> Vec<TransferItemDto> {
-    state
+pub fn transfer_list(state: State<'_, AppState>) -> Result<Vec<TransferItemDto>, AppError> {
+    state.ensure_unlocked()?;
+    Ok(state
         .transfers()
         .map(|transfers| transfers.list().iter().map(item_to_dto).collect())
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// 暂停任务（保留 `.part` 与 offset）。
 #[tauri::command]
 pub async fn transfer_pause(id: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     require_transfers(&state)?.pause(id)
 }
 
@@ -7199,6 +7540,7 @@ pub async fn transfer_pause(id: u64, state: State<'_, AppState>) -> Result<(), A
 /// （源变化 → 拒绝续传并置 Failed）。
 #[tauri::command]
 pub async fn transfer_resume(id: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let transfers = require_transfers(&state)?;
     let item = transfer_item(&transfers, id)?;
     if item.direction == Direction::Download {
@@ -7211,12 +7553,14 @@ pub async fn transfer_resume(id: u64, state: State<'_, AppState>) -> Result<(), 
 /// 不得把命令返回视为清理已完成。
 #[tauri::command]
 pub async fn transfer_cancel(id: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     require_transfers(&state)?.cancel(id)
 }
 
 /// 重试失败任务。下载方向先异步刷新远端源指纹，任务启动时复核。
 #[tauri::command]
 pub async fn transfer_retry(id: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let transfers = require_transfers(&state)?;
     let item = transfer_item(&transfers, id)?;
     if item.direction == Direction::Download {
@@ -7234,6 +7578,7 @@ pub fn transfer_set_concurrency(
     limit: usize,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     require_transfers(&state)?.set_concurrency(limit)
 }
 
@@ -7244,6 +7589,7 @@ pub fn transfer_set_concurrency(
 /// 服务拒绝且不改变现值。
 #[tauri::command]
 pub fn transfer_set_bandwidth(kbps: u64, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     require_transfers(&state)?.set_bandwidth_kbps(kbps)
 }
 
@@ -7254,6 +7600,7 @@ pub fn transfer_set_bandwidth(kbps: u64, state: State<'_, AppState>) -> Result<(
 /// 共享带宽限额），不一致使任务 Failed 并保留 `.part`。
 #[tauri::command]
 pub fn transfer_set_sha256(enabled: bool, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     require_transfers(&state)?.set_verify_sha256(enabled);
     Ok(())
 }
@@ -7265,6 +7612,7 @@ pub async fn remote_list(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<RemoteEntryDto>, AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     let sftp = service.sftp(session_id).await?;
     let entries = sftp
@@ -7285,6 +7633,7 @@ pub async fn remote_stat_exists(
     remote_path: String,
     state: State<'_, AppState>,
 ) -> Result<bool, AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     let sftp = service.sftp(session_id).await?;
     let entry = sftp
@@ -7301,6 +7650,7 @@ pub async fn remote_mkdir(
     remote_path: String,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     let sftp = service.sftp(session_id).await?;
     sftp.mkdir(&remote_path)
@@ -7340,6 +7690,7 @@ pub async fn remote_rename(
     overwrite: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     let sftp = service.sftp(session_id).await?;
     let result = match remote_rename_mode(overwrite) {
@@ -7358,6 +7709,7 @@ pub async fn remote_remove(
     is_dir: bool,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     let sftp = service.sftp(session_id).await?;
     if is_dir {
@@ -7381,6 +7733,7 @@ pub async fn remote_chmod(
     mode: u32,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     service.chmod(session_id, &remote_path, mode).await
 }
@@ -7447,13 +7800,27 @@ where
 /// IPC 或窗口。超时错误经 `localLoadError`/`localPathUnreadable` 展示，
 /// 前端保留当前目录与选择。条目原样透传 `local_fs::list_dir` 的结果
 /// （含 F5 Task 1 的 `is_hidden` 标记）。
-#[tauri::command]
-pub async fn local_list_dir(path: String) -> Result<LocalDirListingDto, AppError> {
+/// `local_list_dir` 纯异步实现（供命令层与单测复用）。
+pub(crate) async fn local_list_dir_impl(path: String) -> Result<LocalDirListingDto, AppError> {
     let label = path.clone();
     run_blocking_local_with_timeout(&label, LOCAL_LIST_TIMEOUT, move || {
         crate::local_fs::list_dir_with_partial(&path).map_err(AppError::Io)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn local_list_dir(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<LocalDirListingDto, AppError> {
+    state.ensure_unlocked()?;
+    local_list_dir_impl(path).await
+}
+
+/// `local_list_roots` 纯实现（供命令层与单测复用）。
+pub(crate) fn local_list_roots_impl() -> Result<Vec<LocalRootDto>, AppError> {
+    crate::local_fs::list_roots().map_err(AppError::Io)
 }
 
 /// 枚举本地根（F5 Task 0：盘符切换/“此电脑”入口的数据源）。
@@ -7462,8 +7829,18 @@ pub async fn local_list_dir(path: String) -> Result<LocalDirListingDto, AppError
 /// 返回 `/`；失败映射为 `AppError::Io`，前端在盘符菜单内展示原因并可重试。
 /// 只枚举盘符，不读取任何盘符内容，也不影响当前目录列表。
 #[tauri::command]
-pub fn local_list_roots() -> Result<Vec<LocalRootDto>, AppError> {
-    crate::local_fs::list_roots().map_err(AppError::Io)
+pub fn local_list_roots(state: State<'_, AppState>) -> Result<Vec<LocalRootDto>, AppError> {
+    state.ensure_unlocked()?;
+    local_list_roots_impl()
+}
+
+/// `local_create_dir` 纯异步实现（供命令层与单测复用）。
+pub(crate) async fn local_create_dir_impl(path: String) -> Result<(), AppError> {
+    let label = path.clone();
+    run_blocking_local(&label, move || {
+        crate::local_fs::create_dir_all(&path).map_err(AppError::Io)
+    })
+    .await
 }
 
 /// 创建本地目录（F4 Task 2 递归下载用）：递归创建父目录，已存在视为成功；
@@ -7474,12 +7851,12 @@ pub fn local_list_roots() -> Result<Vec<LocalRootDto>, AppError> {
 /// 重试处理（`create_dir_all` 对已存在目录成功）；错误仍原样映射为
 /// `AppError::Io`（含空路径/非目录目标）。
 #[tauri::command]
-pub async fn local_create_dir(path: String) -> Result<(), AppError> {
-    let label = path.clone();
-    run_blocking_local(&label, move || {
-        crate::local_fs::create_dir_all(&path).map_err(AppError::Io)
-    })
-    .await
+pub async fn local_create_dir(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
+    local_create_dir_impl(path).await
 }
 
 /// 校验下载目录存在且可写（F5 Task 5-1a）。
@@ -7493,12 +7870,23 @@ pub async fn local_create_dir(path: String) -> Result<(), AppError> {
 /// 不得阻塞命令线程。错误为稳定错误码（不含路径）：`invalid-path` /
 /// `not-found` / `not-directory` / `not-writable` / `access-denied` /
 /// `timeout` / `probe-failed: <原因>`；文案映射由前端负责。
-#[tauri::command]
-pub async fn local_check_writable_dir(path: String) -> Result<(), String> {
+/// `local_check_writable_dir` 纯异步实现（供命令层与单测复用）。
+pub(crate) async fn local_check_writable_dir_impl(path: String) -> Result<(), String> {
     run_local_writable_probe(LOCAL_LIST_TIMEOUT, move || {
         crate::local_fs::check_writable_dir_detailed(&path)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn local_check_writable_dir(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| String::from("app_locked"))?;
+    local_check_writable_dir_impl(path).await
 }
 
 /// 可写探测失败 → 稳定错误码（不含路径；`probe-failed` 才附带原因）。
@@ -7540,7 +7928,12 @@ where
 /// 异步 + 阻塞线程池：慢盘/离线 UNC 不占用命令线程；副作用操作不设短超时，
 /// 失败原样映射为 `AppError::Io`，前端恢复原状态并提示。
 #[tauri::command]
-pub async fn local_set_readonly(path: String, readonly: bool) -> Result<(), AppError> {
+pub async fn local_set_readonly(
+    path: String,
+    readonly: bool,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.ensure_unlocked()?;
     let label = path.clone();
     run_blocking_local(&label, move || {
         crate::local_fs::set_readonly(&path, readonly).map_err(AppError::Io)
@@ -7567,7 +7960,13 @@ fn local_probe_error_code(error: &std::io::Error) -> String {
 }
 
 #[tauri::command]
-pub async fn local_probe_entry(path: String) -> Result<LocalProbeDto, String> {
+pub async fn local_probe_entry(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<LocalProbeDto, String> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| String::from("app_locked"))?;
     match tokio::time::timeout(
         LOCAL_LIST_TIMEOUT,
         tokio::task::spawn_blocking(move || crate::local_fs::probe_entry(&path)),
@@ -7588,7 +7987,13 @@ pub async fn local_probe_entry(path: String) -> Result<LocalProbeDto, String> {
 /// 拒绝（`invalid-path` / `not-found` / `part-file`），不伪造平台能力，也不
 /// 把路径写入错误文案。
 #[tauri::command]
-pub async fn local_reveal_path(path: String) -> Result<(), String> {
+pub async fn local_reveal_path(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| String::from("app_locked"))?;
     match tokio::time::timeout(
         LOCAL_LIST_TIMEOUT,
         tokio::task::spawn_blocking(move || crate::local_fs::reveal_in_file_manager(&path)),
@@ -7714,7 +8119,14 @@ fn open_url_in_shell(_url: &str) -> Result<(), String> {
 /// IO 命令同纪律不占用命令线程。失败不做前端提示（决策：链接打开失败属
 /// 罕见环境问题，终端内无 toast 通道，不为此引入新 UI 面）。
 #[tauri::command]
-pub async fn open_external(_app: AppHandle, url: String) -> Result<(), String> {
+pub async fn open_external(
+    _app: AppHandle,
+    url: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| String::from("app_locked"))?;
     let target = validate_open_external_url(&url)?;
     match tokio::time::timeout(
         LOCAL_LIST_TIMEOUT,
@@ -8383,6 +8795,7 @@ pub async fn local_scan_parts(
     protected_paths: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<PartFileDto>, AppError> {
+    state.ensure_unlocked()?;
     let active = transfer_part_paths(&state);
     let protected = local_protected_set(&protected_paths, &active);
     scan_local_parts_blocking(dir, protected).await
@@ -8413,6 +8826,7 @@ pub async fn local_delete_parts(
     protected_paths: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<PartDeleteReport, AppError> {
+    state.ensure_unlocked()?;
     let active = transfer_part_paths(&state);
     let protected = local_protected_set(&protected_paths, &active);
     delete_local_parts_blocking(dir, names, protected).await
@@ -8439,6 +8853,7 @@ pub async fn remote_scan_parts(
     protected_paths: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<PartFileDto>, AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     let sftp = service.sftp(session_id).await?;
     // 传输队列快照尽量贴近实际扫描/删除时刻，缩小新任务入队的竞态窗口。
@@ -8456,6 +8871,7 @@ pub async fn remote_delete_parts(
     protected_paths: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<PartDeleteReport, AppError> {
+    state.ensure_unlocked()?;
     let service = state.service().ok_or_else(vault_locked_error)?;
     let sftp = service.sftp(session_id).await?;
     // 删除前的最后一次保护快照（参数 + 当前全部传输 part_path）。
@@ -8483,12 +8899,30 @@ const SFTP_POPOUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const SFTP_POPOUT_RELEASE_FIRST_DELAY: Duration = Duration::from_millis(20);
 const SFTP_POPOUT_RELEASE_MAX_DELAY: Duration = Duration::from_millis(100);
 
-/// 弹出窗口槽位：记录当前窗口绑定的 sessionId，用于同会话聚焦 / 不同会话
-/// 销毁重建（窗口标签固定，不能依赖 label 区分会话）。tokio Mutex 允许
-/// 命令在等待旧标签释放期间跨 `.await` 持有串行化守卫。
+/// 弹出窗口原子元数据：同时保存 `session_id` 与清洗后的 `label`（C2 解锁恢复 OS 标题）。
+#[derive(Debug, Clone)]
+pub struct PopoutWindowMeta {
+    pub session_id: u64,
+    pub label: String,
+}
+
+/// 弹出窗口槽位：记录当前窗口绑定的 `(session_id, label)`，用于同会话聚焦 /
+/// 不同会话销毁重建与锁屏 OS 标题遮蔽/恢复。tokio Mutex 允许命令在等待旧标签
+/// 释放期间跨 `.await` 持有串行化守卫，并保证 `session_id` 与 `label` 原子一致。
 #[derive(Default)]
 pub struct SftpPopoutSlot {
-    session_id: tokio::sync::Mutex<Option<u64>>,
+    meta: tokio::sync::Mutex<Option<PopoutWindowMeta>>,
+}
+
+impl SftpPopoutSlot {
+    /// 读取当前弹出窗口的清洗后标题 label（锁不跨 UI 调用）。
+    pub async fn current_label(&self) -> Option<String> {
+        self.meta
+            .lock()
+            .await
+            .as_ref()
+            .map(|entry| entry.label.clone())
+    }
 }
 
 /// 标题/label 清洗：控制字符折叠为空格、去首尾空白、空值回退 `SFTP`、
@@ -8570,10 +9004,14 @@ async fn wait_for_popout_release(app: &AppHandle) -> Result<(), String> {
 pub async fn sftp_popout_open(
     app: AppHandle,
     slot: State<'_, SftpPopoutSlot>,
+    state: State<'_, AppState>,
     session_id: u64,
     host_id: Option<String>,
     label: String,
 ) -> Result<(), String> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| String::from("app_locked"))?;
     if session_id == 0 {
         return Err(String::from("session id must be positive"));
     }
@@ -8590,9 +9028,13 @@ pub async fn sftp_popout_open(
     }
     let label = sftp_popout_label(&label);
 
-    let mut current = slot.session_id.lock().await;
+    let mut current = slot.meta.lock().await;
     if let Some(window) = app.get_webview_window(SFTP_POPOUT_WINDOW_LABEL) {
-        if *current == Some(session_id) {
+        // I-1：复用分支前二次复核锁定态。
+        state
+            .ensure_unlocked()
+            .map_err(|_| String::from("app_locked"))?;
+        if current.as_ref().is_some_and(|m| m.session_id == session_id) {
             let _ = window.unminimize();
             window
                 .show()
@@ -8611,6 +9053,10 @@ pub async fn sftp_popout_open(
         wait_for_popout_release(&app).await?;
     }
 
+    // I-1：build 前二次复核锁定态，避免等待旧窗口销毁期间被锁定仍建出含主机名窗口。
+    state
+        .ensure_unlocked()
+        .map_err(|_| String::from("app_locked"))?;
     let script = sftp_popout_initialization_script(session_id, host_id.as_deref(), &label);
     let window = WebviewWindowBuilder::new(
         &app,
@@ -8627,8 +9073,13 @@ pub async fn sftp_popout_open(
     .center()
     .build()
     .map_err(|error| format!("无法打开弹出窗口：{error}"))?;
-    let _ = window.set_focus();
-    *current = Some(session_id);
+    // I-1：build 返回后若并发已锁定，立即遮蔽 OS 窗口标题为静态值。
+    if state.is_app_locked() {
+        let _ = window.set_title(APP_LOCK_STATIC_POPOUT_TITLE);
+    } else {
+        let _ = window.set_focus();
+    }
+    *current = Some(PopoutWindowMeta { session_id, label });
     Ok(())
 }
 
@@ -10583,8 +11034,12 @@ mod unlock_tests {
     #[tokio::test]
     async fn cancelled_prompt_future_clears_pending_entry() {
         let pending = pending_map();
-        let reporter =
-            build_hostkey_reporter(Arc::new(|_| Ok(())), "token-cancel".into(), Arc::clone(&pending));
+        let reporter = build_hostkey_reporter(
+            Arc::new(|_| Ok(())),
+            "token-cancel".into(),
+            Arc::clone(&pending),
+            Arc::new(AtomicBool::new(false)),
+        );
         let future = reporter(hostkey_info(true));
         // 零时长 timeout：先 poll 一次（登记 pending 并等待答复），随即取消。
         let _ = tokio::time::timeout(Duration::from_millis(0), future).await;
@@ -10606,7 +11061,12 @@ mod unlock_tests {
             }
             Ok(())
         });
-        let reporter = build_hostkey_reporter(emit, "token-answer".into(), Arc::clone(&pending));
+        let reporter = build_hostkey_reporter(
+            emit,
+            "token-answer".into(),
+            Arc::clone(&pending),
+            Arc::new(AtomicBool::new(false)),
+        );
         let handle = tokio::spawn(async move { reporter(hostkey_info(true)).await });
         ready_rx.await.expect("prompt event emitted and pending registered");
         let entry = take_hostkey_pending(&pending, "token-answer").expect("pending entry");
@@ -10623,6 +11083,7 @@ mod unlock_tests {
             Arc::new(|_info: &HostKeyInfo| Err("emit failed".into())),
             "token-emit-fail".into(),
             Arc::clone(&pending),
+            Arc::new(AtomicBool::new(false)),
         );
         assert!(!reporter(hostkey_info(true)).await, "emit failure must reject");
         assert!(
@@ -10635,8 +11096,12 @@ mod unlock_tests {
     #[tokio::test]
     async fn display_only_report_does_not_register_pending() {
         let pending = pending_map();
-        let reporter =
-            build_hostkey_reporter(Arc::new(|_| Ok(())), "token-display".into(), Arc::clone(&pending));
+        let reporter = build_hostkey_reporter(
+            Arc::new(|_| Ok(())),
+            "token-display".into(),
+            Arc::clone(&pending),
+            Arc::new(AtomicBool::new(false)),
+        );
         assert!(reporter(hostkey_info(false)).await);
         assert!(pending.lock().expect("pending lock").is_empty());
     }
@@ -15230,23 +15695,23 @@ mod local_create_dir_tests {
     async fn local_create_dir_creates_nested_dirs_and_maps_errors() {
         let dir = temp_dir("command");
         let nested = dir.join("中文 目录").join("a").join("b");
-        local_create_dir(nested.to_string_lossy().into_owned())
+        local_create_dir_impl(nested.to_string_lossy().into_owned())
             .await
             .expect("create nested dirs");
         assert!(nested.is_dir(), "nested path exists");
         // 幂等：递归下载目标目录已存在时视为成功。
-        local_create_dir(nested.to_string_lossy().into_owned())
+        local_create_dir_impl(nested.to_string_lossy().into_owned())
             .await
             .expect("existing dir accepted");
 
-        let empty = local_create_dir(String::new())
+        let empty = local_create_dir_impl(String::new())
             .await
             .expect_err("empty path rejected");
         assert!(empty.to_string().contains("io error"), "error mapped: {empty}");
 
         let file = dir.join("occupied.txt");
         std::fs::write(&file, b"x").expect("write file");
-        let occupied = local_create_dir(file.to_string_lossy().into_owned())
+        let occupied = local_create_dir_impl(file.to_string_lossy().into_owned())
             .await
             .expect_err("file target rejected");
         assert!(
@@ -15349,7 +15814,7 @@ mod local_list_dir_async_tests {
     async fn local_list_dir_async_lists_real_directory_and_maps_missing_path() {
         let dir = temp_dir("command");
         std::fs::write(dir.join("a.txt"), b"abc").expect("write file");
-        let list = local_list_dir(dir.to_string_lossy().into_owned())
+        let list = local_list_dir_impl(dir.to_string_lossy().into_owned())
             .await
             .expect("list real directory");
         assert!(list.entries.iter().any(|entry| entry.name == "a.txt"));
@@ -15361,7 +15826,7 @@ mod local_list_dir_async_tests {
         assert!(json["entries"].is_array());
 
         let missing = dir.join("does-not-exist");
-        let error = local_list_dir(missing.to_string_lossy().into_owned())
+        let error = local_list_dir_impl(missing.to_string_lossy().into_owned())
             .await
             .expect_err("missing path rejected");
         match error {
@@ -15446,7 +15911,7 @@ mod local_list_roots_tests {
 
     #[test]
     fn local_list_roots_command_returns_platform_roots() {
-        let roots = local_list_roots().expect("enumerate local roots");
+        let roots = local_list_roots_impl().expect("enumerate local roots");
         assert!(!roots.is_empty(), "platform always exposes a root");
         #[cfg(windows)]
         {
@@ -15620,7 +16085,7 @@ mod local_check_writable_dir_tests {
     #[tokio::test]
     async fn command_accepts_writable_directory_without_residue() {
         let dir = temp_dir("ok");
-        local_check_writable_dir(dir.to_string_lossy().into_owned())
+        local_check_writable_dir_impl(dir.to_string_lossy().into_owned())
             .await
             .expect("writable dir accepted");
         let entries = std::fs::read_dir(&dir).expect("read dir").count();
@@ -15633,7 +16098,7 @@ mod local_check_writable_dir_tests {
         let dir = temp_dir("errors");
         let missing = dir.join("missing");
         assert_eq!(
-            local_check_writable_dir(missing.to_string_lossy().into_owned())
+            local_check_writable_dir_impl(missing.to_string_lossy().into_owned())
                 .await
                 .expect_err("missing rejected"),
             "not-found"
@@ -15642,20 +16107,20 @@ mod local_check_writable_dir_tests {
         let file = dir.join("a.txt");
         std::fs::write(&file, b"x").expect("write file");
         assert_eq!(
-            local_check_writable_dir(file.to_string_lossy().into_owned())
+            local_check_writable_dir_impl(file.to_string_lossy().into_owned())
                 .await
                 .expect_err("file rejected"),
             "not-directory"
         );
 
         assert_eq!(
-            local_check_writable_dir(String::new())
+            local_check_writable_dir_impl(String::new())
                 .await
                 .expect_err("empty path rejected"),
             "invalid-path"
         );
         assert_eq!(
-            local_check_writable_dir(String::from("relative"))
+            local_check_writable_dir_impl(String::from("relative"))
                 .await
                 .expect_err("relative path rejected"),
             "invalid-path"
@@ -15664,7 +16129,7 @@ mod local_check_writable_dir_tests {
         #[cfg(windows)]
         {
             assert_eq!(
-                local_check_writable_dir(String::from(r"\?\C:\temp"))
+                local_check_writable_dir_impl(String::from(r"\?\C:\temp"))
                     .await
                     .expect_err("device path rejected"),
                 "invalid-path"
@@ -15724,8 +16189,645 @@ mod local_check_writable_dir_tests {
 /// 必须是 async 命令：sync 命令在 Windows 上随 IPC 在主线程执行，而托盘/
 /// 菜单构建内部要派发到主线程并阻塞等待结果，会互相死锁（tray.rs）。
 #[tauri::command]
-pub async fn tray_set_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
-  crate::tray::sync_tray(&app, enabled)
+pub async fn tray_set_enabled(
+    app: AppHandle,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    // I6：先采快照并释放 app_lock 锁，再调用 muda 建/更新托盘，严禁持锁调 muda API。
+    let (app_lock_enabled, app_locked) = state.app_lock.tray_snapshot();
+    let lock_item_enabled = crate::tray::lock_menu_enabled(app_lock_enabled, app_locked);
+    crate::tray::sync_tray(&app, enabled, lock_item_enabled)
+}
+
+// —— 本地应用锁 / 锁屏命令（M3 B4 / M3b-1） ——
+
+/// 遮蔽 `sftp-popout` 副窗口 OS 标题为静态 `"TKTERMINAL"`（不持有任何锁）。
+fn mask_popout_title(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(SFTP_POPOUT_WINDOW_LABEL) {
+        let _ = window.set_title(APP_LOCK_STATIC_POPOUT_TITLE);
+    }
+}
+
+/// 解锁后从 `SftpPopoutSlot` 读取清洗后的 `label` 并恢复副窗口 OS 标题（锁不跨 UI 调用）。
+async fn restore_popout_title(app: &AppHandle) {
+    let label = if let Some(slot) = app.try_state::<SftpPopoutSlot>() {
+        slot.current_label().await
+    } else {
+        None
+    };
+    if let Some(label) = label
+        && let Some(window) = app.get_webview_window(SFTP_POPOUT_WINDOW_LABEL)
+    {
+        let _ = window.set_title(&sftp_popout_title(&label));
+    }
+}
+
+/// 刷新托盘「锁定应用」菜单项启用态（先取快照释放锁，再调 `muda` API）。
+fn sync_tray_lock_from_state(app: &AppHandle, state: &AppState) {
+    let (enabled, locked) = state.app_lock.tray_snapshot();
+    let lock_item_enabled = crate::tray::lock_menu_enabled(enabled, locked);
+    crate::tray::sync_tray_lock_item(app, lock_item_enabled);
+}
+
+/// 广播 `app-lock://changed` 状态变更事件（载荷零秘密、零主机名、零用户名、零路径）。
+fn emit_app_lock_changed(app: &AppHandle, status: &AppLockStatusDto) {
+    if let Err(e) = app.emit(APP_LOCK_CHANGED_EVENT, status) {
+        log::warn!("emit app-lock://changed failed: {e}");
+    }
+}
+
+/// 执行锁定副作用：在 `app_lock_transition` 串行锁下切换 `EmitGate` 为缓冲、
+/// 取消挂起提示、可选联动锁库、遮蔽副窗 OS 标题、置灰托盘菜单并广播 `app-lock://changed`。
+pub(crate) async fn perform_app_lock(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<AppLockStatusDto, AppLockError> {
+    let _transition = state.app_lock_transition.lock().await;
+    let (newly_locked, lock_vault) = state.app_lock.mark_locked()?;
+    if newly_locked {
+        {
+            let mut gate = state.emit_gate.lock().await;
+            gate.enter_buffering();
+        }
+        state.cancel_pending_prompts();
+        if lock_vault {
+            state.lock_vault_and_teardown().await;
+        }
+        mask_popout_title(app);
+        sync_tray_lock_from_state(app, state);
+        let status = state.app_lock_status_dto();
+        emit_app_lock_changed(app, &status);
+        return Ok(status);
+    }
+    Ok(state.app_lock_status_dto())
+}
+
+/// 托盘右键菜单「锁定应用」入口（无 `State` 注入封装）。
+pub(crate) async fn perform_app_lock_from_tray(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<AppLockStatusDto, AppLockError> {
+    perform_app_lock(app, state).await
+}
+
+/// 在调用方已持有 `app_lock_transition` 串行锁的前提下，于单一 `emit_gate` 锁内
+/// 二次确认 `!is_app_locked()` 后 FIFO 冲刷所有暂存 `Output`（含截断提示）及 `Closed`
+/// 并切回 `Live`，随后恢复副窗标题、刷新托盘菜单并广播解锁事件（C-2）。
+async fn flush_emit_gate_and_notify(app: &AppHandle, state: &AppState) -> AppLockStatusDto {
+    let flushed = {
+        let mut gate = state.emit_gate.lock().await;
+        if state.is_app_locked() {
+            // 防御性兜底：若仍处于锁定态，严禁冲刷缓冲输出给 WebView。
+            gate.enter_buffering();
+            false
+        } else {
+            let batch = gate.take_and_go_live();
+            for (id, data) in batch.outputs {
+                let _ = app.emit(&format!("session://output/{id}"), data);
+            }
+            for (id, failure) in batch.closed {
+                let _ = app.emit(&format!("session://closed/{id}"), failure);
+            }
+            true
+        }
+    };
+    if flushed && !state.is_app_locked() {
+        restore_popout_title(app).await;
+    }
+    sync_tray_lock_from_state(app, state);
+    let status = state.app_lock_status_dto();
+    emit_app_lock_changed(app, &status);
+    status
+}
+
+/// 持久化退避状态（仅在 `!corrupt` 时由 `record_verify_failure` 返回待写副本）。
+async fn persist_app_lock_file_opt(path: PathBuf, file: Option<tk_core::app_lock::AppLockFile>) {
+    let Some(file) = file else { return };
+    if let Err(err) = tokio::task::spawn_blocking(move || save_app_lock_ensuring_parent(&path, &file))
+        .await
+        .map_err(|_| AppLockError::new(AppLockErrorCode::Io))
+        .and_then(|res| res)
+    {
+        log::warn!("app_lock_persist_throttle failed code={:?}", err.code);
+    }
+}
+
+/// 在 `app_lock_transition` 串行锁下复核 `ensure_unlocked()` 并执行变异落盘与内存提交（C-1）。
+async fn commit_mutation_if_unlocked<F>(
+    state: &AppState,
+    disk_op: F,
+    on_committed: impl FnOnce(),
+) -> Result<(), AppLockError>
+where
+    F: FnOnce() -> Result<(), AppLockError> + Send + 'static,
+{
+    let _transition = state.app_lock_transition.lock().await;
+    state
+        .ensure_unlocked()
+        .map_err(|_| AppLockError::locked())?;
+    tokio::task::spawn_blocking(disk_op)
+        .await
+        .map_err(|_| AppLockError::new(AppLockErrorCode::Io))??;
+    on_committed();
+    Ok(())
+}
+
+/// 查询当前本地应用锁状态（白名单；零秘密、零主机名、零用户名、零路径）。
+#[tauri::command]
+pub fn app_lock_status(state: State<'_, AppState>) -> AppLockStatusDto {
+    state.app_lock_status_dto()
+}
+
+/// 启用本地应用锁（门禁命令：锁定态拒绝；C-1 共享单飞 + 写盘前二次 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn app_lock_enable(
+    passphrase: Zeroizing<String>,
+    idle_timeout_minutes: Option<u32>,
+    lock_on_startup: Option<bool>,
+    lock_vault_on_lock: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppLockStatusDto, AppLockError> {
+    let _guard = state.app_lock.try_acquire_verify()?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| AppLockError::locked())?;
+    if state.app_lock.current_file().is_some() || state.app_lock.is_corrupt() {
+        return Err(AppLockError::invalid_state());
+    }
+    let timeout = idle_timeout_minutes.unwrap_or(tk_core::app_lock::APP_LOCK_DEFAULT_IDLE_TIMEOUT_MINUTES);
+    if !is_valid_idle_timeout(timeout) {
+        return Err(AppLockError::invalid_state());
+    }
+    let on_startup = lock_on_startup.unwrap_or(true);
+    let vault_on_lock = lock_vault_on_lock.unwrap_or(false);
+    let now_ms = now_unix_millis();
+    let new_file =
+        create_enabled_file_blocking(passphrase, timeout, on_startup, vault_on_lock, now_ms)
+            .await?;
+    let path = state.app_lock.path().to_path_buf();
+    let to_save = new_file.clone();
+    commit_mutation_if_unlocked(
+        state.inner(),
+        move || save_app_lock_ensuring_parent(&path, &to_save),
+        || {
+            state
+                .app_lock
+                .apply_enabled_file(new_file, Instant::now(), now_ms);
+        },
+    )
+    .await?;
+    sync_tray_lock_from_state(&app, state.inner());
+    let status = state.app_lock_status_dto();
+    emit_app_lock_changed(&app, &status);
+    Ok(status)
+}
+
+/// 解锁本地应用锁（白名单；共享单飞与退避；`spawn_blocking` 跑 PBKDF2；C-2 `transition_lock`）。
+#[tauri::command]
+pub async fn app_lock_unlock(
+    passphrase: Zeroizing<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppLockStatusDto, AppLockError> {
+    let _guard = state.app_lock.try_acquire_verify()?;
+    if state.app_lock.is_corrupt() {
+        return Err(AppLockError::new(AppLockErrorCode::Corrupt));
+    }
+    let Some(current_file) = state.app_lock.current_file() else {
+        return Err(AppLockError::invalid_state());
+    };
+    if !state.is_app_locked() {
+        return Ok(state.app_lock_status_dto());
+    }
+    state.app_lock.check_throttle(Instant::now())?;
+    check_passphrase_input_len(passphrase.as_str())?;
+    match verify_passphrase_blocking(passphrase, current_file).await {
+        Ok(()) => {
+            let _transition = state.app_lock_transition.lock().await;
+            let now_i = Instant::now();
+            let now_ms = now_unix_millis();
+            let clear_file = state.app_lock.record_verify_success(now_i, now_ms);
+            persist_app_lock_file_opt(state.app_lock.path().to_path_buf(), clear_file).await;
+            state.app_lock.mark_unlocked(now_i, now_ms);
+            Ok(flush_emit_gate_and_notify(&app, state.inner()).await)
+        }
+        Err(err) if err.code == AppLockErrorCode::BadPassphrase => {
+            let (persist_file, attempts, retry_after) =
+                state.app_lock.record_verify_failure(Instant::now(), now_unix_millis());
+            persist_app_lock_file_opt(state.app_lock.path().to_path_buf(), persist_file).await;
+            if retry_after > 0 {
+                Err(AppLockError::throttled(retry_after, attempts))
+            } else {
+                Err(AppLockError::with_throttle(
+                    AppLockErrorCode::BadPassphrase,
+                    0,
+                    attempts,
+                ))
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// 主动锁定应用（白名单；幂等；未启用返回 `invalid_state`）。
+#[tauri::command]
+pub async fn app_lock_lock(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppLockStatusDto, AppLockError> {
+    perform_app_lock(&app, state.inner()).await
+}
+
+/// 前端节流上报真实交互活动（白名单；锁定/未启用态安全 no-op）。
+#[tauri::command]
+pub fn app_lock_activity(state: State<'_, AppState>) -> Result<(), AppLockError> {
+    state
+        .app_lock
+        .record_activity(Instant::now(), now_unix_millis());
+    Ok(())
+}
+
+/// 修改锁屏口令（门禁命令；C-1 共享单飞 + 写盘前二次 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn app_lock_change_passphrase(
+    current_passphrase: Zeroizing<String>,
+    new_passphrase: Zeroizing<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppLockStatusDto, AppLockError> {
+    let _guard = state.app_lock.try_acquire_verify()?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| AppLockError::locked())?;
+    if state.app_lock.is_corrupt() {
+        return Err(AppLockError::new(AppLockErrorCode::Corrupt));
+    }
+    let Some(current_file) = state.app_lock.current_file() else {
+        return Err(AppLockError::invalid_state());
+    };
+    state.app_lock.check_throttle(Instant::now())?;
+    check_passphrase_input_len(current_passphrase.as_str())?;
+    check_passphrase_input_len(new_passphrase.as_str())?;
+    tk_core::app_lock::validate_lock_passphrase(new_passphrase.as_str())?;
+
+    match verify_passphrase_blocking(current_passphrase, current_file.clone()).await {
+        Ok(()) => {
+            let now_i = Instant::now();
+            let now_ms = now_unix_millis();
+            let new_file = create_enabled_file_blocking(
+                new_passphrase,
+                current_file.idle_timeout_minutes,
+                current_file.lock_on_startup,
+                current_file.lock_vault_on_lock,
+                now_ms,
+            )
+            .await?;
+            let path = state.app_lock.path().to_path_buf();
+            let to_save = new_file.clone();
+            commit_mutation_if_unlocked(
+                state.inner(),
+                move || save_app_lock_ensuring_parent(&path, &to_save),
+                || {
+                    let _ = state.app_lock.record_verify_success(now_i, now_ms);
+                    state.app_lock.apply_updated_file(new_file);
+                },
+            )
+            .await?;
+            let status = state.app_lock_status_dto();
+            emit_app_lock_changed(&app, &status);
+            Ok(status)
+        }
+        Err(err) if err.code == AppLockErrorCode::BadPassphrase => {
+            let (persist_file, attempts, retry_after) =
+                state.app_lock.record_verify_failure(Instant::now(), now_unix_millis());
+            persist_app_lock_file_opt(state.app_lock.path().to_path_buf(), persist_file).await;
+            if retry_after > 0 {
+                Err(AppLockError::throttled(retry_after, attempts))
+            } else {
+                Err(AppLockError::with_throttle(
+                    AppLockErrorCode::BadPassphrase,
+                    0,
+                    attempts,
+                ))
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// 关闭应用锁并原子删除 `app_lock.json`（门禁命令；C-1 共享单飞 + 删盘前二次 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn app_lock_disable(
+    current_passphrase: Zeroizing<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppLockStatusDto, AppLockError> {
+    let _guard = state.app_lock.try_acquire_verify()?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| AppLockError::locked())?;
+    if state.app_lock.is_corrupt() {
+        return Err(AppLockError::new(AppLockErrorCode::Corrupt));
+    }
+    let Some(current_file) = state.app_lock.current_file() else {
+        return Err(AppLockError::invalid_state());
+    };
+    state.app_lock.check_throttle(Instant::now())?;
+    check_passphrase_input_len(current_passphrase.as_str())?;
+
+    match verify_passphrase_blocking(current_passphrase, current_file).await {
+        Ok(()) => {
+            let path = state.app_lock.path().to_path_buf();
+            commit_mutation_if_unlocked(
+                state.inner(),
+                move || {
+                    tk_core::app_lock::delete_app_lock(&path)
+                        .map(|_| ())
+                        .map_err(Into::into)
+                },
+                || {
+                    state
+                        .app_lock
+                        .apply_disabled(Instant::now(), now_unix_millis());
+                },
+            )
+            .await?;
+            sync_tray_lock_from_state(&app, state.inner());
+            let status = state.app_lock_status_dto();
+            emit_app_lock_changed(&app, &status);
+            Ok(status)
+        }
+        Err(err) if err.code == AppLockErrorCode::BadPassphrase => {
+            let (persist_file, attempts, retry_after) =
+                state.app_lock.record_verify_failure(Instant::now(), now_unix_millis());
+            persist_app_lock_file_opt(state.app_lock.path().to_path_buf(), persist_file).await;
+            if retry_after > 0 {
+                Err(AppLockError::throttled(retry_after, attempts))
+            } else {
+                Err(AppLockError::with_throttle(
+                    AppLockErrorCode::BadPassphrase,
+                    0,
+                    attempts,
+                ))
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// 更新应用锁策略设置（门禁命令；C-1 始终先获单飞守卫再读 `current_file`，
+/// 写盘前二次 `ensure_unlocked()`；I-3 关闭联动锁库也视为放宽需验密）。
+#[tauri::command]
+pub async fn app_lock_update_settings(
+    idle_timeout_minutes: u32,
+    lock_on_startup: bool,
+    lock_vault_on_lock: bool,
+    current_passphrase: Option<Zeroizing<String>>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppLockStatusDto, AppLockError> {
+    let _guard = state.app_lock.try_acquire_verify()?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| AppLockError::locked())?;
+    if !is_valid_idle_timeout(idle_timeout_minutes) {
+        return Err(AppLockError::invalid_state());
+    }
+    let Some(current_file) = state.app_lock.current_file() else {
+        return Err(AppLockError::invalid_state());
+    };
+    let needs_verify = settings_change_requires_passphrase(
+        current_file.idle_timeout_minutes,
+        current_file.lock_on_startup,
+        current_file.lock_vault_on_lock,
+        idle_timeout_minutes,
+        lock_on_startup,
+        lock_vault_on_lock,
+    );
+    if needs_verify {
+        state.app_lock.check_throttle(Instant::now())?;
+        let Some(pass) = current_passphrase else {
+            return Err(AppLockError::new(AppLockErrorCode::BadPassphrase));
+        };
+        check_passphrase_input_len(pass.as_str())?;
+        if let Err(err) = verify_passphrase_blocking(pass, current_file.clone()).await {
+            if err.code == AppLockErrorCode::BadPassphrase {
+                let (persist_file, attempts, retry_after) =
+                    state.app_lock.record_verify_failure(Instant::now(), now_unix_millis());
+                persist_app_lock_file_opt(state.app_lock.path().to_path_buf(), persist_file).await;
+                if retry_after > 0 {
+                    return Err(AppLockError::throttled(retry_after, attempts));
+                }
+                return Err(AppLockError::with_throttle(
+                    AppLockErrorCode::BadPassphrase,
+                    0,
+                    attempts,
+                ));
+            }
+            return Err(err);
+        }
+    }
+    let now_i = Instant::now();
+    let now_ms = now_unix_millis();
+    let mut updated = current_file;
+    updated.idle_timeout_minutes = idle_timeout_minutes;
+    updated.lock_on_startup = lock_on_startup;
+    updated.lock_vault_on_lock = lock_vault_on_lock;
+    updated.updated_at_unix_ms = now_ms;
+    if needs_verify {
+        updated.failed_attempts = 0;
+        updated.cooldown_until_unix_ms = None;
+    }
+    let path = state.app_lock.path().to_path_buf();
+    let to_save = updated.clone();
+    commit_mutation_if_unlocked(
+        state.inner(),
+        move || save_app_lock_ensuring_parent(&path, &to_save),
+        || {
+            if needs_verify {
+                let _ = state.app_lock.record_verify_success(now_i, now_ms);
+            }
+            state.app_lock.apply_updated_file(updated);
+        },
+    )
+    .await?;
+    let status = state.app_lock_status_dto();
+    emit_app_lock_changed(&app, &status);
+    Ok(status)
+}
+
+/// 损坏态主口令重置前先派生新口令文件（I-4：失败不碰磁盘上原损坏文件），
+/// 成功后再备份移除原损坏文件并写入新文件。
+async fn commit_reset_with_master_files(
+    path: PathBuf,
+    is_corrupt: bool,
+    prev_file: Option<tk_core::app_lock::AppLockFile>,
+    new_passphrase: Option<Zeroizing<String>>,
+    now_ms: u64,
+) -> Result<Option<tk_core::app_lock::AppLockFile>, AppLockError> {
+    // 1. 先在纯计算路径完成新口令校验与 600k PBKDF2 派生（零磁盘副作用）。
+    let prepared_file = if let Some(np) = new_passphrase {
+        let (timeout, on_startup, vault_on_lock) = match prev_file {
+            Some(f) => (f.idle_timeout_minutes, f.lock_on_startup, f.lock_vault_on_lock),
+            None => (
+                tk_core::app_lock::APP_LOCK_DEFAULT_IDLE_TIMEOUT_MINUTES,
+                true,
+                false,
+            ),
+        };
+        Some(create_enabled_file_blocking(np, timeout, on_startup, vault_on_lock, now_ms).await?)
+    } else {
+        None
+    };
+
+    // 2. 派生成功后，损坏态先留 `.bak-corrupt-*` 再写入新文件（或保持删除禁用）。
+    let saved = prepared_file.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), AppLockError> {
+        if is_corrupt {
+            tk_core::app_lock::backup_and_remove_app_lock(&path, "corrupt")?;
+        }
+        match saved {
+            Some(file) => save_app_lock_ensuring_parent(&path, &file)?,
+            None => {
+                if !is_corrupt {
+                    tk_core::app_lock::delete_app_lock(&path)?;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| AppLockError::new(AppLockErrorCode::Io))??;
+
+    Ok(prepared_file)
+}
+
+/// 模式 A：凭凭证库主口令重置本地应用锁（白名单；共享单飞与退避；损坏态先派生再留 `.bak-corrupt-*`）。
+#[tauri::command]
+pub async fn app_lock_reset_with_vault_master(
+    master_password: Zeroizing<String>,
+    new_passphrase: Option<Zeroizing<String>>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppLockStatusDto, AppLockError> {
+    let _guard = state.app_lock.try_acquire_verify()?;
+    if state.app_lock.current_file().is_none() && !state.app_lock.is_corrupt() {
+        return Err(AppLockError::invalid_state());
+    }
+    state.app_lock.check_throttle(Instant::now())?;
+    check_passphrase_input_len(master_password.as_str())?;
+    if let Some(ref np) = new_passphrase {
+        check_passphrase_input_len(np.as_str())?;
+        tk_core::app_lock::validate_lock_passphrase(np.as_str())?;
+    }
+    let vault_snap = state.vault_recovery_snapshot();
+    if vault_snap.vault_state == "missing" {
+        return Err(AppLockError::invalid_state());
+    }
+    if vault_snap.vault_corrupt {
+        return Err(AppLockError::new(AppLockErrorCode::VaultCorrupt));
+    }
+    if !vault_snap.has_vault_master {
+        return Err(AppLockError::invalid_state());
+    }
+    let vault_path = state.data_dir.join("vault.json");
+    let master_check = tokio::task::spawn_blocking(move || {
+        CredentialStore::open(&vault_path, master_password.as_str()).map(|_| ())
+    })
+    .await
+    .map_err(|_| AppLockError::new(AppLockErrorCode::Io))?;
+    match master_check {
+        Ok(()) => {}
+        Err(CredError::BadPassword) => {
+            let (persist_file, attempts, retry_after) =
+                state.app_lock.record_verify_failure(Instant::now(), now_unix_millis());
+            // C3：corrupt 态 persist_file 恒为 None，绝不覆写原 app_lock.json！
+            persist_app_lock_file_opt(state.app_lock.path().to_path_buf(), persist_file).await;
+            if retry_after > 0 {
+                return Err(AppLockError::throttled(retry_after, attempts));
+            }
+            return Err(AppLockError::with_throttle(
+                AppLockErrorCode::BadVaultMaster,
+                0,
+                attempts,
+            ));
+        }
+        Err(CredError::Corrupt(_)) | Err(CredError::MachineKeyUnavailable(_)) => {
+            return Err(AppLockError::new(AppLockErrorCode::VaultCorrupt));
+        }
+        Err(CredError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppLockError::invalid_state());
+        }
+        Err(CredError::Io(_)) => {
+            return Err(AppLockError::new(AppLockErrorCode::Io));
+        }
+    }
+
+    let _transition = state.app_lock_transition.lock().await;
+    let path = state.app_lock.path().to_path_buf();
+    let is_corrupt = state.app_lock.is_corrupt();
+    let prev_file = state.app_lock.current_file();
+    let now_i = Instant::now();
+    let now_ms = now_unix_millis();
+    let new_file =
+        commit_reset_with_master_files(path, is_corrupt, prev_file, new_passphrase, now_ms).await?;
+    if let Some(file) = new_file {
+        state.app_lock.apply_enabled_file(file, now_i, now_ms);
+    } else {
+        state.app_lock.apply_disabled(now_i, now_ms);
+    }
+    Ok(flush_emit_gate_and_notify(&app, state.inner()).await)
+}
+
+/// 模式 B / `VaultSlot::Missing` / 模式 A 双损坏降级：显式确认破坏性重置（白名单；
+/// C-1/M-4：获取共享单飞守卫，`symlink_metadata` 移入 `spawn_blocking`，非 `NotFound` 一律 fail-closed）。
+#[tauri::command]
+pub async fn app_lock_reset_destructive(
+    confirm_text: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppLockStatusDto, AppLockError> {
+    let _guard = state.app_lock.try_acquire_verify()?;
+    if !is_confirm_text_valid(&confirm_text) {
+        return Err(AppLockError::new(AppLockErrorCode::ConfirmMismatch));
+    }
+    let _transition = state.app_lock_transition.lock().await;
+    let is_corrupt = state.app_lock.is_corrupt();
+    if state.app_lock.current_file().is_none() && !is_corrupt {
+        return Err(AppLockError::invalid_state());
+    }
+    // 先在 spawn_blocking 备份并移除 app_lock.json（仅 NotFound 跳过，其余错误一律中止重置）。
+    let path = state.app_lock.path().to_path_buf();
+    let tag = if is_corrupt { "corrupt" } else { "reset" };
+    tokio::task::spawn_blocking(move || backup_and_remove_app_lock_if_exists(&path, tag))
+        .await
+        .map_err(|_| AppLockError::new(AppLockErrorCode::Io))??;
+    // 断开全部会话、暂停传输、停止隧道、取消 pending 提示、锁回凭证库。
+    state.cancel_pending_prompts();
+    state.lock_vault_and_teardown().await;
+    state
+        .app_lock
+        .apply_disabled(Instant::now(), now_unix_millis());
+    Ok(flush_emit_gate_and_notify(&app, state.inner()).await)
+}
+
+/// 聚焦主窗口（白名单；供 `SftpPopout` 点击「前往主窗口解锁」）。
+#[tauri::command]
+pub fn app_lock_focus_main(app: AppHandle) -> Result<(), AppLockError> {
+    crate::tray::show_main_window(&app);
+    Ok(())
+}
+
+/// 标记 `UpdateDialog` 是否处于 `installing` 阶段（白名单 I7；暂缓自动空闲锁，不阻断手动锁）。
+#[tauri::command]
+pub fn app_lock_set_update_busy(
+    busy: bool,
+    state: State<'_, AppState>,
+) -> Result<(), AppLockError> {
+    state.app_lock.set_update_busy(busy);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -17062,7 +18164,7 @@ mod m3_b3_totp_tests {
         let uri = format!(
             "otpauth://totp/Ops:alice?secret={WEAK_SECRET_B32}&issuer=Ops&algorithm=SHA256&digits=8&period=30"
         );
-        let meta = totp_parse_uri(uri).expect("parse valid uri");
+        let meta = totp_parse_uri_impl(uri).expect("parse valid uri");
         let json = serde_json::to_value(&meta).expect("serialize meta");
         assert_eq!(json["issuer"], "Ops");
         assert_eq!(json["account"], "alice");
@@ -17075,7 +18177,7 @@ mod m3_b3_totp_tests {
         assert!(json.get("secretB32").is_none());
 
         let bad_uri = format!("otpauth://hotp/Ops:bob?secret={RFC_SECRET_B32}");
-        let err = totp_parse_uri(bad_uri).expect_err("hotp rejected");
+        let err = totp_parse_uri_impl(bad_uri).expect_err("hotp rejected");
         assert_eq!(err.to_string(), "store error: hotp_not_supported");
         assert!(!err.to_string().contains(RFC_SECRET_B32));
     }
@@ -17171,7 +18273,12 @@ mod m3_b3_totp_tests {
             resolve_two_factor_pending(&pending_clone, &payload.token, payload.challenge_id, None, None)
                 .map_err(|e| e.to_string())
         });
-        let reporter = build_two_factor_reporter(emit, "tok-cancel".into(), Arc::clone(&pending));
+        let reporter = build_two_factor_reporter(
+            emit,
+            "tok-cancel".into(),
+            Arc::clone(&pending),
+            Arc::new(AtomicBool::new(false)),
+        );
         let decision = reporter(info, "10.0.0.8".into(), 22, 120).await;
         assert!(matches!(decision, TwoFactorDecision::Cancel));
         assert_eq!(emitted.load(Ordering::SeqCst), 1);
@@ -17325,5 +18432,484 @@ mod m3_b3_totp_tests {
         assert!(json.get("hostKey").is_some());
         assert_eq!(json["twoFactorRequired"], true);
         assert!(json.get("two_factor_required").is_none());
+    }
+}
+
+#[cfg(test)]
+mod m3_b4_app_lock_integration_tests {
+    use super::*;
+    use crate::native_confirm::FakeConfirmation;
+    use std::sync::atomic::AtomicUsize;
+    use tk_core::ssh::TwoFactorPromptItem;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-m3b4-{label}-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// I3：hostkey / two_factor reporter 在插入 pending 之后、emit 之前并发锁定，
+    /// 二次 `is_locked()` 检查必须阻断 `emit`、返回拒绝/Cancel 并清理 pending。
+    #[tokio::test]
+    async fn async_reporters_recheck_locked_flag_after_inserting_pending() {
+        // HostKey
+        let hk_pending = Arc::new(Mutex::new(HashMap::new()));
+        let hk_locked = Arc::new(AtomicBool::new(false));
+        let hk_emitted = Arc::new(AtomicUsize::new(0));
+        let hk_emitted_c = Arc::clone(&hk_emitted);
+        let hk_locked_hook = Arc::clone(&hk_locked);
+        let hk_pending_hook = Arc::clone(&hk_pending);
+        let hk_reporter = build_hostkey_reporter_inner(
+            Arc::new(move |_| {
+                hk_emitted_c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            "hk-race".into(),
+            Arc::clone(&hk_pending),
+            Arc::clone(&hk_locked),
+            Some(Arc::new(move || {
+                // 确认条目已入 map 后模拟并发锁定。
+                assert!(hk_pending_hook.lock().unwrap().contains_key("hk-race"));
+                hk_locked_hook.store(true, Ordering::Release);
+            })),
+        );
+        let hk_res = hk_reporter(HostKeyInfo {
+            host: "10.0.0.1".into(),
+            port: 22,
+            fingerprint: "SHA256:AAAA".into(),
+            needs_confirm: true,
+            kind: HostKeyPromptKind::First,
+            stored_fingerprint: None,
+        })
+        .await;
+        assert!(!hk_res, "hostkey must reject when locked before emit");
+        assert_eq!(hk_emitted.load(Ordering::SeqCst), 0, "hostkey emit must be blocked");
+        assert!(hk_pending.lock().unwrap().is_empty(), "hostkey pending must be cleaned");
+
+        // TwoFactor
+        let tf_pending = Arc::new(Mutex::new(HashMap::new()));
+        let tf_locked = Arc::new(AtomicBool::new(false));
+        let tf_emitted = Arc::new(AtomicUsize::new(0));
+        let tf_emitted_c = Arc::clone(&tf_emitted);
+        let tf_locked_hook = Arc::clone(&tf_locked);
+        let tf_pending_hook = Arc::clone(&tf_pending);
+        let tf_reporter = build_two_factor_reporter_inner(
+            Arc::new(move |_| {
+                tf_emitted_c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            "tf-race".into(),
+            Arc::clone(&tf_pending),
+            Arc::clone(&tf_locked),
+            Some(Arc::new(move || {
+                assert!(tf_pending_hook.lock().unwrap().contains_key("tf-race"));
+                tf_locked_hook.store(true, Ordering::Release);
+            })),
+        );
+        let tf_info = TwoFactorPromptInfo {
+            challenge_id: 9,
+            name: "2FA".into(),
+            instructions: "Verify".into(),
+            prompts: vec![TwoFactorPromptItem {
+                prompt: "OTP:".into(),
+                echo: false,
+                kind: KbdPromptKind::Otp,
+            }],
+            has_saved_totp: false,
+            allow_saved_totp_slots: vec![],
+            auto_attempted_failed: false,
+        };
+        let tf_res = tf_reporter(tf_info, "10.0.0.1".into(), 22, 120).await;
+        assert!(matches!(tf_res, TwoFactorDecision::Cancel));
+        assert_eq!(tf_emitted.load(Ordering::SeqCst), 0, "2fa emit must be blocked");
+        assert!(tf_pending.lock().unwrap().is_empty(), "2fa pending must be cleaned");
+    }
+
+    /// R-LOCK-4 / TOCTOU：`MessageBoxW` 在途期间手动锁定，即使对话框返回 `Accepted`，
+    /// `bookmarks_upsert_confirmed_target` 与 `vault_convert_to_host` 也必须拒绝写盘并返回 `app_locked`。
+    #[tokio::test]
+    async fn toctou_rejects_confirmed_writes_when_locked_during_native_confirmation() {
+        let dir = temp_dir("toctou");
+        let state = Arc::new(AppState::init(&dir).expect("init"));
+        state.vault_create("correct horse battery staple").expect("create vault");
+
+        let bm_id = uuid::Uuid::new_v4();
+        let cred_id = state
+            .vault_add(
+                Credential {
+                    id: uuid::Uuid::nil(),
+                    name: "shared-key".into(),
+                    kind: CredentialKind::Password {
+                        secret: Zeroizing::new(b"s3cr3t".to_vec()),
+                    },
+                    totp: None,
+                },
+                None,
+            )
+            .expect("add cred");
+        let bm = Bookmark {
+            id: bm_id,
+            name: "prod".into(),
+            group_id: None,
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "ops".into(),
+            credential_id: Some(cred_id),
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+            tunnels: vec![],
+        };
+        state.upsert_bookmark_validated(bm.clone()).expect("save bm");
+
+        // 1. vault_convert_to_host 期间锁定 → 拒写盘且凭证仍为共享。
+        let state_for_hook = Arc::clone(&state);
+        state.set_confirmation_for_test(Arc::new(ConfirmationService::new(
+            FakeConfirmation::with_handler(move |_| {
+                state_for_hook.app_lock.set_locked_for_test(true, true);
+                TargetConfirmationOutcome::Accepted
+            }),
+        )));
+        let err = state
+            .vault_convert_to_host(cred_id, bm_id)
+            .await
+            .expect_err("locked during confirm must reject");
+        assert_eq!(err.to_string(), "app_locked");
+        assert_eq!(state.vault_list().unwrap()[0].scope, "shared");
+
+        // 2. 改为 host-owned，再测试 bookmarks_upsert_confirmed_target 改目标期间锁定。
+        state.app_lock.set_locked_for_test(true, false);
+        state.set_confirmation_for_test(Arc::new(ConfirmationService::new(
+            FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted),
+        )));
+        state
+            .vault_convert_to_host(cred_id, bm_id)
+            .await
+            .expect("convert succeeds while unlocked");
+
+        let state_for_hook2 = Arc::clone(&state);
+        state.set_confirmation_for_test(Arc::new(ConfirmationService::new(
+            FakeConfirmation::with_handler(move |_| {
+                state_for_hook2.app_lock.set_locked_for_test(true, true);
+                TargetConfirmationOutcome::Accepted
+            }),
+        )));
+        let mut rebound = bm.clone();
+        rebound.host = "10.0.0.2".into();
+        let err2 = state
+            .bookmarks_upsert_confirmed_target(rebound)
+            .await
+            .expect_err("rebind locked during confirm must reject");
+        assert_eq!(err2.to_string(), "app_locked");
+        assert_eq!(state.bookmarks.list()[0].host, "10.0.0.1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 静态门禁覆盖校验（I-5）：核验 7 个裸返回升阶、12 个 State 注入、
+    /// **全部 88 个** `APP_LOCK_GATED_COMMANDS` 的真实命令入口均含 `ensure_unlocked()` 或 `is_app_locked()`、
+    /// **全部 7 个**变异入口均获取共享单飞守卫、且 `transfer://`/`tunnel://status` 发射点断言真实
+    /// `locked_flag.load(Ordering::Acquire)` 表达式（而非注释文本）。
+    #[test]
+    fn static_source_audit_for_gates_upgrades_and_emit_suppression() {
+        let commands_rs = include_str!("commands.rs").replace("\r\n", "\n");
+        let store_rs = include_str!("store_commands.rs").replace("\r\n", "\n");
+        let ie_rs = include_str!("import_export_commands.rs").replace("\r\n", "\n");
+        let picker_rs = include_str!("file_picker.rs").replace("\r\n", "\n");
+
+        // 1. 7 个裸返回命令已升为 Result<..., AppError>
+        for (src, sig) in [
+            (&store_rs, "pub fn bookmarks_list(state: State<'_, AppState>) -> Result<Vec<Bookmark>, AppError>"),
+            (&store_rs, "pub fn groups_list(state: State<'_, AppState>) -> Result<Vec<Group>, AppError>"),
+            (&store_rs, "pub fn quick_commands_list(state: State<'_, AppState>) -> Result<Vec<QuickCommand>, AppError>"),
+            (&store_rs, "pub fn quick_commands_status(state: State<'_, AppState>) -> Result<QuickCommandsStatus, AppError>"),
+            (&commands_rs, "pub fn bookmarks_recovery_notice(\n    state: State<'_, AppState>,\n) -> Result<Option<BookmarksRecoveryNotice>, AppError>"),
+            (&commands_rs, "pub fn transfer_list(state: State<'_, AppState>) -> Result<Vec<TransferItemDto>, AppError>"),
+            (&commands_rs, "pub fn shell_probe(state: State<'_, AppState>) -> Result<String, AppError>"),
+        ] {
+            assert!(src.contains(sig), "missing upgraded signature: {sig}");
+        }
+
+        // 2. 全部 88 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
+        let all_cmds = [commands_rs.as_str(), store_rs.as_str(), ie_rs.as_str(), picker_rs.as_str()].join("\n");
+        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 88);
+        for cmd in crate::app_lock::APP_LOCK_GATED_COMMANDS {
+            let sync_marker = format!("#[tauri::command]\npub fn {cmd}(");
+            let async_marker = format!("#[tauri::command]\npub async fn {cmd}(");
+            let idx = all_cmds
+                .find(&sync_marker)
+                .or_else(|| all_cmds.find(&async_marker))
+                .unwrap_or_else(|| panic!("missing #[tauri::command] {cmd}"));
+            let body: String = all_cmds[idx..].chars().take(600).collect();
+            assert!(
+                body.contains("AppState>"),
+                "gated command {cmd} missing AppState injection"
+            );
+            assert!(
+                body.contains("ensure_unlocked()") || body.contains("is_app_locked()"),
+                "gated command {cmd} missing lock gate check"
+            );
+        }
+
+        // 3. 全部 7 个变异入口均获取共享单飞守卫 try_acquire_verify()
+        for cmd in [
+            "app_lock_enable",
+            "app_lock_unlock",
+            "app_lock_reset_with_vault_master",
+            "app_lock_reset_destructive",
+            "app_lock_change_passphrase",
+            "app_lock_disable",
+            "app_lock_update_settings",
+        ] {
+            let marker = format!("pub async fn {cmd}(");
+            let idx = commands_rs
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing fn {cmd}"));
+            let body: String = commands_rs[idx..].chars().take(500).collect();
+            assert!(
+                body.contains("try_acquire_verify()"),
+                "{cmd} must acquire shared verify single-flight guard"
+            );
+        }
+
+        // 4. transfer_hooks 与 install_tunnels 发射点真实代码检查 locked_flag.load(Ordering::Acquire)
+        let th_idx = commands_rs
+            .find("fn transfer_hooks(")
+            .expect("transfer_hooks exists");
+        let th_body: String = commands_rs[th_idx..].chars().take(600).collect();
+        assert!(
+            th_body.contains("if locked_flag.load(Ordering::Acquire) {\n            return;\n        }"),
+            "transfer_hooks emitter must suppress emit when locked"
+        );
+        let it_idx = commands_rs
+            .find("pub fn install_tunnels(")
+            .expect("install_tunnels exists");
+        let it_body: String = commands_rs[it_idx..].chars().take(500).collect();
+        assert!(
+            it_body.contains("if locked_flag.load(Ordering::Acquire) {\n                return;\n            }"),
+            "install_tunnels emitter must suppress emit when locked"
+        );
+
+        // 5. session_open 复核槽位身份与 progress 循环内动态读锁定标志
+        let so_idx = commands_rs
+            .find("pub async fn session_open(")
+            .expect("session_open exists");
+        let so_body: String = commands_rs[so_idx..].chars().take(4200).collect();
+        assert!(so_body.contains("Arc::ptr_eq(&current, &service)"));
+        assert!(so_body.contains("while let Ok(mark) = progress_rx.try_recv() {\n            // M-3：每次发射前重新读取锁定标志，缩小并发锁屏泄漏窗口。\n            if !locked_flag.load(Ordering::Acquire)"));
+
+        // 6. SftpPopoutSlot 合并原子 meta + build 后复核标题
+        assert!(commands_rs.contains("pub struct PopoutWindowMeta"));
+        assert!(commands_rs.contains("meta: tokio::sync::Mutex<Option<PopoutWindowMeta>>"));
+        let pop_idx = commands_rs
+            .find("pub async fn sftp_popout_open(")
+            .expect("sftp_popout_open exists");
+        let pop_body: String = commands_rs[pop_idx..].chars().take(3500).collect();
+        assert!(pop_body.contains("if state.is_app_locked() {\n        let _ = window.set_title(APP_LOCK_STATIC_POPOUT_TITLE);"));
+    }
+
+    /// C-1：PBKDF2 耗时期间触发手动/自动锁定后，commit_mutation_if_unlocked 必须拒绝写盘/删盘，
+    /// 绝不修改原文件或把锁屏状态改写为未锁定。
+    #[tokio::test]
+    async fn commit_mutation_if_unlocked_rejects_after_concurrent_lock() {
+        let dir = temp_dir("commit-after-lock");
+        let state = AppState::init(&dir).expect("init");
+        let path = state.app_lock.path().to_path_buf();
+        let original_bytes = b"ORIGINAL_APP_LOCK_CONTENT";
+        std::fs::write(&path, original_bytes).expect("seed file");
+
+        // 模拟 PBKDF2 完成后已并发锁定。
+        state.app_lock.set_locked_for_test(true, true);
+        let ran_commit = Arc::new(AtomicBool::new(false));
+        let ran_commit_c = Arc::clone(&ran_commit);
+        let path_c = path.clone();
+        let res = commit_mutation_if_unlocked(
+            &state,
+            move || {
+                std::fs::write(&path_c, b"OVERWRITTEN").unwrap();
+                Ok(())
+            },
+            move || {
+                ran_commit_c.store(true, Ordering::Release);
+            },
+        )
+        .await;
+        assert_eq!(res.err().map(|e| e.code), Some(AppLockErrorCode::Locked));
+        assert!(!ran_commit.load(Ordering::Acquire));
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        assert!(state.is_app_locked());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I-4：损坏态主口令重置若 `new_passphrase` 弱/无效，原损坏 `app_lock.json` 必须完好保留且无 `.bak-corrupt-*`。
+    #[tokio::test]
+    async fn reset_with_master_corrupt_order_preserves_original_on_weak_new_passphrase() {
+        let dir = temp_dir("corrupt-order");
+        let path = dir.join(crate::app_lock::APP_LOCK_FILE_NAME);
+        let original = b"{corrupt-stay-intact";
+        std::fs::write(&path, original).expect("seed corrupt file");
+
+        let res = commit_reset_with_master_files(
+            path.clone(),
+            true,
+            None,
+            Some(Zeroizing::new("123".into())),
+            1_700_000_000_000,
+        )
+        .await;
+        assert_eq!(
+            res.err().map(|e| e.code),
+            Some(AppLockErrorCode::WeakPassphrase)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let backups = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-corrupt-"))
+            .count();
+        assert_eq!(backups, 0, "must not remove/backup corrupt file before new passphrase succeeds");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C-2：`transition_lock` 串行化锁/解锁，确保 `is_locked()` 与 `EmitGate` 状态严格一致，
+    /// 且锁定态绝不把缓冲输出冲刷出去。
+    #[tokio::test]
+    async fn transition_lock_keeps_emit_gate_consistent_with_locked_state() {
+        let dir = temp_dir("transition-consistency");
+        let state = Arc::new(AppState::init(&dir).expect("init"));
+        state.app_lock.set_locked_for_test(true, false);
+
+        // 模拟锁定切换
+        {
+            let _t = state.app_lock_transition.lock().await;
+            let _ = state.app_lock.mark_locked().unwrap();
+            let mut gate = state.emit_gate.lock().await;
+            gate.enter_buffering();
+            if let EmitGate::Buffering(buf) = &mut *gate {
+                buf.push_output(1, b"secret-output".to_vec());
+            }
+        }
+        assert!(state.is_app_locked());
+        assert!(matches!(&*state.emit_gate.lock().await, EmitGate::Buffering(_)));
+
+        // 防御性检查：即使误调用 flush 路径，locked == true 时缓冲绝不被排空。
+        {
+            let _t = state.app_lock_transition.lock().await;
+            let mut gate = state.emit_gate.lock().await;
+            if state.is_app_locked() {
+                gate.enter_buffering();
+            } else {
+                let _ = gate.take_and_go_live();
+            }
+        }
+        match &*state.emit_gate.lock().await {
+            EmitGate::Buffering(buf) => assert!(buf.total_bytes() > 0),
+            EmitGate::Live => panic!("locked state must stay Buffering"),
+        }
+
+        // 解锁切换：is_locked == false 与 EmitGate::Live 同步生效。
+        {
+            let _t = state.app_lock_transition.lock().await;
+            state.app_lock.mark_unlocked(Instant::now(), now_unix_millis());
+            let mut gate = state.emit_gate.lock().await;
+            let batch = gate.take_and_go_live();
+            assert_eq!(batch.outputs, vec![(1, b"secret-output".to_vec())]);
+        }
+        assert!(!state.is_app_locked());
+        assert!(matches!(&*state.emit_gate.lock().await, EmitGate::Live));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I4：验证 `VaultSlot::Missing` 与损坏/机器库/口令库在 `vault_recovery_snapshot` 的精确映射。
+    #[test]
+    fn vault_recovery_snapshot_maps_missing_machine_passphrase_and_corrupt() {
+        let dir = temp_dir("vault-recovery");
+        let state = AppState::init(&dir).expect("init");
+        let snap_missing = state.vault_recovery_snapshot();
+        assert_eq!(snap_missing.vault_state, "missing");
+        assert!(!snap_missing.has_vault_master);
+        assert!(!snap_missing.vault_corrupt);
+        assert_eq!(snap_missing.recovery_mode, "destructive");
+
+        // 机器库（首字节 `{`）
+        std::fs::write(dir.join("vault.json"), b"{\"machine\":true}").unwrap();
+        *state.vault.lock().unwrap() = VaultSlot::Locked;
+        let snap_machine = state.vault_recovery_snapshot();
+        assert_eq!(snap_machine.vault_state, "locked");
+        assert!(!snap_machine.has_vault_master);
+        assert!(!snap_machine.vault_corrupt);
+        assert_eq!(snap_machine.recovery_mode, "destructive");
+
+        // 空/不可读损坏 vault.json → vault_corrupt + 降级 destructive
+        std::fs::write(dir.join("vault.json"), b"").unwrap();
+        let snap_corrupt = state.vault_recovery_snapshot();
+        assert_eq!(snap_corrupt.vault_state, "locked");
+        assert!(!snap_corrupt.has_vault_master);
+        assert!(snap_corrupt.vault_corrupt);
+        assert_eq!(snap_corrupt.recovery_mode, "destructive");
+
+        // 口令库（非 `{` 首字节）
+        std::fs::write(dir.join("vault.json"), b"age-encryption.org/v1\n").unwrap();
+        let snap_pass = state.vault_recovery_snapshot();
+        assert_eq!(snap_pass.vault_state, "locked");
+        assert!(snap_pass.has_vault_master);
+        assert!(!snap_pass.vault_corrupt);
+        assert_eq!(snap_pass.recovery_mode, "master_password");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// cancel_pending_prompts 清理 hostkey 与 2FA 挂起项并向 2FA 发送 Cancel。
+    #[tokio::test]
+    async fn cancel_pending_prompts_clears_hostkey_and_cancels_two_factor() {
+        let dir = temp_dir("cancel-prompts");
+        let state = AppState::init(&dir).expect("init");
+        let (hk_tx, hk_rx) = tokio::sync::oneshot::channel();
+        state.hostkey_pending.lock().unwrap().insert(
+            "hk-1".into(),
+            PendingHostKey {
+                sender: hk_tx,
+                host: "h".into(),
+                port: 22,
+                kind: HostKeyPromptKind::First,
+                stored_fingerprint: None,
+                presented_fingerprint: "SHA256:X".into(),
+            },
+        );
+        let (tf_tx, tf_rx) = tokio::sync::oneshot::channel();
+        state.two_factor_pending.lock().unwrap().insert(
+            "tf-1".into(),
+            PendingTwoFactor {
+                challenge_id: 1,
+                info: TwoFactorPromptInfo {
+                    challenge_id: 1,
+                    name: "2FA".into(),
+                    instructions: "".into(),
+                    prompts: vec![],
+                    has_saved_totp: false,
+                    allow_saved_totp_slots: vec![],
+                    auto_attempted_failed: false,
+                },
+                sender: tf_tx,
+            },
+        );
+        state.cancel_pending_prompts();
+        assert!(state.hostkey_pending.lock().unwrap().is_empty());
+        assert!(state.two_factor_pending.lock().unwrap().is_empty());
+        assert!(hk_rx.await.is_err(), "hostkey sender dropped");
+        assert!(matches!(tf_rx.await, Ok(TwoFactorDecision::Cancel)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

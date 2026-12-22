@@ -43,6 +43,7 @@ pub const SAVE_DIALOG_TITLE: &str = "导出主机配置";
 /// 脱敏文件选择器错误（序列化为 `{ "code": "<snake_case>" }`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilePickerError {
+    AppLocked,
     Busy,
     RequiresForeground,
     Unavailable,
@@ -53,6 +54,7 @@ pub enum FilePickerError {
 impl FilePickerError {
     pub const fn code(self) -> &'static str {
         match self {
+            Self::AppLocked => "app_locked",
             Self::Busy => "busy",
             Self::RequiresForeground => "requires_foreground",
             Self::Unavailable => "unavailable",
@@ -239,7 +241,13 @@ fn main_window_hwnd(app: &tauri::AppHandle) -> isize {
 ///
 /// 返回 `Ok(None)` 表示用户取消；错误序列化为 `{ "code": "..." }`。
 #[tauri::command]
-pub async fn pick_import_file(app: tauri::AppHandle) -> Result<Option<String>, FilePickerError> {
+pub async fn pick_import_file(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::commands::AppState>,
+) -> Result<Option<String>, FilePickerError> {
+    if state.ensure_unlocked().is_err() {
+        return Err(FilePickerError::AppLocked);
+    }
     let owner = main_window_hwnd(&app);
     shared_file_picker().pick_import_file_async(owner).await
 }
@@ -253,7 +261,11 @@ pub async fn pick_import_file(app: tauri::AppHandle) -> Result<Option<String>, F
 pub async fn pick_export_file(
     app: tauri::AppHandle,
     suggested_name: Option<String>,
+    state: tauri::State<'_, crate::commands::AppState>,
 ) -> Result<Option<String>, FilePickerError> {
+    if state.ensure_unlocked().is_err() {
+        return Err(FilePickerError::AppLocked);
+    }
     let owner = main_window_hwnd(&app);
     let safe_name = sanitize_suggested_export_name(suggested_name.as_deref());
     shared_file_picker()
@@ -692,6 +704,10 @@ mod tests {
 
     #[test]
     fn error_serializes_as_snake_case_code_without_os_details() {
+        assert_eq!(
+            serde_json::to_string(&FilePickerError::AppLocked).unwrap(),
+            r#"{"code":"app_locked"}"#
+        );
         assert_eq!(
             serde_json::to_string(&FilePickerError::Busy).unwrap(),
             r#"{"code":"busy"}"#

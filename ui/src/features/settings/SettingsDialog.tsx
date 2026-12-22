@@ -94,6 +94,7 @@ import { useCursorHighlightSettings } from '../cursor/cursorHighlightSettings'
 import { useUpdateStore } from '../update/updateStore'
 import { useUpdateSettings } from '../update/updateSettings'
 import type { UpdateErrorCode } from '../update/updateClient'
+import AppLockSettingsSection from '../appLock/AppLockSettingsSection'
 
 export interface SettingsDialogProps {
   /** 是否打开；关闭即卸载并丢弃草稿。 */
@@ -2532,6 +2533,8 @@ function SettingsDialogPanel({
               {backupStatus ?? ''}
             </span>
           </SettingsSection>
+
+          <AppLockSettingsSection />
 
           <SettingsSection
             id="about"

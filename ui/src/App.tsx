@@ -20,11 +20,13 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { listen } from '@tauri-apps/api/event'
 import {
   ArrowRightLeft,
   Command,
   KeyRound,
   ListChecks,
+  Lock,
   Maximize2,
   Minus,
   Minimize2,
@@ -128,6 +130,20 @@ import { useTransferStore } from './features/sftp/transferStore'
 import { useTransferHistoryStore } from './features/sftp/transferHistory'
 import { clearPersistedPopoutViewContexts } from './features/sftp/sftpViewContext'
 import SftpPopout, { SftpPopoutInvalid } from './features/sftp/SftpPopout'
+import AppLockOverlay from './features/appLock/AppLockOverlay'
+import {
+  APP_LOCK_CHANGED_EVENT,
+  dispatchAppLockUiClose,
+  isAppLockStatusDto,
+  isAppLockedError,
+  lockApp,
+  setAppLockUpdateBusy,
+  type AppLockStatusDto,
+} from './features/appLock/api'
+import {
+  installAppLockActivityReporter,
+  useAppLockStore,
+} from './features/appLock/appLockStore'
 import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
 import QuickCommandManager from './features/quick-commands/QuickCommandManager'
@@ -365,6 +381,7 @@ export function WindowCloseController() {
   // 更新安装中：询问对话框禁用「最小化到系统托盘」并说明（安装即将退出
   // 进程，托盘无意义）；「退出」不受限。
   const updatePhase = useUpdateStore((s) => s.phase)
+  const appLocked = useAppLockStore((s) => s.status?.locked === true)
   // 模式订阅仅为触发托盘同步 effect；关闭回调读 getState() 保证最新值。
   const closeMode = useWindowCloseSettings((s) => s.mode)
   const setCloseMode = useWindowCloseSettings((s) => s.setMode)
@@ -453,6 +470,7 @@ export function WindowCloseController() {
     <CloseAskDialog
       open={closeAskOpen}
       installing={updatePhase === 'installing'}
+      lockOverlayActive={appLocked}
       onTray={handleCloseAskTray}
       onExit={handleCloseAskExit}
       onCancel={handleCloseAskCancel}
@@ -471,6 +489,11 @@ function AppShell() {
   const [vaultStatus, setVaultStatus] = useState<'loading' | 'status-error' | VaultStatus>(
     'loading',
   )
+  const appLockStatus = useAppLockStore((s) => s.status)
+  const appLockHydrated = useAppLockStore((s) => s.hydrated)
+  const appLockLoadError = useAppLockStore((s) => s.loadError)
+  const appLocked = appLockStatus?.locked === true
+  const appLockEnabled = appLockStatus?.enabled === true
   // 密钥来源（F2）：machine 时解锁覆盖层走免口令自动解锁流；快照读取失败按
   // 口令库呈现（既有解锁流兜底）。
   const [vaultKeySource, setVaultKeySource] = useState<VaultKeySource>('passphrase')
@@ -950,7 +973,16 @@ function AppShell() {
           if (pending2fa.length > 0) {
             twoFactorQueueRef.current = []
             setTwoFactorQueue([])
-            for (const entry of pending2fa) entry.respond(null, null)
+            for (const entry of pending2fa) {
+              try {
+                entry.respond(null, null)
+              } catch (error) {
+                // 锁屏触发取消导致的 app_locked 静默吞掉，绝不弹错误 toast（I3）。
+                if (!isAppLockedError(error)) {
+                  // 取消路径不弹出错误提示。
+                }
+              }
+            }
           }
           setVaultLockedNotice(t('vault.autoLockedNotice'))
           setVaultStatus(snapshot.status)
@@ -1065,12 +1097,12 @@ function AppShell() {
   }, [])
 
   useEffect(() => {
-    if (vaultStatus === 'unlocked') {
+    if (vaultStatus === 'unlocked' && !appLocked) {
       void refresh().catch(() => {})
       // 指纹缓存独立加载：失败不阻塞书签/凭证（错误由指纹格显示）。
       void refreshKnownHosts()
     }
-  }, [vaultStatus, refresh, refreshKnownHosts])
+  }, [vaultStatus, appLocked, refresh, refreshKnownHosts])
 
   // 指纹详情 / 记录列表 / 凭证库覆盖层的 Esc 关闭（S5/SEC-1）：确认对话框打开时
   // 不接管（Esc 归 ConfirmDialog 取消，避免同时关闭下层覆盖层）；系统级更新提示
@@ -2858,6 +2890,7 @@ function AppShell() {
         return
       }
       // 未解锁/解锁中不接管（口令覆盖层不是 .overlay-backdrop）。
+      if (document.querySelector('.app-lock-overlay') !== null) return
       if (document.querySelector('.vault-overlay') !== null) return
       if (guard.updatePromptOpen || guard.overviewOpen || guard.overlay !== null) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
@@ -2887,6 +2920,7 @@ function AppShell() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (document.querySelector('.app-lock-overlay') !== null) return
       if (vaultStatus !== 'unlocked') return
       // 更新提示层打开时全局键位全部让出（Esc/Enter 归提示层）。
       if (updatePromptOpen) return
@@ -2966,6 +3000,7 @@ function AppShell() {
       const guard = tabCycleGuardRef.current
       if (guard.updatePromptOpen || guard.overviewOpen) return
       // 命令面板打开时以事件时 DOM 为准（渲染闭包可能滞后一帧）。
+      if (document.querySelector('.app-lock-overlay') !== null) return
       if (document.querySelector('.quick-command-palette') !== null) return
       if (guard.overlay !== null) return
       if (document.querySelector('[role="alertdialog"]') !== null) return
@@ -2987,6 +3022,156 @@ function AppShell() {
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [])
 
+  const prevAppLockedRef = useRef<boolean>(appLocked)
+  const hasTauriRuntime =
+    typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+  // M3 B4：UpdateDialog 处于 installing 阶段时通知后端暂缓自动空闲锁屏（不阻断手动锁，I7）；
+  // 组件卸载时若仍处于 installing，必须复位 false 防卡死（I-5）。
+  const updatePhaseForLock = useUpdateStore((s) => s.phase)
+  useEffect(() => {
+    const installing = updatePhaseForLock === 'installing'
+    void setAppLockUpdateBusy(installing).catch(() => {})
+    return () => {
+      if (installing) {
+        void setAppLockUpdateBusy(false).catch(() => {})
+      }
+    }
+  }, [updatePhaseForLock])
+
+  // M3 B4：启动即查询 app_lock_status，订阅 app-lock://changed，前台恢复主动对账，
+  // 并在 enabled && !locked 时 15s 节流上报真实交互活动。
+  useEffect(() => {
+    void useAppLockStore.getState().refreshStatus()
+    const stopActivity = installAppLockActivityReporter()
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') {
+        void useAppLockStore.getState().refreshStatus()
+      }
+    }
+    const onFocus = (): void => {
+      void useAppLockStore.getState().refreshStatus()
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
+
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void listen<AppLockStatusDto>(APP_LOCK_CHANGED_EVENT, (event) => {
+      if (isAppLockStatusDto(event.payload)) {
+        useAppLockStore.getState().applyStatus(event.payload)
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => {})
+
+    return () => {
+      disposed = true
+      unlisten?.()
+      stopActivity()
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
+
+  // M3 B4：Ctrl+Shift+L 全局捕获阶段触发主动锁定（!isComposing && !altKey && !metaKey && enabled && !locked）。
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key.toLowerCase() !== 'l') return
+      if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return
+      if (event.isComposing) return
+      const status = useAppLockStore.getState().status
+      if (!status || !status.enabled || status.locked) return
+      event.preventDefault()
+      event.stopPropagation()
+      void lockApp()
+        .then((next) => {
+          if (isAppLockStatusDto(next)) {
+            useAppLockStore.getState().applyStatus(next)
+          }
+        })
+        .catch(() => {})
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [])
+
+  // M3 B4：响应锁定 / 解锁状态转换（清理覆盖层与草稿、60s 自有剪贴板、解锁后对账 transfer_list 与 tunnel_list）。
+  useEffect(() => {
+    const wasLocked = prevAppLockedRef.current
+    prevAppLockedRef.current = appLocked
+    if (appLocked && !wasLocked) {
+      dispatchAppLockUiClose()
+      void useAppLockStore.getState().clearOwnedSensitiveClipboardIfNeeded()
+      setOverlay(null)
+      setOverviewOpen(false)
+      setPaletteOpen(false)
+      setFingerprintDetail(null)
+      setPendingFingerprintForget(null)
+      setPendingKnownHostsReset(false)
+      setPendingOrphanCleanup(null)
+      setPendingCredential(null)
+      setPendingConvert(null)
+      setPendingMissingDelete(null)
+      setPendingInertCleanup(null)
+      setPendingOrphanDiagCount(null)
+      setPendingConnectBlock(null)
+
+      const pendingHostkeys = hostkeyQueueRef.current
+      if (pendingHostkeys.length > 0) {
+        hostkeyQueueRef.current = []
+        setHostkeyQueue([])
+        for (const entry of pendingHostkeys) {
+          try {
+            entry.respond(false)
+          } catch (error) {
+            if (!isAppLockedError(error)) {
+              // 静默取消，绝不弹错误 toast。
+            }
+          }
+        }
+      }
+
+      const pending2fa = twoFactorQueueRef.current
+      if (pending2fa.length > 0) {
+        twoFactorQueueRef.current = []
+        setTwoFactorQueue([])
+        for (const entry of pending2fa) {
+          try {
+            entry.respond(null, null)
+          } catch (error) {
+            if (!isAppLockedError(error)) {
+              // 静默取消，绝不弹错误 toast。
+            }
+          }
+        }
+      }
+    } else if (!appLocked && wasLocked) {
+      void useTransferStore.getState().reconcile()
+      const tunnelStore = useTunnelStore.getState()
+      const sessionIds = new Set<number>()
+      for (const key of Object.keys(tunnelStore.snapshotsBySession)) {
+        const num = Number(key)
+        if (Number.isSafeInteger(num) && num > 0) sessionIds.add(num)
+      }
+      for (const tab of useWorkspace.getState().tabs) {
+        for (const pane of tab.panes) {
+          if ('Ssh' in pane.kind && pane.sessionId !== null) {
+            const num = parseSessionId(pane.sessionId)
+            if (num !== null) sessionIds.add(num)
+          }
+        }
+      }
+      for (const sid of sessionIds) {
+        void tunnelStore.fetchSession(sid)
+      }
+      void refreshVaultStatus({ syncLocked: true })
+    }
+  }, [appLocked, refreshVaultStatus])
+
   // 最后一个页签关闭（含批量关闭/中键/关闭位/Ctrl+W）后，焦点落台账筛选框
   //（2026-12-04 裁定 U3）：主区已退回台账，焦点不得留在已卸载的页签上。
   const prevTabCountRef = useRef(tabs.length)
@@ -3004,38 +3189,134 @@ function AppShell() {
   const visibleRecoveryNotice = recoveryNoticeDismissed ? null : recoveryNotice
   const dismissRecoveryNotice = (): void => setRecoveryNoticeDismissed(true)
 
+  if (hasTauriRuntime && !appLockHydrated) {
+    return (
+      <div
+        className="app-lock-overlay"
+        role="status"
+        aria-live="polite"
+        data-testid="app-lock-loading"
+      >
+        <span className="vault-drag-strip" data-tauri-drag-region aria-hidden="true" />
+        <div className="vault-window-controls">
+          <button
+            type="button"
+            className="icon-btn app-lock-win-btn"
+            data-testid="app-lock-loading-minimize"
+            aria-label={t('vault.minimize')}
+            title={t('vault.minimize')}
+            onClick={() => void minimizeWindow()}
+          >
+            <Minus size={16} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn app-lock-win-btn"
+            data-testid="app-lock-loading-close"
+            aria-label={t('vault.exit')}
+            title={t('vault.exit')}
+            onClick={() => void closeWindow()}
+          >
+            <X size={16} strokeWidth={1.5} />
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  if (hasTauriRuntime && appLockLoadError) {
+    return (
+      <div
+        className="app-lock-overlay"
+        role="dialog"
+        aria-modal="true"
+        data-testid="app-lock-overlay"
+      >
+        <span className="vault-drag-strip" data-tauri-drag-region aria-hidden="true" />
+        <div className="vault-window-controls">
+          <button
+            type="button"
+            className="icon-btn app-lock-win-btn"
+            data-testid="app-lock-load-error-minimize"
+            aria-label={t('vault.minimize')}
+            title={t('vault.minimize')}
+            onClick={() => void minimizeWindow()}
+          >
+            <Minus size={16} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn app-lock-win-btn"
+            data-testid="app-lock-load-error-close"
+            aria-label={t('vault.exit')}
+            title={t('vault.exit')}
+            onClick={() => void closeWindow()}
+          >
+            <X size={16} strokeWidth={1.5} />
+          </button>
+        </div>
+        <div className="app-lock-card">
+          <p className="app-lock-subtitle">{t('appLock.statusLoadError')}</p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void useAppLockStore.getState().refreshStatus()}
+          >
+            {t('appLock.statusRetry')}
+          </button>
+        </div>
+      </div>
+    )
+  }
+
   if (vaultStatus === 'loading') {
     return (
-      <div className="vault-overlay">
-        <VaultWindowControls />
-        <RecoveryNoticeBar
-          notice={visibleRecoveryNotice}
-          onDismiss={dismissRecoveryNotice}
-          className="vault-recovery-notice"
-        />
-        <span className="vault-status-message" role="status" aria-live="polite">
-          {t('vault.loading')}
-        </span>
-      </div>
+      <>
+        <div
+          className="vault-overlay"
+          inert={appLocked || undefined}
+          aria-hidden={appLocked ? 'true' : undefined}
+          style={appLocked ? { visibility: 'hidden' } : undefined}
+        >
+          <VaultWindowControls />
+          <RecoveryNoticeBar
+            notice={visibleRecoveryNotice}
+            onDismiss={dismissRecoveryNotice}
+            className="vault-recovery-notice"
+          />
+          <span className="vault-status-message" role="status" aria-live="polite">
+            {t('vault.loading')}
+          </span>
+        </div>
+        {appLocked && <AppLockOverlay variant="main" />}
+      </>
     )
   }
 
   if (vaultStatus === 'status-error') {
     return (
-      <div className="vault-overlay">
-        <VaultWindowControls />
-        <RecoveryNoticeBar
-          notice={visibleRecoveryNotice}
-          onDismiss={dismissRecoveryNotice}
-          className="vault-recovery-notice"
-        />
-        <span className="vault-status-message vault-status-error" role="alert">
-          {t('vault.statusError')}
-        </span>
-        <button type="button" className="btn btn-primary" onClick={checkVaultStatus}>
-          {t('vault.recheck')}
-        </button>
-      </div>
+      <>
+        <div
+          className="vault-overlay"
+          inert={appLocked || undefined}
+          aria-hidden={appLocked ? 'true' : undefined}
+          style={appLocked ? { visibility: 'hidden' } : undefined}
+        >
+          <VaultWindowControls />
+          <RecoveryNoticeBar
+            notice={visibleRecoveryNotice}
+            onDismiss={dismissRecoveryNotice}
+            className="vault-recovery-notice"
+          />
+          <span className="vault-status-message vault-status-error" role="alert">
+            {t('vault.statusError')}
+          </span>
+          <button type="button" className="btn btn-primary" onClick={checkVaultStatus}>
+            {t('vault.recheck')}
+          </button>
+        </div>
+        {appLocked && <AppLockOverlay variant="main" />}
+      </>
     )
   }
 
@@ -3074,47 +3355,60 @@ function AppShell() {
   if (vaultStatus !== 'unlocked') {
     return (
       <>
-        <VaultOverlay
-          mode={vaultStatus === 'missing' ? 'create' : 'unlock'}
-          onUnlocked={() => {
-            setVaultLockedNotice(null)
-            setVaultStatus('unlocked')
-            void refreshVaultStatus({ syncLocked: false })
-          }}
-          keySource={vaultKeySource}
-          recoveryNotice={visibleRecoveryNotice}
-          onDismissRecoveryNotice={dismissRecoveryNotice}
-          statusNotice={vaultLockedNotice}
-          onExportHosts={handleExportHosts}
-          onImportHosts={handleImportHosts}
-          onRevealBackup={handleRevealImportBackup}
-          dataNotice={importExportNoticeNode}
-        />
-        {overlay?.type === 'importPreview' && (
-          <ImportPreviewDialog
-            open
-            zIndex={52}
-            filePath={overlay.filePath}
-            preview={overlay.preview}
-            onClose={() => setOverlay(null)}
-            onPreviewUpdated={(nextPreview) => {
-              setOverlay((prev) =>
-                prev?.type === 'importPreview'
-                  ? { ...prev, preview: nextPreview }
-                  : prev,
-              )
+        <div
+          inert={appLocked || undefined}
+          aria-hidden={appLocked ? 'true' : undefined}
+          style={appLocked ? { visibility: 'hidden' } : undefined}
+        >
+          <VaultOverlay
+            mode={vaultStatus === 'missing' ? 'create' : 'unlock'}
+            onUnlocked={() => {
+              setVaultLockedNotice(null)
+              setVaultStatus('unlocked')
+              void refreshVaultStatus({ syncLocked: false })
             }}
-            onImported={() => {
-              // 凭证库未解锁时暂不调 refresh（解锁后主流程自动刷新）。
-            }}
+            keySource={vaultKeySource}
+            recoveryNotice={visibleRecoveryNotice}
+            onDismissRecoveryNotice={dismissRecoveryNotice}
+            statusNotice={vaultLockedNotice}
+            onExportHosts={handleExportHosts}
+            onImportHosts={handleImportHosts}
+            onRevealBackup={handleRevealImportBackup}
+            dataNotice={importExportNoticeNode}
           />
-        )}
+          {overlay?.type === 'importPreview' && (
+            <ImportPreviewDialog
+              open
+              zIndex={52}
+              filePath={overlay.filePath}
+              preview={overlay.preview}
+              onClose={() => setOverlay(null)}
+              onPreviewUpdated={(nextPreview) => {
+                setOverlay((prev) =>
+                  prev?.type === 'importPreview'
+                    ? { ...prev, preview: nextPreview }
+                    : prev,
+                )
+              }}
+              onImported={() => {
+                // 凭证库未解锁时暂不调 refresh（解锁后主流程自动刷新）。
+              }}
+            />
+          )}
+        </div>
+        {appLocked && <AppLockOverlay variant="main" />}
       </>
     )
   }
 
   return (
-    <div className="app-root">
+    <>
+    <div
+      className="app-root"
+      inert={appLocked || undefined}
+      aria-hidden={appLocked ? 'true' : undefined}
+      style={appLocked ? { visibility: 'hidden' } : undefined}
+    >
       <header className="app-header" data-tauri-drag-region>
         {/* 侧栏收起开关（Round 5）：文件头左端，收起后台账占满；状态持久化。 */}
         <button
@@ -3209,6 +3503,26 @@ function AppShell() {
           >
             {theme === 'dark' ? <Moon size={16} strokeWidth={1.5} /> : <Sun size={16} strokeWidth={1.5} />}
           </button>
+          {appLockEnabled && (
+            <button
+              type="button"
+              className="icon-btn app-lock-header-btn"
+              data-testid="app-lock-btn"
+              aria-label={t('appLock.lockNowHeader')}
+              title={t('appLock.lockNowHeader')}
+              onClick={() => {
+                void lockApp()
+                  .then((next) => {
+                    if (isAppLockStatusDto(next)) {
+                      useAppLockStore.getState().applyStatus(next)
+                    }
+                  })
+                  .catch(() => {})
+              }}
+            >
+              <Lock size={16} strokeWidth={1.5} />
+            </button>
+          )}
           <button
             type="button"
             className="icon-btn"
@@ -4447,6 +4761,8 @@ function AppShell() {
         onCancel={() => setPendingKnownHostsReset(false)}
       />
     </div>
+    {appLocked && <AppLockOverlay variant="main" />}
+    </>
   )
 }
 

@@ -724,6 +724,9 @@ pub enum AppError {
     /// 端口转发隧道错误（M2b）。
     #[error("tunnel error: {0}")]
     Tunnel(String),
+    /// 应用处于锁定状态（M3 B4 Fail-Closed IPC 门禁），线格式固定 `"app_locked"`。
+    #[error("app_locked")]
+    Locked,
     /// 本地 IO 错误。
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -1050,6 +1053,21 @@ impl SessionService {
                     .await
                     .map_err(|e| AppError::Ssh(e.to_string()))
             }
+        }
+    }
+
+    /// 关闭全部活跃会话（M3 B4 联动锁库 / 破坏性重置路径使用）。
+    /// 先持短锁提取全部 id 并释放锁，再逐个执行 `close().await`。
+    pub async fn close_all(&self) {
+        let ids: Vec<SessionId> = self
+            .sessions
+            .lock()
+            .expect("session map poisoned")
+            .keys()
+            .copied()
+            .collect();
+        for id in ids {
+            let _ = self.close(id).await;
         }
     }
 
