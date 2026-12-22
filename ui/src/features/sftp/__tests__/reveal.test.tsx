@@ -75,7 +75,7 @@ beforeEach(() => {
   invokeMock.mockImplementation(
     async (command: string, args?: unknown) => {
       const params = (args ?? {}) as Record<string, unknown>
-      if (command === 'local_list_dir') return localEntries
+      if (command === 'local_list_dir') return { entries: localEntries, partial: false, skippedCount: 0 }
       if (command === 'remote_list') return remoteEntries
       if (command === 'transfer_list') return []
       if (command === 'local_reveal_path') {

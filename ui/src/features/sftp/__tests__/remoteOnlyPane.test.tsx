@@ -227,7 +227,11 @@ beforeEach(() => {
         return remoteListings[String(params.path)] ?? []
       }
       if (command === 'local_list_dir') {
-        return localListings[String(params.path)] ?? []
+        return {
+          entries: localListings[String(params.path)] ?? [],
+          partial: false,
+          skippedCount: 0,
+        }
       }
       if (command === 'transfer_list') return []
       if (command === 'transfer_add') {

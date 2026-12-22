@@ -64,7 +64,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::local_fs::{
-    LocalEntryDto, LocalProbeDto, LocalRootDto, WriteProbeError, WriteProbeFailure,
+    LocalDirListingDto, LocalProbeDto, LocalRootDto, WriteProbeError, WriteProbeFailure,
 };
 use crate::native_confirm::{
     ConfirmationService, TargetBindingAuditAction, TargetBindingAuditResult,
@@ -4727,12 +4727,14 @@ mod connection_test_owner_tests {
         host_bindings: HashMap<uuid::Uuid, HostBinding>,
         host_owned: BTreeSet<uuid::Uuid>,
     ) -> (std::path::PathBuf, AppState) {
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock before epoch")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "tktermial-conn-test-owner-{}-{nanos}",
+            "tktermial-conn-test-owner-{}-{nanos}-{seq}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -7041,10 +7043,10 @@ where
 /// 前端保留当前目录与选择。条目原样透传 `local_fs::list_dir` 的结果
 /// （含 F5 Task 1 的 `is_hidden` 标记）。
 #[tauri::command]
-pub async fn local_list_dir(path: String) -> Result<Vec<LocalEntryDto>, AppError> {
+pub async fn local_list_dir(path: String) -> Result<LocalDirListingDto, AppError> {
     let label = path.clone();
     run_blocking_local_with_timeout(&label, LOCAL_LIST_TIMEOUT, move || {
-        crate::local_fs::list_dir(&path).map_err(AppError::Io)
+        crate::local_fs::list_dir_with_partial(&path).map_err(AppError::Io)
     })
     .await
 }
@@ -14832,6 +14834,7 @@ mod local_create_dir_tests {
 #[cfg(test)]
 mod local_list_dir_async_tests {
     use super::*;
+    use crate::local_fs::LocalEntryDto;
     use std::io::ErrorKind;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -14920,7 +14923,13 @@ mod local_list_dir_async_tests {
         let list = local_list_dir(dir.to_string_lossy().into_owned())
             .await
             .expect("list real directory");
-        assert!(list.iter().any(|entry| entry.name == "a.txt"));
+        assert!(list.entries.iter().any(|entry| entry.name == "a.txt"));
+        assert!(!list.partial);
+        assert_eq!(list.skipped_count, 0);
+        let json = serde_json::to_value(&list).expect("serialize local_list_dir dto");
+        assert_eq!(json["partial"], serde_json::json!(false));
+        assert_eq!(json["skippedCount"], serde_json::json!(0));
+        assert!(json["entries"].is_array());
 
         let missing = dir.join("does-not-exist");
         let error = local_list_dir(missing.to_string_lossy().into_owned())

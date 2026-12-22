@@ -1625,7 +1625,7 @@ describe('SftpContent 真实接线（双栏）：onConflict → ConflictDialog �
   beforeEach(() => {
     addResponses.length = 0
     invokeMock.mockImplementation(async (command: string) => {
-      if (command === 'local_list_dir') return localEntries
+      if (command === 'local_list_dir') return { entries: localEntries, partial: false, skippedCount: 0 }
       if (command === 'remote_list') return remoteEntries
       if (command === 'transfer_list') return []
       if (command === 'transfer_add') {

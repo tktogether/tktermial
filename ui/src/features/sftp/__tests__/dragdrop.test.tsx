@@ -92,7 +92,7 @@ beforeEach(() => {
   })
   homeMock.mockResolvedValue(HOME)
   invokeMock.mockImplementation(async (command: string) => {
-    if (command === 'local_list_dir') return localEntries
+    if (command === 'local_list_dir') return { entries: localEntries, partial: false, skippedCount: 0 }
     if (command === 'remote_list') return remoteEntries
     if (command === 'transfer_add') {
       const next = transferResponses.shift()

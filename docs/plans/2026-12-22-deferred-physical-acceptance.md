@@ -1,0 +1,81 @@
+# 后续补测清单（物理桌面复核 & 外部 OpenSSH 主机 B）
+
+- 日期：2026-12-22
+- 目的：集中登记 Phase 0 收口（SEC-1、M2c B2-B1、M2c B2-B2、M2b、F5 Task 2–6 / B2-A）中已完成代码与自动化/隔离回环验收、仅剩**人工物理桌面操作**或**外部真实 OpenSSH 主机 B**的补测项。
+- 原则：下列项目未独立复核闭环前，在 [foundation.md](file:///e:/Projects/TKtermial/docs/ops/foundation.md) 与各自验收报告中均**保持 `⚠️` / `BLOCKED`**，不得提前标 `PASS`。
+
+---
+
+## 一、人工物理桌面复核项（约 10–15 分钟，可一次性集中执行）
+
+### 1. M2c B2-B2 — `IE-W5` 资源管理器物理聚焦与高亮
+- 关联报告：[2026-12-21-m2c-import-export-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-21-m2c-import-export-report.md)
+- 已通过部分：原子备份 `bookmarks.json.bak-import-<unix_ms>` 生成、锁定态 `VaultOverlay` 三按钮可见、`vault_list_backups` 与 `local_reveal_path` 返回 `Ok`、锁定态 `ImportPreviewDialog` `zIndex={52}`、手工拷回恢复可用。
+- **待补测步骤**：在已锁定凭证库且存在 `bookmarks.json.bak-import-*` 的隔离实例中，点击 `VaultOverlay` 底部「定位备份」，人工目视确认 Windows 资源管理器窗口弹出至前台并高亮选中最新备份文件。
+
+### 2. SEC-1 — 物理关闭与销毁竞态
+- 关联报告：[2026-12-21-sec1-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-21-sec1-report.md)
+- 已通过部分：自动化真机 Round 1–3 已闭环 `W1`（`Esc` + `WM_CLOSE`）、`W2`（D5 取消不覆写旧秘密）、`W3`（完整 PTY `ok: true`）、`W4`（真实 `age` v1 夹具升级 + `bak-sec1-*` SHA-256 一致）、`W5`、`W6`（后台拒弹 + 并发 `Busy`）、`W7`（Ed25519 `ok: true`）、`W8`（210 字符前缀无截断 + 同形警示 + bidi 拒弹）、`bak-orphan-*`。
+- **待补测步骤**：
+  - [ ] `W1`：真人鼠标点击原生确认框右上角 `×`，确认返回取消且零写入；
+  - [ ] `W6`：原生 `MessageBoxW` 打开期间触发主窗口关闭/销毁，确认无崩溃、无悬挂弹窗、无数据损坏。
+
+### 3. M2c B2-B1 — 快捷命令与命令面板物理交互
+- 关联报告：[2026-12-04-m2c-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-04-m2c-report.md)
+- **待补测步骤**：
+  - [ ] 物理按键 `Ctrl+Shift+P` 唤起命令面板（且不向 PTY 透传）；
+  - [ ] 中文 IME 组合态输入与 `Esc` 行为；
+  - [ ] WebView2 剪贴板插件失败/权限路径；
+  - [ ] 多行快捷命令发送到真实 PTY；
+  - [ ] 屏幕阅读器朗读核查；
+  - [ ] 命令面板与管理弹窗真实窗口逐屏视觉复核。
+
+### 4. M2b — 物理按键补充确认（非阻塞，回环 `PF-W1..W8` 已全通）
+- 关联报告：[2026-12-22-m2b-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-22-m2b-report.md)
+- **待补测步骤**：
+  - [ ] 物理按键 `Ctrl+Shift+U` 在 WebView2/xterm.js 中直达右侧「隧道」面板且不向 PTY 写入原始字节（合成事件已通过）。
+
+### 5. F5 Task 5 / 5a / 6 / 全局浅色 / WebView2 原生边界
+- 关联计划：[2026-11-24-file-management-f5.md](file:///e:/Projects/TKtermial/docs/plans/2026-11-24-file-management-f5.md)
+- **待补测步骤**：
+  - [ ] OS 缩放 `100% / 125% / 150% / 200%`（注明 `200%` 在 `1920×1080` 可能超出工作区限制）；
+  - [ ] 主窗口最大化 / 还原 / 全屏往返、侧栏 `280px` 视觉、`popout` `720×480` 往返与 `80×24` `SIGWINCH`；
+  - [ ] 物理 `Ctrl+R / P / U / N / T / W / F` 终端快捷键传播与原生 autofill 外观；
+  - [ ] 真实 Windows 资源管理器拖入上传（含空格 / 逗号路径）与拖动滚动；
+  - [ ] `1k / 10k / 50k` 大目录虚拟滚动体感与离线 UNC 超时表现；
+  - [ ] 设置页真实像素、长路径、`alertdialog` 叠放与关闭回焦；
+  - [ ] 浅 / 深双主题最终逐屏视觉对比度终检。
+
+---
+
+## 二、外部真实 OpenSSH 主机 B 补测项
+
+### 1. M2b — `PF-EXT-B`
+- 关联报告：[2026-12-22-m2b-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-22-m2b-report.md)
+- 前置条件：一台可达的真实外部 OpenSSH 主机 B，且 `sshd_config` 启用 `AllowTcpForwarding yes`。
+- **待补测步骤**：
+  - [ ] 实测 `-L`（本地转发访问远端服务）；
+  - [ ] 实测 `-D`（`curl --socks5-hostname` 确认零客户端 DNS 泄漏）；
+  - [ ] 实测 `-R`（固定端口与 `0` 端口，`bind_host` 覆盖 `127.0.0.1` / `localhost` / `0.0.0.0` / `::`），核对 OpenSSH 返回的 `forwarded-tcpip` `connected_address` 与客户端注册表 key 匹配情况；
+  - [ ] 记录 `GatewayPorts` 行为与拒绝提示。
+
+### 2. F5 Task 4 / B2-A — `T2b`（真实 sshd）
+- 关联计划：[2026-12-04-phase0-closeout.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-04-phase0-closeout.md)
+- **待补测步骤**：
+  - [ ] 真实 sshd POSIX 权限展示（`mode`/`uid`/`gid`）；
+  - [ ] `chmod` 成功、非法与服务器拒绝路径；
+  - [ ] 远端 symlink 目录/文件不递归跟随与徽标展示；
+  - [ ] 远端目录删除失败对账与重试；
+  - [ ] `SHA256` 校验成功 / mismatch / `.part` 与带宽限速真实链路吞吐；
+  - [ ] 交互式 sshd 配合 `SEC-1` 目标绑定真机复测。
+
+---
+
+## 三、跨阶段已知观察项（非 Phase 0 阻塞）
+
+1. **`StoreDoc`（`bookmarks.json`）无顶层 `schema_version` / 未知字段保真**：降级回 `v0.1.0` 前旧版本并保存任何书签会静默丢弃 `tunnels`；计划在 **Phase 1（同步地基）** 随 schema 版本化统一解决。
+2. **`release` 构建默认未注册 `tauri_plugin_log`**：SEC-1 `target_binding` 审计日志在 release 构建下无磁盘落地（可在后续发布加固中评估）。
+3. **M2d 延后项**：按 `2026-12-04-phase0-closeout.md` R-12 延后（延迟徽标、最近/常用、拖拽排序、多选批量开标签、screen/tmux 矩阵、字体子集化、code-split 等）。
+4. **M2b 非阻塞 Minor**：`results.json` 中 `PF-W7.evidence.local_tab_check` 建议合并 `local_tab_check.json`；`1024px` 既有底栏 `主机:端口`/`认证` 省略号截断（非隧道面板问题）。
+5. **Phase 0 非阻塞 Minor**：`sftpPopout.test.tsx:384,446` 缩进 2 空格差异；`.sftp-partial-notice` 暗色对比度 `4.52:1`（刚好过 AA `4.5:1`）。
+6. **SEC-1 边界（保持显式声明）**：不宣称抵御被攻陷 WebView；`SEC-2`（共享凭证无目标绑定）、`SEC-3`（本机 shell / 删备份无原生确认）、`D8`（DPAPI CurrentUser 同账户可读）维持既定边界。

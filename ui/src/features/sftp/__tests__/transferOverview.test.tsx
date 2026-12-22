@@ -199,7 +199,8 @@ beforeEach(() => {
   invokeMock.mockReset()
   invokeMock.mockImplementation(async (command: string) => {
     if (command === 'transfer_list') return []
-    if (command === 'remote_list' || command === 'local_list_dir') return []
+    if (command === 'remote_list') return []
+    if (command === 'local_list_dir') return { entries: [], partial: false, skippedCount: 0 }
     return undefined
   })
   listenMock.mockReset()

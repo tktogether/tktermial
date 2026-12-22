@@ -324,7 +324,7 @@ select.input {
 }
 .close-ask-cancel { flex-shrink: 0; }
 .close-ask-remember { font-size: 12px; color: var(--note-text); }
-.close-ask-remember input[type='checkbox'] { margin-top: 0; }
+.close-ask-remember input[type='checkbox'] { margin-top: 0; accent-color: var(--accent); }
 
 /* 「关闭主窗口时」三选项（F3）：无固定宽度按内容自适应（选项多于二选一组），
  * 选项内边距与主题/闪烁组保持同一呼吸感。 */
@@ -2167,6 +2167,17 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-cleanup-notice.success { color: var(--green-text); }
 .sftp-cleanup-notice.partial { color: var(--danger-text); }
+
+/* 本地目录部分读取失败提示（F5 Task 2）：保留可读条目浏览，提示跳过计数。 */
+.sftp-partial-notice {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  border-left: 3px solid var(--warn);
+  background: var(--cell);
+  color: var(--warn);
+  font: 12px/1.5 var(--font-ui);
+}
 
 .part-cleanup-dialog {
   width: min(560px, calc(100vw - 32px));

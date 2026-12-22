@@ -957,6 +957,7 @@
     "localPane": "本地",
     "remotePane": "远端主机",
     "localLoadError": "本地目录读取失败：{{reason}}",
+    "localPartialNotice": "部分条目无法读取，已跳过 {{count}} 项（可重试或检查权限）。",
     "localHomeError": "无法确定用户主目录：{{reason}}",
     "localPathInput": "本地路径输入",
     "localPathEmpty": "路径不能为空",

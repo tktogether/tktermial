@@ -1,6 +1,7 @@
 # 文件管理后续 backlog（2026-11-23，用户确认）
 
 - 状态：已确认纳入规划；**不在 M2a 验收范围**。T12 实机验收与 Task 15（名称/修改时间排序）收口后，按切片细化、派发实现。
+- 边界（2026-11-24）：backlog 只收增强、未来平台、可选性能与打磨；主流程/平台基础/安全恢复缺口为 `Foundation gap`，建立阻塞 Task，不得写入本文件作为后续。
 - 关联：`docs/specs/2026-11-22-tktermial-m2-design.md` §4.3/§6、`docs/plans/2026-11-22-tktermial-m2a.md` Task 15。
 - 原则：显示完整第一；术语“主机”；跨会话状态隔离；破坏性操作必须有可执行恢复入口；不引入原生弹窗。
 
@@ -49,6 +50,7 @@
 - 远端目录树（懒加载）+ 面包屑/列表共存；大树不一次性展开。
 - 拖拽排序仅用于文件列表排序（Task 15），不得与传输拖拽混淆。
 - 本地路径导航：提供盘符/路径跳转；识别 junction/symlink 目录（当前 `DirEntry::metadata` 不跟随 reparse，`is_dir=false`，无法进入）（T12 复测观察）。
+  - **2026-11-24 提升为地基缺口，不再留在 backlog**：本地文件栏只从 `homeDir()` 起步、只有当前盘符根面包屑/目录行，无法进入 D/E；`local_list_dir` 本身可读其他盘。已转为 F5 Task 0（`local_list_roots` + 盘符选择 + 可编辑路径），F5 Task 0 未完成不得进入 M2。本地 junction/symlink 识别已在 F4 Task 2 处理；远端 `RemoteEntry.is_symlink` 仍缺，登记 F5 Task 4。
 
 ## F5 搜索、性能与安全（P2/P3）
 

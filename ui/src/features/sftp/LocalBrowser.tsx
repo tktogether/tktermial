@@ -121,12 +121,14 @@ import {
   createBatchConflictHandler,
   enqueueTransferWithConflict,
   listLocalDirectory,
+  listLocalDirectoryWithPartial,
   listLocalRoots,
   mkdirRemote,
   remotePathExists,
   revealLocalPath,
   setLocalReadonly,
   type ConflictHandler,
+  type LocalDirListing,
   type LocalEntry,
   type LocalRoot,
   type TransferAddResult,
@@ -372,6 +374,22 @@ function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
+function isValidLocalDirListing(value: unknown): value is LocalDirListing {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return (
+    Array.isArray(record.entries) &&
+    typeof record.partial === 'boolean' &&
+    typeof record.skippedCount === 'number' &&
+    Number.isInteger(record.skippedCount) &&
+    record.skippedCount >= 0
+  )
+}
+
+function normalizeSkippedCount(listing: LocalDirListing): number {
+  return listing.partial && listing.skippedCount > 0 ? listing.skippedCount : 0
+}
+
 type LocalBrowserViewProps = LocalBrowserProps & { contextKey: string }
 
 function LocalBrowserView({
@@ -392,6 +410,7 @@ function LocalBrowserView({
     return savedPath === undefined || savedPath === '' ? null : savedPath
   })
   const [entries, setEntries] = useState<LocalEntry[]>([])
+  const [partialSkippedCount, setPartialSkippedCount] = useState(0)
   const [loading, setLoading] = useState(true)
   const [homeError, setHomeError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -456,9 +475,11 @@ function LocalBrowserView({
   // 盘符读取序号：关闭菜单/重新打开/刷新后丢弃晚到结果。
   const rootsSeqRef = useRef(0)
   // 路径输入预检成功后的目录列表：navigate 直接消费，避免重复拉取。
-  const prefetchedRef = useRef<{ target: string; entries: LocalEntry[] } | null>(
-    null,
-  )
+  const prefetchedRef = useRef<{
+    target: string
+    entries: LocalEntry[]
+    skippedCount: number
+  } | null>(null)
   const rootButtonRef = useRef<HTMLButtonElement | null>(null)
   const rootMenuRef = useRef<HTMLDivElement | null>(null)
   const rootMenuListRef = useRef<HTMLDivElement | null>(null)
@@ -669,29 +690,33 @@ function LocalBrowserView({
     if (prefetched !== null && prefetched.target === path) {
       prefetchedRef.current = null
       setEntries(prefetched.entries)
+      setPartialSkippedCount(prefetched.skippedCount)
       setError(null)
       setLoading(false)
       return () => {
         active = false
       }
     }
-    listLocalDirectory(path).then(
-      (list) => {
+    listLocalDirectoryWithPartial(path).then(
+      (listing) => {
         if (!active) return
         // 线格式异常不把英文内部串暴露给用户（i18n 文案 + title 同文）。
-        if (!Array.isArray(list)) {
+        if (!isValidLocalDirListing(listing)) {
           setEntries([])
+          setPartialSkippedCount(0)
           setError(t('sftp.invalidResponse'))
           setLoading(false)
           return
         }
-        setEntries(list)
+        setEntries(listing.entries)
+        setPartialSkippedCount(normalizeSkippedCount(listing))
         setError(null)
         setLoading(false)
       },
       (reason: unknown) => {
         if (!active) return
         setEntries([])
+        setPartialSkippedCount(0)
         setError(errorText(reason))
         setLoading(false)
       },
@@ -1118,7 +1143,10 @@ function LocalBrowserView({
   /** 切换目录（清空旧列表与错误；同路径点击不重复拉取）。
    * `preloaded` 为路径输入预检成功的列表（复用结果，避免二次读取）。
    * 任何导航都会使进行中的路径预检失效，防止晚到结果覆盖新目录。 */
-  const navigate = (next: string, preloaded?: LocalEntry[]): void => {
+  const navigate = (
+    next: string,
+    preloaded?: { entries: LocalEntry[]; skippedCount: number },
+  ): void => {
     pathSubmitSeqRef.current += 1
     pathBusyRef.current = false
     pathInflightTargetRef.current = null
@@ -1130,7 +1158,9 @@ function LocalBrowserView({
       return
     }
     prefetchedRef.current =
-      preloaded === undefined ? null : { target, entries: preloaded }
+      preloaded === undefined
+        ? null
+        : { target, entries: preloaded.entries, skippedCount: preloaded.skippedCount }
     // 路径写回当前上下文；新目录从顶部开始，旧滚动不再恢复。
     // 名称过滤随目录切换清空（新目录沿用旧过滤会只剩空态）；隐藏开关是
     // 显示偏好，跨目录保留。
@@ -1159,6 +1189,7 @@ function LocalBrowserView({
     setReadonlyError(null)
     setCleanupNotice(null)
     setBatchNotice(null)
+    setPartialSkippedCount(0)
     setEntries([])
     setPath(target)
   }
@@ -1193,10 +1224,10 @@ function LocalBrowserView({
     pathInflightTargetRef.current = target
     setPathBusy(true)
     try {
-      const list = await listLocalDirectory(target)
+      const listing = await listLocalDirectoryWithPartial(target)
       if (!mountedRef.current || seq !== pathSubmitSeqRef.current) return
       // 线格式异常同样不切换目录；沿用目录列表的 i18n 文案。
-      if (!Array.isArray(list)) {
+      if (!isValidLocalDirListing(listing)) {
         setPathError(t('sftp.invalidResponse'))
         return
       }
@@ -1204,7 +1235,10 @@ function LocalBrowserView({
       pathInflightTargetRef.current = null
       setPathBusy(false)
       setPathDraft(target)
-      navigate(target, list)
+      navigate(target, {
+        entries: listing.entries,
+        skippedCount: normalizeSkippedCount(listing),
+      })
     } catch (reason) {
       if (!mountedRef.current || seq !== pathSubmitSeqRef.current) return
       setPathError(
@@ -1332,6 +1366,7 @@ function LocalBrowserView({
     setLoading(true)
     setError(null)
     setHomeError(null)
+    setPartialSkippedCount(0)
     setReloadToken((token) => token + 1)
   }
 
@@ -2098,6 +2133,17 @@ function LocalBrowserView({
                   deleted: cleanupNotice.deleted,
                   failed: cleanupNotice.failed,
                 })}
+        </div>
+      )}
+
+      {!loading && failure === null && partialSkippedCount > 0 && (
+        <div
+          className="sftp-partial-notice"
+          data-testid="local-partial-notice"
+          role="status"
+          aria-live="polite"
+        >
+          {t('sftp.localPartialNotice', { count: partialSkippedCount })}
         </div>
       )}
 

@@ -50,6 +50,19 @@ pub struct LocalEntryDto {
     pub is_readonly: bool,
 }
 
+/// 本地目录列表结果（F5 Task 2）：保留可读条目，并上报因读取或元数据
+/// 失败而未完整读取的条目数量，避免部分失败被静默吞掉。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDirListingDto {
+    /// 成功读取（或保留保守降级属性）的条目，保持目录优先、名称升序。
+    pub entries: Vec<LocalEntryDto>,
+    /// 是否存在读取或元数据错误（`skipped_count > 0`）。
+    pub partial: bool,
+    /// 读取迭代错误或元数据不可读的条目计数。
+    pub skipped_count: usize,
+}
+
 /// 本地根（F5 Task 0）：Windows 盘符或 POSIX 文件系统根。
 ///
 /// `name` 是工具栏展示用的短名（`C:` / `/`），`path` 是可直接导航的根
@@ -199,25 +212,30 @@ fn attributes_from_metadata(path: &Path, link_metadata: std::fs::Metadata) -> En
 /// 2. `DirEntry::file_type()`（仍不跟随链接）：目录按链接类保守标记，
 ///    防止元数据缺失时递归上传穿透未知 reparse point；
 /// 3. 全部失败：保留条目为“未知非目录 + 链接类”，只展示名称，不参与递归。
+///
+/// 返回 `(attributes, metadata_failed)`：仅当主 `symlink_metadata` 与
+/// `DirEntry::metadata()` 均失败时 `metadata_failed` 为 `true`（即确实存在
+/// 元数据读取错误）；Windows WSL/SMB 经 `DirEntry::metadata()` 成功取到
+/// 缓存属性时不计为部分失败。
 fn describe_entry<F, G>(
     path: &Path,
     link_metadata: std::io::Result<std::fs::Metadata>,
     fallback_metadata: F,
     fallback_file_type: G,
-) -> EntryAttributes
+) -> (EntryAttributes, bool)
 where
     F: FnOnce() -> std::io::Result<std::fs::Metadata>,
     G: FnOnce() -> std::io::Result<std::fs::FileType>,
 {
     match link_metadata {
-        Ok(metadata) => attributes_from_metadata(path, metadata),
+        Ok(metadata) => (attributes_from_metadata(path, metadata), false),
         Err(primary_error) => {
             log::warn!(
                 "local entry metadata unavailable path={} error={primary_error}",
                 path.display()
             );
             match fallback_metadata() {
-                Ok(metadata) => attributes_from_metadata(path, metadata),
+                Ok(metadata) => (attributes_from_metadata(path, metadata), false),
                 Err(metadata_error) => {
                     log::warn!(
                         "local entry fallback metadata unavailable path={} error={metadata_error}",
@@ -226,40 +244,129 @@ where
                     match fallback_file_type() {
                         Ok(file_type) => {
                             let is_dir = file_type.is_dir();
-                            EntryAttributes {
-                                is_dir,
-                                is_file: file_type.is_file(),
-                                size: 0,
-                                mtime_secs: None,
-                                // 无法排除 reparse point：目录按链接类处理，
-                                // 避免递归跟随未知链接。
-                                is_symlink: file_type.is_symlink() || is_dir,
-                                // 属性不可读：隐藏标记缺失，名称规则仍生效。
-                                is_hidden: false,
-                                // 属性不可读：只读标记缺失，按可写展示。
-                                is_readonly: false,
-                            }
+                            (
+                                EntryAttributes {
+                                    is_dir,
+                                    is_file: file_type.is_file(),
+                                    size: 0,
+                                    mtime_secs: None,
+                                    // 无法排除 reparse point：目录按链接类处理，
+                                    // 避免递归跟随未知链接。
+                                    is_symlink: file_type.is_symlink() || is_dir,
+                                    // 属性不可读：隐藏标记缺失，名称规则仍生效。
+                                    is_hidden: false,
+                                    // 属性不可读：只读标记缺失，按可写展示。
+                                    is_readonly: false,
+                                },
+                                true,
+                            )
                         }
                         Err(type_error) => {
                             log::warn!(
                                 "local entry file type unavailable path={} error={type_error}",
                                 path.display()
                             );
-                            EntryAttributes {
-                                is_dir: false,
-                                is_file: false,
-                                size: 0,
-                                mtime_secs: None,
-                                is_symlink: true,
-                                is_hidden: false,
-                                is_readonly: false,
-                            }
+                            (
+                                EntryAttributes {
+                                    is_dir: false,
+                                    is_file: false,
+                                    size: 0,
+                                    mtime_secs: None,
+                                    is_symlink: true,
+                                    is_hidden: false,
+                                    is_readonly: false,
+                                },
+                                true,
+                            )
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// 聚合目录迭代结果并统计部分失败：纯函数，便于在不创建不可删除 ACL
+/// 目录的前提下覆盖 `read_dir` 迭代错误与元数据错误分支。
+fn collect_dir_listing<T, I, F>(
+    path: &Path,
+    iter: I,
+    mut build: F,
+) -> LocalDirListingDto
+where
+    I: IntoIterator<Item = std::io::Result<T>>,
+    F: FnMut(T) -> (LocalEntryDto, bool),
+{
+    let mut entries = Vec::new();
+    let mut skipped_count = 0usize;
+    for item in iter {
+        let item = match item {
+            Ok(item) => item,
+            Err(error) => {
+                log::warn!(
+                    "local directory entry unavailable path={} error={error}",
+                    path.display()
+                );
+                skipped_count += 1;
+                continue;
+            }
+        };
+        let (entry, metadata_failed) = build(item);
+        if metadata_failed {
+            skipped_count += 1;
+        }
+        entries.push(entry);
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    LocalDirListingDto {
+        entries,
+        partial: skipped_count > 0,
+        skipped_count,
+    }
+}
+
+/// 列出本地目录内容（含部分失败标记与跳过计数）。
+///
+/// 目录优先，其后按名称大小写不敏感升序（稳定排序，与远端 `list_dir` 同一
+/// 呈现规则）。不会返回 `.` / `..`。路径不存在或不可读时返回底层 IO 错误
+/// （调用方不得把失败当成空目录）。
+///
+/// 单个目录项的迭代错误或元数据读取失败（主 `symlink_metadata` 与
+/// `DirEntry::metadata()` 均失败）会计入 `skipped_count` 并置 `partial = true`，
+/// 其余可读条目仍正常返回。
+pub fn list_dir_with_partial(path: impl AsRef<Path>) -> std::io::Result<LocalDirListingDto> {
+    let path = path.as_ref();
+    let listing = collect_dir_listing(path, std::fs::read_dir(path)?, |entry| {
+        let entry_path = entry.path();
+        let (attributes, metadata_failed) = describe_entry(
+            &entry_path,
+            std::fs::symlink_metadata(&entry_path),
+            || entry.metadata(),
+            || entry.file_type(),
+        );
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // 隐藏 = 名称以 `.` 开头，或（Windows）HIDDEN/SYSTEM 属性。
+        let is_hidden = attributes.is_hidden || is_dot_name(&name);
+        (
+            LocalEntryDto {
+                name,
+                path: entry_path.to_string_lossy().into_owned(),
+                is_dir: attributes.is_dir,
+                is_file: attributes.is_file,
+                size: attributes.size,
+                mtime_secs: attributes.mtime_secs,
+                is_symlink: attributes.is_symlink,
+                is_hidden,
+                is_readonly: attributes.is_readonly,
+            },
+            metadata_failed,
+        )
+    });
+    Ok(listing)
 }
 
 /// 列出本地目录内容：目录优先，其后按名称大小写不敏感升序（稳定排序，
@@ -273,48 +380,7 @@ where
 /// 不依赖本函数的原始顺序。路径不存在或不可读时返回底层 IO 错误（调用方
 /// 不得把失败当成空目录）。
 pub fn list_dir(path: impl AsRef<Path>) -> std::io::Result<Vec<LocalEntryDto>> {
-    let path = path.as_ref();
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(path)? {
-        // 单个目录项读取错误跳过并记录，不让一个坏项拖垮整个目录。
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                log::warn!(
-                    "local directory entry unavailable path={} error={error}",
-                    path.display()
-                );
-                continue;
-            }
-        };
-        let entry_path = entry.path();
-        let attributes = describe_entry(
-            &entry_path,
-            std::fs::symlink_metadata(&entry_path),
-            || entry.metadata(),
-            || entry.file_type(),
-        );
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // 隐藏 = 名称以 `.` 开头，或（Windows）HIDDEN/SYSTEM 属性。
-        let is_hidden = attributes.is_hidden || is_dot_name(&name);
-        entries.push(LocalEntryDto {
-            name,
-            path: entry_path.to_string_lossy().into_owned(),
-            is_dir: attributes.is_dir,
-            is_file: attributes.is_file,
-            size: attributes.size,
-            mtime_secs: attributes.mtime_secs,
-            is_symlink: attributes.is_symlink,
-            is_hidden,
-            is_readonly: attributes.is_readonly,
-        });
-    }
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok(entries)
+    list_dir_with_partial(path).map(|listing| listing.entries)
 }
 
 /// Windows：拒绝任何已存在的链接类路径分量（符号链接/junction/mount point），
@@ -1358,12 +1424,13 @@ mod tests {
         let file = dir.join("a.txt");
         std::fs::write(&file, b"abc").expect("write file");
 
-        let attributes = describe_entry(
+        let (attributes, metadata_failed) = describe_entry(
             &file,
             Err(denied()),
             || std::fs::metadata(&file),
             || Err(std::io::Error::other("file type fallback must not run")),
         );
+        assert!(!metadata_failed, "cached metadata fallback succeeded");
         assert!(!attributes.is_dir, "regular file not a directory");
         assert_eq!(attributes.size, 3);
         assert!(!attributes.is_symlink);
@@ -1382,24 +1449,26 @@ mod tests {
 
         let file_type =
             |path: &Path| std::fs::symlink_metadata(path).map(|metadata| metadata.file_type());
-        let file_attributes = describe_entry(
+        let (file_attributes, file_meta_failed) = describe_entry(
             &file,
             Err(denied()),
             || Err(std::io::Error::other("no cached metadata")),
             || file_type(&file),
         );
+        assert!(file_meta_failed, "metadata errors must flag partial");
         assert!(!file_attributes.is_dir);
         assert!(file_attributes.is_file, "regular file type kept");
         assert!(!file_attributes.is_symlink);
         assert_eq!(file_attributes.size, 0);
         assert_eq!(file_attributes.mtime_secs, None);
 
-        let dir_attributes = describe_entry(
+        let (dir_attributes, dir_meta_failed) = describe_entry(
             &sub,
             Err(denied()),
             || Err(std::io::Error::other("no cached metadata")),
             || file_type(&sub),
         );
+        assert!(dir_meta_failed, "metadata errors must flag partial");
         assert!(dir_attributes.is_dir);
         assert!(!dir_attributes.is_file, "directory is not is_file");
         // 无法读取属性时目录按链接类保守处理，递归上传不得穿透未知链接。
@@ -1411,16 +1480,59 @@ mod tests {
 
     #[test]
     fn describe_entry_keeps_unknown_entry_as_non_directory_link() {
-        let attributes = describe_entry(
+        let (attributes, metadata_failed) = describe_entry(
             Path::new("unknown-entry"),
             Err(denied()),
             || Err(denied()),
             || Err(denied()),
         );
+        assert!(metadata_failed, "all metadata paths failed");
         assert!(!attributes.is_dir);
         assert!(attributes.is_symlink);
         assert_eq!(attributes.size, 0);
         assert_eq!(attributes.mtime_secs, None);
+    }
+
+    #[test]
+    fn collect_dir_listing_counts_iter_and_metadata_errors_and_serializes_camel_case() {
+        let make_entry = |name: &str, is_dir: bool| LocalEntryDto {
+            name: name.to_string(),
+            path: format!("C:\\test\\{name}"),
+            is_dir,
+            is_file: !is_dir,
+            size: 0,
+            mtime_secs: None,
+            is_symlink: false,
+            is_hidden: false,
+            is_readonly: false,
+        };
+
+        let items = vec![
+            Ok((make_entry("z.txt", false), false)),
+            Err(denied()),
+            Ok((make_entry("docs", true), false)),
+            Ok((make_entry("a-degraded.txt", false), true)),
+        ];
+        let listing = collect_dir_listing(Path::new("C:\\test"), items, |entry| entry);
+        assert!(listing.partial);
+        assert_eq!(listing.skipped_count, 2);
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["docs", "a-degraded.txt", "z.txt"]);
+
+        let json = serde_json::to_value(&listing).expect("serialize listing");
+        assert_eq!(json["partial"], serde_json::json!(true));
+        assert_eq!(json["skippedCount"], serde_json::json!(2));
+        assert!(json["entries"].is_array());
+        assert!(json.get("skipped_count").is_none());
+
+        let clean = collect_dir_listing(
+            Path::new("C:\\test"),
+            vec![Ok((make_entry("ok.txt", false), false))],
+            |entry| entry,
+        );
+        assert!(!clean.partial);
+        assert_eq!(clean.skipped_count, 0);
+        assert_eq!(clean.entries.len(), 1);
     }
 
     // —— F5 Task 3：系统拖入探测与“在资源管理器中显示”校验 ——

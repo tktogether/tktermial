@@ -169,7 +169,11 @@ beforeEach(() => {
           failures.delete(failureKey)
           throw reason
         }
-        return localListings[path] ?? []
+        return {
+          entries: localListings[path] ?? [],
+          partial: false,
+          skippedCount: 0,
+        }
       }
       if (command === 'remote_list') {
         const path = String(record.path ?? '')

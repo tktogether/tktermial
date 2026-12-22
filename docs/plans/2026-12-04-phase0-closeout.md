@@ -64,3 +64,4 @@ T0 → T1 → T2a → T2b → T3；T2 发现 Important/Foundation 先修；计�
 - F1-R3（目标校验未要求 `bookmark.credential_id == Some(id)`）并入 SEC-1。
 - F2 测试顺序用例（目标不匹配 + 索引缺失）并入 SEC-1；F3 既有 `tcp_keepalive` 挂起登记测试稳定任务。
 - T1 可在 SEC-1 设计前执行；T2b 远程验收不得把 host-owned 凭证目标绑定列为 PASS，保持 ⚠️。
+- **2026-12-21 SEC-1 进度更新**：D1–D8 已获用户批准；Task 1–5 代码与双门禁评审均已通过；Task 6 终审检出的 `save.ts` 取消目标确认前先覆写旧秘密缺陷（Important #1）及 5 份收口文档（Important #2）均已修复并经 scoped 独立复审 Approved，五条无窗口固定门禁全绿（544 Rust passed / 2009 UI passed / 0 lint error / 0 clippy warn；证据见 `docs/plans/2026-12-21-sec1-report.md`）。仅剩 **W1–W8 真实窗口验收为 `BLOCKED`**，故 R-B2-A-13 与 Phase 0 仍保持 `⚠️`，不宣称完成。

@@ -13,6 +13,7 @@ import {
   doneEventName,
   enqueueTransferWithConflict,
   listLocalDirectory,
+  listLocalDirectoryWithPartial,
   listLocalRoots,
   listRemoteDirectory,
   listTransfers,
@@ -256,9 +257,11 @@ describe('SFTP 浏览命令', () => {
       remotePath: '/home/user/a.bin',
     })
 
-    invokeMock.mockResolvedValueOnce([
-      { name: 'a.bin', path: 'C:/tmp/a.bin', is_dir: false, size: 12 },
-    ])
+    invokeMock.mockResolvedValueOnce({
+      entries: [{ name: 'a.bin', path: 'C:/tmp/a.bin', is_dir: false, size: 12 }],
+      partial: false,
+      skippedCount: 0,
+    })
     const local = await listLocalDirectory('C:/tmp')
     expect(invokeMock).toHaveBeenNthCalledWith(3, 'local_list_dir', { path: 'C:/tmp' })
     expect(local[0]).toMatchObject({ name: 'a.bin', is_dir: false, size: 12 })
@@ -267,6 +270,21 @@ describe('SFTP 浏览命令', () => {
     await createLocalDirectory('C:/tmp/新建 目录/deep')
     expect(invokeMock).toHaveBeenNthCalledWith(4, 'local_create_dir', {
       path: 'C:/tmp/新建 目录/deep',
+    })
+  })
+
+  it('listLocalDirectoryWithPartial 原样返回部分失败元数据（F5 Task 2）', async () => {
+    invokeMock.mockResolvedValueOnce({
+      entries: [{ name: 'ok.txt', path: 'C:/tmp/ok.txt', is_dir: false, size: 4 }],
+      partial: true,
+      skippedCount: 2,
+    })
+    const listing = await listLocalDirectoryWithPartial('C:/tmp')
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'local_list_dir', { path: 'C:/tmp' })
+    expect(listing).toEqual({
+      entries: [{ name: 'ok.txt', path: 'C:/tmp/ok.txt', is_dir: false, size: 4 }],
+      partial: true,
+      skippedCount: 2,
     })
   })
 

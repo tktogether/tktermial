@@ -126,7 +126,7 @@ beforeEach(() => {
       if (command === 'local_list_dir') {
         const path = String(params.path)
         if (listFailures.has(path)) throw new Error('permission denied')
-        return listings.get(path) ?? []
+        return { entries: listings.get(path) ?? [], partial: false, skippedCount: 0 }
       }
       if (command === 'local_probe_entry') {
         const value = probes.get(String(params.path))

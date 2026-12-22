@@ -190,7 +190,8 @@ beforeEach(() => {
 
   invokeMock.mockReset()
   invokeMock.mockImplementation(async (command: string) => {
-    if (command === 'remote_list' || command === 'local_list_dir') return []
+    if (command === 'remote_list') return []
+    if (command === 'local_list_dir') return { entries: [], partial: false, skippedCount: 0 }
     if (command === 'transfer_list') return []
     return undefined
   })
@@ -257,7 +258,8 @@ describe('SftpPopout：标题栏与共享内容', () => {
       if (command === 'remote_list') {
         return [{ name: 'a.txt', path: '/a.txt', is_dir: false, size: 1 }]
       }
-      if (command === 'local_list_dir' || command === 'transfer_list') return []
+      if (command === 'local_list_dir') return { entries: [], partial: false, skippedCount: 0 }
+      if (command === 'transfer_list') return []
       return undefined
     })
     useTransferHistoryStore.setState({
@@ -378,7 +380,8 @@ describe('SftpPopout：恢复重绘与单写者持久化', () => {
     }
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'transfer_list') return [backendRow]
-      if (command === 'remote_list' || command === 'local_list_dir') return []
+      if (command === 'remote_list') return []
+    if (command === 'local_list_dir') return { entries: [], partial: false, skippedCount: 0 }
       return undefined
     })
     // 使用真实 reconcile（不 stub persist/reconcile 本身），仅替换 store 动作引用。
@@ -439,7 +442,8 @@ describe('SftpPopout：恢复重绘与单写者持久化', () => {
     }
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'transfer_list') return [doneRow]
-      if (command === 'remote_list' || command === 'local_list_dir') return []
+      if (command === 'remote_list') return []
+    if (command === 'local_list_dir') return { entries: [], partial: false, skippedCount: 0 }
       return undefined
     })
     // 使用真实 reconcile（不 stub persist/reconcile 本身）。

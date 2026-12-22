@@ -23,6 +23,7 @@ import DualPane from '../DualPane'
 import LocalBrowser from '../LocalBrowser'
 import {
   listLocalDirectory,
+  listLocalDirectoryWithPartial,
   listLocalRoots,
   listRemoteDirectory,
   type LocalEntry,
@@ -35,12 +36,25 @@ import { ALERT_DIALOG_OPEN_EVENT } from '../../../components/alertDialogStack'
 import { QUICK_COMMAND_PALETTE_OPEN_EVENT } from '../../../components/quickCommandPaletteGuard'
 import '../../../i18n'
 
+const hoistedMocks = vi.hoisted(() => {
+  const listLocalDirectory = vi.fn()
+  return {
+    listLocalDirectory,
+    listLocalDirectoryWithPartial: vi.fn(async (path: string) => ({
+      entries: await listLocalDirectory(path),
+      partial: false,
+      skippedCount: 0,
+    })),
+  }
+})
+
 vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
 vi.mock('../transferApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../transferApi')>()
   return {
     ...actual,
-    listLocalDirectory: vi.fn(),
+    listLocalDirectory: hoistedMocks.listLocalDirectory,
+    listLocalDirectoryWithPartial: hoistedMocks.listLocalDirectoryWithPartial,
     listLocalRoots: vi.fn(),
     listRemoteDirectory: vi.fn(),
   }
@@ -56,6 +70,7 @@ vi.mock('../partCleanup', () => ({
 
 const homeMock = vi.mocked(homeDir)
 const localListMock = vi.mocked(listLocalDirectory)
+const localListPartialMock = vi.mocked(listLocalDirectoryWithPartial)
 const localRootsMock = vi.mocked(listLocalRoots)
 const remoteListMock = vi.mocked(listRemoteDirectory)
 const scanPartsMock = vi.mocked(scanLocalParts)
@@ -154,6 +169,12 @@ beforeEach(() => {
   homeMock.mockResolvedValue(HOME)
   localListMock.mockReset()
   localListMock.mockResolvedValue([])
+  localListPartialMock.mockReset()
+  localListPartialMock.mockImplementation(async (path: string) => ({
+    entries: await localListMock(path),
+    partial: false,
+    skippedCount: 0,
+  }))
   localRootsMock.mockReset()
   localRootsMock.mockResolvedValue([
     { name: 'C:', path: 'C:\\' },
@@ -1728,5 +1749,83 @@ describe('本地右键菜单（N-06/N-09/N-10）', () => {
 
     fireEvent.contextMenu(rowOf('a.txt'))
     await waitFor(() => expect(container.querySelector('.ctx-menu')).toBeNull())
+  })
+})
+
+describe('本地目录部分读取失败提示（F5 Task 2）', () => {
+  it('partial=true 时显示无障碍警告条并保留可读条目；导航或刷新返回 partial=false 后清除', async () => {
+    localListPartialMock.mockResolvedValueOnce({
+      entries: [dirEntry('docs'), fileEntry('ok.txt', 12)],
+      partial: true,
+      skippedCount: 2,
+    })
+    renderLocal()
+
+    const notice = await screen.findByTestId('local-partial-notice')
+    expect(notice.getAttribute('role')).toBe('status')
+    expect(notice.getAttribute('aria-live')).toBe('polite')
+    expect(notice.textContent).toBe('部分条目无法读取，已跳过 2 项（可重试或检查权限）。')
+    expect(screen.getByTestId('local-entry-docs')).toBeTruthy()
+    expect(screen.getByTestId('local-entry-ok.txt')).toBeTruthy()
+
+    // 导航到其他目录且返回 partial=false 后提示清除。
+    localListPartialMock.mockResolvedValueOnce({
+      entries: [fileEntry('inside.txt', 4, `${HOME}/docs/inside.txt`)],
+      partial: false,
+      skippedCount: 0,
+    })
+    fireEvent.click(rowOf('docs'))
+    expect(await screen.findByTestId('local-entry-inside.txt')).toBeTruthy()
+    expect(screen.queryByTestId('local-partial-notice')).toBeNull()
+
+    // 返回上级目录若返回 partial=false，提示保持隐藏。
+    localListPartialMock.mockResolvedValueOnce({
+      entries: [dirEntry('docs'), fileEntry('ok.txt', 12)],
+      partial: false,
+      skippedCount: 0,
+    })
+    fireEvent.click(screen.getByRole('button', { name: '上级目录' }))
+    expect(await screen.findByTestId('local-entry-ok.txt')).toBeTruthy()
+    expect(screen.queryByTestId('local-partial-notice')).toBeNull()
+  })
+
+  it('partial=false 时不显示部分失败提示', async () => {
+    localListPartialMock.mockResolvedValueOnce({
+      entries: [fileEntry('ok.txt', 12)],
+      partial: false,
+      skippedCount: 0,
+    })
+    renderLocal()
+
+    expect(await screen.findByTestId('local-entry-ok.txt')).toBeTruthy()
+    expect(screen.queryByTestId('local-partial-notice')).toBeNull()
+  })
+
+  it('路径跳转预检返回 partial=true 时显示提示，刷新返回 partial=false 后清除', async () => {
+    const { rerender } = render(<LocalBrowser sessionId={7} refreshSignal={0} />)
+    await screen.findByTestId('local-empty')
+
+    localListPartialMock.mockResolvedValueOnce({
+      entries: [fileEntry('readable.txt', 9, '/mnt/share/readable.txt')],
+      partial: true,
+      skippedCount: 3,
+    })
+    submitLocalPath('/mnt/share')
+
+    const notice = await screen.findByTestId('local-partial-notice')
+    expect(notice.textContent).toBe('部分条目无法读取，已跳过 3 项（可重试或检查权限）。')
+    expect(screen.getByTestId('local-entry-readable.txt')).toBeTruthy()
+
+    // 外部刷新信号触发重拉且返回 partial=false 时提示清除。
+    localListPartialMock.mockResolvedValueOnce({
+      entries: [fileEntry('readable.txt', 9, '/mnt/share/readable.txt')],
+      partial: false,
+      skippedCount: 0,
+    })
+    rerender(<LocalBrowser sessionId={7} refreshSignal={1} />)
+    await waitFor(() =>
+      expect(screen.queryByTestId('local-partial-notice')).toBeNull(),
+    )
+    expect(screen.getByTestId('local-entry-readable.txt')).toBeTruthy()
   })
 })

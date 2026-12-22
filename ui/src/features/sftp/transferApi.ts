@@ -116,6 +116,13 @@ export interface LocalEntry {
   is_readonly?: boolean
 }
 
+/** 本地目录列表结果（`local_list_dir` 返回值）：保留可读条目并上报部分失败。 */
+export interface LocalDirListing {
+  entries: LocalEntry[]
+  partial: boolean
+  skippedCount: number
+}
+
 /** 本地根（`local_list_roots` 行）：Windows 盘符或 POSIX `/`。 */
 export interface LocalRoot {
   /** 根短名（Windows `C:`；POSIX `/`）。 */
@@ -386,9 +393,24 @@ export async function chmodRemote(
   await invoke('remote_chmod', { sessionId, remotePath, mode })
 }
 
+/** 列出本地目录（含部分失败标记与跳过计数）。 */
+export async function listLocalDirectoryWithPartial(
+  path: string,
+): Promise<LocalDirListing> {
+  return invoke<LocalDirListing>('local_list_dir', { path })
+}
+
 /** 列出本地目录（不存在/不可读以错误返回，不当作空目录）。 */
 export async function listLocalDirectory(path: string): Promise<LocalEntry[]> {
-  return invoke<LocalEntry[]>('local_list_dir', { path })
+  const listing = await listLocalDirectoryWithPartial(path)
+  if (
+    typeof listing !== 'object' ||
+    listing === null ||
+    !Array.isArray(listing.entries)
+  ) {
+    throw new TypeError('invalid local_list_dir response')
+  }
+  return listing.entries
 }
 
 /**

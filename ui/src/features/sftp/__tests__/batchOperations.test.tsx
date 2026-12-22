@@ -54,6 +54,18 @@ import {
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/path', () => ({ homeDir: vi.fn() }))
+const hoistedLocal = vi.hoisted(() => {
+  const listLocalDirectory = vi.fn()
+  return {
+    listLocalDirectory,
+    listLocalDirectoryWithPartial: async (path: string) => ({
+      entries: await listLocalDirectory(path),
+      partial: false,
+      skippedCount: 0,
+    }),
+  }
+})
+
 vi.mock('../transferApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../transferApi')>()
   return {
@@ -65,7 +77,8 @@ vi.mock('../transferApi', async (importOriginal) => {
     resumeTransfer: vi.fn(),
     retryTransfer: vi.fn(),
     watchTransfer: vi.fn(),
-    listLocalDirectory: vi.fn(),
+    listLocalDirectory: hoistedLocal.listLocalDirectory,
+    listLocalDirectoryWithPartial: hoistedLocal.listLocalDirectoryWithPartial,
     listRemoteDirectory: vi.fn(),
     enqueueTransferWithConflict: vi.fn(),
     remotePathExists: vi.fn(),
