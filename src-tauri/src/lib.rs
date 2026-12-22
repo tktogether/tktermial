@@ -2,6 +2,8 @@ use commands::AppState;
 use tauri::Manager;
 
 pub mod commands;
+pub mod file_picker;
+pub mod import_export_commands;
 pub mod local_fs;
 pub mod native_confirm;
 pub mod pty_job;
@@ -166,6 +168,13 @@ pub fn run() {
       store_commands::credentials_delete_with_cleanup,
       store_commands::credentials_convert_to_host,
       store_commands::credentials_delete_owned_for_bookmark,
+      // 主机与分组导入导出（M2c B2-B2）：零秘密 v1 DTO + 单锁事务
+      import_export_commands::export_bookmarks_to_path,
+      import_export_commands::import_bookmarks_preview,
+      import_export_commands::import_bookmarks_commit,
+      // Win32 系统文件选择器（M2c B2-B2 D-IE-1 = A）：零新第三方依赖
+      file_picker::pick_import_file,
+      file_picker::pick_export_file,
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

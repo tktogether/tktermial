@@ -126,6 +126,19 @@ import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
 import QuickCommandManager from './features/quick-commands/QuickCommandManager'
 import QuickCommandPanel from './features/quick-commands/QuickCommandPanel'
+import ImportPreviewDialog from './features/import-export/ImportPreviewDialog'
+import {
+  PAYLOAD_PARSE_FAILED_PHRASE,
+  buildSuggestedExportFileName,
+  exportBookmarksToPath,
+  importBookmarksPreview,
+  parseImportExportError,
+  pickExportFile,
+  pickImportFile,
+  resolveImportExportErrorKey,
+  revealLatestImportBackup,
+  type ImportPreview,
+} from './features/import-export/api'
 import { focusPaneTerminal } from './features/terminal/terminalFocus'
 import { notifyQuickCommandPaletteOpen } from './components/quickCommandPaletteGuard'
 import UpdateAutoCheck from './features/update/UpdateAutoCheck'
@@ -198,6 +211,7 @@ type Overlay =
   | { type: 'editCredential'; credential: CredentialSummary }
   | { type: 'settings'; initialFocusSection?: 'security' }
   | { type: 'quickCommands' }
+  | { type: 'importPreview'; filePath: string; preview: ImportPreview }
 
 /** 指纹详情目标（S5）：host:port + 完整指纹（会话当前值或已记录值）。 */
 interface FingerprintTarget {
@@ -456,6 +470,13 @@ function AppShell() {
     null,
   )
   const [recoveryNoticeDismissed, setRecoveryNoticeDismissed] = useState(false)
+  const [importExportNotice, setImportExportNotice] = useState<{
+    kind: 'success' | 'error'
+    message: string
+    retry?: () => void
+  } | null>(null)
+  const importExportBusyRef = useRef(false)
+  const lastExportPathRef = useRef<string | null>(null)
   const [groups, setGroups] = useState<Group[]>([])
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([])
   const [credentials, setCredentials] = useState<CredentialSummary[]>([])
@@ -749,6 +770,129 @@ function AppShell() {
     }
     return map
   }, [knownHosts])
+
+  const formatImportExportError = useCallback(
+    (raw: unknown): string => {
+      const parsed = parseImportExportError(raw)
+      const { key, includeParsePhrase } = resolveImportExportErrorKey(parsed)
+      const base = t(key)
+      return includeParsePhrase && !base.includes(PAYLOAD_PARSE_FAILED_PHRASE)
+        ? `${base} (${PAYLOAD_PARSE_FAILED_PHRASE})`
+        : base
+    },
+    [t],
+  )
+
+  const runExportToPathRef = useRef<(path: string) => Promise<void>>(async () => {})
+  const handleExportHostsRef = useRef<() => void>(() => {})
+  const handleImportHostsRef = useRef<() => void>(() => {})
+  const handleRevealImportBackupRef = useRef<() => void>(() => {})
+
+  const runExportToPath = useCallback(
+    async (path: string): Promise<void> => {
+      if (importExportBusyRef.current) return
+      importExportBusyRef.current = true
+      lastExportPathRef.current = path
+      try {
+        const result = await exportBookmarksToPath(path, true)
+        const base = t('importExport.exportSuccess', {
+          groups: result.groupCount,
+          hosts: result.bookmarkCount,
+          tunnels: result.tunnelCount,
+        })
+        const message = result.omittedCredentialNames
+          ? `${base} ${t('importExport.exportSuccessLockedNote')}`
+          : base
+        setImportExportNotice({ kind: 'success', message })
+      } catch (raw: unknown) {
+        const parsed = parseImportExportError(raw)
+        const shouldRepick =
+          parsed.code === 'target_exists' || parsed.code === 'unsafe_path'
+        const retryPath = lastExportPathRef.current
+        setImportExportNotice({
+          kind: 'error',
+          message: formatImportExportError(raw),
+          retry: shouldRepick
+            ? () => handleExportHostsRef.current()
+            : retryPath !== null
+              ? () => void runExportToPathRef.current(retryPath)
+              : undefined,
+        })
+      } finally {
+        importExportBusyRef.current = false
+      }
+    },
+    [formatImportExportError, t],
+  )
+
+  const handleExportHosts = useCallback((): void => {
+    if (importExportBusyRef.current) return
+    void pickExportFile(buildSuggestedExportFileName())
+      .then((picked) => {
+        if (picked === null) return
+        void runExportToPathRef.current(picked)
+      })
+      .catch((raw: unknown) => {
+        setImportExportNotice({
+          kind: 'error',
+          message: formatImportExportError(raw),
+          retry: () => handleExportHostsRef.current(),
+        })
+      })
+  }, [formatImportExportError])
+
+  const handleImportHosts = useCallback((): void => {
+    if (importExportBusyRef.current) return
+    importExportBusyRef.current = true
+    void pickImportFile()
+      .then(async (picked) => {
+        if (picked === null) return
+        const preview = await importBookmarksPreview(picked)
+        setImportExportNotice(null)
+        setOverlay({ type: 'importPreview', filePath: picked, preview })
+      })
+      .catch((raw: unknown) => {
+        setImportExportNotice({
+          kind: 'error',
+          message: formatImportExportError(raw),
+          retry: () => handleImportHostsRef.current(),
+        })
+      })
+      .finally(() => {
+        importExportBusyRef.current = false
+      })
+  }, [formatImportExportError])
+
+  const handleRevealImportBackup = useCallback((): void => {
+    void revealLatestImportBackup()
+      .then((res) => {
+        if (res.status === 'empty') {
+          setImportExportNotice({
+            kind: 'success',
+            message: t('importExport.backupNone'),
+          })
+        } else {
+          setImportExportNotice({
+            kind: 'success',
+            message: t('importExport.backupRevealed', { name: res.backup.name }),
+          })
+        }
+      })
+      .catch(() => {
+        setImportExportNotice({
+          kind: 'error',
+          message: t('importExport.backupRevealFailed'),
+          retry: () => handleRevealImportBackupRef.current(),
+        })
+      })
+  }, [t])
+
+  useEffect(() => {
+    runExportToPathRef.current = runExportToPath
+    handleExportHostsRef.current = handleExportHosts
+    handleImportHostsRef.current = handleImportHosts
+    handleRevealImportBackupRef.current = handleRevealImportBackup
+  }, [handleExportHosts, handleImportHosts, handleRevealImportBackup, runExportToPath])
 
   /** 读取凭证库状态：失败进入 status-error（不静默当作 locked），可重新检查。 */
   const checkVaultStatus = useCallback((): void => {
@@ -2771,20 +2915,77 @@ function AppShell() {
     )
   }
 
+  const importExportNoticeNode =
+    importExportNotice !== null ? (
+      <div
+        className={`import-export-notice ${
+          importExportNotice.kind === 'error' ? 'is-error' : 'is-success'
+        }`}
+        role={importExportNotice.kind === 'error' ? 'alert' : 'status'}
+        aria-live={importExportNotice.kind === 'error' ? 'assertive' : 'polite'}
+        data-testid="import-export-notice"
+      >
+        <span className="import-export-notice-text">
+          {importExportNotice.message}
+        </span>
+        {importExportNotice.retry !== undefined && (
+          <button
+            type="button"
+            className="btn import-export-notice-action"
+            onClick={importExportNotice.retry}
+          >
+            {t('importExport.retry')}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn import-export-notice-action"
+          onClick={() => setImportExportNotice(null)}
+        >
+          {t('importExport.dismiss')}
+        </button>
+      </div>
+    ) : null
+
   if (vaultStatus !== 'unlocked') {
     return (
-      <VaultOverlay
-        mode={vaultStatus === 'missing' ? 'create' : 'unlock'}
-        onUnlocked={() => {
-          setVaultLockedNotice(null)
-          setVaultStatus('unlocked')
-          void refreshVaultStatus({ syncLocked: false })
-        }}
-        keySource={vaultKeySource}
-        recoveryNotice={visibleRecoveryNotice}
-        onDismissRecoveryNotice={dismissRecoveryNotice}
-        statusNotice={vaultLockedNotice}
-      />
+      <>
+        <VaultOverlay
+          mode={vaultStatus === 'missing' ? 'create' : 'unlock'}
+          onUnlocked={() => {
+            setVaultLockedNotice(null)
+            setVaultStatus('unlocked')
+            void refreshVaultStatus({ syncLocked: false })
+          }}
+          keySource={vaultKeySource}
+          recoveryNotice={visibleRecoveryNotice}
+          onDismissRecoveryNotice={dismissRecoveryNotice}
+          statusNotice={vaultLockedNotice}
+          onExportHosts={handleExportHosts}
+          onImportHosts={handleImportHosts}
+          onRevealBackup={handleRevealImportBackup}
+          dataNotice={importExportNoticeNode}
+        />
+        {overlay?.type === 'importPreview' && (
+          <ImportPreviewDialog
+            open
+            zIndex={52}
+            filePath={overlay.filePath}
+            preview={overlay.preview}
+            onClose={() => setOverlay(null)}
+            onPreviewUpdated={(nextPreview) => {
+              setOverlay((prev) =>
+                prev?.type === 'importPreview'
+                  ? { ...prev, preview: nextPreview }
+                  : prev,
+              )
+            }}
+            onImported={() => {
+              // 凭证库未解锁时暂不调 refresh（解锁后主流程自动刷新）。
+            }}
+          />
+        )}
+      </>
     )
   }
 
@@ -3059,26 +3260,60 @@ function AppShell() {
               onOpenSettings={() => setOverlay({ type: 'settings' })}
             />
           ) : (
-            <LedgerTable
-              bookmarks={bookmarks}
-              groups={groups}
-              authLabels={authLabels}
-              selectedId={selectedId}
-              statusByBookmark={statusByBookmark}
-              groupFilterIds={groupFilterIds}
-              groupFilterName={groupFilterName}
-              onClearGroupFilter={clearGroupFilter}
-              favoritesOnly={favoritesOnly}
-              ungroupedOnly={ungroupedOnly}
-              onToggleFavorite={toggleFavorite}
-              newItemGroupId={effectiveGroupFilterId}
-              onNewBookmark={(groupId) => setOverlay({ type: 'newBookmark', groupId })}
-              onNewGroup={(parentId) => setOverlay({ type: 'newGroup', parentId })}
-              onSelect={(bookmark) => setSelectedId(bookmark.id)}
-              onConnect={connectBookmark}
-              onEdit={(bookmark) => setOverlay({ type: 'editBookmark', bookmark })}
-              onDelete={(bookmark) => void removeBookmark(bookmark)}
-            />
+            <>
+              <div
+                className="import-export-toolbar"
+                role="toolbar"
+                aria-label={t('settings.dataTitle')}
+                data-testid="import-export-toolbar"
+              >
+                <button
+                  type="button"
+                  className="btn import-export-toolbar-btn"
+                  data-testid="export-hosts-btn"
+                  onClick={handleExportHosts}
+                >
+                  {t('importExport.exportHosts')}
+                </button>
+                <button
+                  type="button"
+                  className="btn import-export-toolbar-btn"
+                  data-testid="import-hosts-btn"
+                  onClick={handleImportHosts}
+                >
+                  {t('importExport.importHosts')}
+                </button>
+                <button
+                  type="button"
+                  className="btn import-export-toolbar-btn"
+                  data-testid="reveal-backup-btn"
+                  onClick={handleRevealImportBackup}
+                >
+                  {t('importExport.revealBackup')}
+                </button>
+              </div>
+              {importExportNoticeNode}
+              <LedgerTable
+                bookmarks={bookmarks}
+                groups={groups}
+                authLabels={authLabels}
+                selectedId={selectedId}
+                statusByBookmark={statusByBookmark}
+                groupFilterIds={groupFilterIds}
+                groupFilterName={groupFilterName}
+                onClearGroupFilter={clearGroupFilter}
+                favoritesOnly={favoritesOnly}
+                ungroupedOnly={ungroupedOnly}
+                onToggleFavorite={toggleFavorite}
+                newItemGroupId={effectiveGroupFilterId}
+                onNewBookmark={(groupId) => setOverlay({ type: 'newBookmark', groupId })}
+                onNewGroup={(parentId) => setOverlay({ type: 'newGroup', parentId })}
+                onSelect={(bookmark) => setSelectedId(bookmark.id)}
+                onConnect={connectBookmark}
+                onEdit={(bookmark) => setOverlay({ type: 'editBookmark', bookmark })}
+                onDelete={(bookmark) => void removeBookmark(bookmark)}
+              />
+            </>
           )}
         </section>
       </div>
@@ -3740,6 +3975,36 @@ function AppShell() {
             void refreshVaultStatus()
           }}
           onOpenQuickCommands={() => setOverlay({ type: 'quickCommands' })}
+          onExportHosts={() => {
+            setOverlay(null)
+            handleExportHosts()
+          }}
+          onImportHosts={() => {
+            setOverlay(null)
+            handleImportHosts()
+          }}
+          onRevealBackup={() => {
+            setOverlay(null)
+            handleRevealImportBackup()
+          }}
+        />
+      )}
+      {overlay?.type === 'importPreview' && (
+        <ImportPreviewDialog
+          open
+          filePath={overlay.filePath}
+          preview={overlay.preview}
+          onClose={() => setOverlay(null)}
+          onPreviewUpdated={(nextPreview) => {
+            setOverlay((prev) =>
+              prev?.type === 'importPreview'
+                ? { ...prev, preview: nextPreview }
+                : prev,
+            )
+          }}
+          onImported={() => {
+            void refresh()
+          }}
         />
       )}
       {/* 快捷命令管理（M2c Task 2）：文件头/设置页入口打开；列表、表单、

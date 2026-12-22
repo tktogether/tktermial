@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use super::{shared_doc, write_doc_atomic, SharedDoc, StoreError};
-use crate::model::Bookmark;
+use crate::model::{Bookmark, Group};
 
 /// 书签存储：与同路径的其他 store 共享同一份内存文档，变更后立即原子落盘。
 ///
@@ -125,6 +125,38 @@ impl BookmarkStore {
             return Err(e);
         }
         Ok(true)
+    }
+
+    /// 在单次 StoreDoc 锁内完成复核、写前备份回调与原子批量提交（M2c 导入）。
+    ///
+    /// 闭包 `plan` 在持有文档锁期间接收当前 `(groups, bookmarks)` 只读切片，
+    /// 可安全执行 `preview_token` TOCTOU 复核与写前备份；返回待写入集合后，
+    /// 本方法快照双集合、应用全部变更并执行一次 `write_doc_atomic`。
+    /// 闭包返回 `Err` 或写盘失败均保证内存与磁盘零半导入状态；空变更集不写盘。
+    pub fn transact_import<E, F>(&self, plan: F) -> Result<(), E>
+    where
+        F: FnOnce(&[Group], &[Bookmark]) -> Result<(Vec<Group>, Vec<Bookmark>), E>,
+        E: From<StoreError>,
+    {
+        let mut doc = self.doc.lock().expect("store lock poisoned");
+        let (groups_to_upsert, bookmarks_to_upsert) = plan(&doc.groups.vec, &doc.bookmarks.vec)?;
+        if groups_to_upsert.is_empty() && bookmarks_to_upsert.is_empty() {
+            return Ok(());
+        }
+        let previous_groups = doc.groups.clone();
+        let previous_bookmarks = doc.bookmarks.clone();
+        for group in groups_to_upsert {
+            doc.groups.upsert(group);
+        }
+        for bookmark in bookmarks_to_upsert {
+            doc.bookmarks.upsert(bookmark);
+        }
+        if let Err(e) = write_doc_atomic(&self.path, &doc) {
+            doc.groups = previous_groups;
+            doc.bookmarks = previous_bookmarks;
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// 将当前共享内存文档整体原子落盘。

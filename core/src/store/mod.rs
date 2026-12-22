@@ -200,7 +200,7 @@ fn unique_tmp_path(path: &Path) -> std::io::Result<PathBuf> {
 /// 原子写入：`create_new` 写同目录唯一临时文件并刷盘，再 rename 覆盖目标文件
 /// （同目录保证同一卷，rename 在 Windows 上亦可覆盖既有文件）。任一失败都
 /// 尽力删除本次创建的 `.tmp`，磁盘不留残留。
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = unique_tmp_path(path)?;
     write_bytes_to_tmp(path, &tmp, bytes)
 }

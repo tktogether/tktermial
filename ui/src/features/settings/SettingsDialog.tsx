@@ -102,6 +102,12 @@ export interface SettingsDialogProps {
   onClose: () => void
   /** 打开快捷命令管理覆盖层（M2c Task 2）；缺省不渲染该分区入口。 */
   onOpenQuickCommands?: () => void
+  /** 导出主机（M2c B2-B2）；缺省不渲染该动作。 */
+  onExportHosts?: () => void
+  /** 导入主机（M2c B2-B2）；缺省不渲染该动作。 */
+  onImportHosts?: () => void
+  /** 定位导入备份（M2c B2-B2，凭证库未解锁同样可用）；缺省不渲染该动作。 */
+  onRevealBackup?: () => void
   /** 可选初始聚焦分区（如从凭证库 DPAPI 警示跳转至安全分区）。 */
   initialFocusSection?: 'security'
 }
@@ -119,6 +125,9 @@ export default function SettingsDialog({
   open,
   onClose,
   onOpenQuickCommands,
+  onExportHosts,
+  onImportHosts,
+  onRevealBackup,
   initialFocusSection,
 }: SettingsDialogProps) {
   if (!open) return null
@@ -126,6 +135,9 @@ export default function SettingsDialog({
     <SettingsDialogPanel
       onClose={onClose}
       onOpenQuickCommands={onOpenQuickCommands}
+      onExportHosts={onExportHosts}
+      onImportHosts={onImportHosts}
+      onRevealBackup={onRevealBackup}
       initialFocusSection={initialFocusSection}
     />
   )
@@ -221,10 +233,16 @@ function parseBandwidthInput(raw: string): number | null {
 function SettingsDialogPanel({
   onClose,
   onOpenQuickCommands,
+  onExportHosts,
+  onImportHosts,
+  onRevealBackup,
   initialFocusSection,
 }: {
   onClose: () => void
   onOpenQuickCommands?: () => void
+  onExportHosts?: () => void
+  onImportHosts?: () => void
+  onRevealBackup?: () => void
   initialFocusSection?: 'security'
 }) {
   const { t } = useTranslation()
@@ -1575,6 +1593,56 @@ function SettingsDialogPanel({
             </div>
           </SettingsSection>
 
+          {(onExportHosts !== undefined ||
+            onImportHosts !== undefined ||
+            onRevealBackup !== undefined) && (
+            <SettingsSection
+              id="data"
+              title={t('settings.dataTitle')}
+              effect={t('settings.dataEffect')}
+            >
+              <div className="settings-row settings-row-block">
+                <div className="settings-row-text">
+                  <p className="settings-description">
+                    {t('settings.dataHint')}
+                  </p>
+                </div>
+                <div className="settings-data-actions">
+                  {onExportHosts !== undefined && (
+                    <button
+                      type="button"
+                      className="btn"
+                      data-testid="settings-export-hosts"
+                      onClick={onExportHosts}
+                    >
+                      {t('importExport.exportHosts')}
+                    </button>
+                  )}
+                  {onImportHosts !== undefined && (
+                    <button
+                      type="button"
+                      className="btn"
+                      data-testid="settings-import-hosts"
+                      onClick={onImportHosts}
+                    >
+                      {t('importExport.importHosts')}
+                    </button>
+                  )}
+                  {onRevealBackup !== undefined && (
+                    <button
+                      type="button"
+                      className="btn"
+                      data-testid="settings-reveal-backup"
+                      onClick={onRevealBackup}
+                    >
+                      {t('importExport.revealBackup')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </SettingsSection>
+          )}
+
           {/* 快捷命令管理入口（M2c Task 2）：与管理覆盖层共用数据与文案；
            * 设置页只提供稳定入口，不内嵌列表。 */}
           {onOpenQuickCommands !== undefined && (
@@ -2152,6 +2220,7 @@ function SettingsDialogPanel({
             {keySource === 'machine' ? (
               /* 机器库（F2）：无既有口令表单；入口为「设置主口令」升级对话框。 */
               <div className="settings-block-form">
+                <p
                   className="settings-security-warning"
                   role="note"
                   data-testid="settings-machine-warning"

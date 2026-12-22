@@ -17,7 +17,7 @@
 //! 恢复竞态（G3 R1）：提交使用请求序号 + 视图令牌，晚到响应不得改写已切换
 //! 的视图；busy 期间“无法解锁？”不可用。消息/备份刷新失败均可就地重试。
 
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { invoke } from '@tauri-apps/api/core'
 import { Minus, X } from 'lucide-react'
@@ -53,6 +53,14 @@ export interface VaultOverlayProps {
   onDismissRecoveryNotice?: () => void
   /** 运行期自动锁回提示（如回滚失败触发 Locked 时展示，不吞错）。 */
   statusNotice?: string | null
+  /** 导出主机（M2c B2-B2，锁定/未创建态也可导出，省略共享凭证名称）。 */
+  onExportHosts?: () => void
+  /** 导入主机（M2c B2-B2，锁定/未创建态也可预览并按禁用覆盖策略导入）。 */
+  onImportHosts?: () => void
+  /** 定位导入备份（M2c B2-B2，凭证库未解锁时同样可用）。 */
+  onRevealBackup?: () => void
+  /** 导入/导出/定位备份结果或错误通知条（由上层共享渲染）。 */
+  dataNotice?: ReactNode
 }
 
 type VaultView = 'create' | 'unlock' | 'migrate' | 'rebuild'
@@ -172,6 +180,10 @@ export default function VaultOverlay({
   recoveryNotice = null,
   onDismissRecoveryNotice,
   statusNotice = null,
+  onExportHosts,
+  onImportHosts,
+  onRevealBackup,
+  dataNotice = null,
 }: VaultOverlayProps) {
   const { t } = useTranslation()
   const idSeed = useId()
@@ -927,6 +939,58 @@ export default function VaultOverlay({
             </button>
           </div>
         </form>
+      )}
+
+      {(onExportHosts !== undefined ||
+        onImportHosts !== undefined ||
+        onRevealBackup !== undefined ||
+        dataNotice != null) && (
+        <div
+          className="vault-data-footer"
+          data-testid="vault-data-footer"
+        >
+          {dataNotice}
+          {(onExportHosts !== undefined ||
+            onImportHosts !== undefined ||
+            onRevealBackup !== undefined) && (
+            <div
+              className="vault-data-actions"
+              role="toolbar"
+              aria-label={t('settings.dataTitle')}
+            >
+              {onExportHosts !== undefined && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="vault-export-hosts-btn"
+                  onClick={onExportHosts}
+                >
+                  {t('importExport.exportHosts')}
+                </button>
+              )}
+              {onImportHosts !== undefined && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="vault-import-hosts-btn"
+                  onClick={onImportHosts}
+                >
+                  {t('importExport.importHosts')}
+                </button>
+              )}
+              {onRevealBackup !== undefined && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="vault-reveal-backup-btn"
+                  onClick={onRevealBackup}
+                >
+                  {t('importExport.revealBackup')}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       )}
 
       {/* 备份删除确认（应用内，无原生弹窗）；位于覆盖层内，层级高于卡片。 */}

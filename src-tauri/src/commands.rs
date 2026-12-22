@@ -1374,6 +1374,13 @@ impl AppState {
         })
     }
 
+    /// 以只读方式获取凭证引用域锁（锁序：gate → vault → StoreDoc）。
+    pub(crate) fn read_credential_reference_gate(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.credential_reference_gate
+            .read()
+            .expect("credential gate poisoned")
+    }
+
     /// G2：列出数据目录中的备份文件，只返回匹配前缀的普通文件（不跟随链接、
     /// 不返回目录），按修改时间降序；目录为空时返回空列表。
     pub fn vault_list_backups(&self) -> Result<Vec<VaultBackupInfo>, VaultError> {
@@ -3540,7 +3547,7 @@ pub fn known_hosts_reset(state: State<'_, AppState>) -> Result<(), AppError> {
 
 /// 重建备份文件名前缀（后缀为 UNIX 毫秒，冲突时追加 `-<n>`）。
 const VAULT_BACKUP_PREFIX: &str = "vault.json.bak-";
-const BOOKMARKS_BACKUP_PREFIX: &str = "bookmarks.json.bak-";
+pub(crate) const BOOKMARKS_BACKUP_PREFIX: &str = "bookmarks.json.bak-";
 
 /// 书签文件校验镜像（与 core `StoreDoc` 同一磁盘契约：`bookmarks`/`groups`）。
 /// 重建前只确认文件可解析；引用清理仍由 `BookmarkStore` 在共享文档锁内完成。
@@ -3736,7 +3743,7 @@ fn backup_name_is_valid(name: &str) -> bool {
 }
 
 /// 不跟随链接的存在性判定（悬空符号链接也视为已占用）。
-fn path_exists_no_follow(path: &Path) -> bool {
+pub(crate) fn path_exists_no_follow(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
@@ -3761,7 +3768,7 @@ fn unique_backup_suffix(dir: &Path, unix_ms: u128) -> String {
 /// 最终名；最终名已存在时拒绝（绝不覆盖既有备份）。任何失败都尽力清理本次
 /// 创建的临时文件，目录不留 `.tmp` 残留（进程崩溃最多留下临时文件，不会留下
 /// 名称合法的半截备份）。
-fn write_backup_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_backup_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // G2 故障注入（仅测试构建；生产恒为 false）。
     if injected_backup_failure() {
         return Err(std::io::Error::other("injected backup write failure"));
@@ -3869,6 +3876,11 @@ fn isolate_corrupt_bookmarks(dir: &Path, path: &Path) -> std::io::Result<String>
 }
 
 // —— G2 故障注入（仅测试构建；线程局部，避免并行测试互相影响） ——
+
+#[cfg(test)]
+pub(crate) fn set_inject_backup_fail_on_call(call: u32) {
+    INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(call));
+}
 
 #[cfg(test)]
 thread_local! {

@@ -62,6 +62,8 @@ windows-sys = { version = "0.61", features = [
   # Win32_UI_WindowsAndMessaging（0.61 无 WindowsProgramming 模块）。
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
+  # M2c B2-B2 (D-IE-1 = A): GetOpenFileNameW / GetSaveFileNameW 系统文件选择器。
+  "Win32_UI_Controls_Dialogs",
 ] }
 
 [dev-dependencies]

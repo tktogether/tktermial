@@ -76,7 +76,7 @@ fn modified_secs(metadata: &std::fs::Metadata) -> Option<u64> {
 
 /// 链接类条目判定：符号链接；Windows 另含 junction / mount point 等
 /// reparse point（`FILE_ATTRIBUTE_REPARSE_POINT`）。
-fn is_link_like(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link_like(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
