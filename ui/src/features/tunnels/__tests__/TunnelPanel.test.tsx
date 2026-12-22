@@ -379,6 +379,7 @@ describe('SftpPanel 隧道集成（兼容既有折叠断言 + Ctrl+Shift+U + Esc
     const tablist = screen.getByRole('tablist', { name: '右侧栏视图' })
     const filesTab = screen.getByRole('tab', { name: '文件' })
     const tunnelsTab = screen.getByRole('tab', { name: '隧道' })
+    const monitorTab = screen.getByRole('tab', { name: '监控' })
 
     expect(filesTab.getAttribute('aria-selected')).toBe('true')
     const filesPanelId = filesTab.getAttribute('aria-controls')
@@ -397,13 +398,21 @@ describe('SftpPanel 隧道集成（兼容既有折叠断言 + Ctrl+Shift+U + Esc
     expect(tunnelsPanel.id).toBe(tunnelsPanelId)
     expect(tunnelsPanel.getAttribute('aria-labelledby')).toBe(tunnelsTab.id)
 
+    fireEvent.keyDown(tablist, { key: 'ArrowRight' })
+    expect(monitorTab.getAttribute('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(monitorTab)
+
+    fireEvent.keyDown(tablist, { key: 'ArrowLeft' })
+    expect(tunnelsTab.getAttribute('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(tunnelsTab)
+
     fireEvent.keyDown(tablist, { key: 'ArrowLeft' })
     expect(filesTab.getAttribute('aria-selected')).toBe('true')
     expect(document.activeElement).toBe(filesTab)
 
     fireEvent.keyDown(tablist, { key: 'End' })
-    expect(tunnelsTab.getAttribute('aria-selected')).toBe('true')
-    expect(document.activeElement).toBe(tunnelsTab)
+    expect(monitorTab.getAttribute('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(monitorTab)
 
     fireEvent.keyDown(tablist, { key: 'Home' })
     expect(filesTab.getAttribute('aria-selected')).toBe('true')

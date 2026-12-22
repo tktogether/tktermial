@@ -57,7 +57,7 @@ pub const APP_LOCK_ALLOWLIST: &[&str] = &[
     "tray_set_enabled",
 ];
 
-/// 锁定态强制拒绝的 IPC 门禁清单（88 项 = 84 既有 + 4 新增配置写命令）。
+/// 锁定态强制拒绝的 IPC 门禁清单（89 项 = 84 既有 + 4 应用锁配置写 + 1 监控采样）。
 pub const APP_LOCK_GATED_COMMANDS: &[&str] = &[
     // 会话与 2FA/HostKey (7)
     "session_open",
@@ -109,6 +109,8 @@ pub const APP_LOCK_GATED_COMMANDS: &[&str] = &[
     "tunnel_list",
     "tunnel_restart",
     "tunnel_stop",
+    // SSH exec 监控 (1)
+    "monitor_sample",
     // 远端 SFTP (8)
     "remote_list",
     "remote_stat_exists",
@@ -1051,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn static_handler_classification_covers_all_98_commands() {
+    fn static_handler_classification_covers_all_99_commands() {
         let registered = parse_registered_commands_from_lib_rs();
         let allow: BTreeSet<String> = APP_LOCK_ALLOWLIST.iter().map(|s| (*s).to_owned()).collect();
         let gated: BTreeSet<String> = APP_LOCK_GATED_COMMANDS
@@ -1062,13 +1064,13 @@ mod tests {
         assert_eq!(allow.len(), APP_LOCK_ALLOWLIST.len(), "allowlist duplicates");
         assert_eq!(gated.len(), APP_LOCK_GATED_COMMANDS.len(), "gated duplicates");
         assert_eq!(allow.len(), 10, "expected 10 allowlisted commands");
-        assert_eq!(gated.len(), 88, "expected 88 gated commands");
+        assert_eq!(gated.len(), 89, "expected 89 gated commands");
 
         let overlap: Vec<_> = allow.intersection(&gated).collect();
         assert!(overlap.is_empty(), "commands in both lists: {overlap:?}");
 
         let combined: BTreeSet<String> = allow.union(&gated).cloned().collect();
-        assert_eq!(registered.len(), 98, "expected 98 registered IPC commands");
+        assert_eq!(registered.len(), 99, "expected 99 registered IPC commands");
 
         let unclassified: Vec<_> = registered.difference(&combined).collect();
         let ghosts: Vec<_> = combined.difference(&registered).collect();

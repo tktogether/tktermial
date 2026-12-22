@@ -125,6 +125,7 @@ import {
 import { useTransferEvents } from './features/sftp/useTransferEvents'
 import { useTunnelEvents } from './features/tunnels/useTunnelEvents'
 import { useTunnelStore } from './features/tunnels/store'
+import { useMonitorStore } from './features/monitor/monitorStore'
 import { parseSessionId } from './features/tunnels/types'
 import { useTransferStore } from './features/sftp/transferStore'
 import { useTransferHistoryStore } from './features/sftp/transferHistory'
@@ -1809,7 +1810,10 @@ function AppShell() {
       //（closed 事件可能因 pane 已移除而丢失，不能只依赖事件路径）。
       notifyTransferSessionClosed(id)
       const numericSessionId = parseSessionId(id)
-      if (numericSessionId !== null) useTunnelStore.getState().clearSession(numericSessionId)
+      if (numericSessionId !== null) {
+        useTunnelStore.getState().clearSession(numericSessionId)
+        useMonitorStore.getState().clearSession(numericSessionId)
+      }
       attemptCloseSession(id, titleBySession.get(id) ?? t('tabs.untitled'))
     }
     if (hadFocus && tabsBefore.length > 1) {
@@ -1949,7 +1953,10 @@ function AppShell() {
       // Task 11：关闭 pane 同样解除登记并暂停该会话任务。
       notifyTransferSessionClosed(sessionId)
       const numericSessionId = parseSessionId(sessionId)
-      if (numericSessionId !== null) useTunnelStore.getState().clearSession(numericSessionId)
+      if (numericSessionId !== null) {
+        useTunnelStore.getState().clearSession(numericSessionId)
+        useMonitorStore.getState().clearSession(numericSessionId)
+      }
       attemptCloseSession(sessionId, paneTitle)
     }
   }, [attemptCloseSession, cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts, removeTwoFactorPrompts, t])
@@ -1971,7 +1978,10 @@ function AppShell() {
       // pane 已移除时 sessionId 由关闭页签/pane 的返回队列路径处理。
       notifyTransferSessionClosed(pane?.sessionId)
       const closedNumericId = parseSessionId(pane?.sessionId)
-      if (closedNumericId !== null) useTunnelStore.getState().clearSession(closedNumericId)
+      if (closedNumericId !== null) {
+        useTunnelStore.getState().clearSession(closedNumericId)
+        useMonitorStore.getState().clearSession(closedNumericId)
+      }
       if (pane === undefined || pane.status !== 'established') return
       // 意外 established 断线：旧稳定窗口立即失效，连续计数保留并累计。
       clearAutoReconnectStableTimer(paneId)
@@ -2010,7 +2020,10 @@ function AppShell() {
         ?.panes.find((p) => p.id === paneId)
       replaceTransferHostSession(pane?.bookmarkId ?? null, pane?.sessionId ?? null, sessionId)
       const oldNumericId = parseSessionId(pane?.sessionId)
-      if (oldNumericId !== null) useTunnelStore.getState().clearSession(oldNumericId)
+      if (oldNumericId !== null) {
+        useTunnelStore.getState().clearSession(oldNumericId)
+        useMonitorStore.getState().clearSession(oldNumericId)
+      }
       if (pane !== undefined && 'Ssh' in pane.kind) {
         const nextNumericId = parseSessionId(sessionId)
         if (nextNumericId !== null) {
@@ -3105,6 +3118,7 @@ function AppShell() {
     prevAppLockedRef.current = appLocked
     if (appLocked && !wasLocked) {
       dispatchAppLockUiClose()
+      useMonitorStore.getState().clearAll()
       void useAppLockStore.getState().clearOwnedSensitiveClipboardIfNeeded()
       setOverlay(null)
       setOverviewOpen(false)

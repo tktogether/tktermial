@@ -68,6 +68,7 @@ use zeroize::Zeroizing;
 use crate::local_fs::{
     LocalDirListingDto, LocalProbeDto, LocalRootDto, WriteProbeError, WriteProbeFailure,
 };
+use crate::monitor::{MonitorSampleDto, MonitorService};
 use crate::app_lock::{
     APP_LOCK_CHANGED_EVENT, APP_LOCK_STATIC_POPOUT_TITLE, AppLockController, AppLockError,
     AppLockErrorCode, AppLockStatusDto, EmitGate, LockOutputBuffer, VaultRecoverySnapshot,
@@ -657,6 +658,8 @@ pub struct AppState {
     transfers: RwLock<Option<Arc<TransferService>>>,
     /// 端口转发隧道管理器（M2b）：Tauri setup 内 [`AppState::install_tunnels`] 装配。
     tunnels: RwLock<Option<Arc<TunnelManager>>>,
+    /// SSH exec 只读监控采样协调器（M3 B5，纯内存瞬态）。
+    pub monitor: Arc<MonitorService>,
     /// 下载源指纹缓存（同步探针读取；命令层异步刷新）。
     download_fingerprints: DownloadFingerprints,
     /// 首连/变更指纹确认的待答复表（Round 10/S3/S4）：token → 答复通道与审计
@@ -773,6 +776,7 @@ impl AppState {
             service: Arc::new(RwLock::new(None)),
             transfers: RwLock::new(None),
             tunnels: RwLock::new(None),
+            monitor: Arc::new(MonitorService::new()),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
             two_factor_pending: Arc::new(Mutex::new(HashMap::new())),
@@ -886,6 +890,7 @@ impl AppState {
     /// 关闭全部会话、暂停活跃传输、停止全部隧道、锁回凭证库并清空 `service`。
     /// 严禁在持有 `app_lock`、`emit_gate`、`vault` 或 `service` 锁期间 `await`。
     pub(crate) async fn lock_vault_and_teardown(&self) {
+        self.monitor.clear_all();
         if let Some(tunnels) = self.tunnels() {
             tunnels.stop_all().await;
         }
@@ -4523,6 +4528,7 @@ fn spawn_emitter(
     mut rx: mpsc::Receiver<SessionEvent>,
     transfers: Option<Arc<TransferService>>,
     tunnels: Option<Arc<TunnelManager>>,
+    monitor: Option<Arc<MonitorService>>,
     emit_gate: Arc<tokio::sync::Mutex<EmitGate>>,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -4541,6 +4547,9 @@ fn spawn_emitter(
                 }
                 SessionEvent::Closed(failure) => {
                     // I2：Closed 后台副作用在 emit_gate 锁外立即执行，防死锁。
+                    if let Some(monitor) = &monitor {
+                        monitor.clear_session(id);
+                    }
                     if let Some(transfers) = &transfers {
                         transfers.on_session_closed(id);
                     }
@@ -4601,6 +4610,7 @@ pub async fn session_open(
     // 传输服务（Task 4）：Closed 事件挂接 on_session_closed；未装配时仅跳过。
     let transfers = state.transfers();
     let tunnels = state.tunnels();
+    let monitor = Arc::clone(&state.monitor);
     let locked_flag = state.app_lock.locked_flag();
     let emit_gate = Arc::clone(&state.emit_gate);
     // M2b：在 move `kind` 之前提取 SSH 书签 id。
@@ -4709,7 +4719,7 @@ pub async fn session_open(
             }
         }
     }
-    spawn_emitter(app, id, rx, transfers, tunnels, emit_gate);
+    spawn_emitter(app, id, rx, transfers, tunnels, Some(monitor), emit_gate);
     Ok(id)
 }
 
@@ -5004,6 +5014,7 @@ pub async fn session_close(id: SessionId, state: State<'_, AppState>) -> Result<
         tunnels.stop_session(id).await;
     }
     let result = service.close(id).await;
+    state.monitor.clear_session(id);
     if let Some(transfers) = state.transfers() {
         transfers.on_session_closed(id);
     }
@@ -5051,6 +5062,58 @@ pub async fn tunnel_stop(
         return Ok(());
     };
     tunnels.stop_rule(session_id, rule_id).await
+}
+
+// —— SSH exec 只读监控（M3 B5 / M3b-2） ——
+
+/// 单次受控只读监控采样（纳入 `APP_LOCK_GATED_COMMANDS`，入口与返回前双 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn monitor_sample(
+    session_id: SessionId,
+    state: State<'_, AppState>,
+) -> Result<MonitorSampleDto, AppError> {
+    state.ensure_unlocked()?;
+    let Some(service) = state.service() else {
+        state.monitor.clear_session(session_id);
+        return Ok(MonitorSampleDto::disconnected(session_id));
+    };
+    let client = match service.exec_client(session_id) {
+        Ok(client) => client,
+        Err(AppError::SessionNotFound(_)) => {
+            state.monitor.clear_session(session_id);
+            return Ok(MonitorSampleDto::disconnected(session_id));
+        }
+        Err(AppError::Ssh(_)) => {
+            state.monitor.clear_session(session_id);
+            return Ok(MonitorSampleDto::unsupported_os(
+                session_id,
+                None,
+                Some("local session"),
+            ));
+        }
+        Err(err) => {
+            state.monitor.clear_session(session_id);
+            return Err(err);
+        }
+    };
+    let dto = state
+        .monitor
+        .sample_with_client_guarded(session_id, &client, || state.ensure_unlocked())
+        .await?;
+    if state.ensure_unlocked().is_err() {
+        state.monitor.clear_session(session_id);
+        return Err(AppError::Locked);
+    }
+    // F-2：防止 session_close 与 monitor_sample 竞态导致已关闭会话的槽位常驻泄漏。
+    if client.is_closed()
+        || matches!(
+            service.exec_client(session_id),
+            Err(AppError::SessionNotFound(_))
+        )
+    {
+        state.monitor.clear_session(session_id);
+    }
+    Ok(dto)
 }
 
 // —— 测试连接（Round 4：表单内联连通性验证，材料不落库） ——
@@ -16251,6 +16314,7 @@ pub(crate) async fn perform_app_lock(
             gate.enter_buffering();
         }
         state.cancel_pending_prompts();
+        state.monitor.clear_all();
         if lock_vault {
             state.lock_vault_and_teardown().await;
         }
@@ -18639,9 +18703,9 @@ mod m3_b4_app_lock_integration_tests {
             assert!(src.contains(sig), "missing upgraded signature: {sig}");
         }
 
-        // 2. 全部 88 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
+        // 2. 全部 89 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
         let all_cmds = [commands_rs.as_str(), store_rs.as_str(), ie_rs.as_str(), picker_rs.as_str()].join("\n");
-        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 88);
+        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 89);
         for cmd in crate::app_lock::APP_LOCK_GATED_COMMANDS {
             let sync_marker = format!("#[tauri::command]\npub fn {cmd}(");
             let async_marker = format!("#[tauri::command]\npub async fn {cmd}(");
@@ -18715,6 +18779,62 @@ mod m3_b4_app_lock_integration_tests {
             .expect("sftp_popout_open exists");
         let pop_body: String = commands_rs[pop_idx..].chars().take(3500).collect();
         assert!(pop_body.contains("if state.is_app_locked() {\n        let _ = window.set_title(APP_LOCK_STATIC_POPOUT_TITLE);"));
+
+        // 7. M3 B5 监控清理钩子与双 ensure_unlocked 校验
+        let em_idx = commands_rs
+            .find("fn spawn_emitter(")
+            .expect("spawn_emitter exists");
+        let em_body: String = commands_rs[em_idx..].chars().take(1800).collect();
+        let closed_idx = em_body
+            .find("SessionEvent::Closed(failure) => {")
+            .expect("Closed branch exists");
+        let closed_tail = &em_body[closed_idx..];
+        let clear_pos = closed_tail
+            .find("monitor.clear_session(id);")
+            .expect("Closed must clear monitor session");
+        let gate_pos = closed_tail
+            .find("emit_gate.lock().await")
+            .expect("Closed acquires emit_gate");
+        assert!(
+            clear_pos < gate_pos,
+            "monitor.clear_session must run outside emit_gate lock"
+        );
+
+        let lv_idx = commands_rs
+            .find("pub(crate) async fn lock_vault_and_teardown(")
+            .expect("lock_vault_and_teardown exists");
+        let lv_body: String = commands_rs[lv_idx..].chars().take(600).collect();
+        assert!(
+            lv_body.contains("self.monitor.clear_all();"),
+            "lock_vault_and_teardown must call self.monitor.clear_all()"
+        );
+
+        let pa_idx = commands_rs
+            .find("pub(crate) async fn perform_app_lock(")
+            .expect("perform_app_lock exists");
+        let pa_body: String = commands_rs[pa_idx..].chars().take(900).collect();
+        assert!(
+            pa_body.contains("state.monitor.clear_all();"),
+            "perform_app_lock must call state.monitor.clear_all()"
+        );
+
+        let sc_idx = commands_rs
+            .find("pub async fn session_close(")
+            .expect("session_close exists");
+        let sc_body: String = commands_rs[sc_idx..].chars().take(700).collect();
+        assert!(
+            sc_body.contains("state.monitor.clear_session(id);"),
+            "session_close must clear monitor session"
+        );
+
+        let ms_idx = commands_rs
+            .find("pub async fn monitor_sample(")
+            .expect("monitor_sample exists");
+        let ms_body: String = commands_rs[ms_idx..].chars().take(1400).collect();
+        assert!(
+            ms_body.matches("state.ensure_unlocked()").count() >= 3,
+            "monitor_sample must guard entry, post-exec, and pre-return with state.ensure_unlocked()"
+        );
     }
 
     /// C-1：PBKDF2 耗时期间触发手动/自动锁定后，commit_mutation_if_unlocked 必须拒绝写盘/删盘，

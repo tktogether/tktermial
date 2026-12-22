@@ -87,6 +87,16 @@
   - [ ] 挂起期关页签 `sshd` 立即断开日志核对；
   - [ ] `publickey + partial_success` 真实 OpenSSH 串联路径核验。
 
+### 4. M3 B5（M3b-2）— `MON-EXT`（真实外部 Linux OpenSSH & BusyBox Alpine）
+- 关联报告：[2026-12-22-m3-b5-monitor-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-22-m3-b5-monitor-report.md)
+- 前置条件：至少一台真实外部 Linux OpenSSH 主机（Debian/Ubuntu/RHEL）与一台 BusyBox Alpine 主机/容器（建议另测一台存在无响应 NFS/CIFS 挂载或低 `MaxSessions` 限制的主机）。
+- **待补测步骤**：
+  - [ ] 验证真单行 `MONITOR_PROBE_COMMAND` 在 GNU coreutils Linux 与 BusyBox Alpine `/bin/sh` 均稳定返回完整分段标记；
+  - [ ] 核对真实 `/proc/stat`、`/proc/meminfo`（含无 `MemAvailable` 老内核回退）、`/proc/loadavg`、`/proc/net/dev` 与 `df -kP` 输出准确性（及 ext4 5% 预留块与 `df` `Use%` 口径差异说明）；
+  - [ ] 实测存在 stale NFS/CIFS/FUSE 挂载时 `timeout 2 df -kP` → `df -kPl` → `__TKMON_V1_DF_ERR__` 降级是否仅隔离磁盘区而不拖垮整帧；
+  - [ ] 实测受限 shell（禁用 exec）与低 `MaxSessions`（如 `MaxSessions 2` 同时开 PTY + SFTP + 监控）下的降级表现与通道释放；
+  - [ ] 实测高延迟/丢包链路下的 `5s` 超时通道关闭与 PTY 零阻塞体验。
+
 ---
 
 ## 三、跨阶段已知观察项（非 Phase 0 阻塞）

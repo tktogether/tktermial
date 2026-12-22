@@ -6,6 +6,7 @@ pub mod commands;
 pub mod file_picker;
 pub mod import_export_commands;
 pub mod local_fs;
+pub mod monitor;
 pub mod native_confirm;
 pub mod pty_job;
 pub mod session;
@@ -134,6 +135,8 @@ pub fn run() {
       commands::tunnel_list,
       commands::tunnel_restart,
       commands::tunnel_stop,
+      // SSH exec 只读监控（M3 B5）
+      commands::monitor_sample,
       // 完成 SHA256 校验开关（F5 Task 5-3b）
       commands::transfer_set_sha256,
       commands::remote_list,

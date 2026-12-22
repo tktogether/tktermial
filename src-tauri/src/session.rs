@@ -25,8 +25,8 @@ use tk_core::credentials::{CredentialStore, HostBindingState};
 use tk_core::model::Bookmark;
 use tk_core::ssh::{
     ChannelMsg, ConnectProgress, ConnectStage, HostKeyConfirm, HostKeyDecision, HostKeyPromptInfo,
-    KbdPromptKind, SshAuth, SshChannelReadHalf, SshChannelWriteHalf, SshConfig, SftpSession,
-    SshSession, SshTunnelClient, TwoFactorDecision, TwoFactorPromptInfo,
+    KbdPromptKind, SshAuth, SshChannelReadHalf, SshChannelWriteHalf, SshConfig, SshExecClient,
+    SftpSession, SshSession, SshTunnelClient, TwoFactorDecision, TwoFactorPromptInfo,
 };
 use tk_core::store::BookmarkStore;
 use tokio::sync::mpsc;
@@ -759,6 +759,8 @@ struct SshIo {
     write: SshChannelWriteHalf,
     /// 无锁隧道协议原语客户端（与底层 `Arc<Handle>` 共享，不经 `session` 互斥锁）。
     tunnel_client: SshTunnelClient,
+    /// 无锁只读 exec 协议原语客户端（M3 B5，与底层 `Arc<Handle>` 共享）。
+    exec_client: SshExecClient,
     /// 连接句柄：保持 SSH 连接存活，close 时断开（幂等）。
     /// 异步锁（guard 需跨 `disconnect().await` 持有，std 锁会使 future 失去 Send）。
     session: tokio::sync::Mutex<SshSession>,
@@ -974,6 +976,18 @@ impl SessionService {
             return Err(AppError::Tunnel(format!("session {id} is not an ssh session")));
         };
         Ok(ssh.tunnel_client.clone())
+    }
+
+    /// 获取活跃 SSH 会话的无锁只读 exec 协议原语客户端（M3 B5）。
+    ///
+    /// 会话不存在返回 [`AppError::SessionNotFound`]；非 SSH 会话返回
+    /// [`AppError::Ssh`]。不获取 `ssh.session` 异步互斥锁。
+    pub fn exec_client(&self, id: SessionId) -> Result<SshExecClient, AppError> {
+        let io = self.get(id)?;
+        let SessionIoKind::Ssh(ssh) = &io.kind else {
+            return Err(AppError::Ssh(format!("session {id} is not an ssh session")));
+        };
+        Ok(ssh.exec_client.clone())
     }
 
     /// 修改远端路径权限（F5 Task 4）。
@@ -1413,12 +1427,14 @@ impl SessionService {
 
         let id = self.alloc_id();
         let tunnel_client = session.tunnel_client();
+        let exec_client = session.exec_client();
         self.sessions.lock().expect("session map poisoned").insert(
             id,
             Arc::new(SessionIo {
                 kind: SessionIoKind::Ssh(SshIo {
                     write: write_half,
                     tunnel_client,
+                    exec_client,
                     session: tokio::sync::Mutex::new(session),
                 }),
                 gate_tx,

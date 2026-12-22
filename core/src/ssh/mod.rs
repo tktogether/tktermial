@@ -661,6 +661,212 @@ impl SshTunnelClient {
     }
 }
 
+/// `exec_bounded` 超时/超限时主动关闭远端通道的宽限时长。
+const EXEC_CLOSE_GRACE: Duration = Duration::from_millis(500);
+/// `exec_bounded` 信号名与拒绝原因清洗长度上限。
+const MAX_EXEC_SIGNAL_CHARS: usize = 64;
+const MAX_EXEC_ERROR_DETAIL_CHARS: usize = 160;
+
+/// 单次 exec 执行结果（已按字节上限有界截断）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_status: Option<u32>,
+    pub exit_signal: Option<String>,
+    pub stderr_truncated: bool,
+}
+
+/// SSH exec 原语错误。
+#[derive(Debug, thiserror::Error)]
+pub enum ExecError {
+    #[error("ssh session closed")]
+    Closed,
+    #[error("ssh exec request rejected: {0}")]
+    Rejected(String),
+    #[error("ssh exec timed out")]
+    Timeout,
+    #[error("ssh exec output limit exceeded")]
+    OutputLimit,
+    #[error("ssh exec failed: {0}")]
+    Transport(String),
+}
+
+async fn close_channel_best_effort(channel: &mut russh::Channel<russh::client::Msg>) {
+    let _ = tokio::time::timeout(EXEC_CLOSE_GRACE, channel.close()).await;
+}
+
+/// SSH 只读 exec 协议原语客户端（轻量可 `Clone`，与 [`SshSession`] 共享底层 `Handle`）。
+///
+/// 因 `russh::client::Handle<SessionHandler>` 满足 `Send + Sync`，所有操作均无锁并发
+/// 执行：慢速或挂起的 `exec` 绝不会阻塞交互式 PTY、SFTP 或 `disconnect()`。
+#[derive(Clone)]
+pub struct SshExecClient {
+    handle: Arc<Handle<SessionHandler>>,
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<SshExecClient>;
+};
+
+impl fmt::Debug for SshExecClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshExecClient")
+            .field("closed", &self.handle.is_closed())
+            .finish()
+    }
+}
+
+impl SshExecClient {
+    /// 底层 SSH 连接是否已关闭。
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+
+    /// 在独立会话通道上执行有界命令（总超时覆盖开通道、exec 请求与读取全过程）。
+    ///
+    /// - 超时或 `stdout` 超限时显式执行带 500ms 短超时的 `channel.close().await`，
+    ///   绝不通过丢弃 `channel` 泄漏远端通道槽位；
+    /// - `stdout.len().saturating_add(data.len()) > max_stdout` 在 `extend_from_slice` 前拦截；
+    /// - `stderr` 按剩余空间截断并置 `stderr_truncated = true`；
+    /// - 收到 `Success` 但 `stdout` 为空时返回 `Ok(ExecOutput { stdout: Vec::new(), .. })`。
+    pub async fn exec_bounded(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_stdout: usize,
+        max_stderr: usize,
+    ) -> Result<ExecOutput, ExecError> {
+        if self.handle.is_closed() {
+            return Err(ExecError::Closed);
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let mut channel = tokio::select! {
+            res = self.handle.channel_open_session() => match res {
+                Ok(ch) => ch,
+                Err(russh::Error::ChannelOpenFailure(reason)) => {
+                    return Err(ExecError::Rejected(sanitize_kbd_text(
+                        &format!("channel open failed: {reason:?}"),
+                        MAX_EXEC_ERROR_DETAIL_CHARS,
+                    )));
+                }
+                Err(err) => {
+                    if self.handle.is_closed() {
+                        return Err(ExecError::Closed);
+                    }
+                    return Err(ExecError::Transport(sanitize_kbd_text(
+                        &err.to_string(),
+                        MAX_EXEC_ERROR_DETAIL_CHARS,
+                    )));
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(ExecError::Timeout);
+            }
+        };
+
+        let exec_res = tokio::select! {
+            res = channel.exec(true, command) => res,
+            _ = tokio::time::sleep_until(deadline) => {
+                close_channel_best_effort(&mut channel).await;
+                return Err(ExecError::Timeout);
+            }
+        };
+        if let Err(err) = exec_res {
+            close_channel_best_effort(&mut channel).await;
+            if self.handle.is_closed() {
+                return Err(ExecError::Closed);
+            }
+            return Err(ExecError::Transport(sanitize_kbd_text(
+                &err.to_string(),
+                MAX_EXEC_ERROR_DETAIL_CHARS,
+            )));
+        }
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_status = None;
+        let mut exit_signal = None;
+        let mut stderr_truncated = false;
+        let mut exec_accepted = false;
+
+        loop {
+            let msg = tokio::select! {
+                msg = channel.wait() => msg,
+                _ = tokio::time::sleep_until(deadline) => {
+                    close_channel_best_effort(&mut channel).await;
+                    return Err(ExecError::Timeout);
+                }
+            };
+            match msg {
+                Some(russh::ChannelMsg::Success) => {
+                    exec_accepted = true;
+                }
+                Some(russh::ChannelMsg::Failure) => {
+                    close_channel_best_effort(&mut channel).await;
+                    return Err(ExecError::Rejected("exec request refused".into()));
+                }
+                Some(russh::ChannelMsg::WindowAdjusted { .. }) => continue,
+                Some(russh::ChannelMsg::OpenFailure(reason)) => {
+                    return Err(ExecError::Rejected(sanitize_kbd_text(
+                        &format!("channel open failure: {reason:?}"),
+                        MAX_EXEC_ERROR_DETAIL_CHARS,
+                    )));
+                }
+                Some(russh::ChannelMsg::Data { data }) => {
+                    if stdout.len().saturating_add(data.len()) > max_stdout {
+                        close_channel_best_effort(&mut channel).await;
+                        return Err(ExecError::OutputLimit);
+                    }
+                    stdout.extend_from_slice(&data);
+                }
+                Some(russh::ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                    let remain = max_stderr.saturating_sub(stderr.len());
+                    if data.len() > remain {
+                        if remain > 0 {
+                            stderr.extend_from_slice(&data[..remain]);
+                        }
+                        stderr_truncated = true;
+                    } else {
+                        stderr.extend_from_slice(&data);
+                    }
+                }
+                Some(russh::ChannelMsg::ExitStatus { exit_status: code }) => {
+                    exit_status = Some(code);
+                }
+                Some(russh::ChannelMsg::ExitSignal { signal_name, .. }) => {
+                    exit_signal = Some(sanitize_kbd_text(
+                        &format!("{signal_name:?}"),
+                        MAX_EXEC_SIGNAL_CHARS,
+                    ));
+                }
+                Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => break,
+                Some(_) => continue,
+            }
+        }
+
+        if !exec_accepted && stdout.is_empty() {
+            if self.handle.is_closed() {
+                return Err(ExecError::Closed);
+            }
+            return Err(ExecError::Rejected(
+                "exec closed without confirmation".into(),
+            ));
+        }
+
+        Ok(ExecOutput {
+            stdout,
+            stderr,
+            exit_status,
+            exit_signal,
+            stderr_truncated,
+        })
+    }
+}
+
 /// 一条已认证的 SSH 会话。
 ///
 /// 由 [`SshSession::connect`] 建立；句柄持有连接的通道，丢弃前应显式
@@ -694,6 +900,13 @@ impl SshSession {
         SshTunnelClient {
             handle: Arc::clone(&self.handle),
             forwarded_registry: Arc::clone(&self.forwarded_registry),
+        }
+    }
+
+    /// 获取可跨任务无锁并发使用的只读 exec 协议原语客户端。
+    pub fn exec_client(&self) -> SshExecClient {
+        SshExecClient {
+            handle: Arc::clone(&self.handle),
         }
     }
 

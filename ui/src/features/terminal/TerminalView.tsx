@@ -441,6 +441,19 @@ export default function TerminalView({
         e.preventDefault()
         return false
       }
+      // Ctrl+Shift+M 归右侧监控面板（M3 B5）：终端一律不处理，防止向
+      // PTY 写入 CR 0x0D 或字母 M；严格保留纯 Ctrl+M 回车。
+      if (
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.isComposing &&
+        e.key.toLowerCase() === 'm'
+      ) {
+        e.preventDefault()
+        return false
+      }
       // Ctrl+Tab / Ctrl+Shift+Tab 归 App 页签循环（U7）：终端一律不处理，
       // 即便事件未被上层捕获也不得把 Tab/Shift+Tab 写入 pty。
       if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === 'Tab') {

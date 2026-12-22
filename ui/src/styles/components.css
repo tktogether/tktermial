@@ -1096,6 +1096,7 @@ tr:hover .host-cell .copy-btn,
   padding: 0 4px 0 10px;
   border-bottom: 1px solid var(--line);
 }
+.sftp-panel-header.has-tabs { gap: 4px; }
 .sftp-panel-title { flex-shrink: 0; font: 500 13px/1 var(--font-ui); color: var(--text); }
 .sftp-panel-host {
   flex: 1;
@@ -1198,7 +1199,7 @@ tr:hover .host-cell .copy-btn,
   align-items: center;
   gap: 4px;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--dim-strong);
@@ -5270,4 +5271,411 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   width: 44px;
   height: 44px;
   flex-shrink: 0;
+}
+
+/* ===== M3 B5 会话右侧 SSH 实时监控面板 =====
+ * 仅使用 tokens.css 语义变量；零硬编码色值、零 backdrop-filter；
+ * 状态文字统一用 --green-text（保证浅色对比度 ≥4.5:1），--green 仅作图形填充。 */
+.monitor-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--panel);
+}
+.monitor-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+.monitor-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.monitor-status-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--dim);
+}
+.monitor-status-dot.tone-ok { background: var(--green); }
+.monitor-status-dot.tone-warn { background: var(--warn); }
+.monitor-status-dot.tone-danger { background: var(--danger-text); }
+.monitor-status-dot.tone-idle { background: var(--dim); }
+.monitor-status-text {
+  font: 500 12px/1 var(--font-ui);
+  color: var(--dim-strong);
+  white-space: nowrap;
+}
+.monitor-status-text.tone-ok { color: var(--green-text); }
+.monitor-status-text.tone-warn { color: var(--warn); }
+.monitor-status-text.tone-danger { color: var(--danger-text); }
+.monitor-status-text.tone-idle { color: var(--dim-strong); }
+.monitor-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.monitor-interval-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.monitor-interval-btn {
+  min-height: 32px;
+  padding: 0 7px;
+  border: none;
+  border-right: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim-strong);
+  font: 500 11px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.monitor-interval-btn:last-child { border-right: none; }
+.monitor-interval-btn:hover { background: var(--hover-step); color: var(--text); }
+.monitor-interval-btn.active {
+  background: var(--sel);
+  color: var(--text);
+}
+.monitor-interval-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.monitor-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+}
+.monitor-icon-btn:hover { background: var(--hover-step); }
+.monitor-icon-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.monitor-icon-btn:disabled {
+  color: var(--disabled-text);
+  background: var(--disabled-surface);
+  cursor: default;
+}
+.monitor-spin {
+  animation: monitor-spin 0.9s linear infinite;
+}
+@keyframes monitor-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.monitor-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.monitor-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--cell);
+  font: 12px/1.45 var(--font-ui);
+}
+.monitor-banner.tone-danger {
+  border-color: var(--danger-text);
+  color: var(--danger-text);
+}
+.monitor-banner.tone-warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.monitor-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.monitor-banner-sub {
+  font: 11px/1.4 var(--font-ui);
+  color: var(--note-text);
+}
+.monitor-retry-btn {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  font: 500 12px/1 var(--font-ui);
+  cursor: pointer;
+}
+.monitor-retry-btn:hover { background: var(--hover-step); }
+.monitor-retry-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.monitor-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.monitor-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.monitor-kpi-label {
+  font: 500 11px/1.2 var(--font-ui);
+  color: var(--dim-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.monitor-kpi-value {
+  font: 600 16px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.monitor-kpi-load-value {
+  font-size: 15px;
+}
+.monitor-kpi-pending {
+  font: 500 12px/1.4 var(--font-ui);
+  color: var(--note-text);
+  font-variant-numeric: tabular-nums;
+}
+.monitor-kpi-sub {
+  font: 11px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--dim-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.monitor-charts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.monitor-chart-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.monitor-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.monitor-chart-title {
+  font: 500 12px/1.2 var(--font-ui);
+  color: var(--text);
+}
+.monitor-chart-scale {
+  font: 11px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--dim-strong);
+}
+.monitor-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.monitor-chart-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: 11px/1.2 var(--font-ui);
+  color: var(--dim-strong);
+}
+.monitor-chart-swatch {
+  width: 8px;
+  height: 2px;
+  flex-shrink: 0;
+}
+.monitor-chart-legend-label {
+  color: var(--dim-strong);
+}
+.monitor-chart-legend-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.monitor-chart-canvas {
+  position: relative;
+  width: 100%;
+  height: 76px;
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.monitor-sparkline-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.monitor-chart-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 8px;
+  text-align: center;
+  font: 11px/1.3 var(--font-ui);
+  color: var(--note-text);
+  background: var(--panel);
+  opacity: 0.92;
+  pointer-events: none;
+}
+.monitor-net-ifaces {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.monitor-net-iface-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  font: 11px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.monitor-net-iface-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.monitor-net-iface-rate.rx { color: var(--green-text); }
+.monitor-net-iface-rate.tx { color: var(--dim-strong); }
+.monitor-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.monitor-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.monitor-section-title {
+  font: 500 12px/1.2 var(--font-ui);
+  color: var(--text);
+}
+.monitor-section-note {
+  font: 11px/1.2 var(--font-ui);
+  color: var(--note-text);
+  cursor: help;
+}
+.monitor-disk-unavailable,
+.monitor-empty-hint {
+  font: 12px/1.45 var(--font-ui);
+  color: var(--note-text);
+}
+.monitor-disk-unavailable {
+  color: var(--warn);
+}
+.monitor-disk-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.monitor-disk-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.monitor-disk-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.monitor-disk-mount {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 12px/1.2 var(--font-mono);
+  color: var(--text);
+}
+.monitor-disk-pct {
+  flex-shrink: 0;
+  font: 600 11px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--green-text);
+}
+.monitor-disk-pct.level-ok { color: var(--green-text); }
+.monitor-disk-pct.level-warn { color: var(--warn); }
+.monitor-disk-pct.level-danger { color: var(--danger-text); }
+.monitor-disk-bar {
+  width: 100%;
+  height: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  overflow: hidden;
+}
+.monitor-disk-bar-fill {
+  height: 100%;
+  background: var(--green);
+}
+.monitor-disk-bar-fill.level-ok { background: var(--green); }
+.monitor-disk-bar-fill.level-warn { background: var(--warn); }
+.monitor-disk-bar-fill.level-danger { background: var(--danger-text); }
+.monitor-disk-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: 11px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--dim-strong);
+}
+.monitor-disk-fs {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.monitor-disk-bytes {
+  flex-shrink: 0;
+  white-space: nowrap;
 }

@@ -27,13 +27,14 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { invoke } from '@tauri-apps/api/core'
-import { ArrowLeftRight, ExternalLink, PanelRight } from 'lucide-react'
+import { Activity, ArrowLeftRight, ExternalLink, PanelRight } from 'lucide-react'
 import { useWorkspace } from '../../stores/workspace'
 import SftpContent, { type SftpContentPhase } from './SftpContent'
 import type { ConflictHandler } from './transferApi'
 import TunnelPanel from '../tunnels/TunnelPanel'
 import { useTunnelStore } from '../tunnels/store'
 import { parseSessionId } from '../tunnels/types'
+import MonitorPanel from '../monitor/MonitorPanel'
 import {
   PANEL_WIDTH_DEFAULT,
   PANEL_WIDTH_MIN,
@@ -104,7 +105,7 @@ export default function SftpPanel({
   })
 
   const [open, setOpen] = useState(false)
-  const [mode, setMode] = useState<'files' | 'tunnels'>('files')
+  const [mode, setMode] = useState<'files' | 'tunnels' | 'monitor'>('files')
   const [width, setWidth] = useState(() => loadWidth(window.localStorage))
   // 父容器（`.split-shell`）可用宽度：首帧/未测量为 0（上限保持 640）。
   // 渲染宽度 = 期望宽度按可用宽度夹取；持久化仍存用户期望宽度。
@@ -122,10 +123,13 @@ export default function SftpPanel({
   const popoutHintId = useId()
   const filesTabId = useId()
   const tunnelsTabId = useId()
+  const monitorTabId = useId()
   const filesPanelId = useId()
   const tunnelsPanelId = useId()
+  const monitorPanelId = useId()
   const filesTabRef = useRef<HTMLButtonElement>(null)
   const tunnelsTabRef = useRef<HTMLButtonElement>(null)
+  const monitorTabRef = useRef<HTMLButtonElement>(null)
   // 弹出窗口命令失败（应用内 action-error；不使用原生弹窗）。
   const [popoutError, setPopoutError] = useState<{
     message: string
@@ -157,14 +161,24 @@ export default function SftpPanel({
     setPopoutError(null)
   }, [activePaneId])
 
-  // Ctrl+Shift+F / Ctrl+Shift+U 全局开关：输入框聚焦时仍生效（与页签快捷键同一纪律）；
-  // 统一加 !altKey && !isComposing 守卫；覆盖层/对话框打开时不接管（表单优先）。
-  // Esc 在焦点位于隧道面板内且无子覆盖层时折叠面板。
+  // Ctrl+Shift+F / Ctrl+Shift+U / Ctrl+Shift+M 全局开关：输入框聚焦时仍生效（与页签快捷键同一纪律）；
+  // 统一加 !altKey && !isComposing 守卫；覆盖层/对话框/应用锁遮蔽期间不接管。
+  // Esc 在焦点位于隧道或监控面板内且无子覆盖层时折叠面板。
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (document.querySelector('[role="alertdialog"], .overlay-backdrop') !== null) return
+      if (
+        document.querySelector('[role="alertdialog"], .overlay-backdrop, .app-lock-overlay') !==
+        null
+      ) {
+        return
+      }
 
-      if (e.key === 'Escape' && open && !isLocalPane && mode === 'tunnels') {
+      if (
+        e.key === 'Escape' &&
+        open &&
+        !isLocalPane &&
+        (mode === 'tunnels' || mode === 'monitor')
+      ) {
         const active = document.activeElement
         if (asideRef.current !== null && active !== null && asideRef.current.contains(active)) {
           e.preventDefault()
@@ -180,7 +194,7 @@ export default function SftpPanel({
         if (!open) {
           setMode('files')
           setOpen(true)
-        } else if (mode === 'tunnels' && !isLocalPane) {
+        } else if (mode !== 'files' && !isLocalPane) {
           setMode('files')
         } else {
           setOpen(false)
@@ -190,8 +204,18 @@ export default function SftpPanel({
         if (!open) {
           setMode('tunnels')
           setOpen(true)
-        } else if (mode === 'files') {
+        } else if (mode !== 'tunnels') {
           setMode('tunnels')
+        } else {
+          setOpen(false)
+        }
+      } else if (key === 'm' && !isLocalPane) {
+        e.preventDefault()
+        if (!open) {
+          setMode('monitor')
+          setOpen(true)
+        } else if (mode !== 'monitor') {
+          setMode('monitor')
         } else {
           setOpen(false)
         }
@@ -212,7 +236,7 @@ export default function SftpPanel({
   const sessionId = activeSessionId
   const hostId = pane.bookmarkId
   const title = t('sftp.panelTitle')
-  const effectiveMode: 'files' | 'tunnels' = local ? 'files' : mode
+  const effectiveMode: 'files' | 'tunnels' | 'monitor' = local ? 'files' : mode
   const tunnelFailedCount =
     local || disconnected || tunnelSnapshots === undefined
       ? 0
@@ -277,25 +301,29 @@ export default function SftpPanel({
     })
   }
 
-  /** WAI-ARIA Tabs 键盘导航：ArrowLeft/ArrowRight/Home/End 切换并移动焦点。 */
+  /** WAI-ARIA Tabs 键盘导航：ArrowLeft/ArrowRight 三项循环并移动焦点；Home/End 跳首尾。 */
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
+    const order: ReadonlyArray<'files' | 'tunnels' | 'monitor'> = ['files', 'tunnels', 'monitor']
+    const focusTab = (target: 'files' | 'tunnels' | 'monitor'): void => {
+      if (target === 'files') filesTabRef.current?.focus()
+      else if (target === 'tunnels') tunnelsTabRef.current?.focus()
+      else monitorTabRef.current?.focus()
+    }
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault()
-      const next: 'files' | 'tunnels' = effectiveMode === 'files' ? 'tunnels' : 'files'
+      const idx = order.indexOf(effectiveMode)
+      const delta = e.key === 'ArrowRight' ? 1 : -1
+      const next = order[(idx + delta + order.length) % order.length]
       setMode(next)
-      if (next === 'files') {
-        filesTabRef.current?.focus()
-      } else {
-        tunnelsTabRef.current?.focus()
-      }
+      focusTab(next)
     } else if (e.key === 'Home') {
       e.preventDefault()
       setMode('files')
-      filesTabRef.current?.focus()
+      focusTab('files')
     } else if (e.key === 'End') {
       e.preventDefault()
-      setMode('tunnels')
-      tunnelsTabRef.current?.focus()
+      setMode('monitor')
+      focusTab('monitor')
     }
   }
 
@@ -326,7 +354,7 @@ export default function SftpPanel({
             onPointerDown={startResize}
           />
           <div className="sftp-panel-inner">
-            <div className="sftp-panel-header">
+            <div className={`sftp-panel-header${local ? '' : ' has-tabs'}`}>
               {local ? (
                 <span className="sftp-panel-title">{title}</span>
               ) : (
@@ -378,6 +406,19 @@ export default function SftpPanel({
                       </span>
                     )}
                   </button>
+                  <button
+                    ref={monitorTabRef}
+                    id={monitorTabId}
+                    type="button"
+                    role="tab"
+                    tabIndex={effectiveMode === 'monitor' ? 0 : -1}
+                    aria-selected={effectiveMode === 'monitor'}
+                    aria-controls={monitorPanelId}
+                    className={`sftp-panel-tab${effectiveMode === 'monitor' ? ' active' : ''}`}
+                    onClick={() => setMode('monitor')}
+                  >
+                    {t('monitor.panelTitle')}
+                  </button>
                 </div>
               )}
               <span className="sftp-panel-host" title={pane.hostPort}>
@@ -419,12 +460,16 @@ export default function SftpPanel({
                 aria-label={
                   effectiveMode === 'tunnels'
                     ? t('tunnels.panelCollapse')
-                    : t('sftp.panelCollapse')
+                    : effectiveMode === 'monitor'
+                      ? t('monitor.panelCollapse')
+                      : t('sftp.panelCollapse')
                 }
                 title={
                   effectiveMode === 'tunnels'
                     ? t('tunnels.panelCollapse')
-                    : t('sftp.panelCollapse')
+                    : effectiveMode === 'monitor'
+                      ? t('monitor.panelCollapse')
+                      : t('sftp.panelCollapse')
                 }
                 onClick={() => setOpen(false)}
               >
@@ -464,7 +509,7 @@ export default function SftpPanel({
                   onConflictHandlerReady={onConflictHandlerReady}
                 />
               </div>
-            ) : (
+            ) : effectiveMode === 'tunnels' ? (
               <div
                 className="sftp-panel-tabpanel"
                 role="tabpanel"
@@ -474,6 +519,24 @@ export default function SftpPanel({
                 <TunnelPanel
                   sessionId={sessionId}
                   phase={phase}
+                  onClosePane={
+                    onClosePane === undefined
+                      ? undefined
+                      : () => onClosePane(tabId, activePaneId)
+                  }
+                />
+              </div>
+            ) : (
+              <div
+                className="sftp-panel-tabpanel"
+                role="tabpanel"
+                id={monitorPanelId}
+                aria-labelledby={monitorTabId}
+              >
+                <MonitorPanel
+                  sessionId={sessionId}
+                  phase={phase}
+                  visible={open && effectiveMode === 'monitor'}
                   onClosePane={
                     onClosePane === undefined
                       ? undefined
@@ -499,36 +562,51 @@ export default function SftpPanel({
             <PanelRight size={16} strokeWidth={1.5} />
           </button>
           {!local && (
-            <button
-              type="button"
-              className="sftp-panel-rail"
-              data-testid="tunnel-panel-rail-btn"
-              aria-label={tunnelRailAriaLabel}
-              title={`${t('tunnels.panelExpand')}（Ctrl+Shift+U）`}
-              onClick={() => {
-                setMode('tunnels')
-                setOpen(true)
-              }}
-            >
-              <ArrowLeftRight size={16} strokeWidth={1.5} />
-              {tunnelFailedCount > 0 ? (
-                <span
-                  className="sftp-panel-rail-badge failed"
-                  data-testid="tunnel-rail-badge"
-                  aria-hidden="true"
-                >
-                  {tunnelFailedCount}
-                </span>
-              ) : tunnelListeningCount > 0 ? (
-                <span
-                  className="sftp-panel-rail-badge listening"
-                  data-testid="tunnel-rail-badge"
-                  aria-hidden="true"
-                >
-                  {tunnelListeningCount}
-                </span>
-              ) : null}
-            </button>
+            <>
+              <button
+                type="button"
+                className="sftp-panel-rail"
+                data-testid="tunnel-panel-rail-btn"
+                aria-label={tunnelRailAriaLabel}
+                title={`${t('tunnels.panelExpand')}（Ctrl+Shift+U）`}
+                onClick={() => {
+                  setMode('tunnels')
+                  setOpen(true)
+                }}
+              >
+                <ArrowLeftRight size={16} strokeWidth={1.5} />
+                {tunnelFailedCount > 0 ? (
+                  <span
+                    className="sftp-panel-rail-badge failed"
+                    data-testid="tunnel-rail-badge"
+                    aria-hidden="true"
+                  >
+                    {tunnelFailedCount}
+                  </span>
+                ) : tunnelListeningCount > 0 ? (
+                  <span
+                    className="sftp-panel-rail-badge listening"
+                    data-testid="tunnel-rail-badge"
+                    aria-hidden="true"
+                  >
+                    {tunnelListeningCount}
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="sftp-panel-rail"
+                data-testid="monitor-panel-rail-btn"
+                aria-label={t('monitor.panelExpand')}
+                title={`${t('monitor.panelExpand')}（Ctrl+Shift+M）`}
+                onClick={() => {
+                  setMode('monitor')
+                  setOpen(true)
+                }}
+              >
+                <Activity size={16} strokeWidth={1.5} />
+              </button>
+            </>
           )}
         </div>
       )}
