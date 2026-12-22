@@ -10,10 +10,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use tk_core::credentials::{
-    ensure_v2_upgrade_backup, ensure_v2_upgrade_backup_with, CredError, Credential,
-    CredentialKind, CredentialStore, CredentialTarget, HostBinding, HostBindingState,
-    VaultDocument, PAYLOAD_PARSE_FAILED, VAULT_SCHEMA_VERSION,
+    ensure_upgrade_backup, ensure_upgrade_backup_with, ensure_v2_upgrade_backup,
+    ensure_v2_upgrade_backup_with, CredError, Credential, CredentialKind, CredentialStore,
+    CredentialTarget, HostBinding, HostBindingState, TotpUpdate, VaultDocument,
+    PAYLOAD_PARSE_FAILED, VAULT_SCHEMA_VERSION,
 };
+use tk_core::import_export::{ExportBookmark, ExportDocumentV1, IMPORT_EXPORT_SCHEMA_VERSION};
+use tk_core::totp::{TotpAlgorithm, TotpConfig};
 use uuid::Uuid;
 
 fn sample_target(host: &str, port: u16, username: &str) -> CredentialTarget {
@@ -31,6 +34,26 @@ fn sec1_backups(dir: &Path, file_name: &str) -> Vec<String> {
         .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with(&prefix))
         .collect()
+}
+
+fn totp_backups(dir: &Path, file_name: &str) -> Vec<String> {
+    let prefix = format!("{file_name}.bak-totp-");
+    fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(&prefix))
+        .collect()
+}
+
+fn sample_totp(secret: &[u8]) -> TotpConfig {
+    TotpConfig {
+        secret: Zeroizing::new(secret.to_vec()),
+        issuer: Some(String::from("ProdSSH")),
+        account: Some(String::from("ops@prod")),
+        algorithm: TotpAlgorithm::Sha256,
+        digits: 8,
+        period: 60,
+    }
 }
 
 const MASTER: &str = "correct-horse-battery-staple";
@@ -61,6 +84,7 @@ fn sample_password(id: Uuid) -> Credential {
         kind: CredentialKind::Password {
             secret: Zeroizing::new(b"S3cret-P@ssw0rd-#5!".to_vec()),
         },
+        totp: None,
     }
 }
 
@@ -73,6 +97,7 @@ fn sample_key(id: Uuid) -> Credential {
             pem: Zeroizing::new(b"-----BEGIN OPENSSH PRIVATE KEY-----".to_vec()),
             passphrase: Some(Zeroizing::new(b"key-passphrase-42".to_vec())),
         },
+        totp: None,
     }
 }
 
@@ -843,7 +868,7 @@ fn tmp_entries(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 旧文档缺 `schema_version` 字段：默认为 1 可读；保存时先备份再写 2。
+/// 旧文档缺 `schema_version` 字段：默认为 1 可读；保存时先备份再写 3。
 #[test]
 fn schema_version_defaults_to_one_and_save_writes_two() {
     let dir = temp_dir("schema-default");
@@ -863,20 +888,20 @@ fn schema_version_defaults_to_one_and_save_writes_two() {
     assert!(store.upgrade_pending());
     assert_eq!(store.all().len(), 1);
     store.save().expect("save upgraded doc");
-    assert_eq!(store.loaded_schema_version(), 2);
+    assert_eq!(store.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(!store.upgrade_pending());
     assert_eq!(sec1_backups(&dir, "vault.age").len(), 1);
 
     let saved = read_age_doc(&path, MASTER);
     assert_eq!(
         saved["schema_version"],
-        serde_json::json!(2),
-        "保存必须写入 schema_version=2"
+        serde_json::json!(VAULT_SCHEMA_VERSION),
+        "保存必须写入 schema_version=3"
     );
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// 读到更高 schema_version（3）：拒绝为损坏库，文案含 unsupported vault version。
+/// 读到更高 schema_version（4）：拒绝为损坏库，文案含 unsupported vault version。
 #[test]
 fn unsupported_schema_version_is_reported_as_corrupt() {
     let dir = temp_dir("schema-unsupported");
@@ -884,15 +909,15 @@ fn unsupported_schema_version_is_reported_as_corrupt() {
     write_age_doc(
         &path,
         MASTER,
-        &serde_json::json!({ "schema_version": 3, "credentials": [] }),
+        &serde_json::json!({ "schema_version": 4, "credentials": [] }),
     );
 
     let Some(err) = CredentialStore::open(&path, MASTER).err() else {
-        panic!("schema 3 must be rejected");
+        panic!("schema 4 must be rejected");
     };
     match err {
         CredError::Corrupt(message) => assert!(
-            message.contains("unsupported vault version 3"),
+            message.contains("unsupported vault version 4"),
             "corrupt message must explain unsupported version, got {message}"
         ),
         other => panic!("expected Corrupt, got {other:?}"),
@@ -1155,11 +1180,13 @@ fn restore_document_rejects_duplicate_credential_ids() {
             id,
             name: String::from("first"),
             kind: duplicate.kind.clone(),
+            totp: None,
         },
         Credential {
             id,
             name: String::from("second"),
             kind: duplicate.kind,
+            totp: None,
         },
     ];
 
@@ -1797,10 +1824,11 @@ fn c1_v2_host_owned_target_roundtrip() {
         .add_host_owned(cred, owner, target.clone(), Some(1_790_000_001_234))
         .expect("add host-owned");
     store.save().expect("save");
-    assert!(sec1_backups(&dir, "vault.json").is_empty(), "new v2 vault must not create sec1 backup");
+    assert!(sec1_backups(&dir, "vault.json").is_empty(), "new v3 vault must not create sec1 backup");
+    assert!(totp_backups(&dir, "vault.json").is_empty(), "new v3 vault must not create totp backup");
 
     let reopened = CredentialStore::open(&path, MASTER).expect("reopen");
-    assert_eq!(reopened.loaded_schema_version(), 2);
+    assert_eq!(reopened.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(!reopened.upgrade_pending());
     assert!(reopened.is_host_owned(cred_id));
     assert!(reopened.host_owned_snapshot().contains(&cred_id));
@@ -1846,15 +1874,15 @@ fn c2_v1_doc_with_uuid_binding_upgrades_to_legacy_unconfirmed() {
     assert_eq!(binding.state, HostBindingState::LegacyUnconfirmed);
     assert_eq!(binding.confirmed_at_unix_ms, None);
 
-    store.save().expect("save upgrades to v2");
-    assert_eq!(store.loaded_schema_version(), 2);
+    store.save().expect("save upgrades to v3");
+    assert_eq!(store.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(!store.upgrade_pending());
     let backups = sec1_backups(&dir, "vault.json");
     assert_eq!(backups.len(), 1, "exactly one bak-sec1-* backup");
     assert_eq!(fs::read(dir.join(&backups[0])).expect("read backup"), original_bytes);
 
     let saved = read_age_doc(&path, MASTER);
-    assert_eq!(saved["schema_version"], 2);
+    assert_eq!(saved["schema_version"], VAULT_SCHEMA_VERSION);
     assert_eq!(saved["host_owned"], serde_json::json!([cred_id]));
     assert_eq!(
         saved["host_bindings"][cred_id.to_string()]["state"],
@@ -1886,7 +1914,7 @@ fn c3_v2_serialization_shape() {
     store.save().expect("save");
 
     let raw = read_age_doc(&path, MASTER);
-    assert_eq!(raw["schema_version"], 2);
+    assert_eq!(raw["schema_version"], VAULT_SCHEMA_VERSION);
     assert!(raw["host_owned"].is_array());
     let owned_arr = raw["host_owned"].as_array().expect("host_owned array");
     assert_eq!(owned_arr.len(), 2);
@@ -1907,11 +1935,11 @@ fn c3_v2_serialization_shape() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// C4: 版本边界 schema_version=0 与 schema_version=3 拒绝且文件不变。
+/// C4: 版本边界 schema_version=0 与 schema_version=4 拒绝且文件不变；3 可读。
 #[test]
 fn c4_schema_version_zero_and_three_rejected() {
     let dir = temp_dir("c4-versions");
-    for version in [0u32, 3u32] {
+    for version in [0u32, 4u32] {
         let path = dir.join(format!("vault-v{version}.json"));
         write_age_doc(
             &path,
@@ -2438,7 +2466,7 @@ fn c13_upgrade_backup_conflict_suffix_failure_abort_and_single_shot() {
     assert!(store.upgrade_pending());
     store.add(sample_password(Uuid::new_v4())).expect("add shared");
     store.save().expect("save upgrades");
-    assert_eq!(store.loaded_schema_version(), 2);
+    assert_eq!(store.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(!store.upgrade_pending());
     let backups = sec1_backups(&dir, "vault.json");
     assert_eq!(backups.len(), 1);
@@ -2539,13 +2567,13 @@ fn c14_machine_envelope_v2_with_payload_v1_and_v2() {
         store.binding_of(cred_id).expect("legacy binding").state,
         HostBindingState::LegacyUnconfirmed
     );
-    store.save().expect("upgrade machine vault payload to v2");
-    assert_eq!(store.loaded_schema_version(), 2);
+    store.save().expect("upgrade machine vault payload to v3");
+    assert_eq!(store.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(!store.upgrade_pending());
     assert_eq!(sec1_backups(&dir, "vault.json").len(), 1);
 
     let reopened = CredentialStore::open_machine(&path).expect("reopen upgraded machine vault");
-    assert_eq!(reopened.loaded_schema_version(), 2);
+    assert_eq!(reopened.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(reopened.is_host_owned(cred_id));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2575,7 +2603,7 @@ fn c15_master_transitions_backup_normalize_and_preserve_bindings() {
     let store = CredentialStore::open(&path, MASTER).expect("open v1");
     store.change_master(MASTER, ROTATED).expect("change_master upgrades v1");
     assert_eq!(sec1_backups(&dir, "vault.json").len(), 1);
-    assert_eq!(store.loaded_schema_version(), 2);
+    assert_eq!(store.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(store.is_host_owned(cred_id));
 
     store.remove_master(ROTATED).expect("remove_master keeps binding");
@@ -2620,12 +2648,12 @@ fn c15_v1_machine_set_master_triggers_backup_and_normalizes() {
     let backups = sec1_backups(&dir, "vault.json");
     assert_eq!(backups.len(), 1, "set_master on v1 must create bak-sec1-*");
     assert_eq!(fs::read(dir.join(&backups[0])).expect("read backup"), original_v1);
-    assert_eq!(store.loaded_schema_version(), 2);
+    assert_eq!(store.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(!store.upgrade_pending());
     assert!(store.host_owned_snapshot().contains(&cred_id));
 
-    let reopened = CredentialStore::open(&path, ROTATED).expect("reopen passphrase v2");
-    assert_eq!(reopened.loaded_schema_version(), 2);
+    let reopened = CredentialStore::open(&path, ROTATED).expect("reopen passphrase v3");
+    assert_eq!(reopened.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(reopened.host_owned_snapshot().contains(&cred_id));
     assert_eq!(reopened.owner_of(cred_id), Some(owner));
     assert_eq!(
@@ -2668,12 +2696,12 @@ fn c15_v1_passphrase_remove_master_triggers_backup_and_normalizes() {
     let backups = sec1_backups(&dir, "vault.json");
     assert_eq!(backups.len(), 1, "remove_master on v1 must create bak-sec1-*");
     assert_eq!(fs::read(dir.join(&backups[0])).expect("read backup"), original_v1);
-    assert_eq!(store.loaded_schema_version(), 2);
+    assert_eq!(store.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(!store.upgrade_pending());
     assert!(store.host_owned_snapshot().contains(&cred_id));
 
-    let reopened = CredentialStore::open_machine(&path).expect("reopen machine v2");
-    assert_eq!(reopened.loaded_schema_version(), 2);
+    let reopened = CredentialStore::open_machine(&path).expect("reopen machine v3");
+    assert_eq!(reopened.loaded_schema_version(), VAULT_SCHEMA_VERSION);
     assert!(reopened.host_owned_snapshot().contains(&cred_id));
     assert_eq!(reopened.owner_of(cred_id), Some(owner));
     assert_eq!(
@@ -2726,4 +2754,433 @@ fn c16_host_owned_marker_semantics() {
     assert!(store.host_owned_snapshot().is_empty());
     assert!(store.bindings_snapshot().is_empty());
     let _ = fs::remove_dir_all(&dir);
+}
+
+// —— M3 B3 (M3a) Task 1：Vault v3、`.bak-totp-*` 强制备份、`update_with_totp` 与零泄漏 ——
+
+#[test]
+fn v2_to_v3_upgrade_emits_bak_totp_and_preserves_totp_without_plaintext_leak() {
+    let dir = temp_dir("v2-to-v3-totp");
+    let path = dir.join("vault.json");
+    let cred_id = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let target = sample_target("10.0.0.8", 22, "ops");
+    let v2 = serde_json::json!({
+        "schema_version": 2,
+        "credentials": [{
+            "id": cred_id,
+            "name": "v2-prod",
+            "kind": { "Password": { "secret": [1, 2, 3, 4] } }
+        }],
+        "host_owned": [cred_id],
+        "host_bindings": {
+            cred_id.to_string(): {
+                "owner_bookmark_id": owner,
+                "target": target,
+                "state": "confirmed",
+                "confirmed_at_unix_ms": 1_790_000_000_000u64
+            }
+        }
+    });
+    write_age_doc(&path, MASTER, &v2);
+    let original_v2 = fs::read(&path).expect("read original v2");
+
+    let store = CredentialStore::open(&path, MASTER).expect("open v2");
+    assert_eq!(store.loaded_schema_version(), 2);
+    assert!(store.upgrade_pending());
+    assert_eq!(store.totp(cred_id).expect("totp query"), None);
+
+    let totp_secret = b"12345678901234567890";
+    let updated = store
+        .update_with_totp(
+            cred_id,
+            String::from("v2-prod"),
+            None,
+            false,
+            TotpUpdate::Replace(sample_totp(totp_secret)),
+        )
+        .expect("attach totp");
+    assert_eq!(updated.totp, Some(sample_totp(totp_secret)));
+
+    store.save().expect("save upgrades v2 -> v3");
+    assert_eq!(store.loaded_schema_version(), 3);
+    assert!(!store.upgrade_pending());
+    assert!(sec1_backups(&dir, "vault.json").is_empty(), "v2->v3 must not emit bak-sec1-*");
+    let backups = totp_backups(&dir, "vault.json");
+    assert_eq!(backups.len(), 1, "exactly one bak-totp-* backup");
+    assert_eq!(
+        fs::read(dir.join(&backups[0])).expect("read backup"),
+        original_v2
+    );
+
+    // 磁盘密文中绝不出现 TOTP 秘密明文。
+    let disk_raw = fs::read(&path).expect("read saved v3 vault");
+    assert!(!contains_subslice(&disk_raw, totp_secret));
+
+    // 二次保存不再重复备份。
+    store.save().expect("second save");
+    assert_eq!(totp_backups(&dir, "vault.json").len(), 1);
+
+    // 重开后 TOTP 完整保留且 schema_version=3。
+    let reopened = CredentialStore::open(&path, MASTER).expect("reopen v3");
+    assert_eq!(reopened.loaded_schema_version(), 3);
+    assert!(!reopened.upgrade_pending());
+    assert_eq!(reopened.totp(cred_id).expect("totp after reopen"), Some(sample_totp(totp_secret)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ensure_upgrade_backup_with_matrix_and_fail_closed() {
+    let dir = temp_dir("upgrade-backup-matrix");
+    let path = dir.join("vault.json");
+    let orig = b"simulated-ciphertext";
+    fs::write(&path, orig).expect("seed vault");
+
+    // 0 和 >=4 一律 fail closed（即便 backup_done = true 也必须拒绝）。
+    for bad in [0u32, 4u32, 99u32] {
+        let done_false = AtomicBool::new(false);
+        let done_true = AtomicBool::new(true);
+        for done in [&done_false, &done_true] {
+            let err = ensure_upgrade_backup_with(&path, bad, done, |_f, _b| Ok(()))
+                .expect_err(&format!("version {bad} must fail closed"));
+            assert!(
+                err.to_string().contains(&format!("unsupported vault version {bad}")),
+                "got {err}"
+            );
+        }
+    }
+    assert!(sec1_backups(&dir, "vault.json").is_empty());
+    assert!(totp_backups(&dir, "vault.json").is_empty());
+
+    // 3 为无操作。
+    let done = AtomicBool::new(false);
+    ensure_upgrade_backup(&path, VAULT_SCHEMA_VERSION, &done).expect("v3 noop");
+    assert!(!done.load(std::sync::atomic::Ordering::Acquire));
+    assert!(sec1_backups(&dir, "vault.json").is_empty());
+    assert!(totp_backups(&dir, "vault.json").is_empty());
+
+    // 2 写入失败清理半截 .bak-totp-* 且原文件不变。
+    let err = ensure_upgrade_backup_with(&path, 2, &done, |file, _bytes| {
+        file.write_all(b"partial-totp-backup")?;
+        Err(std::io::Error::other("simulated disk full"))
+    })
+    .expect_err("v2 backup write failure must abort");
+    assert!(matches!(err, CredError::Io(_)));
+    assert!(!done.load(std::sync::atomic::Ordering::Acquire));
+    assert!(totp_backups(&dir, "vault.json").is_empty(), "partial bak-totp-* cleaned up");
+    assert_eq!(fs::read(&path).expect("read original"), orig);
+
+    // 2 成功生成 .bak-totp-*。
+    ensure_upgrade_backup(&path, 2, &done).expect("v2 backup ok");
+    assert!(done.load(std::sync::atomic::Ordering::Acquire));
+    let b = totp_backups(&dir, "vault.json");
+    assert_eq!(b.len(), 1);
+    assert_eq!(fs::read(dir.join(&b[0])).expect("read backup"), orig);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn v2_with_totp_master_transitions_and_inert_cleanup_emit_bak_totp_and_preserve_totp() {
+    // 1) remove_master（口令 v2 + TOTP → 机器 v3）
+    let dir1 = temp_dir("v2-totp-remove-master");
+    let path1 = dir1.join("vault.json");
+    let cid = Uuid::new_v4();
+    let inert_id = Uuid::new_v4();
+    let totp = sample_totp(b"ABCDEFGHIJKLMNOPQRST");
+    let v2 = serde_json::json!({
+        "schema_version": 2,
+        "credentials": [{
+            "id": cid,
+            "name": "pass-totp",
+            "kind": { "Password": { "secret": [1, 2, 3] } },
+            "totp": totp
+        }],
+        "host_owned": [inert_id]
+    });
+    write_age_doc(&path1, MASTER, &v2);
+    let orig1 = fs::read(&path1).expect("read orig");
+
+    let store1 = CredentialStore::open(&path1, MASTER).expect("open v2");
+    assert_eq!(store1.totp(cid).expect("totp"), Some(totp.clone()));
+    store1.remove_master(MASTER).expect("remove_master upgrades v2");
+    assert_eq!(store1.loaded_schema_version(), 3);
+    let b1 = totp_backups(&dir1, "vault.json");
+    assert_eq!(b1.len(), 1);
+    assert_eq!(fs::read(dir1.join(&b1[0])).expect("backup"), orig1);
+    assert_eq!(
+        CredentialStore::open_machine(&path1)
+            .expect("reopen machine")
+            .totp(cid)
+            .expect("totp"),
+        Some(totp.clone())
+    );
+    let _ = fs::remove_dir_all(&dir1);
+
+    // 2) set_master（机器 v2 + TOTP → 口令 v3）
+    let dir2 = temp_dir("v2-totp-set-master");
+    let path2 = dir2.join("vault.json");
+    write_machine_doc(&path2, &v2);
+    let orig2 = fs::read(&path2).expect("read orig machine");
+
+    let store2 = CredentialStore::open_machine(&path2).expect("open v2 machine");
+    store2.set_master(ROTATED).expect("set_master upgrades v2");
+    assert_eq!(store2.loaded_schema_version(), 3);
+    let b2 = totp_backups(&dir2, "vault.json");
+    assert_eq!(b2.len(), 1);
+    assert_eq!(fs::read(dir2.join(&b2[0])).expect("backup"), orig2);
+    assert_eq!(
+        CredentialStore::open(&path2, ROTATED)
+            .expect("reopen passphrase")
+            .totp(cid)
+            .expect("totp"),
+        Some(totp.clone())
+    );
+    let _ = fs::remove_dir_all(&dir2);
+
+    // 3) change_master（口令 v2 + TOTP → 口令 v3 新口令）
+    let dir3 = temp_dir("v2-totp-change-master");
+    let path3 = dir3.join("vault.json");
+    write_age_doc(&path3, MASTER, &v2);
+    let store3 = CredentialStore::open(&path3, MASTER).expect("open v2");
+    store3.change_master(MASTER, ROTATED).expect("change_master upgrades v2");
+    assert_eq!(totp_backups(&dir3, "vault.json").len(), 1);
+    assert_eq!(
+        CredentialStore::open(&path3, ROTATED)
+            .expect("reopen rotated")
+            .totp(cid)
+            .expect("totp"),
+        Some(totp.clone())
+    );
+    let _ = fs::remove_dir_all(&dir3);
+
+    // 4) remove_inert_bindings + save（清理孤立绑定触发 v2→v3 备份并保留 TOTP）
+    let dir4 = temp_dir("v2-totp-inert-cleanup");
+    let path4 = dir4.join("vault.json");
+    write_age_doc(&path4, MASTER, &v2);
+    let store4 = CredentialStore::open(&path4, MASTER).expect("open v2");
+    assert_eq!(store4.remove_inert_bindings(&[inert_id]).expect("remove inert"), 1);
+    store4.save().expect("save after cleanup");
+    assert_eq!(totp_backups(&dir4, "vault.json").len(), 1);
+    let reopened4 = CredentialStore::open(&path4, MASTER).expect("reopen");
+    assert_eq!(reopened4.loaded_schema_version(), 3);
+    assert!(!reopened4.is_host_owned(inert_id));
+    assert_eq!(reopened4.totp(cid).expect("totp kept"), Some(totp));
+    let _ = fs::remove_dir_all(&dir4);
+}
+
+#[test]
+fn add_and_add_host_owned_validate_totp_before_mutating() {
+    let dir = temp_dir("add-validate-totp");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+
+    let mut bad_shared = sample_password(Uuid::new_v4());
+    bad_shared.totp = Some(TotpConfig {
+        secret: Zeroizing::new(b"short".to_vec()),
+        issuer: None,
+        account: None,
+        algorithm: TotpAlgorithm::Sha1,
+        digits: 6,
+        period: 30,
+    });
+    let err = store.add(bad_shared).expect_err("short totp secret rejected");
+    assert!(
+        matches!(&err, CredError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "got {err:?}"
+    );
+    assert!(!err.to_string().contains("short\u{0}"), "got {err}");
+    assert!(store.all().is_empty());
+
+    let mut bad_owned = sample_password(Uuid::new_v4());
+    let bad_owned_id = bad_owned.id;
+    bad_owned.totp = Some(sample_totp(b"123456789")); // 9 bytes < 10
+    let err = store
+        .add_host_owned(bad_owned, Uuid::new_v4(), sample_target("10.0.0.8", 22, "ops"), Some(1))
+        .expect_err("short owned totp secret rejected");
+    assert!(
+        matches!(&err, CredError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "got {err:?}"
+    );
+    assert!(store.all().is_empty());
+    assert!(!store.is_host_owned(bad_owned_id));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_with_totp_keep_replace_clear_and_cross_type() {
+    let dir = temp_dir("update-with-totp");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+    let id = store.add(sample_password(Uuid::new_v4())).expect("add");
+    let t1 = sample_totp(b"11111111111111111111");
+    let t2 = sample_totp(b"22222222222222222222");
+
+    // Replace 设置。
+    let updated = store
+        .update_with_totp(id, String::from("p1"), None, false, TotpUpdate::Replace(t1.clone()))
+        .expect("replace totp");
+    assert_eq!(updated.totp, Some(t1.clone()));
+
+    // 非法 Replace 在修改前拒绝，内存原值不变。
+    let bad = TotpConfig {
+        secret: Zeroizing::new(b"too-short".to_vec()),
+        issuer: None,
+        account: None,
+        algorithm: TotpAlgorithm::Sha1,
+        digits: 6,
+        period: 30,
+    };
+    assert!(store
+        .update_with_totp(id, String::from("bad-name"), None, false, TotpUpdate::Replace(bad))
+        .is_err());
+    assert_eq!(name_of(&store, id), "p1");
+    assert_eq!(store.totp(id).expect("totp intact"), Some(t1.clone()));
+
+    // 跨类型切换失败（空 PEM）不破坏原 TOTP。
+    assert!(store
+        .update_with_totp(
+            id,
+            String::from("bad-switch"),
+            Some(CredentialKind::Key {
+                pem: Zeroizing::new(Vec::new()),
+                passphrase: None,
+            }),
+            false,
+            TotpUpdate::Clear,
+        )
+        .is_err());
+    assert_eq!(store.totp(id).expect("totp intact after failed switch"), Some(t1.clone()));
+
+    // 跨类型切换成功 + Keep：默认保留 TOTP。
+    let switched = store
+        .update_with_totp(
+            id,
+            String::from("k1"),
+            Some(CredentialKind::Key {
+                pem: Zeroizing::new(b"-----BEGIN OPENSSH PRIVATE KEY-----".to_vec()),
+                passphrase: None,
+            }),
+            false,
+            TotpUpdate::Keep,
+        )
+        .expect("switch to key keeping totp");
+    assert!(matches!(switched.kind, CredentialKind::Key { .. }));
+    assert_eq!(switched.totp, Some(t1));
+
+    // Replace 更新。
+    let replaced = store
+        .update_with_totp(id, String::from("k2"), None, false, TotpUpdate::Replace(t2.clone()))
+        .expect("replace totp");
+    assert_eq!(replaced.totp, Some(t2));
+
+    // Clear 清除。
+    let cleared = store
+        .update_with_totp(id, String::from("k3"), None, false, TotpUpdate::Clear)
+        .expect("clear totp");
+    assert_eq!(cleared.totp, None);
+    assert_eq!(store.totp(id).expect("totp cleared"), None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vault_payload_invalid_totp_reports_fixed_parse_phrase() {
+    let dir = temp_dir("invalid-totp-payload");
+    let path = dir.join("vault.json");
+    let cid = Uuid::new_v4();
+    let doc = serde_json::json!({
+        "schema_version": 3,
+        "credentials": [{
+            "id": cid,
+            "name": "bad-totp",
+            "kind": { "Password": { "secret": [1, 2, 3] } },
+            "totp": {
+                "secret": [1, 2, 3],
+                "issuer": "LEAKED_ISSUER_MARKER",
+                "algorithm": "sha1",
+                "digits": 6,
+                "period": 30
+            }
+        }]
+    });
+    write_age_doc(&path, MASTER, &doc);
+    match CredentialStore::open(&path, MASTER).err().expect("must reject") {
+        CredError::Corrupt(msg) => {
+            assert_eq!(msg, PAYLOAD_PARSE_FAILED);
+            assert!(!msg.contains("LEAKED_ISSUER_MARKER"));
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disk_matches_memory_detects_totp_diff() {
+    let dir = temp_dir("disk-match-totp");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+    let mut cred = sample_password(Uuid::new_v4());
+    cred.totp = Some(sample_totp(b"11111111111111111111"));
+    store.add(cred).expect("add");
+    let (mut creds, bindings, markers) = store.document_snapshot();
+    creds[0].totp = Some(sample_totp(b"22222222222222222222"));
+    let mismatch = VaultDocument {
+        schema_version: VAULT_SCHEMA_VERSION,
+        credentials: creds,
+        host_bindings: bindings,
+        host_owned: markers,
+    };
+    assert!(!mismatch.disk_matches_memory(&store));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn credential_debug_redacts_totp_secret() {
+    let mut cred = sample_password(Uuid::new_v4());
+    cred.totp = Some(sample_totp(b"SUPER-SECRET-TOTP-KEY"));
+    let dbg = format!("{cred:?}");
+    assert!(dbg.contains("<redacted>"), "got {dbg}");
+    assert!(!dbg.contains("SUPER-SECRET-TOTP-KEY"), "got {dbg}");
+    assert!(!dbg.contains("83, 85, 80, 69"), "got {dbg}");
+}
+
+#[test]
+fn export_document_excludes_totp_completely() {
+    let doc = ExportDocumentV1 {
+        schema_version: IMPORT_EXPORT_SCHEMA_VERSION,
+        exported_at: String::from("2026-12-22T00:00:00Z"),
+        groups: Vec::new(),
+        bookmarks: vec![ExportBookmark {
+            id: Uuid::new_v4(),
+            name: String::from("prod"),
+            group_id: None,
+            host: String::from("10.0.0.8"),
+            port: 22,
+            username: String::from("ops"),
+            credential_name: Some(String::from("prod-shared")),
+            color: None,
+            favorite: false,
+        }],
+        tunnels: Vec::new(),
+    };
+    let json = serde_json::to_string(&doc).expect("serialize export doc");
+    assert!(!json.contains("totp"), "export doc must exclude totp: {json}");
+    let with_totp = serde_json::json!({
+        "schema_version": IMPORT_EXPORT_SCHEMA_VERSION,
+        "exported_at": "2026-12-22T00:00:00Z",
+        "groups": [],
+        "bookmarks": [{
+            "id": Uuid::new_v4(),
+            "name": "prod",
+            "host": "10.0.0.8",
+            "port": 22,
+            "username": "ops",
+            "totp": { "secret_b32": "JBSWY3DPEHPK3PXP" }
+        }],
+        "tunnels": []
+    });
+    assert!(
+        serde_json::from_value::<ExportDocumentV1>(with_totp).is_err(),
+        "ExportDocumentV1 must reject totp field"
+    );
 }

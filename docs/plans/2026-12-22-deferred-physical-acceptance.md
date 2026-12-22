@@ -69,6 +69,16 @@
   - [ ] `SHA256` 校验成功 / mismatch / `.part` 与带宽限速真实链路吞吐；
   - [ ] 交互式 sshd 配合 `SEC-1` 目标绑定真机复测。
 
+### 3. M3 B3 — `TOTP-EXT`（真实 OpenSSH `pam_google_authenticator`）
+- 关联报告：[2026-12-22-m3-b3-totp-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-22-m3-b3-totp-report.md)
+- 前置条件：一台启用 `KbdInteractiveAuthentication yes` + `pam_google_authenticator` 的真实外部 OpenSSH 主机。
+- **待补测步骤**：
+  - [ ] `"Verification code: "` 自动填充直连成功；
+  - [ ] 时间偏移/错误码回退 `TwoFactorPromptDialog` 手动验证；
+  - [ ] `connection_test` 快速返回 `twoFactorRequired: true` 不挂起；
+  - [ ] 挂起期关页签 `sshd` 立即断开日志核对；
+  - [ ] `publickey + partial_success` 真实 OpenSSH 串联路径核验。
+
 ---
 
 ## 三、跨阶段已知观察项（非 Phase 0 阻塞）

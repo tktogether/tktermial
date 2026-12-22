@@ -52,6 +52,9 @@ import {
   type AlertDialogOpenEventDetail,
 } from './components/alertDialogStack'
 import HostKeyDialog from './components/HostKeyDialog'
+import TwoFactorPromptDialog from './features/totp/TwoFactorPromptDialog'
+import { formatTotpBadge } from './features/totp/api'
+import type { TwoFactorPromptPayload, TwoFactorResponder } from './features/totp/types'
 import OverlayBackdrop from './components/OverlayBackdrop'
 import {
   addCredential,
@@ -276,6 +279,13 @@ function isChangedHostKeyPrompt(
 interface HostKeyPromptEntry extends SessionHostKeyInfo {
   respond: HostKeyResponder
   token: string
+  tabId: string
+  paneId: string
+}
+
+/** 交互式 2FA 提示队列条目（M3 B3）：事件载荷 + 答复通道 + 归属页签/分屏。 */
+interface TwoFactorPromptEntry extends TwoFactorPromptPayload {
+  respond: TwoFactorResponder
   tabId: string
   paneId: string
 }
@@ -660,6 +670,10 @@ function AppShell() {
   // 读写，避免快速连续操作落到过期闭包或重复答复。
   const hostkeyQueueRef = useRef<HostKeyPromptEntry[]>([])
   const hostkeyPrompt = hostkeyQueue[0] ?? null
+  // M3 B3：交互式 2FA 提示队列（与指纹队列同构；关页签/分屏立即发 null 取消）。
+  const [twoFactorQueue, setTwoFactorQueue] = useState<TwoFactorPromptEntry[]>([])
+  const twoFactorQueueRef = useRef<TwoFactorPromptEntry[]>([])
+  const twoFactorPrompt = twoFactorQueue[0] ?? null
   // 指纹确认被拒绝的本地化失败信息（按 pane 暂存，待 session_open 拒绝
   // 到达时补 detail 并落盘为 pane.failure；S6 结构化 {code,summary,detail}）。
   const hostkeyNoteRef = useRef(new Map<string, SessionFailure>())
@@ -932,6 +946,12 @@ function AppShell() {
           setPendingInertCleanup(null)
           setPendingOrphanDiagCount(null)
           setOverlay(null)
+          const pending2fa = twoFactorQueueRef.current
+          if (pending2fa.length > 0) {
+            twoFactorQueueRef.current = []
+            setTwoFactorQueue([])
+            for (const entry of pending2fa) entry.respond(null, null)
+          }
           setVaultLockedNotice(t('vault.autoLockedNotice'))
           setVaultStatus(snapshot.status)
         } else if (snapshot.status === 'unlocked') {
@@ -1152,6 +1172,63 @@ function AppShell() {
     [commitHostkeyQueue],
   )
 
+  /** 提交 2FA 提示队列（同步更新 ref + React 状态）。 */
+  const commitTwoFactorQueue = useCallback((next: TwoFactorPromptEntry[]): void => {
+    twoFactorQueueRef.current = next
+    setTwoFactorQueue(next)
+  }, [])
+
+  /** 2FA 提示入队（防重复 (token, challengeId)；pane 已关闭立即取消）。 */
+  const enqueueTwoFactorPrompt = useCallback(
+    (entry: TwoFactorPromptEntry): void => {
+      if (!paneExists(entry.paneId)) {
+        entry.respond(null, null)
+        return
+      }
+      if (
+        twoFactorQueueRef.current.some(
+          (p) => p.token === entry.token && p.challengeId === entry.challengeId,
+        )
+      ) {
+        return
+      }
+      commitTwoFactorQueue([...twoFactorQueueRef.current, entry])
+    },
+    [commitTwoFactorQueue, paneExists],
+  )
+
+  /** 移除满足条件的 2FA 提示；`respondCancel=true` 时立即通知后端取消。 */
+  const removeTwoFactorPrompts = useCallback(
+    (predicate: (entry: TwoFactorPromptEntry) => boolean, respondCancel: boolean): void => {
+      const removed = twoFactorQueueRef.current.filter(predicate)
+      if (removed.length === 0) return
+      commitTwoFactorQueue(twoFactorQueueRef.current.filter((p) => !predicate(p)))
+      if (!respondCancel) return
+      for (const entry of removed) {
+        entry.respond(null, null)
+      }
+    },
+    [commitTwoFactorQueue],
+  )
+
+  /** 解决队首 2FA 提示（按 (token, challengeId) 核对防跨轮误答）。 */
+  const resolveTwoFactorPrompt = useCallback(
+    (
+      responses: string[] | null,
+      useSavedTotpIndex: number | null,
+      token?: string,
+      challengeId?: number,
+    ): void => {
+      const current = twoFactorQueueRef.current[0]
+      if (current === undefined) return
+      if (token !== undefined && current.token !== token) return
+      if (challengeId !== undefined && current.challengeId !== challengeId) return
+      commitTwoFactorQueue(twoFactorQueueRef.current.slice(1))
+      current.respond(responses, useSavedTotpIndex)
+    },
+    [commitTwoFactorQueue],
+  )
+
   /** PSReadLine 历史预测注入（Round 4-8，仅本机 PowerShell 会话）：shell
    * 就绪后延时 500ms 写入一行 PSReadLine 配置——逐会话生效、不改用户
    * profile；PS5.1/无 PSReadLine 时静默无操作。pane 已关闭则跳过。 */
@@ -1315,8 +1392,16 @@ function AppShell() {
           // 首连/指纹变更：入队（同一时间只显示队首一条；后端握手挂起）。
           enqueueHostkeyPrompt({ ...info, respond, token, tabId, paneId })
         },
+        (info, respond, token) => {
+          if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) {
+            respond(null, null)
+            return
+          }
+          enqueueTwoFactorPrompt({ ...info, token, respond, tabId, paneId })
+        },
       )
         .then((id) => {
+          removeTwoFactorPrompts((entry) => entry.paneId === paneId, false)
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) {
             // 晚到回收同样走统一失败记录（F6 残余）：面板/页签已关闭时无法
             // 用当前页签标题，退化为「会话 + 短 id」。
@@ -1362,6 +1447,7 @@ function AppShell() {
           // 连接已结束：撤销该 pane 仍在队列/显示的确认提示（后端待答复项
           // 已随连接结束清理，答复不再有效；失败路径不逐条答复）。
           removeHostkeyPrompts((entry) => entry.paneId === paneId, false)
+          removeTwoFactorPrompts((entry) => entry.paneId === paneId, false)
           const errorText = describeError(error)
           // S6：pre-session 失败在 UI 边界结构化。指纹确认被拒绝的 code 以
           // 队列备注为准（HostKeyRejected 文案不区分首连/变更），detail 统一
@@ -1405,10 +1491,12 @@ function AppShell() {
       bookmarks,
       closeLabelForPane,
       enqueueHostkeyPrompt,
+      enqueueTwoFactorPrompt,
       paneExists,
       refresh,
       refreshKnownHosts,
       removeHostkeyPrompts,
+      removeTwoFactorPrompts,
       schedulePredictionInjection,
       startAutoReconnectStableWindow,
     ],
@@ -1683,6 +1771,7 @@ function AppShell() {
       }
     }
     removeHostkeyPrompts((entry) => entry.tabId === tabId, true)
+    removeTwoFactorPrompts((entry) => entry.tabId === tabId, true)
     for (const id of sessionIds) {
       // Task 11：closeTab 返回的每个 sessionId 解除 host 登记并暂停任务
       //（closed 事件可能因 pane 已移除而丢失，不能只依赖事件路径）。
@@ -1699,7 +1788,7 @@ function AppShell() {
           ?.focus({ preventScroll: true })
       }
     }
-  }, [attemptCloseSession, cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts, t])
+  }, [attemptCloseSession, cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts, removeTwoFactorPrompts, t])
 
   /** 焦点回页签（批量关闭取消/完成后）。 */
   const focusTabElement = useCallback((tabId: string): void => {
@@ -1823,6 +1912,7 @@ function AppShell() {
     // 一并清空，防止迟到备注残留（S4 评审 Minor①）。
     hostkeyNoteRef.current.delete(paneId)
     removeHostkeyPrompts((entry) => entry.tabId === tabId && entry.paneId === paneId, true)
+    removeTwoFactorPrompts((entry) => entry.tabId === tabId && entry.paneId === paneId, true)
     if (sessionId !== null) {
       // Task 11：关闭 pane 同样解除登记并暂停该会话任务。
       notifyTransferSessionClosed(sessionId)
@@ -1830,7 +1920,7 @@ function AppShell() {
       if (numericSessionId !== null) useTunnelStore.getState().clearSession(numericSessionId)
       attemptCloseSession(sessionId, paneTitle)
     }
-  }, [attemptCloseSession, cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts, t])
+  }, [attemptCloseSession, cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts, removeTwoFactorPrompts, t])
 
   /** pane 会话退出（session://closed）：established → 断开（页签状态点熄灭）；
    * 其余状态忽略（重连窗口期旧会话的 closed 不回退新流程）。Task 11：无论
@@ -2715,10 +2805,17 @@ function AppShell() {
           name: input.name,
           kind: input.kind,
           clearKeyPassphrase: input.clearKeyPassphrase ?? false,
+          ...(input.totp !== undefined && input.totp.mode !== 'keep' ? { totp: input.totp } : {}),
         })
       } else {
         if (input.kind === undefined) throw new Error('credential material is required')
-        await addCredential({ name: input.name, kind: input.kind })
+        await addCredential({
+          name: input.name,
+          kind: input.kind,
+          ...(input.totp !== undefined && input.totp.mode !== 'keep' && input.totp.mode !== 'clear'
+            ? { totp: input.totp }
+            : {}),
+        })
       }
       setCredentialDeleteError(null)
       setCredentialRefreshError(null)
@@ -3492,7 +3589,20 @@ function AppShell() {
               {sharedCredentials.map((c) => (
                 <div key={c.id} className="cred-row">
                   <span>{c.name}</span>
-                  <span className="cred-kind">{c.kind === 'password' ? t('credentials.kindPassword') : t('credentials.kindKey')}</span>
+                  <span className="cred-kind">
+                    {c.kind === 'password' ? t('credentials.kindPassword') : t('credentials.kindKey')}
+                    {c.has_totp === true && (
+                      <span className="totp-cred-badges">
+                        {' '}
+                        <span className="totp-badge">{formatTotpBadge(c)}</span>
+                        {c.totp_weak_secret === true && (
+                          <span className="totp-badge totp-badge-weak">
+                            {t('credentials.totpWeakBadge')}
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </span>
                   <span className="cred-usage">
                     {credentialUsage[c.id] !== undefined && credentialUsage[c.id] > 0
                       ? t('credentials.usage', { count: credentialUsage[c.id] })
@@ -3979,10 +4089,15 @@ function AppShell() {
         </OverlayBackdrop>
       )}
       {overlay?.type === 'newCredential' && (
-        <CredentialForm onSave={(input) => saveCredential(input)} onCancel={() => setOverlay({ type: 'credentials' })} />
+        <CredentialForm
+          key="new"
+          onSave={(input) => saveCredential(input)}
+          onCancel={() => setOverlay({ type: 'credentials' })}
+        />
       )}
       {overlay?.type === 'editCredential' && (
         <CredentialForm
+          key={overlay.credential.id}
           credential={overlay.credential}
           usageCount={credentialUsage[overlay.credential.id] ?? 0}
           onSave={(input) => saveCredential(input)}
@@ -4087,6 +4202,26 @@ function AppShell() {
         storedFingerprint={hostkeyPrompt?.stored_fingerprint ?? null}
         onAccept={() => resolveHostkeyPrompt(true, hostkeyPrompt?.token)}
         onReject={() => resolveHostkeyPrompt(false, hostkeyPrompt?.token)}
+      />
+      <TwoFactorPromptDialog
+        open={twoFactorPrompt !== null}
+        payload={twoFactorPrompt}
+        onSubmit={(responses, useSavedTotpIndex) =>
+          resolveTwoFactorPrompt(
+            responses,
+            useSavedTotpIndex,
+            twoFactorPrompt?.token,
+            twoFactorPrompt?.challengeId,
+          )
+        }
+        onCancel={() =>
+          resolveTwoFactorPrompt(
+            null,
+            null,
+            twoFactorPrompt?.token,
+            twoFactorPrompt?.challengeId,
+          )
+        }
       />
       {/* 关闭其他/关闭右侧批量确认（2026-12-03 spec §2；裁定 U1–U3）：
        * 目标 >1 才确认；取消回焦右键页签，确认后先关非活动目标、后关活动

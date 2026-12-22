@@ -1913,6 +1913,7 @@ mod tests {
             kind: CredentialKind::Password {
                 secret: Zeroizing::new(secret.as_bytes().to_vec()),
             },
+            totp: None,
         }
     }
 

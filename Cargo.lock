@@ -869,7 +869,9 @@ version = "0.1.0"
 dependencies = [
  "age",
  "base64 0.23.1",
+ "data-encoding",
  "log",
+ "ring",
  "russh",
  "russh-sftp",
  "serde",

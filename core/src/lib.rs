@@ -6,3 +6,4 @@ pub mod import_export;
 pub mod model;
 pub mod ssh;
 pub mod store;
+pub mod totp;

@@ -19,6 +19,9 @@ import OverlayBackdrop from '../../components/OverlayBackdrop'
 import { useFormKeyboard } from './useFormKeyboard'
 import { bindingErrorI18nKey } from '../terminal/session'
 import type { Bookmark, CredentialInputKind, CredentialSummary, Group, TunnelRule } from './store'
+import TotpEditorSection from '../totp/TotpEditorSection'
+import { formatTotpBadge, totpErrorMessageKey, validateTotpInput } from '../totp/api'
+import type { TotpInput } from '../totp/types'
 import TunnelRulesEditor from '../tunnels/TunnelRulesEditor'
 import {
   normalizeTunnelRulesForSave,
@@ -39,6 +42,7 @@ interface ConnectionTestResult {
   elapsed_ms: number
   error: string | null
   hostKey?: ConnectionTestHostKey
+  twoFactorRequired?: boolean
 }
 
 /** 表单上行载荷：认证段由 App 层展开为凭证创建/更新 + 书签 upsert。 */
@@ -62,6 +66,8 @@ export interface BookmarkFormInput {
   clearKeyPassphrase?: boolean
   /** 端口转发规则（M2b）：保存时仅在下次连接/重连生效。 */
   tunnels?: TunnelRule[]
+  /** M3 B3（M3a）：可选 TOTP 变更（仅新建/编辑本机 host-owned 时生效）。 */
+  totp?: TotpInput
 }
 
 /** 凭证表单上行载荷（CredentialForm 消费；kind 缺省=保留原秘密）。 */
@@ -71,6 +77,8 @@ export interface CredentialFormInput {
   /** 编辑既有凭证时非空；新建时缺省。 */
   credentialId?: string
   clearKeyPassphrase?: boolean
+  /** M3 B3（M3a）：可选 TOTP 变更（`keep` 缺省省略）。 */
+  totp?: TotpInput
 }
 
 export interface ConnectionFormProps {
@@ -195,6 +203,9 @@ export default function ConnectionForm({
   const [pem, setPem] = useState('')
   const [passphrase, setPassphrase] = useState('')
   const [clearPassphrase, setClearPassphrase] = useState(false)
+  const [totpInput, setTotpInput] = useState<TotpInput>({ mode: 'keep' })
+  const [totpError, setTotpError] = useState<string | null>(null)
+  const [totpExpandRequestId, setTotpExpandRequestId] = useState(0)
   const [tunnels, setTunnels] = useState<TunnelRule[]>(() => bookmark?.tunnels ?? [])
   const [tunnelValidation, setTunnelValidation] = useState<{
     formError: string | null
@@ -223,6 +234,7 @@ export default function ConnectionForm({
     message?: string
     elapsedMs?: number
     hostKey?: ConnectionTestHostKey
+    twoFactorRequired?: boolean
     noAuth?: boolean
   }>({ status: 'idle' })
 
@@ -267,6 +279,8 @@ export default function ConnectionForm({
       setPem('')
       setPassphrase('')
       setClearPassphrase(false)
+      setTotpInput({ mode: 'keep' })
+      setTotpError(null)
       setSaveError(null)
       setErrors({})
     },
@@ -279,6 +293,8 @@ export default function ConnectionForm({
       setAuthMode(mode)
       setTargetCredentialId(null)
       setClearPassphrase(false)
+      setTotpInput({ mode: 'keep' })
+      setTotpError(null)
       if (mode === 'existing' && !sharedCredentials.some((c) => c.id === credentialId)) {
         setCredentialId(sharedCredentials[0]?.id ?? '')
       }
@@ -320,6 +336,9 @@ export default function ConnectionForm({
    * - 编辑既有密钥、留空 PEM 却只改口令/清除口令——测试只能使用旧绑定材料，
    *   不代表最终保存结果，禁用测试而不是给出误导性结论。 */
   const testUnavailableNote = useMemo(() => {
+    if (targetIsBound && totpInput.mode !== 'keep') {
+      return t('form.testUnavailableTotp')
+    }
     if (authMode === 'password') {
       return requiresNewSecret && secret.length === 0 ? t('form.testUnavailable') : null
     }
@@ -342,6 +361,7 @@ export default function ConnectionForm({
     secret,
     t,
     targetIsBound,
+    totpInput.mode,
   ])
 
   const runConnectionTest = (): void => {
@@ -363,6 +383,7 @@ export default function ConnectionForm({
             status: 'fail',
             message: result.error ?? 'unknown error',
             hostKey: result.hostKey,
+            twoFactorRequired: result.twoFactorRequired === true,
             noAuth,
           })
         }
@@ -389,7 +410,11 @@ export default function ConnectionForm({
     try {
       await onSave(payload)
     } catch (error) {
-      setSaveError(describeError(error))
+      const msg = describeError(error)
+      if (totpErrorMessageKey(msg) !== 'totp.errGeneric') {
+        setTotpExpandRequestId((prev) => prev + 1)
+      }
+      setSaveError(msg)
     } finally {
       savingRef.current = false
       setSaving(false)
@@ -417,6 +442,12 @@ export default function ConnectionForm({
     if (requiresNewPem && pem.trim().length === 0) {
       nextErrors.pem = 'keyPemRequired'
     }
+    const canEditTotp = (authMode === 'password' || authMode === 'key') && !explicitSharedUpdate
+    const nextTotpErrKey = canEditTotp ? validateTotpInput(totpInput) : null
+    setTotpError(nextTotpErrKey === null ? null : t(nextTotpErrKey))
+    if (nextTotpErrKey !== null) {
+      setTotpExpandRequestId((prev) => prev + 1)
+    }
     const nextTunnelValidation = validateTunnelRules(tunnels)
     setTunnelValidation(nextTunnelValidation)
     if (nextTunnelValidation.hasErrors) {
@@ -425,7 +456,13 @@ export default function ConnectionForm({
     }
     setErrors(nextErrors)
     setSaveError(null)
-    if (Object.keys(nextErrors).length > 0 || nextTunnelValidation.hasErrors) return
+    if (
+      Object.keys(nextErrors).length > 0 ||
+      nextTunnelValidation.hasErrors ||
+      nextTotpErrKey !== null
+    ) {
+      return
+    }
 
     const auth: BookmarkAuthInput =
       authMode === 'none'
@@ -451,6 +488,7 @@ export default function ConnectionForm({
             ...(authMode === 'key' && canClearPassphrase && clearPassphrase
               ? { clearKeyPassphrase: true }
               : {}),
+            ...(canEditTotp && totpInput.mode !== 'keep' ? { totp: totpInput } : {}),
           }
         : {}),
     }
@@ -489,6 +527,17 @@ export default function ConnectionForm({
     t(kind === 'password' ? 'credentials.kindPassword' : 'credentials.kindKey')
 
   const materialOpen = authMode === 'password' || authMode === 'key'
+  const canEditTotp = materialOpen && !explicitSharedUpdate
+  const selectedSharedCredential =
+    authMode === 'existing'
+      ? (sharedCredentials.find((c) => c.id === credentialId) ?? null)
+      : null
+  const readonlySharedTotpCred =
+    authMode === 'existing'
+      ? selectedSharedCredential
+      : explicitSharedUpdate
+        ? boundCredential
+        : null
 
   return (
     <>
@@ -703,6 +752,15 @@ export default function ConnectionForm({
                     ))}
                   </select>
                   <span className="form-note">{t('form.sharedOnlyNote')}</span>
+                  {readonlySharedTotpCred?.has_totp === true && (
+                    <div className="totp-readonly-row">
+                      <span className="totp-badge">{formatTotpBadge(readonlySharedTotpCred)}</span>
+                      {readonlySharedTotpCred.totp_weak_secret === true && (
+                        <span className="totp-badge totp-badge-weak">{t('totp.weakSecretBadge')}</span>
+                      )}
+                      <span className="form-note">{t('form.sharedTotpReadonlyNote')}</span>
+                    </div>
+                  )}
                 </>
               )),
             )}
@@ -771,6 +829,32 @@ export default function ConnectionForm({
                 </>
               )}
               <div className="form-note">{t('form.secretHostNote')}</div>
+              {canEditTotp ? (
+                <TotpEditorSection
+                  value={totpInput}
+                  onChange={(next) => {
+                    setTotpInput(next)
+                    if (totpError !== null) {
+                      const errKey = validateTotpInput(next)
+                      setTotpError(errKey === null ? null : t(errKey))
+                    }
+                  }}
+                  credential={targetIsBound && boundIsHost ? boundCredential : null}
+                  bindingState={targetIsBound && boundIsHost ? bindingState : null}
+                  error={totpError}
+                  expandRequestId={totpExpandRequestId}
+                />
+              ) : (
+                readonlySharedTotpCred?.has_totp === true && (
+                  <div className="totp-readonly-row">
+                    <span className="totp-badge">{formatTotpBadge(readonlySharedTotpCred)}</span>
+                    {readonlySharedTotpCred.totp_weak_secret === true && (
+                      <span className="totp-badge totp-badge-weak">{t('totp.weakSecretBadge')}</span>
+                    )}
+                    <span className="form-note">{t('form.sharedTotpReadonlyNote')}</span>
+                  </div>
+                )
+              )}
             </>
           )}
 
@@ -791,13 +875,23 @@ export default function ConnectionForm({
             <div className="form-note">{testUnavailableNote}</div>
           )}
 
-          {saveError !== null && (
-            <div className="form-error" role="alert" title={saveError}>
-              {bindingErrorI18nKey(saveError) !== null
-                ? formatBindingError(saveError)
-                : t('form.saveFailed', { reason: saveError })}
-            </div>
-          )}
+          {saveError !== null && (() => {
+            const totpErrKey = totpErrorMessageKey(saveError)
+            const isTotpErr = totpErrKey !== 'totp.errGeneric'
+            return (
+              <div
+                className="form-error"
+                role="alert"
+                title={isTotpErr ? undefined : saveError}
+              >
+                {bindingErrorI18nKey(saveError) !== null
+                  ? formatBindingError(saveError)
+                  : isTotpErr
+                    ? t(totpErrKey)
+                    : t('form.saveFailed', { reason: saveError })}
+              </div>
+            )
+          })()}
 
           {/* 测试连接（Round 4）：内联结果行——成功绿"已接通 · N.Ns"、失败红
            * 原因原文；测试中按钮禁用显示"测试中…"。材料来自当前输入。 */}
@@ -821,7 +915,11 @@ export default function ConnectionForm({
               {testState.status === 'fail' && (
                 <span className="reason" title={testState.message}>
                   {t('form.testFailPrefix')}{' '}
-                  {testState.message !== undefined ? formatBindingError(testState.message) : ''}
+                  {testState.twoFactorRequired
+                    ? t('form.testTwoFactorRequired')
+                    : testState.message !== undefined
+                      ? formatBindingError(testState.message)
+                      : ''}
                 </span>
               )}
               {testState.status === 'fail' && testState.hostKey?.state === 'changed' && (

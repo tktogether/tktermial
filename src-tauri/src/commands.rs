@@ -50,14 +50,16 @@ use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tk_core::credentials::{
-    ensure_v2_upgrade_backup_with, CredError, Credential, CredentialKind, CredentialStore,
-    CredentialTarget, HostBinding, HostBindingState, VaultDocument, PAYLOAD_PARSE_FAILED,
-    VAULT_SCHEMA_VERSION,
+    ensure_upgrade_backup_with, CredError, Credential, CredentialKind, CredentialStore,
+    CredentialTarget, HostBinding, HostBindingState, TotpUpdate, VaultDocument,
+    PAYLOAD_PARSE_FAILED, VAULT_SCHEMA_VERSION,
 };
 use tk_core::ssh::{
-    BandwidthLimiter, HostKeyConfirm, KnownHostEntry, KnownHosts, RemoteEntry, SftpSession, SshAuth,
-    SshConfig, SshError, SshSession, TransferFingerprint,
+    BandwidthLimiter, HostKeyConfirm, KbdPromptKind, KnownHostEntry, KnownHosts, RemoteEntry,
+    SftpSession, SshAuth, SshConfig, SshError, SshSession, TransferFingerprint, TwoFactorDecision,
+    TwoFactorPromptInfo, MAX_KBD_RESPONSE_BYTES,
 };
+use tk_core::totp::{generate_totp_at, parse_otpauth_uri, TotpAlgorithm};
 use tk_core::model::{validate_tunnel_rules, Bookmark, Group};
 use tk_core::store::{BookmarkStore, GroupStore, QuickCommandStore, StoreError};
 use tokio::sync::mpsc;
@@ -74,6 +76,7 @@ use crate::native_confirm::{
 use crate::session::{
     AppError, BindingMissingReason, ConnectProgressMark, CredentialUseDenial, HostKeyInfo,
     HostKeyPromptKind, HostKeyReporter, SessionEvent, SessionId, SessionKind, SessionService,
+    TwoFactorEventPayload, TwoFactorReporter,
 };
 use crate::transfers::{
     done_event_name, progress_event_name, Direction, EventEmitter, FinalizeFn, FingerprintProbe,
@@ -375,6 +378,177 @@ fn take_hostkey_pending(
         .ok_or_else(|| AppError::Store("hostkey prompt not pending".into()))
 }
 
+/// 交互式 2FA 的待答复项（M3 B3 / C2）：仅存挑战元信息与 oneshot 发送端，
+/// **绝不**存储 TOTP 秘密或验证码（`useSavedTotpIndex` 仅消费每会话预校验闭包）。
+struct PendingTwoFactor {
+    challenge_id: u64,
+    info: TwoFactorPromptInfo,
+    sender: tokio::sync::oneshot::Sender<TwoFactorDecision>,
+}
+
+/// 2FA 待答复项的 Drop 守卫：按 `(token, challenge_id)` 匹配清理，避免旧轮次
+/// guard 丢弃时误删新轮次条目。
+struct PendingTwoFactorGuard {
+    pending: Arc<Mutex<HashMap<String, PendingTwoFactor>>>,
+    token: String,
+    challenge_id: u64,
+}
+
+impl Drop for PendingTwoFactorGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock()
+            && pending
+                .get(&self.token)
+                .is_some_and(|entry| entry.challenge_id == self.challenge_id)
+        {
+            pending.remove(&self.token);
+        }
+    }
+}
+
+/// 2FA 事件发送器（事件名已绑定 `session://2fa/{token}`）。
+type TwoFactorEmitter = Arc<dyn Fn(&TwoFactorEventPayload) -> Result<(), String> + Send + Sync>;
+
+/// 构造交互式 2FA reporter：先登记 `(token, challenge_id)` 再发事件，事件发送
+/// 失败立即取消（fail closed）；守卫在返回/取消/超时路径清理残留。
+fn build_two_factor_reporter(
+    emit: TwoFactorEmitter,
+    token: String,
+    pending: Arc<Mutex<HashMap<String, PendingTwoFactor>>>,
+) -> TwoFactorReporter {
+    Arc::new(
+        move |info: TwoFactorPromptInfo,
+              host: String,
+              port: u16,
+              timeout_secs: u64|
+              -> Pin<Box<dyn Future<Output = TwoFactorDecision> + Send>> {
+            let emit = Arc::clone(&emit);
+            let token = token.clone();
+            let pending = Arc::clone(&pending);
+            Box::pin(async move {
+                let challenge_id = info.challenge_id;
+                let payload = TwoFactorEventPayload::from_info(
+                    token.clone(),
+                    host,
+                    port,
+                    timeout_secs,
+                    &info,
+                );
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                pending.lock().expect("two-factor pending poisoned").insert(
+                    token.clone(),
+                    PendingTwoFactor {
+                        challenge_id,
+                        info,
+                        sender: tx,
+                    },
+                );
+                let _guard = PendingTwoFactorGuard {
+                    pending: Arc::clone(&pending),
+                    token,
+                    challenge_id,
+                };
+                if let Err(e) = emit(&payload) {
+                    log::warn!("emit two-factor event failed: {e}");
+                    return TwoFactorDecision::Cancel;
+                }
+                rx.await.unwrap_or(TwoFactorDecision::Cancel)
+            })
+        },
+    )
+}
+
+/// 校验上行 2FA 响应载荷（在核销 pending 之前执行，确保非法输入不破坏当前挑战）。
+fn validate_two_factor_respond_payload(
+    info: &TwoFactorPromptInfo,
+    responses: &[Zeroizing<String>],
+    use_saved_totp_index: Option<usize>,
+) -> Result<(), &'static str> {
+    if responses.len() != info.prompts.len() {
+        return Err("response count does not match prompt count");
+    }
+    if let Some(idx) = use_saved_totp_index {
+        if idx >= info.prompts.len() {
+            return Err("saved totp index out of range");
+        }
+        if !info.has_saved_totp {
+            return Err("no saved totp configured");
+        }
+        if info.prompts[idx].kind != KbdPromptKind::Otp
+            || !info.allow_saved_totp_slots.contains(&idx)
+        {
+            return Err("saved totp is not allowed for this prompt slot");
+        }
+    }
+    for (i, resp) in responses.iter().enumerate() {
+        if use_saved_totp_index == Some(i) {
+            continue;
+        }
+        if resp.len() > MAX_KBD_RESPONSE_BYTES {
+            return Err("response exceeds maximum length");
+        }
+        if resp
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+        {
+            return Err("response contains forbidden control character");
+        }
+    }
+    Ok(())
+}
+
+/// 按 `(token, challenge_id)` 原子校验并核销待答复的 2FA 挑战（C2）。
+///
+/// - `challenge_id` 不匹配时**保留**当前 pending 条目并返回错误（防跨轮串答）；
+/// - 响应载荷不合法时**保留**当前 pending 条目并返回错误（允许用户在弹窗内修正）；
+/// - 合法答复或取消原子移除条目并送出 `TwoFactorDecision`（防重放）。
+fn resolve_two_factor_pending(
+    pending: &Mutex<HashMap<String, PendingTwoFactor>>,
+    token: &str,
+    challenge_id: u64,
+    responses: Option<Vec<String>>,
+    use_saved_totp_index: Option<usize>,
+) -> Result<(), AppError> {
+    let (action_label, decision, sender) = {
+        let mut map = pending.lock().expect("two-factor pending poisoned");
+        let Some(entry) = map.get(token) else {
+            return Err(AppError::Store("two-factor prompt not pending".into()));
+        };
+        if entry.challenge_id != challenge_id {
+            return Err(AppError::Store("two-factor challenge id mismatch".into()));
+        }
+        let (action_label, decision) = match responses {
+            None => ("cancel", TwoFactorDecision::Cancel),
+            Some(raw_list) => {
+                let wrapped: Vec<Zeroizing<String>> =
+                    raw_list.into_iter().map(Zeroizing::new).collect();
+                validate_two_factor_respond_payload(&entry.info, &wrapped, use_saved_totp_index)
+                    .map_err(|msg| AppError::Store(msg.into()))?;
+                (
+                    "respond",
+                    TwoFactorDecision::Respond {
+                        responses: wrapped,
+                        use_saved_totp_index,
+                    },
+                )
+            }
+        };
+        let removed = map
+            .remove(token)
+            .expect("verified two-factor pending entry must exist");
+        (action_label, decision, removed.sender)
+    };
+    let delivered = sender.send(decision).is_ok();
+    // 审计日志绝不包含响应原文、TOTP 码、issuer、account 或 secret。
+    log::info!(
+        "two_factor_decision challenge_id={challenge_id} decision={action_label} \
+         used_saved_totp={} at_unix_ms={} delivered={delivered}",
+        use_saved_totp_index.is_some(),
+        now_unix_millis()
+    );
+    Ok(())
+}
+
 /// Tauri 管理的应用状态。
 pub struct AppState {
     /// 应用数据目录（bookmarks.json / vault.json / known_hosts）。
@@ -408,6 +582,9 @@ pub struct AppState {
     /// 元数据。`session_hostkey_respond` 取出发送答复；reporter 的 Drop 守卫
     /// 在答复/失败/确认期限路径清理，不遗留悬挂 sender。
     hostkey_pending: Arc<Mutex<HashMap<String, PendingHostKey>>>,
+    /// 交互式 2FA 的待答复表（M3 B3 / C2）：token → `(challenge_id, info, sender)`。
+    /// `session_two_factor_respond` 按 `(token, challenge_id)` 原子核销。
+    two_factor_pending: Arc<Mutex<HashMap<String, PendingTwoFactor>>>,
     /// 启动时因损坏被隔离的书签备份（G2-01）；未发生隔离时为 None。
     bookmarks_recovery: Option<BookmarksRecoveryNotice>,
     /// SEC-1 Task 3 原生目标确认服务（生产装配 Win32，测试默认 fail-closed 替身）。
@@ -503,6 +680,7 @@ impl AppState {
             tunnels: RwLock::new(None),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
+            two_factor_pending: Arc::new(Mutex::new(HashMap::new())),
             bookmarks_recovery,
             confirmation: RwLock::new(Arc::new(ConfirmationService::unavailable())),
         })
@@ -857,10 +1035,10 @@ impl AppState {
                 return Err(mapped);
             }
         };
-        // D3/F-6：在 write_vault_doc 前调用统一强制备份 helper；备份失败中止且 v1 不变。
+        // D3/F-6/M3a C3：在 write_vault_doc 前调用统一强制备份 helper；备份失败中止且原文件不变。
         // 即使在测试注入失败时也真实进入 helper 的 create_new 与 remove_file 清理分支。
         let backup_done = AtomicBool::new(false);
-        let backup_res = ensure_v2_upgrade_backup_with(
+        let backup_res = ensure_upgrade_backup_with(
             &path,
             original_schema_version,
             &backup_done,
@@ -889,7 +1067,7 @@ impl AppState {
             return Err(mapped);
         }
         let index = doc.credentials.clone();
-        // 已备份 v1 并写成 v2：显式传 loaded_schema_version = 2 与 upgrade_backup_done = true。
+        // 已备份旧版文档并写成 v3：显式传 loaded_schema_version = VAULT_SCHEMA_VERSION 与 upgrade_backup_done = true。
         let store = Arc::new(CredentialStore::from_decrypted(
             &path,
             new_password,
@@ -1162,7 +1340,7 @@ impl AppState {
     /// 2. 读取并校验 `bookmarks.json`（缺失跳过引用清理；损坏中止且不写盘）；
     /// 3. 复制 `vault.json` → `vault.json.bak-<unix_ms>`（create_new，不覆盖）；
     /// 4. 书签存在时复制 → `bookmarks.json.bak-<同一后缀>`；
-    /// 5. 用新口令原子写空凭证库（`schema_version=2`）；失败时旧库仍在；
+    /// 5. 用新口令原子写空凭证库（`schema_version=3`）；失败时旧库仍在；
     /// 6. 一次原子写清空全部书签 `credential_id`；失败从 vault 备份恢复旧库；
     /// 7. 成功后槽位 `Unlocked`、装配服务，返回备份文件名与解除引用数。
     ///
@@ -1506,6 +1684,10 @@ impl AppState {
         mut credential: Credential,
         owner: Option<(uuid::Uuid, CredentialTarget)>,
     ) -> Result<uuid::Uuid, AppError> {
+        // I5：写前强校验 TOTP，非法值不锁不改 store/index，零回显。
+        if let Some(ref totp) = credential.totp {
+            totp.validate().map_err(|e| AppError::Store(e.to_string()))?;
+        }
         if let Some((_, ref target)) = owner {
             target
                 .validate()
@@ -1597,17 +1779,19 @@ impl AppState {
         result
     }
 
-    /// 更新凭证（名称/材料）并落盘；索引与内存集合同步，落盘失败时回滚两者。
+    /// 更新凭证（名称/材料/TOTP）并落盘；索引与内存集合同步，落盘失败时回滚两者。
     ///
-    /// `kind=None` 保留原秘密；`clear_key_passphrase` 清除密钥口令（语义见
-    /// core `CredentialStore::update`）。保存失败时以旧名称/旧材料恢复 store 与
-    /// 索引，调用方可重试或放弃——不会留下“索引新、盘上旧”的裂缝。
+    /// `kind=None` 保留原秘密；`clear_key_passphrase` 清除密钥口令；`totp` 按
+    /// [`TotpUpdate`] 保留/替换/清除 TOTP（语义见 core `CredentialStore::update_with_totp`）。
+    /// 保存失败时以旧文档快照恢复 store 与索引，调用方可重试或放弃——不会留下
+    /// “索引新、盘上旧”的裂缝。
     pub fn vault_update(
         &self,
         id: uuid::Uuid,
         name: String,
         kind: Option<CredentialKind>,
         clear_key_passphrase: bool,
+        totp: TotpUpdate,
     ) -> Result<(), AppError> {
         // 审计/共享影响面：在加锁前读取书签引用数（凭证库锁与书签文档锁分离）。
         let affected_hosts = self
@@ -1635,13 +1819,15 @@ impl AppState {
             // 完整文档快照（含全部凭证、绑定与 host_owned 标记）：保存失败时
             // 整体覆盖回滚，避免“按字段合并恢复”丢失旧密钥口令或标记。
             let (before_credentials, before_bindings, before_owned) = store.document_snapshot();
-            store
-                .update(id, name.clone(), kind, clear_key_passphrase)
+            let updated = store
+                .update_with_totp(id, name.clone(), kind, clear_key_passphrase, totp)
                 .map_err(cred_error)?;
-            let new_kind = store.secret(id).map_err(cred_error)?;
+            // C1：立即将更新后的 name/kind/totp 同步到内存 index，
+            // 使 credentials_list / totp_preview_code / connection_test 无需重新解锁即可见。
             if let Some(entry) = index.iter_mut().find(|c| c.id == id) {
-                entry.name = name.clone();
-                entry.kind = new_kind;
+                entry.name = updated.name;
+                entry.kind = updated.kind;
+                entry.totp = updated.totp;
             }
             match store.save() {
                 Ok(()) => Ok(()),
@@ -3245,6 +3431,14 @@ pub struct CredentialSummary {
     pub bound_target: Option<CredentialTarget>,
     /// SEC-1：`"confirmed" | "legacy_unconfirmed" | "missing"`；shared 为 None。
     pub binding_state: Option<&'static str>,
+    /// M3a：是否配置了 TOTP（均不含秘密）。
+    pub has_totp: bool,
+    pub totp_issuer: Option<String>,
+    pub totp_account: Option<String>,
+    pub totp_algorithm: Option<TotpAlgorithm>,
+    pub totp_digits: Option<u8>,
+    pub totp_period: Option<u32>,
+    pub totp_weak_secret: bool,
 }
 
 /// `cleanup_orphan_host_bindings` 的错误区分：回滚本身失败时必须由持有槽位与
@@ -3293,6 +3487,26 @@ fn summary_of(
         (None, true) => ("host", None, None, Some("missing")),
         (None, false) => ("shared", None, None, None),
     };
+    let (
+        has_totp,
+        totp_issuer,
+        totp_account,
+        totp_algorithm,
+        totp_digits,
+        totp_period,
+        totp_weak_secret,
+    ) = match &credential.totp {
+        Some(cfg) => (
+            true,
+            cfg.issuer.clone(),
+            cfg.account.clone(),
+            Some(cfg.algorithm),
+            Some(cfg.digits),
+            Some(cfg.period),
+            cfg.is_weak_secret(),
+        ),
+        None => (false, None, None, None, None, None, false),
+    };
     CredentialSummary {
         id: credential.id,
         name: credential.name.clone(),
@@ -3308,6 +3522,13 @@ fn summary_of(
         owner_bookmark_id,
         bound_target,
         binding_state,
+        has_totp,
+        totp_issuer,
+        totp_account,
+        totp_algorithm,
+        totp_digits,
+        totp_period,
+        totp_weak_secret,
     }
 }
 
@@ -3625,7 +3846,7 @@ fn decrypt_vault_doc(path: &Path, password: &str) -> Result<VaultDocument, CredE
 ///   任一结构缺失/类型错误 → `Ok(None)`（不判遗留、不写盘）。
 ///
 /// 返回 `(doc, original_schema_version)`：在覆写 `doc.schema_version = VAULT_SCHEMA_VERSION`
-/// 之前提取并保留原始版本，供 `vault_migrate_legacy` 传入 `ensure_v2_upgrade_backup`。
+/// 之前提取并保留原始版本，供 `vault_migrate_legacy` 传入 `ensure_upgrade_backup_with`。
 fn legacy_vault_doc(path: &Path) -> Result<Option<(VaultDocument, u32)>, CredError> {
     let ciphertext = std::fs::read(path)?;
     let plaintext = match age::decrypt(&scrypt_identity(""), &ciphertext) {
@@ -3670,9 +3891,9 @@ fn disk_document_matches_memory(doc: &VaultDocument, store: &CredentialStore) ->
     doc.disk_matches_memory(store)
 }
 
-/// 以新口令重加密并原子写入 v2 文档（迁移入口）。
+/// 以新口令重加密并原子写入 v3 文档（迁移入口）。
 fn write_vault_doc(path: &Path, doc: &VaultDocument, password: &str) -> Result<(), CredError> {
-    // 借用视图：统一写当前 VAULT_SCHEMA_VERSION (2)，不复制凭证秘密。
+    // 借用视图：统一写当前 VAULT_SCHEMA_VERSION (3)，不复制凭证秘密。
     #[derive(Serialize)]
     struct VaultDocRef<'a> {
         schema_version: u32,
@@ -4117,10 +4338,24 @@ pub async fn session_open(
             Arc::clone(&state.hostkey_pending),
         )
     });
+    // 交互式 2FA 回调（M3 B3 / C2）：复用同一 progress_token 发送 session://2fa/{token}。
+    let two_factor_reporter: Option<TwoFactorReporter> = progress_token.as_ref().map(|token| {
+        let app = app.clone();
+        let event_name = format!("session://2fa/{token}");
+        let emit: TwoFactorEmitter =
+            Arc::new(move |payload| app.emit(&event_name, payload).map_err(|e| e.to_string()));
+        build_two_factor_reporter(
+            emit,
+            token.clone(),
+            Arc::clone(&state.two_factor_pending),
+        )
+    });
     // S4：SSH 连接超时拆分为服务层的“活动时间预算 30s + 指纹确认独立期限
-    // 5 分钟”；确认等待暂停连接预算，因此命令层不再以整体 30 秒包住 open
-    // （否则确认框一出现就会被吞掉）。本地会话无该超时。
-    let result = service.open_with(kind, Some(progress_tx), hostkey_reporter).await;
+    // 5 分钟 + 2FA 交互独立期限 120 秒”；确认等待暂停连接预算，因此命令层
+    // 不再以整体 30 秒包住 open。本地会话无该超时。
+    let result = service
+        .open_with_2fa(kind, Some(progress_tx), hostkey_reporter, two_factor_reporter)
+        .await;
     // 连接成功或失败都撤销该 token 的待答复项（幂等兜底）：reporter 的 Drop
     // 守卫已在答复/失败/确认期限/取消路径清理，此处覆盖 open 返回后的残留。
     if let Some(token) = progress_token.as_ref() {
@@ -4128,6 +4363,11 @@ pub async fn session_open(
             .hostkey_pending
             .lock()
             .expect("hostkey pending poisoned")
+            .remove(token);
+        state
+            .two_factor_pending
+            .lock()
+            .expect("two-factor pending poisoned")
             .remove(token);
     }
     // 成败都冲刷已产生的阶段标记（失败时前端过程条保留各阶段状态与错误落点）。
@@ -4230,6 +4470,158 @@ pub fn session_hostkey_respond(
         entry.presented_fingerprint
     );
     Ok(())
+}
+
+/// 交互式 2FA 挑战答复（M3 B3 / C2）：按 `(token, challenge_id)` 原子核销；
+/// `responses = None` 表示取消；`use_saved_totp_index` 由每会话预校验闭包现算。
+#[tauri::command]
+pub fn session_two_factor_respond(
+    token: String,
+    challenge_id: u64,
+    responses: Option<Vec<String>>,
+    use_saved_totp_index: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    resolve_two_factor_pending(
+        &state.two_factor_pending,
+        &token,
+        challenge_id,
+        responses,
+        use_saved_totp_index,
+    )
+}
+
+/// `totp_parse_uri` 返回的非秘密元数据（绝不包含 secret）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpUriMetadata {
+    pub issuer: Option<String>,
+    pub account: Option<String>,
+    pub algorithm: TotpAlgorithm,
+    pub digits: u8,
+    pub period: u32,
+    pub bit_length: usize,
+    pub weak_secret_warning: bool,
+}
+
+/// 解析 `otpauth://totp/...` URI 并返回非秘密元数据与弱密钥警告（不落盘、不回传秘密）。
+#[tauri::command]
+pub fn totp_parse_uri(uri: String) -> Result<TotpUriMetadata, AppError> {
+    let uri = Zeroizing::new(uri);
+    let parsed = parse_otpauth_uri(&uri).map_err(|e| AppError::Store(e.to_string()))?;
+    Ok(TotpUriMetadata {
+        issuer: parsed.config.issuer,
+        account: parsed.config.account,
+        algorithm: parsed.config.algorithm,
+        digits: parsed.config.digits,
+        period: parsed.config.period,
+        bit_length: parsed.config.secret.len() * 8,
+        weak_secret_warning: parsed.weak_secret_warning,
+    })
+}
+
+/// `totp_preview_code` 返回值（手写脱敏 `Debug`，绝不打印 `code`）。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpPreviewResult {
+    pub code: String,
+    pub remaining_seconds: u32,
+    pub period: u32,
+    pub algorithm: TotpAlgorithm,
+    pub digits: u8,
+    pub binding_warning: bool,
+}
+
+impl fmt::Debug for TotpPreviewResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpPreviewResult")
+            .field("code", &"<redacted>")
+            .field("remaining_seconds", &self.remaining_seconds)
+            .field("period", &self.period)
+            .field("algorithm", &self.algorithm)
+            .field("digits", &self.digits)
+            .field("binding_warning", &self.binding_warning)
+            .finish()
+    }
+}
+
+impl AppState {
+    /// 计算指定凭证当前 TOTP 预览码（I3 / R-TOTP-4）。
+    ///
+    /// - 未解锁拒绝（`status=locked`）；
+    /// - `host-owned` 且绑定缺失（`missing`）拒绝（`status=missing`）；
+    /// - `legacy_unconfirmed` 允许本地预览但置 `binding_warning = true`；
+    /// - 日志仅记 `credential_id` 与 `status`，绝不记 `code`/`secret`/`issuer`/`account`。
+    pub fn totp_preview_code_at(
+        &self,
+        id: uuid::Uuid,
+        now_unix: u64,
+    ) -> Result<TotpPreviewResult, AppError> {
+        let slot = self.vault.lock().expect("vault slot poisoned");
+        let VaultSlot::Unlocked { store, index } = &*slot else {
+            log::info!("totp_preview credential_id={id} status=locked");
+            return Err(vault_locked_error());
+        };
+        let Some(credential) = index.iter().find(|c| c.id == id) else {
+            log::info!("totp_preview credential_id={id} status=not_found");
+            return Err(AppError::Store(format!("credential {id} not found")));
+        };
+        let binding_warning = if store.is_host_owned(id) {
+            match store.binding_of(id) {
+                None => {
+                    log::info!("totp_preview credential_id={id} status=missing");
+                    return Err(AppError::CredentialUse(
+                        CredentialUseDenial::BindingMissing {
+                            credential_id: id,
+                            reason: BindingMissingReason::RecordMissing,
+                        },
+                    ));
+                }
+                Some(binding) => binding.state == HostBindingState::LegacyUnconfirmed,
+            }
+        } else {
+            false
+        };
+        let Some(cfg) = credential.totp.as_ref() else {
+            log::info!("totp_preview credential_id={id} status=error");
+            return Err(AppError::Store(
+                "totp is not configured for this credential".into(),
+            ));
+        };
+        let generated = match generate_totp_at(cfg, now_unix) {
+            Ok(code) => code,
+            Err(e) => {
+                log::info!("totp_preview credential_id={id} status=error");
+                return Err(AppError::Store(e.to_string()));
+            }
+        };
+        log::info!("totp_preview credential_id={id} status=ok");
+        Ok(TotpPreviewResult {
+            code: generated.code.as_str().to_owned(),
+            remaining_seconds: generated.remaining_seconds,
+            period: generated.period,
+            algorithm: cfg.algorithm,
+            digits: cfg.digits,
+            binding_warning,
+        })
+    }
+
+    pub fn totp_preview_code(&self, id: uuid::Uuid) -> Result<TotpPreviewResult, AppError> {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.totp_preview_code_at(id, now_unix)
+    }
+}
+
+/// 生成指定凭证当前 TOTP 预览验证码（不向远端发送任何秘密）。
+#[tauri::command]
+pub fn totp_preview_code(
+    id: uuid::Uuid,
+    state: State<'_, AppState>,
+) -> Result<TotpPreviewResult, AppError> {
+    state.totp_preview_code(id)
 }
 
 /// 当前时间（epoch 毫秒；时钟异常回退 0）。
@@ -4511,6 +4903,8 @@ pub struct ConnectionTestResult {
     pub error: Option<String>,
     #[serde(rename = "hostKey")]
     pub host_key: ConnectionTestHostKey,
+    #[serde(rename = "twoFactorRequired", default)]
+    pub two_factor_required: bool,
 }
 
 /// 测试连接：表单当前 host/username/认证材料发起一次性 SSH 连接
@@ -4537,22 +4931,25 @@ async fn connection_test_with_state(
     auth: ConnectionTestAuth,
 ) -> Result<ConnectionTestResult, AppError> {
     // 认证材料装配（同步段：凭证库锁不跨 await）。
-    let ssh_auth: Option<SshAuth> = match &auth {
-        ConnectionTestAuth::None => None,
+    let (ssh_auth, saved_totp): (Option<SshAuth>, Option<tk_core::totp::TotpConfig>) = match &auth {
+        ConnectionTestAuth::None => (None, None),
         ConnectionTestAuth::Password { secret } => {
-            Some(SshAuth::Password(Zeroizing::new(secret.to_string())))
+            (Some(SshAuth::Password(Zeroizing::new(secret.to_string()))), None)
         }
-        ConnectionTestAuth::Key { pem, passphrase } => Some(SshAuth::Key {
-            pem: Zeroizing::new(pem.clone().into_bytes()),
-            passphrase: passphrase.clone().map(Zeroizing::new),
-        }),
+        ConnectionTestAuth::Key { pem, passphrase } => (
+            Some(SshAuth::Key {
+                pem: Zeroizing::new(pem.clone().into_bytes()),
+                passphrase: passphrase.clone().map(Zeroizing::new),
+            }),
+            None,
+        ),
         ConnectionTestAuth::Credential { id, bookmark_id } => {
             let slot = state.vault.lock().expect("vault slot poisoned");
             let VaultSlot::Unlocked { store, index } = &*slot else {
                 return Err(vault_locked_error());
             };
-            // SEC-1 §9.1：锁序严格 vault -> bookmarks；索引查找与材料转换必须在
-            // 全部绑定/引用/状态/目标校验通过之后（确保 F1-R3 与 F2 顺序契约）。
+            // SEC-1 §9.1：锁序严格 vault -> bookmarks；索引查找、材料转换与 TOTP 读取
+            // 必须在全部绑定/引用/状态/目标校验通过之后（确保 F1-R3 与 F2 顺序契约）。
             let is_host_owned = store.is_host_owned(*id);
             let owner = store.owner_of(*id);
             let binding = store.binding_of(*id);
@@ -4579,7 +4976,9 @@ async fn connection_test_with_state(
                 .iter()
                 .find(|c| c.id == *id)
                 .ok_or_else(|| AppError::Store(format!("credential {id} not found")))?;
-            Some(SshAuth::try_from(&credential.kind).map_err(|e| AppError::Ssh(e.to_string()))?)
+            let ssh_auth =
+                SshAuth::try_from(&credential.kind).map_err(|e| AppError::Ssh(e.to_string()))?;
+            (Some(ssh_auth), credential.totp.clone())
         }
     };
 
@@ -4605,7 +5004,7 @@ async fn connection_test_with_state(
 
     let attempt = tokio::time::timeout(Duration::from_secs(CONNECTION_TEST_TIMEOUT_SECS), async move {
         let mut session = if has_auth {
-            SshSession::connect(cfg, confirm).await?
+            SshSession::connect_with_2fa(cfg, confirm, saved_totp, None, None).await?
         } else {
             SshSession::connect_no_auth(cfg, confirm).await?
         };
@@ -4627,6 +5026,7 @@ async fn connection_test_with_state(
         }
         _ => ConnectionTestHostKey::for_stored_record(stored_before),
     };
+    let two_factor_required = matches!(&attempt, Ok(Err(SshError::TwoFactorRequired)));
     // 错误原文沿用 `AppError::Ssh` 的序列化形态（前端既有文案与分类不变）。
     let error_message = |e: &SshError| AppError::Ssh(e.to_string()).to_string();
     match attempt {
@@ -4635,18 +5035,21 @@ async fn connection_test_with_state(
             elapsed_ms,
             error: None,
             host_key,
+            two_factor_required: false,
         }),
         Ok(Err(e)) => Ok(ConnectionTestResult {
             ok: false,
             elapsed_ms,
             error: Some(error_message(&e)),
             host_key,
+            two_factor_required,
         }),
         Err(_) => Ok(ConnectionTestResult {
             ok: false,
             elapsed_ms,
             error: Some(format!("connection test timed out ({CONNECTION_TEST_TIMEOUT_SECS}s)")),
             host_key,
+            two_factor_required: false,
         }),
     }
 }
@@ -4672,6 +5075,7 @@ mod connection_test_owner_tests {
                 ),
                 passphrase: Some(Zeroizing::new(vec![0xff, 0xfe])),
             },
+            totp: None,
         }
     }
 
@@ -4683,6 +5087,7 @@ mod connection_test_owner_tests {
             kind: CredentialKind::Password {
                 secret: Zeroizing::new(b"secret-not-used".to_vec()),
             },
+            totp: None,
         }
     }
 
@@ -8344,6 +8749,7 @@ mod unlock_tests {
             kind: CredentialKind::Password {
                 secret: zeroize::Zeroizing::new(b"S3cret!".to_vec()),
             },
+            totp: None,
         }
     }
 
@@ -8403,6 +8809,7 @@ mod unlock_tests {
             kind: CredentialKind::Password {
                 secret: zeroize::Zeroizing::new(b"owned-secret".to_vec()),
             },
+            totp: None,
         };
         let owned_id = owned.id;
         let owner = uuid::Uuid::new_v4();
@@ -8591,6 +8998,7 @@ mod unlock_tests {
                     pem: zeroize::Zeroizing::new(b"PEM".to_vec()),
                     passphrase: Some(zeroize::Zeroizing::new(b"pass".to_vec())),
                 },
+                totp: None,
             }, None)
             .expect("add key credential");
 
@@ -8598,7 +9006,7 @@ mod unlock_tests {
         assert_eq!(list[0].has_passphrase, Some(true), "密钥含口令");
 
         state
-            .vault_update(id, String::from("rotated-key"), None, true)
+            .vault_update(id, String::from("rotated-key"), None, true, TotpUpdate::Keep)
             .expect("clear passphrase");
         let list = state.vault_list().expect("list after update");
         assert_eq!(list[0].name, "rotated-key");
@@ -8709,6 +9117,7 @@ mod unlock_tests {
                 kind: CredentialKind::Password {
                     secret: zeroize::Zeroizing::new(b"other".to_vec()),
                 },
+                totp: None,
             }, None)
             .expect("add other");
         let b1 = bookmark_with(Some(target), "web-01");
@@ -9664,7 +10073,13 @@ mod unlock_tests {
 
         // 留空材料改名：秘密保留，归属不变。
         state
-            .vault_update(credential_id, String::from("renamed"), None, false)
+            .vault_update(
+                credential_id,
+                String::from("renamed"),
+                None,
+                false,
+                TotpUpdate::Keep,
+            )
             .expect("rename host-owned credential");
         let list = state.vault_list().expect("list after rename");
         assert_eq!(list.len(), 1);
@@ -9693,6 +10108,7 @@ mod unlock_tests {
                     secret: zeroize::Zeroizing::new(b"rotated-secret".to_vec()),
                 }),
                 false,
+                TotpUpdate::Keep,
             )
             .expect("rotate host-owned secret");
         let list = state.vault_list().expect("list after rotate");
@@ -10131,12 +10547,17 @@ mod unlock_tests {
             !err.to_string().contains("S3cret!"),
             "error must not leak secret: {err}"
         );
-        let json = serde_json::to_string(&state.vault_list().expect("list")).expect("serialize");
+        let summaries = state.vault_list().expect("list");
+        let json = serde_json::to_string(&summaries).expect("serialize");
         assert!(!json.contains("S3cret!"), "summary must not leak secret");
-        assert!(
-            !json.contains("secret"),
-            "summary schema has no secret field"
-        );
+        let values: Vec<serde_json::Value> = serde_json::from_str(&json).expect("parse summaries");
+        for entry in values {
+            let obj = entry.as_object().expect("summary object");
+            assert!(!obj.contains_key("secret"), "summary schema has no secret field");
+            assert!(!obj.contains_key("secretB32"), "summary schema has no secretB32 field");
+            assert!(!obj.contains_key("secret_b32"), "summary schema has no secret_b32 field");
+            assert!(obj["totp_weak_secret"].is_boolean());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10705,6 +11126,7 @@ mod unlock_tests {
                         pem: zeroize::Zeroizing::new(b"PEM-EXISTING".to_vec()),
                         passphrase: Some(zeroize::Zeroizing::new(b"old-pass".to_vec())),
                     },
+                    totp: None,
                 },
                 None,
             )
@@ -10726,6 +11148,7 @@ mod unlock_tests {
                     passphrase: Some(zeroize::Zeroizing::new(b"new-pass".to_vec())),
                 }),
                 false,
+                TotpUpdate::Keep,
             )
             .expect_err("vault save must fail");
         assert!(err.to_string().contains("io error"), "got {err}");
@@ -10755,7 +11178,7 @@ mod unlock_tests {
         std::fs::remove_dir(&vault_path).expect("unblock vault path");
         std::fs::write(&vault_path, &disk_before).expect("restore disk fixture");
         state
-            .vault_update(id, String::from("rotated-key"), None, true)
+            .vault_update(id, String::from("rotated-key"), None, true, TotpUpdate::Keep)
             .expect("retry update after recovery");
         let list = state.vault_list().expect("list after retry");
         assert_eq!(list[0].name, "rotated-key");
@@ -10829,10 +11252,10 @@ mod unlock_tests {
         );
     }
 
-    /// schema_version 0 或 > 2：命令层解密后同样拒绝（corrupt，含版本说明）。
+    /// schema_version 0 或 > 3：命令层解密后同样拒绝（corrupt，含版本说明）。
     #[test]
     fn unsupported_schema_version_is_rejected_by_command_layer() {
-        for version in [0u32, 3u32] {
+        for version in [0u32, VAULT_SCHEMA_VERSION + 1] {
             let dir = temp_dir(&format!("cmd-schema-{version}"));
             let vault_path = dir.join("vault.json");
             write_age_vault(
@@ -11277,6 +11700,7 @@ mod unlock_tests {
                     kind: CredentialKind::Password {
                         secret: zeroize::Zeroizing::new(b"dup".to_vec()),
                     },
+                    totp: None,
                 })
                 .expect("seed duplicate id in memory");
         }
@@ -11286,7 +11710,7 @@ mod unlock_tests {
         std::fs::create_dir(&vault_path).expect("block vault path");
 
         let err = state
-            .vault_update(id, String::from("renamed"), None, false)
+            .vault_update(id, String::from("renamed"), None, false, TotpUpdate::Keep)
             .expect_err("save and restore both fail");
         assert!(
             err.to_string().contains("rollback failed"),
@@ -12763,7 +13187,7 @@ mod unlock_tests {
         );
         let original_v1 = std::fs::read(&path).expect("read original v1");
 
-        // 验证 legacy_vault_doc 在覆写 schema_version=2 前保留原始版本 1。
+        // 验证 legacy_vault_doc 在覆写 schema_version=3 前保留原始版本 1。
         let (doc, orig_ver) = legacy_vault_doc(&path)
             .expect("legacy check")
             .expect("must detect legacy v1");
@@ -12783,14 +13207,17 @@ mod unlock_tests {
             "backup must match original v1 bytes"
         );
         let migrated_doc = decrypt_vault_doc(&path, NEW_MASTER).expect("decrypt migrated");
-        assert_eq!(migrated_doc.schema_version, 2, "migrated disk doc must be v2");
+        assert_eq!(
+            migrated_doc.schema_version, VAULT_SCHEMA_VERSION,
+            "migrated disk doc must be v3"
+        );
         assert!(migrated_doc.host_owned.contains(&cred_id));
         {
             let slot = state.vault.lock().expect("slot");
             let VaultSlot::Unlocked { store, .. } = &*slot else {
                 panic!("must be unlocked after migrate");
             };
-            assert_eq!(store.loaded_schema_version(), 2);
+            assert_eq!(store.loaded_schema_version(), VAULT_SCHEMA_VERSION);
             assert!(!store.upgrade_pending());
         }
         // 后续保存不得生成第二份 bak-sec1-*。
@@ -12826,7 +13253,7 @@ mod unlock_tests {
         ));
         let _ = std::fs::remove_dir_all(&fail_dir);
 
-        // 3) vault_change_master on v1 vault triggers bak-sec1-* and writes v2.
+        // 3) vault_change_master on v1 vault triggers bak-sec1-* and writes v3.
         let cm_dir = temp_dir("r27-change-master-v1");
         let cm_path = cm_dir.join("vault.json");
         let cm_cred_id = uuid::Uuid::new_v4();
@@ -12856,12 +13283,12 @@ mod unlock_tests {
             std::fs::read(cm_dir.join(&cm_backups[0])).expect("read cm backup"),
             cm_original
         );
-        let cm_doc = decrypt_vault_doc(&cm_path, NEW_MASTER).expect("decrypt cm v2");
-        assert_eq!(cm_doc.schema_version, 2);
+        let cm_doc = decrypt_vault_doc(&cm_path, NEW_MASTER).expect("decrypt cm v3");
+        assert_eq!(cm_doc.schema_version, VAULT_SCHEMA_VERSION);
         assert!(cm_doc.host_owned.contains(&cm_cred_id));
         let _ = std::fs::remove_dir_all(&cm_dir);
 
-        // 4) 共享凭证保存（v1 库）触发强制备份并升级为 v2。
+        // 4) 共享凭证保存（v1 库）触发强制备份并升级为 v3。
         let shared_dir = temp_dir("r27-shared-save-v1");
         let shared_path = shared_dir.join("vault.json");
         write_age_vault(
@@ -12875,7 +13302,7 @@ mod unlock_tests {
         assert_eq!(sec1_backup_names(&shared_dir).len(), 1);
         assert_eq!(
             decrypt_vault_doc(&shared_path, MASTER).expect("decrypt").schema_version,
-            2
+            VAULT_SCHEMA_VERSION
         );
         let _ = std::fs::remove_dir_all(&shared_dir);
 
@@ -13093,6 +13520,7 @@ mod unlock_tests {
                     kind: CredentialKind::Password {
                         secret: zeroize::Zeroizing::new(b"dup".to_vec()),
                     },
+                    totp: None,
                 })
                 .expect("seed duplicate id");
         }
@@ -13435,7 +13863,7 @@ mod unlock_tests {
         // 2. vault_update
         assert!(
             state
-                .vault_update(owned_id, String::from("new-name"), None, false)
+                .vault_update(owned_id, String::from("new-name"), None, false, TotpUpdate::Keep)
                 .is_err()
         );
         assert_unchanged("vault_update");
@@ -13879,6 +14307,7 @@ mod unlock_tests {
                                 kind: CredentialKind::Password {
                                     secret: zeroize::Zeroizing::new(b"dup".to_vec()),
                                 },
+                                totp: None,
                             })
                             .expect("seed duplicate id");
                         std::fs::remove_file(&vault_path).expect("remove vault");
@@ -15344,6 +15773,7 @@ mod sec1_task3_tests {
             kind: CredentialKind::Password {
                 secret: Zeroizing::new(b"S3cret!".to_vec()),
             },
+            totp: None,
         }
     }
 
@@ -16199,7 +16629,13 @@ mod sec1_task3_tests {
             secret: Zeroizing::new(b"NewS3cret!2026".to_vec()),
         };
         state
-            .vault_update(cred_id, String::from("prod-cred"), Some(new_secret), false)
+            .vault_update(
+                cred_id,
+                String::from("prod-cred"),
+                Some(new_secret),
+                false,
+                TotpUpdate::Keep,
+            )
             .expect("update credential secret");
 
         // 改目标仍必须触发原生 Rebind 确认；拒绝后书签与绑定均不变。
@@ -16354,5 +16790,540 @@ mod sec1_task3_tests {
             "10.0.0.8"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod m3_b3_totp_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tk_core::ssh::{TwoFactorPromptItem};
+    use tk_core::totp::{decode_secret_b32, encode_secret_b32, TotpConfig};
+
+    const MASTER: &str = "Correct-Horse-Battery-99";
+    const NEW_MASTER: &str = "Second-Strong-Passphrase-42";
+    const RFC_SECRET_B32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    const ALT_SECRET_B32: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    const WEAK_SECRET_B32: &str = "JBSWY3DPEHPK3PXP"; // 10 bytes = 80 bits
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-m3b3-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn totp_cfg(secret_b32: &str, issuer: &str, account: &str) -> TotpConfig {
+        TotpConfig {
+            secret: decode_secret_b32(secret_b32).expect("decode secret"),
+            issuer: Some(issuer.into()),
+            account: Some(account.into()),
+            algorithm: TotpAlgorithm::Sha1,
+            digits: 6,
+            period: 30,
+        }
+    }
+
+    fn password_cred(id: uuid::Uuid, name: &str, totp: Option<TotpConfig>) -> Credential {
+        Credential {
+            id,
+            name: name.into(),
+            kind: CredentialKind::Password {
+                secret: Zeroizing::new(b"pw-secret".to_vec()),
+            },
+            totp,
+        }
+    }
+
+    fn write_age_vault_json(path: &Path, password: &str, doc: &serde_json::Value) {
+        let json = serde_json::to_vec(doc).expect("serialize vault json");
+        let encryptor =
+            age::Encryptor::with_user_passphrase(SecretString::from(password.to_owned()));
+        let mut ciphertext = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut ciphertext).expect("wrap age");
+        writer.write_all(&json).expect("write json");
+        writer.finish().expect("finish age");
+        std::fs::write(path, ciphertext).expect("write vault.json");
+    }
+
+    fn totp_backup_names(dir: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let name = entry.expect("entry").file_name().to_string_lossy().into_owned();
+            if name.starts_with("vault.json.bak-totp-") {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names
+    }
+
+    /// C1：vault_update 新增/替换/清除 TOTP 后无需重新解锁，
+    /// credentials_list、totp_preview_code 与内存 index（connection_test 数据源）立即同步；
+    /// 落盘失败时完整回滚 index.totp。
+    #[test]
+    fn c1_vault_update_syncs_index_totp_without_reunlock_and_rolls_back() {
+        let dir = temp_dir("c1-sync");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create");
+        let id = state
+            .vault_add(password_cred(uuid::Uuid::nil(), "srv", None), None)
+            .expect("add");
+
+        // 初始无 TOTP
+        let list = state.vault_list().expect("list");
+        assert!(!list[0].has_totp);
+        assert!(state.totp_preview_code_at(id, 59).is_err());
+
+        // 1) 新增 TOTP（不重新解锁）
+        let cfg1 = totp_cfg(RFC_SECRET_B32, "Ops", "alice");
+        state
+            .vault_update(id, "srv".into(), None, false, TotpUpdate::Replace(cfg1.clone()))
+            .expect("add totp");
+        let list = state.vault_list().expect("list after add");
+        assert!(list[0].has_totp);
+        assert_eq!(list[0].totp_issuer.as_deref(), Some("Ops"));
+        assert_eq!(list[0].totp_account.as_deref(), Some("alice"));
+        assert_eq!(list[0].totp_algorithm, Some(TotpAlgorithm::Sha1));
+        assert_eq!(list[0].totp_digits, Some(6));
+        assert_eq!(list[0].totp_period, Some(30));
+        assert!(!list[0].totp_weak_secret);
+        let summary_json = serde_json::to_string(&list[0]).expect("serialize summary");
+        assert!(!summary_json.contains(RFC_SECRET_B32));
+        let preview1 = state.totp_preview_code_at(id, 59).expect("preview1");
+        assert!(!preview1.binding_warning);
+        let expected1 = generate_totp_at(&cfg1, 59).expect("expected1").code;
+        assert_eq!(preview1.code, expected1.as_str());
+        assert!(!format!("{preview1:?}").contains(&preview1.code), "Debug must redact code");
+
+        // 2) 替换 TOTP（不重新解锁）
+        let cfg2 = totp_cfg(ALT_SECRET_B32, "Prod", "root");
+        state
+            .vault_update(id, "srv".into(), None, false, TotpUpdate::Replace(cfg2.clone()))
+            .expect("replace totp");
+        let list = state.vault_list().expect("list after replace");
+        assert_eq!(list[0].totp_issuer.as_deref(), Some("Prod"));
+        let preview2 = state.totp_preview_code_at(id, 59).expect("preview2");
+        let expected2 = generate_totp_at(&cfg2, 59).expect("expected2").code;
+        assert_eq!(preview2.code, expected2.as_str());
+        assert_ne!(preview2.code, preview1.code);
+
+        // 确认内存 index（connection_test 使用的同一来源）已同步最新 totp
+        {
+            let slot = state.vault.lock().expect("slot");
+            let VaultSlot::Unlocked { index, .. } = &*slot else {
+                panic!("must be unlocked");
+            };
+            assert_eq!(index[0].totp.as_ref(), Some(&cfg2));
+        }
+
+        // 3) 落盘失败时回滚 index.totp
+        let vault_path = dir.join("vault.json");
+        let disk_backup = std::fs::read(&vault_path).expect("read vault");
+        std::fs::remove_file(&vault_path).expect("remove vault");
+        std::fs::create_dir(&vault_path).expect("block vault");
+        assert!(
+            state
+                .vault_update(id, "srv".into(), None, false, TotpUpdate::Clear)
+                .is_err()
+        );
+        assert!(state.vault_list().expect("list after failed clear")[0].has_totp);
+        assert_eq!(
+            state.totp_preview_code_at(id, 59).expect("preview rolled back").code,
+            expected2.as_str()
+        );
+        std::fs::remove_dir(&vault_path).expect("unblock");
+        std::fs::write(&vault_path, disk_backup).expect("restore");
+
+        // 4) 清除 TOTP（不重新解锁）
+        state
+            .vault_update(id, "srv".into(), None, false, TotpUpdate::Clear)
+            .expect("clear totp");
+        let list = state.vault_list().expect("list after clear");
+        assert!(!list[0].has_totp);
+        assert!(list[0].totp_issuer.is_none());
+        assert!(state.totp_preview_code_at(id, 59).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I5：vault_add 写前校验非法 TOTP，失败时不污染 store/index，且不回显秘密。
+    #[test]
+    fn i5_vault_add_rejects_invalid_totp_without_mutation() {
+        let dir = temp_dir("i5-add-invalid");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create");
+        let bad = Credential {
+            id: uuid::Uuid::nil(),
+            name: "bad-totp".into(),
+            kind: CredentialKind::Password {
+                secret: Zeroizing::new(b"pw".to_vec()),
+            },
+            totp: Some(TotpConfig {
+                secret: Zeroizing::new(b"TINY_LEAK".to_vec()),
+                issuer: Some("Ops".into()),
+                account: None,
+                algorithm: TotpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+            }),
+        };
+        let err = state.vault_add(bad, None).expect_err("invalid totp must fail");
+        assert_eq!(err.to_string(), "store error: totp secret is too short");
+        assert!(!err.to_string().contains("TINY_LEAK"));
+        assert!(state.vault_list().expect("list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I3 / R-TOTP-4：totp_preview_code 拒绝未解锁与 missing 绑定，
+    /// 对 legacy_unconfirmed 返回 bindingWarning=true，对 confirmed/shared 返回 false。
+    #[test]
+    fn i3_totp_preview_code_enforces_lock_and_binding_states() {
+        let dir = temp_dir("i3-preview");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create");
+        let cfg = totp_cfg(RFC_SECRET_B32, "Ops", "alice");
+
+        // shared
+        let shared_id = state
+            .vault_add(password_cred(uuid::Uuid::nil(), "shared", Some(cfg.clone())), None)
+            .expect("add shared");
+        let shared_prev = state.totp_preview_code_at(shared_id, 59).expect("shared preview");
+        assert!(!shared_prev.binding_warning);
+
+        // confirmed host-owned
+        let confirmed_owner = uuid::Uuid::new_v4();
+        let confirmed_id = state
+            .vault_add(
+                password_cred(uuid::Uuid::nil(), "confirmed", Some(cfg.clone())),
+                Some((
+                    confirmed_owner,
+                    CredentialTarget {
+                        host: "10.0.0.8".into(),
+                        port: 22,
+                        username: "ops".into(),
+                    },
+                )),
+            )
+            .expect("add confirmed");
+        let confirmed_prev = state
+            .totp_preview_code_at(confirmed_id, 59)
+            .expect("confirmed preview");
+        assert!(!confirmed_prev.binding_warning);
+
+        // legacy_unconfirmed host-owned -> 允许本地预览，但 binding_warning = true
+        let legacy_owner = uuid::Uuid::new_v4();
+        let legacy_id = state
+            .vault_add(password_cred(uuid::Uuid::nil(), "legacy", Some(cfg.clone())), None)
+            .expect("add legacy");
+        {
+            let slot = state.vault.lock().expect("slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("unlocked");
+            };
+            store.bind_owner_legacy(legacy_id, legacy_owner).expect("legacy bind");
+        }
+        let legacy_prev = state.totp_preview_code_at(legacy_id, 59).expect("legacy preview");
+        assert!(legacy_prev.binding_warning);
+
+        // missing (marker-only) -> 拒绝
+        let missing_id = state
+            .vault_add(password_cred(uuid::Uuid::nil(), "missing", Some(cfg)), None)
+            .expect("add missing");
+        {
+            let slot = state.vault.lock().expect("slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("unlocked");
+            };
+            let (creds, bindings, mut owned) = store.document_snapshot();
+            owned.insert(missing_id);
+            store.restore_document(creds, bindings, owned).expect("marker only");
+        }
+        let err = state
+            .totp_preview_code_at(missing_id, 59)
+            .expect_err("missing must fail");
+        assert!(err.to_string().starts_with("credential_binding_missing:"), "got {err}");
+
+        // locked -> 拒绝
+        *state.vault.lock().expect("slot") = VaultSlot::Locked;
+        let err = state
+            .totp_preview_code_at(shared_id, 59)
+            .expect_err("locked must fail");
+        assert!(err.to_string().contains("locked"), "got {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// totp_parse_uri 返回非秘密元数据与弱密钥提醒，错误绝不回显 URI/秘密。
+    #[test]
+    fn totp_parse_uri_returns_metadata_without_secret() {
+        let uri = format!(
+            "otpauth://totp/Ops:alice?secret={WEAK_SECRET_B32}&issuer=Ops&algorithm=SHA256&digits=8&period=30"
+        );
+        let meta = totp_parse_uri(uri).expect("parse valid uri");
+        let json = serde_json::to_value(&meta).expect("serialize meta");
+        assert_eq!(json["issuer"], "Ops");
+        assert_eq!(json["account"], "alice");
+        assert_eq!(json["algorithm"], "sha256");
+        assert_eq!(json["digits"], 8);
+        assert_eq!(json["period"], 30);
+        assert_eq!(json["bitLength"], 80);
+        assert_eq!(json["weakSecretWarning"], true);
+        assert!(json.get("secret").is_none());
+        assert!(json.get("secretB32").is_none());
+
+        let bad_uri = format!("otpauth://hotp/Ops:bob?secret={RFC_SECRET_B32}");
+        let err = totp_parse_uri(bad_uri).expect_err("hotp rejected");
+        assert_eq!(err.to_string(), "store error: hotp_not_supported");
+        assert!(!err.to_string().contains(RFC_SECRET_B32));
+    }
+
+    /// C2：session_two_factor_respond 按 (token, challenge_id) 原子核销；
+    /// 错误 challenge_id / 非法载荷不吞 pending；guard 仅清理自身轮次；事件载荷零秘密。
+    #[tokio::test]
+    async fn c2_two_factor_pending_atomic_resolution_and_validation() {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let info = TwoFactorPromptInfo {
+            challenge_id: 2,
+            name: "2FA".into(),
+            instructions: "Verify".into(),
+            prompts: vec![
+                TwoFactorPromptItem {
+                    prompt: "Password:".into(),
+                    echo: false,
+                    kind: KbdPromptKind::Password,
+                },
+                TwoFactorPromptItem {
+                    prompt: "OTP:".into(),
+                    echo: false,
+                    kind: KbdPromptKind::Otp,
+                },
+            ],
+            has_saved_totp: true,
+            allow_saved_totp_slots: vec![1],
+            auto_attempted_failed: false,
+        };
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        pending.lock().expect("lock").insert(
+            "tok-a".into(),
+            PendingTwoFactor {
+                challenge_id: 2,
+                info: info.clone(),
+                sender: tx,
+            },
+        );
+
+        // 旧 challenge_id 被拒绝，且不吞掉当前 pending
+        assert!(resolve_two_factor_pending(&pending, "tok-a", 1, Some(vec!["p".into(), "1".into()]), None).is_err());
+        assert!(pending.lock().expect("lock").contains_key("tok-a"));
+
+        // 长度不匹配 / 控制符 / 超长 / 非 OTP 槽 useSavedTotpIndex 均拒绝且不吞 pending
+        assert!(resolve_two_factor_pending(&pending, "tok-a", 2, Some(vec!["only-one".into()]), None).is_err());
+        assert!(resolve_two_factor_pending(&pending, "tok-a", 2, Some(vec!["p\n".into(), "123456".into()]), None).is_err());
+        assert!(resolve_two_factor_pending(&pending, "tok-a", 2, Some(vec!["a".repeat(1025), "123456".into()]), None).is_err());
+        assert!(resolve_two_factor_pending(&pending, "tok-a", 2, Some(vec!["pw".into(), "".into()]), Some(0)).is_err());
+        assert!(resolve_two_factor_pending(&pending, "tok-a", 2, Some(vec!["pw".into(), "".into()]), Some(9)).is_err());
+        assert!(pending.lock().expect("lock").contains_key("tok-a"));
+
+        // 旧轮次 guard drop 不得误删当前 challenge_id=2 条目
+        {
+            let _stale_guard = PendingTwoFactorGuard {
+                pending: Arc::clone(&pending),
+                token: "tok-a".into(),
+                challenge_id: 1,
+            };
+        }
+        assert!(pending.lock().expect("lock").contains_key("tok-a"));
+
+        // 合法响应原子核销并送达；二次提交失败（防重放）
+        resolve_two_factor_pending(
+            &pending,
+            "tok-a",
+            2,
+            Some(vec!["pw".into(), "ignored".into()]),
+            Some(1),
+        )
+        .expect("valid respond");
+        assert!(!pending.lock().expect("lock").contains_key("tok-a"));
+        match rx.try_recv().expect("delivered") {
+            TwoFactorDecision::Respond {
+                responses,
+                use_saved_totp_index,
+            } => {
+                assert_eq!(responses.len(), 2);
+                assert_eq!(use_saved_totp_index, Some(1));
+            }
+            other => panic!("unexpected decision: {other:?}"),
+        }
+        assert!(resolve_two_factor_pending(&pending, "tok-a", 2, None, None).is_err());
+
+        // 取消路径 + reporter 事件发送与返回后清理
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let emitted_clone = Arc::clone(&emitted);
+        let pending_clone = Arc::clone(&pending);
+        let emit: TwoFactorEmitter = Arc::new(move |payload| {
+            emitted_clone.fetch_add(1, Ordering::SeqCst);
+            let json = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+            assert!(!json.contains(RFC_SECRET_B32));
+            resolve_two_factor_pending(&pending_clone, &payload.token, payload.challenge_id, None, None)
+                .map_err(|e| e.to_string())
+        });
+        let reporter = build_two_factor_reporter(emit, "tok-cancel".into(), Arc::clone(&pending));
+        let decision = reporter(info, "10.0.0.8".into(), 22, 120).await;
+        assert!(matches!(decision, TwoFactorDecision::Cancel));
+        assert_eq!(emitted.load(Ordering::SeqCst), 1);
+        assert!(pending.lock().expect("lock").is_empty());
+    }
+
+    /// C3：v2+TOTP 库执行 vault_remove_master、vault_set_master 与
+    /// cleanup_orphan_host_bindings 均生成单份 `.bak-totp-*` 且完整保留 `totp`；
+    /// `vault_list_backups` 在 Locked 状态下识别 `.bak-totp-*`。
+    #[test]
+    fn c3_v2_totp_backups_preserved_across_all_write_paths_and_listed_locked() {
+        let cfg = totp_cfg(RFC_SECRET_B32, "Ops", "alice");
+        let secret_bytes: Vec<u8> = cfg.secret.as_slice().to_vec();
+        let cred_id = uuid::Uuid::new_v4();
+        let orphan_owner = uuid::Uuid::new_v4();
+        let v2_totp_doc = |cred_id: uuid::Uuid, with_orphan: bool| {
+            let mut bindings = serde_json::Map::new();
+            if with_orphan {
+                bindings.insert(
+                    cred_id.to_string(),
+                    serde_json::json!({
+                        "owner_bookmark_id": orphan_owner,
+                        "state": "confirmed",
+                        "target": { "host": "10.0.0.8", "port": 22, "username": "ops" },
+                        "confirmed_at_unix_ms": 1790000000000u64
+                    }),
+                );
+            }
+            serde_json::json!({
+                "schema_version": 2,
+                "credentials": [{
+                    "id": cred_id,
+                    "name": "totp-cred",
+                    "kind": { "Password": { "secret": [1, 2, 3] } },
+                    "totp": {
+                        "secret": secret_bytes,
+                        "issuer": "Ops",
+                        "account": "alice",
+                        "algorithm": "sha1",
+                        "digits": 6,
+                        "period": 30
+                    }
+                }],
+                "host_bindings": bindings
+            })
+        };
+
+        // 1) vault_remove_master on v2+TOTP age vault
+        let dir1 = temp_dir("c3-remove-master");
+        write_age_vault_json(&dir1.join("vault.json"), MASTER, &v2_totp_doc(cred_id, false));
+        let state1 = AppState::init(&dir1).expect("init");
+        state1.vault_unlock(MASTER).expect("unlock v2");
+        state1.vault_remove_master(MASTER).expect("remove master");
+        assert_eq!(totp_backup_names(&dir1).len(), 1);
+        drop(state1);
+        let state1 = AppState::init(&dir1).expect("reinit locked");
+        let backups = state1.vault_list_backups().expect("list backups while locked");
+        assert!(backups.iter().any(|b| b.name.starts_with("vault.json.bak-totp-") && b.kind == VaultBackupKind::Vault));
+        state1.vault_unlock_machine().expect("unlock machine");
+        let list = state1.vault_list().expect("list");
+        assert!(list[0].has_totp);
+        assert_eq!(list[0].totp_issuer.as_deref(), Some("Ops"));
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2) vault_set_master on v2+TOTP machine vault
+        let dir2 = temp_dir("c3-set-master");
+        let state2 = AppState::init(&dir2).expect("init");
+        state2.vault_create_machine().expect("create machine");
+        let seeded_id = state2
+            .vault_add(password_cred(uuid::Uuid::nil(), "totp-machine", Some(cfg.clone())), None)
+            .expect("seed machine vault on disk");
+        {
+            let mut slot = state2.vault.lock().expect("slot");
+            let cred = password_cred(seeded_id, "totp-machine", Some(cfg.clone()));
+            let store = Arc::new(CredentialStore::from_decrypted_machine(
+                &dir2.join("vault.json"),
+                vec![cred.clone()],
+                HashMap::new(),
+                BTreeSet::new(),
+                2,
+                false,
+            ));
+            *slot = VaultSlot::Unlocked {
+                store,
+                index: vec![cred],
+            };
+        }
+        state2.vault_set_master(NEW_MASTER).expect("set master");
+        assert_eq!(totp_backup_names(&dir2).len(), 1);
+        let doc2 = decrypt_vault_doc(&dir2.join("vault.json"), NEW_MASTER).expect("decrypt v3");
+        assert_eq!(doc2.schema_version, VAULT_SCHEMA_VERSION);
+        assert_eq!(
+            doc2.credentials[0].totp.as_ref().map(|t| encode_secret_b32(&t.secret)),
+            Some(Zeroizing::new(RFC_SECRET_B32.to_owned()))
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3) cleanup_orphan_host_bindings on v2+TOTP vault
+        let dir3 = temp_dir("c3-cleanup-orphan");
+        let keep_cred_id = uuid::Uuid::new_v4();
+        let mut doc_with_survivor = v2_totp_doc(cred_id, true);
+        doc_with_survivor["credentials"]
+            .as_array_mut()
+            .expect("credentials array")
+            .push(serde_json::json!({
+                "id": keep_cred_id,
+                "name": "keep-totp-cred",
+                "kind": { "Password": { "secret": [4, 5, 6] } },
+                "totp": {
+                    "secret": secret_bytes,
+                    "issuer": "OpsKeep",
+                    "account": "bob",
+                    "algorithm": "sha1",
+                    "digits": 6,
+                    "period": 30
+                }
+            }));
+        write_age_vault_json(&dir3.join("vault.json"), MASTER, &doc_with_survivor);
+        let state3 = AppState::init(&dir3).expect("init");
+        state3.vault_unlock(MASTER).expect("unlock v2");
+        let removed = state3
+            .vault_cleanup_orphan_host_bindings_with(|| Ok(None))
+            .expect("cleanup orphan");
+        assert_eq!(removed, 1);
+        assert_eq!(totp_backup_names(&dir3).len(), 1);
+        let doc3 = decrypt_vault_doc(&dir3.join("vault.json"), MASTER).expect("decrypt v3");
+        assert_eq!(doc3.schema_version, VAULT_SCHEMA_VERSION);
+        assert!(doc3.host_bindings.is_empty());
+        assert_eq!(doc3.credentials.len(), 1);
+        assert_eq!(doc3.credentials[0].id, keep_cred_id);
+        assert_eq!(
+            doc3.credentials[0].totp.as_ref().map(|t| encode_secret_b32(&t.secret)),
+            Some(Zeroizing::new(RFC_SECRET_B32.to_owned()))
+        );
+        let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    /// C5：ConnectionTestResult JSON 线契约锁定 `"twoFactorRequired"`、`"hostKey"`、`"elapsed_ms"`。
+    #[test]
+    fn c5_connection_test_result_wire_contract() {
+        let res = ConnectionTestResult {
+            ok: false,
+            elapsed_ms: 42,
+            error: Some("ssh error: ssh two-factor authentication required".into()),
+            host_key: ConnectionTestHostKey::unrecorded(),
+            two_factor_required: true,
+        };
+        let json = serde_json::to_value(&res).expect("serialize");
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["elapsed_ms"], 42);
+        assert!(json.get("hostKey").is_some());
+        assert_eq!(json["twoFactorRequired"], true);
+        assert!(json.get("two_factor_required").is_none());
     }
 }

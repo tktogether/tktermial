@@ -6,6 +6,8 @@
 //! - 编号：无独立字段，按目录遍历顺序推导（分组 1、1.1…；未分组书签顺延）。
 
 import { invoke } from '@tauri-apps/api/core'
+import { normalizeTotpInputForAdd, normalizeTotpInputForUpdate } from '../totp/api'
+import type { TotpAlgorithm, TotpInput } from '../totp/types'
 
 /** 端口转发类型（与 tk_core model::TunnelKind 一致）。 */
 export type TunnelKind = 'local' | 'remote' | 'dynamic'
@@ -75,6 +77,14 @@ export interface CredentialSummary {
   bound_target?: CredentialTarget | null
   /** SEC-1："confirmed" | "legacy_unconfirmed" | "missing"；shared 为 null/undefined。 */
   binding_state?: BindingState | null
+  /** M3 B3（M3a）：是否已配置 TOTP（零秘密；仅非秘密元数据）。 */
+  has_totp?: boolean
+  totp_issuer?: string | null
+  totp_account?: string | null
+  totp_algorithm?: TotpAlgorithm | null
+  totp_digits?: number | null
+  totp_period?: number | null
+  totp_weak_secret?: boolean
 }
 
 /** 新建凭证载荷：秘密仅本次保存上行，后端写入加密库。 */
@@ -89,6 +99,8 @@ export interface CredentialInput {
   owner_bookmark_id?: string | null
   /** SEC-1：host-owned 创建时必填精确目标快照；shared 必须为空。 */
   target?: CredentialTarget | null
+  /** M3 B3（M3a）：可选 TOTP 配置（`keep`/`clear` 在 add 时自动省略）。 */
+  totp?: TotpInput
 }
 
 /** 更新凭证载荷：`kind` 缺省保留原秘密，`clearKeyPassphrase` 清除密钥口令。 */
@@ -97,6 +109,8 @@ export interface CredentialUpdateInput {
   name: string
   kind?: CredentialInputKind
   clearKeyPassphrase?: boolean
+  /** M3 B3（M3a）：可选 TOTP 变更（`keep` 缺省省略）。 */
+  totp?: TotpInput
 }
 
 // —— 主机指纹记录（known_hosts；S5 展示/清除/重建） ——
@@ -163,15 +177,25 @@ export async function listCredentials(): Promise<CredentialSummary[]> {
 }
 
 export async function addCredential(input: CredentialInput): Promise<string> {
-  return invoke<string>('credentials_add', { credential: input })
+  const normalizedTotp = normalizeTotpInputForAdd(input.totp)
+  const credential: CredentialInput = {
+    name: input.name,
+    kind: input.kind,
+    ...(input.owner_bookmark_id !== undefined ? { owner_bookmark_id: input.owner_bookmark_id } : {}),
+    ...(input.target !== undefined ? { target: input.target } : {}),
+    ...(normalizedTotp !== undefined ? { totp: normalizedTotp } : {}),
+  }
+  return invoke<string>('credentials_add', { credential })
 }
 
 export async function updateCredential(input: CredentialUpdateInput): Promise<void> {
+  const normalizedTotp = normalizeTotpInputForUpdate(input.totp)
   await invoke('credentials_update', {
     id: input.id,
     name: input.name,
     kind: input.kind ?? null,
     clearKeyPassphrase: input.clearKeyPassphrase ?? false,
+    ...(normalizedTotp !== undefined ? { totp: normalizedTotp } : {}),
   })
 }
 

@@ -11,13 +11,16 @@
 //!   加密库；`credentials_list` 只回传 summary（名称 + 认证类别名），
 //!   **秘密永不回传前端**。
 
+use std::fmt;
+
 use serde::Serialize;
 use tauri::State;
-use tk_core::credentials::{Credential, CredentialKind, CredentialTarget};
+use tk_core::credentials::{Credential, CredentialKind, CredentialTarget, TotpUpdate};
 use tk_core::model::{Bookmark, Group, QuickCommand};
 use tk_core::store::{
     QuickCommandStoreError, QuickCommandValidationError, QuickCommandsStatus,
 };
+use tk_core::totp::{decode_secret_b32, parse_otpauth_uri, TotpAlgorithm, TotpConfig, DEFAULT_DIGITS, DEFAULT_PERIOD_SECS};
 use zeroize::Zeroizing;
 
 use crate::commands::{
@@ -37,6 +40,110 @@ pub struct CredentialInput {
     pub owner_bookmark_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub target: Option<CredentialTarget>,
+    #[serde(default)]
+    pub totp: Option<TotpInput>,
+}
+
+/// 上行 TOTP 变更载荷（M3 B3）。
+///
+/// 严禁 `#[derive(Debug)]`：手写脱敏 `Debug` 绝不输出 `uri` 或 `secret_b32`（M1）。
+#[derive(Clone, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum TotpInput {
+    Keep,
+    Clear,
+    Uri {
+        uri: String,
+    },
+    Base32 {
+        #[serde(rename = "secretB32")]
+        secret_b32: String,
+        #[serde(default)]
+        issuer: Option<String>,
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        algorithm: Option<TotpAlgorithm>,
+        #[serde(default)]
+        digits: Option<u8>,
+        #[serde(default)]
+        period: Option<u32>,
+    },
+}
+
+impl fmt::Debug for TotpInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Keep => f.write_str("TotpInput::Keep"),
+            Self::Clear => f.write_str("TotpInput::Clear"),
+            Self::Uri { .. } => f.write_str("TotpInput::Uri(<redacted>)"),
+            Self::Base32 {
+                issuer,
+                account,
+                algorithm,
+                digits,
+                period,
+                ..
+            } => f
+                .debug_struct("TotpInput::Base32")
+                .field("secret_b32", &"<redacted>")
+                .field("issuer", issuer)
+                .field("account", account)
+                .field("algorithm", algorithm)
+                .field("digits", digits)
+                .field("period", period)
+                .finish(),
+        }
+    }
+}
+
+fn normalize_optional_totp_text(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+/// 解析并校验上行 [`TotpInput`] 为 core [`TotpUpdate`]（零回显错误）。
+pub(crate) fn resolve_totp_input(input: TotpInput) -> Result<TotpUpdate, AppError> {
+    match input {
+        TotpInput::Keep => Ok(TotpUpdate::Keep),
+        TotpInput::Clear => Ok(TotpUpdate::Clear),
+        TotpInput::Uri { uri } => {
+            let uri = Zeroizing::new(uri);
+            let parsed =
+                parse_otpauth_uri(&uri).map_err(|e| AppError::Store(e.to_string()))?;
+            Ok(TotpUpdate::Replace(parsed.config))
+        }
+        TotpInput::Base32 {
+            secret_b32,
+            issuer,
+            account,
+            algorithm,
+            digits,
+            period,
+        } => {
+            let secret_b32 = Zeroizing::new(secret_b32);
+            let secret =
+                decode_secret_b32(&secret_b32).map_err(|e| AppError::Store(e.to_string()))?;
+            let config = TotpConfig {
+                secret,
+                issuer: normalize_optional_totp_text(issuer),
+                account: normalize_optional_totp_text(account),
+                algorithm: algorithm.unwrap_or_default(),
+                digits: digits.unwrap_or(DEFAULT_DIGITS),
+                period: period.unwrap_or(DEFAULT_PERIOD_SECS),
+            };
+            config
+                .validate()
+                .map_err(|e| AppError::Store(e.to_string()))?;
+            Ok(TotpUpdate::Replace(config))
+        }
+    }
 }
 
 /// 与 core `CredentialKind` 对应的上行形态（外部标签序列化，与 SessionKind
@@ -324,31 +431,46 @@ pub fn credentials_add(
     state: State<'_, AppState>,
 ) -> Result<uuid::Uuid, AppError> {
     let owner = validate_credential_owner_target(credential.owner_bookmark_id, credential.target)?;
+    let totp = match credential.totp {
+        None => None,
+        Some(input) => match resolve_totp_input(input)? {
+            TotpUpdate::Keep | TotpUpdate::Clear => None,
+            TotpUpdate::Replace(cfg) => Some(cfg),
+        },
+    };
     state.vault_add(
         Credential {
             id: uuid::Uuid::nil(),
             name: credential.name,
             kind: into_core_kind(credential.kind),
+            totp,
         },
         owner,
     )
 }
 
-/// 更新凭证（名称/材料）；`kind` 缺省 = 保留原秘密，
-/// `clearKeyPassphrase` = 清除密钥口令（仅密钥凭证）。
+/// 更新凭证（名称/材料/TOTP）；`kind` 缺省 = 保留原秘密，
+/// `clearKeyPassphrase` = 清除密钥口令（仅密钥凭证），
+/// `totp` 缺省 = 保留原 TOTP。
 #[tauri::command]
 pub fn credentials_update(
     id: uuid::Uuid,
     name: String,
     kind: Option<CredentialInputKind>,
     clear_key_passphrase: Option<bool>,
+    totp: Option<TotpInput>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    let totp_update = match totp {
+        None => TotpUpdate::Keep,
+        Some(input) => resolve_totp_input(input)?,
+    };
     state.vault_update(
         id,
         name,
         kind.map(into_core_kind),
         clear_key_passphrase.unwrap_or(false),
+        totp_update,
     )
 }
 
@@ -575,5 +697,59 @@ mod quick_command_error_tests {
         let value = serde_json::to_value(&bare).expect("serialize error");
         assert_eq!(value["code"], "io");
         assert_eq!(value.as_object().expect("object").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod totp_input_tests {
+    use super::*;
+
+    const SECRET_B32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    #[test]
+    fn totp_input_debug_redacts_secrets_and_uri() {
+        let uri_input = TotpInput::Uri {
+            uri: format!("otpauth://totp/Ops:alice?secret={SECRET_B32}&issuer=Ops"),
+        };
+        let uri_dbg = format!("{uri_input:?}");
+        assert!(uri_dbg.contains("<redacted>"));
+        assert!(!uri_dbg.contains(SECRET_B32));
+
+        let b32_input = TotpInput::Base32 {
+            secret_b32: SECRET_B32.into(),
+            issuer: Some("Ops".into()),
+            account: Some("alice".into()),
+            algorithm: Some(TotpAlgorithm::Sha256),
+            digits: Some(8),
+            period: Some(30),
+        };
+        let b32_dbg = format!("{b32_input:?}");
+        assert!(b32_dbg.contains("<redacted>"));
+        assert!(!b32_dbg.contains(SECRET_B32));
+    }
+
+    #[test]
+    fn resolve_totp_input_parses_and_rejects_without_echo() {
+        let parsed = resolve_totp_input(TotpInput::Base32 {
+            secret_b32: SECRET_B32.into(),
+            issuer: Some("  Ops  ".into()),
+            account: Some("   ".into()),
+            algorithm: Some(TotpAlgorithm::Sha1),
+            digits: Some(6),
+            period: Some(30),
+        })
+        .expect("valid base32");
+        assert!(matches!(parsed, TotpUpdate::Replace(cfg) if cfg.issuer.as_deref() == Some("Ops") && cfg.account.is_none()));
+
+        let err = resolve_totp_input(TotpInput::Base32 {
+            secret_b32: "SHORT!SECRET".into(),
+            issuer: None,
+            account: None,
+            algorithm: None,
+            digits: None,
+            period: None,
+        })
+        .expect_err("invalid base32 must fail");
+        assert!(!err.to_string().contains("SHORT!SECRET"));
     }
 }

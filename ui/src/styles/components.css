@@ -4819,3 +4819,188 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--disabled-text);
   cursor: default;
 }
+
+/* ===== M3 B3（M3a）：TOTP 编辑区、徽章与交互式 2FA 弹窗 ===== */
+
+.totp-editor {
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.totp-editor-toggle {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: 13px/1.4 var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+.totp-editor-toggle:hover { background: var(--hover-step); }
+.totp-editor-toggle:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.totp-editor-summary { flex: 1; min-width: 0; }
+.totp-editor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+.totp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--cell);
+  color: var(--text);
+  font: 11px/1.4 var(--font-mono);
+  white-space: nowrap;
+}
+.totp-badge-weak {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.totp-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font: 12px/1.4 var(--font-ui);
+  color: var(--note-text);
+}
+.totp-meta-text { overflow-wrap: anywhere; }
+.totp-input-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+.totp-input-row .input {
+  flex: 1;
+  min-width: 0;
+}
+.totp-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  background: var(--cell);
+  color: var(--text);
+  cursor: pointer;
+}
+.totp-icon-btn:hover:not(:disabled) { background: var(--hover-step); }
+.totp-icon-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.totp-icon-btn:disabled {
+  color: var(--disabled-text);
+  background: var(--disabled-surface);
+  cursor: default;
+}
+.totp-param-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+.totp-parsed-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.totp-preview-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.totp-preview-code {
+  font: 600 18px/1.2 var(--font-mono);
+  letter-spacing: 0.14em;
+  color: var(--text);
+  user-select: text;
+}
+.totp-preview-meta {
+  font: 12px/1.4 var(--font-mono);
+  color: var(--note-text);
+}
+.totp-readonly-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.totp-cred-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.overlay-panel.twofactor-dialog {
+  width: min(460px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: 520px;
+}
+.twofactor-target {
+  font: 13px/1.4 var(--font-mono);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.twofactor-header-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.twofactor-countdown {
+  font: 12px/1.4 var(--font-mono);
+  color: var(--note-text);
+}
+.twofactor-countdown.expired {
+  color: var(--danger-text);
+}
+.twofactor-server-text {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font: 12px/1.5 var(--font-ui);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.twofactor-server-name {
+  font-weight: 500;
+  margin-bottom: 2px;
+}
+.twofactor-prompts {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.twofactor-prompt-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.twofactor-saved-btn {
+  align-self: flex-start;
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}

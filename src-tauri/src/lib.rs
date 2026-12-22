@@ -80,6 +80,10 @@ pub fn run() {
       commands::session_close,
       // 首连指纹确认答复（Round 10）
       commands::session_hostkey_respond,
+      // 交互式 2FA 答复与 TOTP 工具命令（M3 B3）
+      commands::session_two_factor_respond,
+      commands::totp_parse_uri,
+      commands::totp_preview_code,
       // 本机 shell 探测（Round 10 D）
       commands::shell_probe,
       // 外部链接打开（F5：终端 Ctrl+点击 URL，校验后 ShellExecuteW）

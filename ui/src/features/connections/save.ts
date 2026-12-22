@@ -225,6 +225,7 @@ export async function persistBookmark(
         name: targetCredentialName(input, deps, credentialId),
         kind: updateKind(input),
         clearKeyPassphrase: input.clearKeyPassphrase ?? false,
+        ...(input.totp !== undefined && input.totp.mode !== 'keep' ? { totp: input.totp } : {}),
       }
       if (hostOwnedNeedsConfirmationBeforeUpdate(input, previous, existingCred)) {
         deferredUpdate = updatePayload
@@ -265,6 +266,9 @@ export async function persistBookmark(
             port: input.port,
             username: input.username,
           },
+          ...(input.totp !== undefined && input.totp.mode !== 'keep' && input.totp.mode !== 'clear'
+            ? { totp: input.totp }
+            : {}),
         })
       let id: string
       try {

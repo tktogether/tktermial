@@ -25,8 +25,8 @@ use tk_core::credentials::{CredentialStore, HostBindingState};
 use tk_core::model::Bookmark;
 use tk_core::ssh::{
     ChannelMsg, ConnectProgress, ConnectStage, HostKeyConfirm, HostKeyDecision, HostKeyPromptInfo,
-    SshAuth, SshChannelReadHalf, SshChannelWriteHalf, SshConfig, SftpSession, SshSession,
-    SshTunnelClient,
+    KbdPromptKind, SshAuth, SshChannelReadHalf, SshChannelWriteHalf, SshConfig, SftpSession,
+    SshSession, SshTunnelClient, TwoFactorDecision, TwoFactorPromptInfo,
 };
 use tk_core::store::BookmarkStore;
 use tokio::sync::mpsc;
@@ -83,6 +83,12 @@ pub enum FailureCode {
     ConnectFailed,
     /// 认证失败（服务器拒绝口令或公钥）。
     AuthFailed,
+    /// 服务器要求两步验证但当前为非交互模式（无可用 TOTP 且无交互回调）。
+    TwoFactorRequired,
+    /// 用户取消了两步验证交互提示。
+    TwoFactorCancelled,
+    /// 两步验证交互提示等待超过独立期限。
+    TwoFactorTimeout,
     /// 连接活动时间超过 30 秒预算。
     Timeout,
     /// 网络不可达（路由/防火墙）。
@@ -124,6 +130,9 @@ impl FailureCode {
             FailureCode::CredentialInvalid => "authentication credential is invalid",
             FailureCode::ConnectFailed => "connection failed",
             FailureCode::AuthFailed => "authentication failed",
+            FailureCode::TwoFactorRequired => "two-factor authentication required",
+            FailureCode::TwoFactorCancelled => "two-factor authentication cancelled",
+            FailureCode::TwoFactorTimeout => "two-factor authentication timed out",
             FailureCode::Timeout => "connection timed out",
             FailureCode::Unreachable => "network unreachable",
             FailureCode::Refused => "connection refused",
@@ -150,6 +159,9 @@ impl FailureCode {
             SshError::HostKeyPromptTimeout => FailureCode::HostkeyPromptTimeout,
             SshError::HostKeyWriteFailed(_) => FailureCode::HostkeyWriteFailed,
             SshError::HostKeyRecordConflict => FailureCode::HostkeyRecordConflict,
+            SshError::TwoFactorRequired => FailureCode::TwoFactorRequired,
+            SshError::TwoFactorCancelled => FailureCode::TwoFactorCancelled,
+            SshError::TwoFactorTimeout => FailureCode::TwoFactorTimeout,
             SshError::Credential(_) => FailureCode::CredentialInvalid,
             SshError::Connect(detail) => classify_connect_failure(detail),
             SshError::Io(error) => classify_io_failure(&error.to_string()),
@@ -228,6 +240,8 @@ pub enum SessionEvent {
 pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// 主机指纹确认独立期限（秒）：首连/变更弹窗等待用户答复的硬上限。
 pub const HOSTKEY_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// 两步验证交互确认独立期限（秒）：`TwoFactorPromptDialog` 等待用户答复的硬上限。
+pub const TWO_FACTOR_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// 连接预算耗尽的错误文案（与既有前端分类/文案契约保持一致）。
 pub const CONNECT_TIMEOUT_MESSAGE: &str = "connection timeout (30s)";
 
@@ -414,6 +428,98 @@ pub struct HostKeyInfo {
 /// 指纹回报回调：返回是否信任（`needs_confirm=false` 时应直接 true）。
 pub type HostKeyReporter =
     Arc<dyn Fn(HostKeyInfo) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+
+/// `session://2fa/{token}` 事件的单条提示项（文本已完成 ANSI 剥离/控制符过滤/截断）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoFactorPromptEventItem {
+    pub index: usize,
+    pub prompt: String,
+    pub echo: bool,
+    pub kind: KbdPromptKind,
+}
+
+/// `session://2fa/{token}` 事件载荷（零秘密）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoFactorEventPayload {
+    pub token: String,
+    pub challenge_id: u64,
+    pub host: String,
+    pub port: u16,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<TwoFactorPromptEventItem>,
+    pub has_saved_totp: bool,
+    pub allow_saved_totp_slots: Vec<usize>,
+    pub auto_attempt_failed: bool,
+    pub timeout_secs: u64,
+}
+
+impl TwoFactorEventPayload {
+    /// 由 core [`TwoFactorPromptInfo`] 构造下发前端的脱敏事件载荷。
+    pub fn from_info(
+        token: String,
+        host: String,
+        port: u16,
+        timeout_secs: u64,
+        info: &TwoFactorPromptInfo,
+    ) -> Self {
+        Self {
+            token,
+            challenge_id: info.challenge_id,
+            host,
+            port,
+            name: info.name.clone(),
+            instructions: info.instructions.clone(),
+            prompts: info
+                .prompts
+                .iter()
+                .enumerate()
+                .map(|(index, item)| TwoFactorPromptEventItem {
+                    index,
+                    prompt: item.prompt.clone(),
+                    echo: item.echo,
+                    kind: item.kind,
+                })
+                .collect(),
+            has_saved_totp: info.has_saved_totp,
+            allow_saved_totp_slots: info.allow_saved_totp_slots.clone(),
+            auto_attempt_failed: info.auto_attempted_failed,
+            timeout_secs,
+        }
+    }
+}
+
+/// 交互式 2FA 回调：收到清洗后的挑战信息与主机元数据，异步返回脱敏决策。
+pub type TwoFactorReporter = Arc<
+    dyn Fn(
+            TwoFactorPromptInfo,
+            String,
+            u16,
+            u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TwoFactorDecision> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// 2FA 交互确认等待：暂停 30s 连接活动预算并施加独立 120s 确认期限。
+/// 超时返回 [`TwoFactorDecision::Timeout`]；守卫在返回或连接取消时恢复预算。
+async fn run_two_factor_prompt(
+    reporter: &TwoFactorReporter,
+    info: TwoFactorPromptInfo,
+    host: String,
+    port: u16,
+    prompt_timeout: std::time::Duration,
+    deadline: &Arc<ConnectDeadline>,
+) -> TwoFactorDecision {
+    let _pause = deadline.pause();
+    let timeout_secs = prompt_timeout.as_secs();
+    match tokio::time::timeout(prompt_timeout, reporter(info, host, port, timeout_secs)).await {
+        Ok(decision) => decision,
+        Err(_) => TwoFactorDecision::Timeout,
+    }
+}
 
 /// 连接进度标记（Round 4 连接过程展示）：阶段名 + 该阶段耗时毫秒。
 /// 随连接推进逐个产生（`session://progress` 事件载荷）。
@@ -779,6 +885,17 @@ impl SessionService {
         progress: Option<mpsc::Sender<ConnectProgressMark>>,
         hostkey: Option<HostKeyReporter>,
     ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
+        self.open_with_2fa(kind, progress, hostkey, None).await
+    }
+
+    /// 四参入口（M3 B3）：在 [`Self::open_with`] 基础上注入交互式 2FA 回调。
+    pub async fn open_with_2fa(
+        &self,
+        kind: SessionKind,
+        progress: Option<mpsc::Sender<ConnectProgressMark>>,
+        hostkey: Option<HostKeyReporter>,
+        two_factor: Option<TwoFactorReporter>,
+    ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
         // S4 收紧（S3 裁定 Minor）：无 reporter 的 SSH 自动信任回退仅保留给
         // crate 内单元测试的显式调用；生产构建（含集成测试构建的库）一律
         // 拒绝——交互命令层 session_open 已强制携带确认通道，禁止静默
@@ -791,7 +908,10 @@ impl SessionService {
         }
         match kind {
             SessionKind::Local { shell } => self.open_local(shell).await,
-            SessionKind::Ssh { bookmark_id } => self.open_ssh(bookmark_id, progress, hostkey).await,
+            SessionKind::Ssh { bookmark_id } => {
+                self.open_ssh(bookmark_id, progress, hostkey, two_factor)
+                    .await
+            }
         }
     }
 
@@ -1090,6 +1210,7 @@ impl SessionService {
         bookmark_id: Uuid,
         progress: Option<mpsc::Sender<ConnectProgressMark>>,
         hostkey: Option<HostKeyReporter>,
+        two_factor: Option<TwoFactorReporter>,
     ) -> Result<(SessionId, mpsc::Receiver<SessionEvent>), AppError> {
         let bookmark = self
             .bookmarks
@@ -1098,11 +1219,17 @@ impl SessionService {
             .find(|b| b.id == bookmark_id)
             .ok_or(AppError::BookmarkNotFound(bookmark_id))?;
         let credential_id = bookmark.credential_id.ok_or(AppError::NoCredential(bookmark_id))?;
-        // host-owned 目标绑定最后防线（SEC-1 §9.2）：在取秘密前校验完整绑定。
+        // host-owned 目标绑定最后防线（SEC-1 §9.2）：在取秘密与 TOTP 前校验完整绑定。
         ensure_session_credential_binding(&self.credentials, &bookmark, credential_id)?;
         let kind = self
             .credentials
             .secret(credential_id)
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        // C2：TOTP 仅在 SEC-1 绑定校验通过后一次性读取并传入每会话 connect_with_2fa 闭包，
+        // 严禁回调期间重新从 AppState 未校验读取。
+        let saved_totp = self
+            .credentials
+            .totp(credential_id)
             .map_err(|e| AppError::Store(e.to_string()))?;
         let auth = SshAuth::try_from(&kind).map_err(|e| AppError::Ssh(e.to_string()))?;
         let cfg_host = bookmark.host.clone();
@@ -1180,15 +1307,44 @@ impl SessionService {
                 });
             }
         });
-        // S4：拨号/握手/认证/pty/shell 合并为“活动时间”预算；指纹确认等待
-        // 由 run_hostkey_prompt 暂停该预算，不消耗 30 秒。
+        let two_factor_prompt: Option<tk_core::ssh::TwoFactorPrompt> = two_factor.map(|reporter| {
+            let deadline = Arc::clone(&deadline);
+            let host = cfg_host.clone();
+            let port = cfg_port;
+            let prompt: tk_core::ssh::TwoFactorPrompt =
+                Box::new(move |info: TwoFactorPromptInfo| {
+                    let reporter = Arc::clone(&reporter);
+                    let deadline = Arc::clone(&deadline);
+                    let host = host.clone();
+                    Box::pin(async move {
+                        run_two_factor_prompt(
+                            &reporter,
+                            info,
+                            host,
+                            port,
+                            TWO_FACTOR_PROMPT_TIMEOUT,
+                            &deadline,
+                        )
+                        .await
+                    })
+                });
+            prompt
+        });
+        // S4：拨号/握手/认证/pty/shell 合并为“活动时间”预算；指纹确认与 2FA 等待
+        // 由各自 guard 暂停该预算，不消耗 30 秒。
         let network = async {
-            let mut session = SshSession::connect_with_progress(cfg, confirm, Some(&on_stage))
-                .await
-                .map_err(|e| {
-                    log_hostkey_outcome(&cfg_host, cfg_port, &e);
-                    AppError::Ssh(e.to_string())
-                })?;
+            let mut session = SshSession::connect_with_2fa(
+                cfg,
+                confirm,
+                saved_totp,
+                two_factor_prompt,
+                Some(&on_stage),
+            )
+            .await
+            .map_err(|e| {
+                log_hostkey_outcome(&cfg_host, cfg_port, &e);
+                AppError::Ssh(e.to_string())
+            })?;
             // 变更确认接受后的“记录已替换”审计由 core 在 CAS 成功时写（E2）。
             let channel = session
                 .shell_channel_with_progress(Some(&on_stage))
@@ -1277,6 +1433,15 @@ fn log_hostkey_outcome(host: &str, port: u16, error: &tk_core::ssh::SshError) {
         }
         tk_core::ssh::SshError::HostKeyPromptTimeout => {
             log::info!("hostkey_prompt_timeout host={host} port={port} at_unix_ms={at}");
+        }
+        tk_core::ssh::SshError::TwoFactorRequired => {
+            log::info!("two_factor_required host={host} port={port} at_unix_ms={at}");
+        }
+        tk_core::ssh::SshError::TwoFactorCancelled => {
+            log::info!("two_factor_cancelled host={host} port={port} at_unix_ms={at}");
+        }
+        tk_core::ssh::SshError::TwoFactorTimeout => {
+            log::info!("two_factor_timeout host={host} port={port} at_unix_ms={at}");
         }
         _ => {}
     }
@@ -1751,6 +1916,7 @@ mod credential_owner_tests {
                     kind: CredentialKind::Password {
                         secret: b"secret".to_vec().into(),
                     },
+                    totp: None,
                 },
                 owner,
                 tk_core::credentials::CredentialTarget {
@@ -1803,6 +1969,7 @@ mod credential_owner_tests {
                 kind: CredentialKind::Password {
                     secret: b"shared-secret".to_vec().into(),
                 },
+                totp: None,
             })
             .expect("add shared");
         ensure_session_credential_binding(&store, &bookmark_for(other, shared_id), shared_id)
@@ -1965,6 +2132,7 @@ mod credential_owner_tests {
                     .into(),
                 passphrase: Some(vec![0xff, 0xfe].into()),
             },
+            totp: None,
         };
 
         // R7: 目标不匹配（非 UTF-8 密钥证明未调用 secret()/SshAuth::try_from）。
@@ -2063,6 +2231,7 @@ mod credential_owner_tests {
                     kind: CredentialKind::Password {
                         secret: b"pw".to_vec().into(),
                     },
+                    totp: None,
                 },
                 r9_owner,
                 CredentialTarget {
@@ -2132,6 +2301,9 @@ mod failure_code_tests {
             ),
             (FailureCode::ConnectFailed, "connect_failed"),
             (FailureCode::AuthFailed, "auth_failed"),
+            (FailureCode::TwoFactorRequired, "two_factor_required"),
+            (FailureCode::TwoFactorCancelled, "two_factor_cancelled"),
+            (FailureCode::TwoFactorTimeout, "two_factor_timeout"),
             (FailureCode::Timeout, "timeout"),
             (FailureCode::Unreachable, "unreachable"),
             (FailureCode::Refused, "refused"),
@@ -2218,5 +2390,68 @@ mod failure_code_tests {
         let channel = ssh_session_failure(None, "remote channel closed");
         assert_eq!(channel.code, FailureCode::RemoteChannelClosed);
         assert_eq!(channel.detail, "remote channel closed");
+    }
+
+    /// M3 B3：2FA 交互等待超时返回 Timeout 且正确暂停/恢复连接活动预算；
+    /// `TwoFactorEventPayload` 序列化键名为 camelCase 且不含秘密。
+    #[tokio::test]
+    async fn two_factor_prompt_timeout_and_event_payload_contract() {
+        use super::{
+            ConnectDeadline, TwoFactorEventPayload, TwoFactorReporter, run_two_factor_prompt,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tk_core::ssh::{KbdPromptKind, TwoFactorDecision, TwoFactorPromptInfo, TwoFactorPromptItem};
+
+        let info = TwoFactorPromptInfo {
+            challenge_id: 7,
+            name: "2FA".into(),
+            instructions: "Enter OTP".into(),
+            prompts: vec![TwoFactorPromptItem {
+                prompt: "Verification code:".into(),
+                echo: false,
+                kind: KbdPromptKind::Otp,
+            }],
+            has_saved_totp: true,
+            allow_saved_totp_slots: vec![0],
+            auto_attempted_failed: true,
+        };
+        let payload =
+            TwoFactorEventPayload::from_info("tok-1".into(), "10.0.0.8".into(), 22, 120, &info);
+        let json = serde_json::to_value(&payload).expect("serialize payload");
+        assert_eq!(json["token"], "tok-1");
+        assert_eq!(json["challengeId"], 7);
+        assert_eq!(json["host"], "10.0.0.8");
+        assert_eq!(json["port"], 22);
+        assert_eq!(json["hasSavedTotp"], true);
+        assert_eq!(json["allowSavedTotpSlots"], serde_json::json!([0]));
+        assert_eq!(json["autoAttemptFailed"], true);
+        assert_eq!(json["timeoutSecs"], 120);
+        assert_eq!(json["prompts"][0]["index"], 0);
+        assert_eq!(json["prompts"][0]["kind"], "otp");
+        assert!(json.get("secret").is_none());
+
+        let deadline = Arc::new(ConnectDeadline::new(Duration::from_millis(60)));
+        let hanging: TwoFactorReporter = Arc::new(|_info, _host, _port, _timeout| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                TwoFactorDecision::Cancel
+            })
+        });
+        let decision = run_two_factor_prompt(
+            &hanging,
+            info,
+            "10.0.0.8".into(),
+            22,
+            Duration::from_millis(25),
+            &deadline,
+        )
+        .await;
+        assert!(matches!(decision, TwoFactorDecision::Timeout));
+        // 预算在超时守卫 drop 后恢复，仍未耗尽（至少 25ms 余量）。
+        deadline
+            .run(async { tokio::time::sleep(Duration::from_millis(5)).await })
+            .await
+            .expect("deadline must stay paused during prompt");
     }
 }

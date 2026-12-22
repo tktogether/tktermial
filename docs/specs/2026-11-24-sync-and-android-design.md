@@ -117,6 +117,21 @@ SyncRecord {
 - 恢复码为高熵随机值，由用户离线保存；丢失同步口令且无恢复码时，云端数据不可恢复。
 - 凭证同步与本地凭证库主口令分离：同步时要求本地凭证库已解锁，凭证逐条解密后用同步密钥重新加密；新设备导入后使用本机凭证库主口令重新加密。
 - **凭证目标绑定字段同步要求（SEC-1，2026-12-21 补充）**：凭证同步记录必须随密文携带 `host_owned: bool`、`owner_bookmark_id: Option<Uuid>`、`bound_target: Option<{ host, port, username }>`、`binding_state: Option<"confirmed" | "legacy_unconfirmed" | "missing">`、`confirmed_at_unix_ms: Option<u64>`；导入端严禁静默信任远端目标变更——凡新增/改变 `host-owned` 目标绑定或缺少绑定目标（`legacy_unconfirmed`/`missing`）的导入记录，落地时一律先置为 `legacy_unconfirmed`（fail closed），须经本机可信确认（Windows 原生确认；Android 待平台方案对齐）后方可用于认证。
+- **凭证 TOTP 字段同步要求（M3 B3 / M3a，2026-12-22 冻结，单一事实源）**：`SyncRecord.ciphertext` 解密后的凭证 JSON 载荷中追加可选字段 `"totp"`（无 TOTP 时省略或置 `null`；旧记录缺 `"totp"` 按 `None` 读取）：
+  ```json
+  "totp": {
+    "secret_b32": "JBSWY3DPEHPK3PXP",
+    "issuer": "ProdSSH",
+    "account": "ops@prod",
+    "algorithm": "sha1",
+    "digits": 6,
+    "period": 30
+  }
+  ```
+  - 编码冻结：`secret_b32` 固定为**无填充大写 RFC 4648 Base32**；`algorithm` 固定小写 `"sha1" | "sha256" | "sha512"`；`digits` ∈ `{6, 8}`；`period` ∈ `15..=120`。
+  - 冲突规则：继承凭证规则，**绝不自动合并**（并发修改生成冲突副本由用户选择，无“应用到全部”）。
+  - 导入 fail-closed：导入端对携带 `totp` 的 `host-owned` 记录落地为 `legacy_unconfirmed`，须经本机可信确认后方可用于 SSH 认证与自动填充。
+  - 明文零泄漏：TOTP 秘密与一次性验证码永不出现在日志、诊断包、未确认快照或 M2c B2-B2 主机导出 JSON 中。
 - 快照使用独立口令与独立盐；允许用户选择导出范围。
 
 ### 5.4 合并与冲突

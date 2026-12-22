@@ -16,6 +16,8 @@
 
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { respondTwoFactor } from '../totp/api'
+import type { TwoFactorPromptPayload, TwoFactorResponder } from '../totp/types'
 
 /** 会话来源，与 src-tauri `SessionKind` 的 serde 外部标签序列化一一对应。 */
 export type SessionKind =
@@ -79,6 +81,9 @@ export type FailureCode =
   | 'credential_target_mismatch'
   | 'credential_not_referenced'
   | 'credential_binding_missing'
+  | 'two_factor_required'
+  | 'two_factor_cancelled'
+  | 'two_factor_timeout'
   | 'generic'
 
 /** SEC-1 §9.4 全部 15 个稳定错误前缀（与后端 `CredentialUseDenial::prefix` 1-to-1 对齐）。 */
@@ -171,6 +176,9 @@ const FAILURE_FALLBACK_SUMMARY: Record<FailureCode, string> = {
   credential_target_mismatch: 'credential target does not match binding',
   credential_not_referenced: 'credential is not referenced by its owning host',
   credential_binding_missing: 'credential target binding is missing',
+  two_factor_required: 'two-factor authentication required',
+  two_factor_cancelled: 'two-factor authentication cancelled',
+  two_factor_timeout: 'two-factor authentication timed out',
   generic: 'session failed',
 }
 
@@ -292,6 +300,12 @@ export function failureFromCommandError(error: unknown): SessionFailure {
     code = 'credential_missing'
   } else if (lower.includes('credential not found')) {
     code = 'credential_deleted'
+  } else if (lower.includes('two-factor authentication required')) {
+    code = 'two_factor_required'
+  } else if (lower.includes('two-factor authentication cancelled')) {
+    code = 'two_factor_cancelled'
+  } else if (lower.includes('two-factor authentication timed out')) {
+    code = 'two_factor_timeout'
   } else if (lower.includes('authentication failed')) {
     code = 'auth_failed'
   } else if (lower.includes('invalid ssh credential')) {
@@ -381,6 +395,13 @@ export async function respondHostKey(token: string, accept: boolean): Promise<vo
   await invoke('session_hostkey_respond', { token, accept }).catch(() => {})
 }
 
+/** 2FA 挑战回报回调（需通过 responder 答复，responses=null 表示取消）。 */
+export type TwoFactorListener = (
+  info: TwoFactorPromptPayload,
+  respond: TwoFactorResponder,
+  token: string,
+) => void
+
 /** 进度事件监听保持时长（毫秒）：session_open 返回后进度事件可能仍在
  * 送达通道上，延迟注销保证最后阶段不丢。 */
 const PROGRESS_SETTLE_MS = 150
@@ -395,8 +416,9 @@ export async function openSession(
   kind: SessionKind,
   onProgress?: ProgressListener,
   onHostkey?: HostKeyListener,
+  onTwoFactor?: TwoFactorListener,
 ): Promise<string> {
-  if (onProgress === undefined && onHostkey === undefined) {
+  if (onProgress === undefined && onHostkey === undefined && onTwoFactor === undefined) {
     const id = await invoke<number>('session_open', { kind })
     return String(id)
   }
@@ -417,6 +439,25 @@ export async function openSession(
             event.payload,
             (accepted) => {
               void respondHostKey(token, accepted)
+            },
+            token,
+          )
+        }),
+      )
+    }
+    if (onTwoFactor !== undefined) {
+      unlisteners.push(
+        await listen<TwoFactorPromptPayload>(`session://2fa/${token}`, (event) => {
+          const payload = event.payload
+          onTwoFactor(
+            payload,
+            (responses, useSavedTotpIndex = null) => {
+              void respondTwoFactor(
+                token,
+                payload.challengeId,
+                responses,
+                useSavedTotpIndex ?? null,
+              ).catch(() => {})
             },
             token,
           )

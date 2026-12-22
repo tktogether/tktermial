@@ -660,6 +660,7 @@ async fn ssh_open_rejects_cross_owner_host_owned_credential_before_connecting() 
                 kind: CredentialKind::Password {
                     secret: b"cross-owner-secret".to_vec().into(),
                 },
+                totp: None,
             },
             owner,
             tk_core::credentials::CredentialTarget {

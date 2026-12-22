@@ -12,10 +12,12 @@ fn unrecorded_result_serializes_host_key_state_without_stored() {
         elapsed_ms: 800,
         error: None,
         host_key: ConnectionTestHostKey::unrecorded(),
+        two_factor_required: false,
     };
     let value = serde_json::to_value(&result).expect("serialize result");
     assert_eq!(value["ok"], true);
     assert_eq!(value["elapsed_ms"], 800);
+    assert_eq!(value["twoFactorRequired"], false);
     assert_eq!(value["hostKey"]["state"], "unrecorded");
     assert!(
         value["hostKey"].get("stored").is_none(),
@@ -34,6 +36,7 @@ fn matched_result_serializes_stored_fingerprint() {
         elapsed_ms: 1200,
         error: None,
         host_key: ConnectionTestHostKey::matched("SHA256:recorded".to_string()),
+        two_factor_required: false,
     };
     let value = serde_json::to_value(&result).expect("serialize result");
     assert_eq!(value["hostKey"]["state"], "matched");
@@ -50,6 +53,7 @@ fn changed_result_serializes_stored_and_presented_fingerprints() {
             "SHA256:recorded".to_string(),
             "SHA256:presented".to_string(),
         ),
+        two_factor_required: false,
     };
     let value = serde_json::to_value(&result).expect("serialize result");
     assert_eq!(value["hostKey"]["state"], "changed");

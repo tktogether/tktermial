@@ -14,6 +14,9 @@ import OverlayBackdrop from '../../components/OverlayBackdrop'
 import { useFormKeyboard } from './useFormKeyboard'
 import type { CredentialSummary } from './store'
 import type { CredentialFormInput } from './ConnectionForm'
+import TotpEditorSection from '../totp/TotpEditorSection'
+import { totpErrorMessageKey, validateTotpInput } from '../totp/api'
+import type { TotpInput } from '../totp/types'
 
 export type { CredentialFormInput }
 
@@ -50,6 +53,9 @@ export default function CredentialForm({
   const [pem, setPem] = useState('')
   const [passphrase, setPassphrase] = useState('')
   const [clearPassphrase, setClearPassphrase] = useState(false)
+  const [totpInput, setTotpInput] = useState<TotpInput>({ mode: 'keep' })
+  const [totpError, setTotpError] = useState<string | null>(null)
+  const [totpExpandRequestId, setTotpExpandRequestId] = useState(0)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -84,7 +90,11 @@ export default function CredentialForm({
     try {
       await onSave(payload)
     } catch (error) {
-      setSaveError(describeError(error))
+      const msg = describeError(error)
+      if (totpErrorMessageKey(msg) !== 'totp.errGeneric') {
+        setTotpExpandRequestId((prev) => prev + 1)
+      }
+      setSaveError(msg)
     } finally {
       savingRef.current = false
       setSaving(false)
@@ -98,9 +108,14 @@ export default function CredentialForm({
     const nextErrors: Record<string, string> = parsed.success ? {} : collectErrors(parsed.error)
     if (requiresSecret && secret.length === 0) nextErrors.secret = 'secretRequired'
     if (requiresPem && pem.trim().length === 0) nextErrors.pem = 'pemRequired'
+    const nextTotpErrKey = validateTotpInput(totpInput)
+    setTotpError(nextTotpErrKey === null ? null : t(nextTotpErrKey))
+    if (nextTotpErrKey !== null) {
+      setTotpExpandRequestId((prev) => prev + 1)
+    }
     setErrors(nextErrors)
     setSaveError(null)
-    if (Object.keys(nextErrors).length > 0) return
+    if (Object.keys(nextErrors).length > 0 || nextTotpErrKey !== null) return
 
     let kind: CredentialFormInput['kind']
     if (mode === 'password') {
@@ -130,6 +145,7 @@ export default function CredentialForm({
             clearKeyPassphrase: canClearPassphrase && clearPassphrase,
           }
         : {}),
+      ...(totpInput.mode !== 'keep' ? { totp: totpInput } : {}),
     }
 
     // 共享凭证（N>1）：整体更新影响全部主机且旧材料不可回退，先走 danger 确认。
@@ -277,11 +293,29 @@ export default function CredentialForm({
           {t(editing ? 'credentials.editSecretNote' : 'credentials.secretVaultNote')}
         </div>
 
-        {saveError !== null && (
-          <div className="form-error" role="alert">
-            {t('credentials.saveFailed', { reason: saveError })}
-          </div>
-        )}
+        <TotpEditorSection
+          value={totpInput}
+          onChange={(next) => {
+            setTotpInput(next)
+            if (totpError !== null) {
+              const errKey = validateTotpInput(next)
+              setTotpError(errKey === null ? null : t(errKey))
+            }
+          }}
+          credential={credential}
+          error={totpError}
+          expandRequestId={totpExpandRequestId}
+        />
+
+        {saveError !== null && (() => {
+          const totpErrKey = totpErrorMessageKey(saveError)
+          const isTotpErr = totpErrKey !== 'totp.errGeneric'
+          return (
+            <div className="form-error" role="alert">
+              {isTotpErr ? t(totpErrKey) : t('credentials.saveFailed', { reason: saveError })}
+            </div>
+          )
+        })()}
 
         <div className="overlay-actions">
           <button type="button" className="btn" onClick={onCancel}>

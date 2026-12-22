@@ -14,7 +14,11 @@ name = "tk_core"
 age = "0.11"
 # F2 Task 2：机器信封 blob 的 base64 编解码（与 workspace 锁定的 0.23 对齐）。
 base64 = "0.23"
+# M3 B3 (M3a)：RFC 4648 Base32 编解码与 RFC 4226/6238 HMAC-SHA1/256/512。
+# 两者均已由 russh (features = ["ring", "rsa"]) 锁定在 Cargo.lock，零新下载、零新锁文件包。
+data-encoding = "2.11"
 log = "0.4"
+ring = "0.17"
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "3.0"
 # TCP keepalive 设置：socket2 单版本由 tokio 传递依赖引入（非 russh 依赖），

@@ -18,6 +18,7 @@ mod bandwidth;
 mod hash;
 mod hostkeys;
 mod sftp;
+mod two_factor;
 
 pub use auth::{load_key, SshAuth};
 pub use bandwidth::BandwidthLimiter;
@@ -27,6 +28,12 @@ pub use hostkeys::{
     ReplaceOutcome,
 };
 pub use sftp::{source_fingerprint, RemoteEntry, SftpSession, TransferFingerprint};
+pub use two_factor::{
+    classify_kbd_challenge, classify_kbd_prompt, sanitize_kbd_text, validate_two_factor_decision,
+    ClassifiedKbdChallenge, KbdPromptKind, TwoFactorDecision, TwoFactorPrompt, TwoFactorPromptInfo,
+    TwoFactorPromptItem, MAX_KBD_INSTRUCTIONS_CHARS, MAX_KBD_NAME_CHARS, MAX_KBD_PROMPTS,
+    MAX_KBD_PROMPT_CHARS, MAX_KBD_RESPONSE_BYTES, MAX_KBD_ROUNDS,
+};
 
 /// 通道消息类型（`russh::Channel` 的 `wait` 流产出）；从 ssh 模块重导出，
 /// 供终端层与测试使用而不必直接依赖 russh 路径。
@@ -278,6 +285,15 @@ pub enum SshError {
     /// 指纹变更加锁 CAS 冲突：记录已被其他连接更新；本次不写文件，需重试。
     #[error("ssh host key record conflict")]
     HostKeyRecordConflict,
+    /// 服务器要求两步验证但当前调用为非交互模式（无可用 TOTP 且无交互回调）。
+    #[error("ssh two-factor authentication required")]
+    TwoFactorRequired,
+    /// 用户取消了两步验证交互提示。
+    #[error("ssh two-factor authentication cancelled")]
+    TwoFactorCancelled,
+    /// 两步验证交互提示等待超时。
+    #[error("ssh two-factor authentication timed out")]
+    TwoFactorTimeout,
     /// 认证材料无效：PEM 解析失败、密钥口令错误、口令非 UTF-8 等。
     #[error("invalid ssh credential: {0}")]
     Credential(String),
@@ -740,6 +756,101 @@ impl SshSession {
         // 认证。
         let start = std::time::Instant::now();
         auth::authenticate(&mut handle, &cfg.username, &cfg.auth).await?;
+        if let Some(progress) = progress {
+            progress(ConnectStage::Auth, start.elapsed().as_millis() as u64);
+        }
+        Ok(Self {
+            handle: Arc::new(handle),
+            forwarded_registry,
+            verified_fingerprint: verified_fingerprint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        })
+    }
+
+    /// 连接服务器并完成主机指纹校验与支持 2FA / `keyboard-interactive` 的认证（M3 B3）。
+    ///
+    /// - 既有 [`Self::connect`] 与 [`Self::connect_with_progress`] 保持 100% 向后兼容；
+    /// - `saved_totp` 须在连接前通过 SEC-1 绑定校验后一次性传入；
+    /// - `two_factor_prompt` 为 `None` 且无法自动完成认证时返回 [`SshError::TwoFactorRequired`]。
+    pub async fn connect_with_2fa(
+        cfg: SshConfig,
+        host_key_confirm: HostKeyConfirm,
+        saved_totp: Option<crate::totp::TotpConfig>,
+        two_factor_prompt: Option<TwoFactorPrompt>,
+        progress: Option<&ConnectProgress>,
+    ) -> Result<Self, SshError> {
+        Self::connect_with_2fa_at(
+            cfg,
+            host_key_confirm,
+            saved_totp,
+            two_factor_prompt,
+            progress,
+            two_factor::current_unix_secs,
+        )
+        .await
+    }
+
+    /// 与 [`Self::connect_with_2fa`] 等价，但允许注入确定性时钟（供回环集成测试消除跨秒抖动）。
+    #[doc(hidden)]
+    pub async fn connect_with_2fa_at<F>(
+        cfg: SshConfig,
+        host_key_confirm: HostKeyConfirm,
+        saved_totp: Option<crate::totp::TotpConfig>,
+        mut two_factor_prompt: Option<TwoFactorPrompt>,
+        progress: Option<&ConnectProgress>,
+        now_fn: F,
+    ) -> Result<Self, SshError>
+    where
+        F: Fn() -> u64,
+    {
+        // 拨号。
+        let start = std::time::Instant::now();
+        let stream = tokio::net::TcpStream::connect((cfg.host.as_str(), cfg.port))
+            .await
+            .map_err(|e| {
+                SshError::Connect(format!("dial {}:{} failed: {e}", cfg.host, cfg.port))
+            })?;
+        let _ = stream.set_nodelay(true);
+        if let Err(error) = apply_tcp_keepalive(&stream) {
+            log::warn!(
+                "failed to enable TCP keepalive for {}:{}: {error}",
+                cfg.host,
+                cfg.port
+            );
+        }
+        if let Some(progress) = progress {
+            progress(ConnectStage::Dial, start.elapsed().as_millis() as u64);
+        }
+
+        // 握手 + 主机指纹校验。
+        let start = std::time::Instant::now();
+        let verified_fingerprint = Arc::new(Mutex::new(None));
+        let forwarded_registry = Arc::new(ForwardedTcpIpRegistry::new());
+        let handler = SessionHandler {
+            host: cfg.host.clone(),
+            port: cfg.port,
+            confirm: host_key_confirm,
+            verified_fingerprint: Arc::clone(&verified_fingerprint),
+            forwarded_registry: Arc::clone(&forwarded_registry),
+        };
+        let mut handle = client::connect_stream(Arc::new(client_config()), stream, handler).await?;
+        if let Some(progress) = progress {
+            progress(ConnectStage::Handshake, start.elapsed().as_millis() as u64);
+        }
+
+        // 认证（含 keyboard-interactive / 2FA 状态机）。
+        let start = std::time::Instant::now();
+        two_factor::authenticate_with_2fa(
+            &mut handle,
+            &cfg.username,
+            &cfg.auth,
+            saved_totp.as_ref(),
+            two_factor_prompt.as_mut(),
+            now_fn,
+        )
+        .await?;
         if let Some(progress) = progress {
             progress(ConnectStage::Auth, start.elapsed().as_millis() as u64);
         }

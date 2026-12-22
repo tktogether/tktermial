@@ -11,7 +11,7 @@
 //!   整库 JSON 经 `CryptProtectData`（固定应用熵）保护后以 JSON 信封落盘（首字节
 //!   `{`，凭此与 age 口令库嗅探区分）；打开免口令，文件复制到其他电脑/账户后
 //!   无法解密（[`CredError::MachineKeyUnavailable`]）。内部 [`VaultDocument`]
-//!   （读取支持 `1..=2`，保存写 `schema_version=2`）与口令库完全一致，仅外层信封不同。
+//!   （读取支持 `1..=3`，保存写 `schema_version=3`）与口令库完全一致，仅外层信封不同。
 //! - 集合语义：`add` 按调用方给定 id 追加并返回该 id；`delete` 对不存在的 id 为无操作
 //!   并返回 `false`（实际删除返回 `true`；与 store 层语义一致）；`secret` 对不存在的 id 返回 [`CredError::Io`]
 //!   （`ErrorKind::NotFound`，如书签引用了已删除的凭证）；`update` 对不存在的 id
@@ -24,8 +24,9 @@
 //!   凭证标记，`host_bindings` 记录 credential_id → [`HostBinding`]（含 owner、
 //!   精确目标快照、确认状态与确认时间戳）。v1 文档缺 `host_owned` 且绑定为裸 UUID
 //!   字符串，读取时统一升级为 `legacy_unconfirmed`（`target: None`）并由
-//!   `host_bindings.keys()` 推导标记；首次写入 v2 前强制调用
-//!   [`ensure_v2_upgrade_backup`] 生成 `vault.json.bak-sec1-<unix_ms>`。
+//!   `host_bindings.keys()` 推导标记；首次写入 v3 前强制调用
+//!   [`ensure_upgrade_backup`] 生成备份（v1 → `vault.json.bak-sec1-<unix_ms>`，
+//!   v2 → `vault.json.bak-totp-<unix_ms>`，未知版本 fail closed）。
 //!   绑定与标记属于凭证库文档，`save` 与凭证集合一并原子落盘。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -46,9 +47,10 @@ pub use crate::credential_target::{
     binding_allows_bookmark, binding_matches_request, CredentialTarget, HostBinding,
     HostBindingState,
 };
+use crate::totp::TotpConfig;
 
-/// 当前凭证库文档格式版本；读取支持 `1..=2`，读到 `0` 或 `>=3` 即拒绝。
-pub const VAULT_SCHEMA_VERSION: u32 = 2;
+/// 当前凭证库文档格式版本；读取支持 `1..=3`，读到 `0` 或 `>=4` 即拒绝。
+pub const VAULT_SCHEMA_VERSION: u32 = 3;
 
 /// 机器信封 JSON 解析失败的固定短语（T2-M2）：serde 错误文本会回显文件中的
 /// 字段名（构造文件可借错误信息向日志/UI 注入内容），故解析失败一律以此
@@ -64,12 +66,36 @@ fn default_schema_version() -> u32 {
     1
 }
 
-/// 单条凭证：名称与认证材料。
+/// 单条凭证：名称、认证材料与可选 TOTP 配置（M3a / v3）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Credential {
     pub id: uuid::Uuid,
     pub name: String,
     pub kind: CredentialKind,
+    /// 可选 TOTP 两步验证配置；`None` 时省略字段以保持紧凑载荷。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<TotpConfig>,
+}
+
+/// 更新凭证时对 TOTP 配置的变更意图。
+#[derive(Clone)]
+pub enum TotpUpdate {
+    /// 保持既有 TOTP 配置不变（含跨类型切换时默认保留）。
+    Keep,
+    /// 设置或替换 TOTP 配置（写入前必须通过校验）。
+    Replace(TotpConfig),
+    /// 清除既有 TOTP 配置。
+    Clear,
+}
+
+impl fmt::Debug for TotpUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Keep => f.write_str("TotpUpdate::Keep"),
+            Self::Replace(cfg) => f.debug_tuple("TotpUpdate::Replace").field(cfg).finish(),
+            Self::Clear => f.write_str("TotpUpdate::Clear"),
+        }
+    }
 }
 
 /// 认证材料类型；秘密字段以 [`Zeroizing`] 包裹，JSON 中序列化为字节数组。
@@ -177,8 +203,18 @@ fn map_decrypt_error(e: age::DecryptError) -> CredError {
     }
 }
 
+/// 校验可选 TOTP 配置；非法值返回 `InvalidInput`（固定短语、零回显）。
+fn validate_optional_totp(totp: Option<&TotpConfig>) -> Result<(), CredError> {
+    if let Some(cfg) = totp {
+        cfg.validate().map_err(|e| {
+            CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+        })?;
+    }
+    Ok(())
+}
+
 /// `Zeroizing<Vec<u8>>` 的 JSON 编解码（字节数组形态）。
-mod serde_zeroing_bytes {
+pub(crate) mod serde_zeroing_bytes {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use zeroize::Zeroizing;
 
@@ -220,7 +256,7 @@ mod serde_zeroing_bytes_option {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultDocument {
-    /// 文档格式版本；旧文档缺字段按 1 处理，保存时写 2。
+    /// 文档格式版本；旧文档缺字段按 1 处理，保存时写 3。
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
@@ -248,6 +284,11 @@ impl VaultDocument {
                     "vault has duplicate credential id {}",
                     credential.id
                 )));
+            }
+            if let Some(totp) = &credential.totp {
+                // 校验失败映射固定短语，不回显秘密或元数据。
+                totp.validate()
+                    .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
             }
         }
         // 并集归一：v1 无 host_owned 字段时由 host_bindings.keys() 推导；
@@ -316,17 +357,17 @@ impl VaultDocument {
         memory_credentials.sort_by_key(|credential| credential.id);
 
         match (
-            serde_json::to_vec(&disk_credentials),
-            serde_json::to_vec(&memory_credentials),
+            serde_json::to_vec(&disk_credentials).map(Zeroizing::new),
+            serde_json::to_vec(&memory_credentials).map(Zeroizing::new),
         ) {
-            (Ok(disk), Ok(memory)) => disk == memory,
+            (Ok(disk), Ok(memory)) => *disk == *memory,
             _ => false,
         }
     }
 }
 
-/// 版本校验：仅接受 `1..=VAULT_SCHEMA_VERSION`（`1..=2`；缺字段已由 serde 默认 1）；
-/// `0` 与 `>=3` 均拒绝为损坏库（message 含版本说明，供命令层映射）。
+/// 版本校验：仅接受 `1..=VAULT_SCHEMA_VERSION`（`1..=3`；缺字段已由 serde 默认 1）；
+/// `0` 与 `>=4` 均拒绝为损坏库（message 含版本说明，供命令层映射）。
 pub fn ensure_supported_schema_version(version: u32) -> Result<(), CredError> {
     if !(1..=VAULT_SCHEMA_VERSION).contains(&version) {
         return Err(unsupported_version(version));
@@ -334,26 +375,27 @@ pub fn ensure_supported_schema_version(version: u32) -> Result<(), CredError> {
     Ok(())
 }
 
-/// 首次把磁盘 v1 文档写为 v2 前强制备份（D3/F-6）。
+/// 首次把旧版文档升级写为当前 v3 前强制备份（SEC-1 D3 / M3a C3）。
 ///
-/// - 仅当 `loaded_schema_version == 1 && !backup_done` 时执行；
-/// - 原样读取磁盘密文，在同目录以 `create_new` 写入 `vault.json.bak-sec1-<unix_ms>`
-///   （文件名冲突时追加 `-<n>`）；
+/// - `loaded_schema_version == 1` → 同目录 `create_new` 写入 `vault.json.bak-sec1-<unix_ms>[-<n>]`；
+/// - `loaded_schema_version == 2` → 同目录 `create_new` 写入 `vault.json.bak-totp-<unix_ms>[-<n>]`；
+/// - `loaded_schema_version == 3` → 无操作；
+/// - `0` 或 `>= 4` → 立即 fail closed 返回 [`CredError::Corrupt`]；
 /// - 仅在 `sync_all()` 成功后将 `backup_done` 置为 `true`；
-/// - 备份失败立即中止本次保存，磁盘原文件不变。
-pub fn ensure_v2_upgrade_backup(
+/// - 备份失败清理半截文件并立即中止本次保存，磁盘原文件字节不变。
+pub fn ensure_upgrade_backup(
     path: &Path,
     loaded_schema_version: u32,
     backup_done: &AtomicBool,
 ) -> Result<(), CredError> {
-    ensure_v2_upgrade_backup_with(path, loaded_schema_version, backup_done, |file, bytes| {
+    ensure_upgrade_backup_with(path, loaded_schema_version, backup_done, |file, bytes| {
         file.write_all(bytes).and_then(|()| file.sync_all())
     })
 }
 
-/// 可注入写入步骤的 v1→v2 强制备份实现（供调用方/测试真实走过 `create_new`
+/// 可注入写入步骤的强制升级备份实现（供调用方/测试真实走过 `create_new`
 /// 与失败清理路径，不绕开 helper）。
-pub fn ensure_v2_upgrade_backup_with<F>(
+pub fn ensure_upgrade_backup_with<F>(
     path: &Path,
     loaded_schema_version: u32,
     backup_done: &AtomicBool,
@@ -362,7 +404,13 @@ pub fn ensure_v2_upgrade_backup_with<F>(
 where
     F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 {
-    if loaded_schema_version != 1 || backup_done.load(Ordering::Acquire) {
+    let backup_tag = match loaded_schema_version {
+        1 => "bak-sec1",
+        2 => "bak-totp",
+        VAULT_SCHEMA_VERSION => return Ok(()),
+        other => return Err(unsupported_version(other)),
+    };
+    if backup_done.load(Ordering::Acquire) {
         return Ok(());
     }
     let bytes = std::fs::read(path)?;
@@ -376,7 +424,7 @@ where
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let base_name = format!("{}.bak-sec1-{unix_ms}", file_name.to_string_lossy());
+    let base_name = format!("{}.{backup_tag}-{unix_ms}", file_name.to_string_lossy());
     const MAX_ATTEMPTS: u32 = 10_000;
     let mut write_fn = Some(write_fn);
     for attempt in 0..MAX_ATTEMPTS {
@@ -407,8 +455,30 @@ where
     }
     Err(CredError::Io(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        "unable to allocate unique v2 upgrade backup file name",
+        "unable to allocate unique upgrade backup file name",
     )))
+}
+
+/// 兼容转发：委托给 [`ensure_upgrade_backup`]。
+pub fn ensure_v2_upgrade_backup(
+    path: &Path,
+    loaded_schema_version: u32,
+    backup_done: &AtomicBool,
+) -> Result<(), CredError> {
+    ensure_upgrade_backup(path, loaded_schema_version, backup_done)
+}
+
+/// 兼容转发：委托给 [`ensure_upgrade_backup_with`]。
+pub fn ensure_v2_upgrade_backup_with<F>(
+    path: &Path,
+    loaded_schema_version: u32,
+    backup_done: &AtomicBool,
+    write_fn: F,
+) -> Result<(), CredError>
+where
+    F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+{
+    ensure_upgrade_backup_with(path, loaded_schema_version, backup_done, write_fn)
 }
 
 /// 读到不支持的文档版本：拒绝为损坏库。
@@ -420,8 +490,8 @@ fn unsupported_version(version: u32) -> CredError {
 
 /// 机器库 JSON 信封的格式标识（磁盘契约；发布后不可更改）。
 const MACHINE_ENVELOPE_FORMAT: &str = "tktermial-vault";
-/// 机器库信封版本：口令库内部 [`VaultDocument`] 支持 `1..=2`（保存写 `2`），信封自身为 2；
-/// 读到更高版本（≥3）拒绝为损坏库（不支持降级使用，见设计 D5）。
+/// 机器库信封版本：内部 [`VaultDocument`] 支持 `1..=3`（保存写 `3`），外层信封自身保持 `2`；
+/// 读到非 2 版本拒绝为损坏库（不支持降级使用，见设计 D5）。
 const MACHINE_ENVELOPE_SCHEMA_VERSION: u32 = 2;
 /// 机器库密钥来源标识；唯一取值（DPAPI CurrentUser）。
 const MACHINE_ENVELOPE_KEY_SOURCE: &str = "dpapi";
@@ -671,9 +741,9 @@ pub struct CredentialStore {
     /// 保存/轮换主口令的串行化锁：`save` 与 `change_master` 互斥，
     /// 避免“轮换中途被并发保存写入旧口令密文”。
     write_lock: Mutex<()>,
-    /// 解锁/加载时的文档格式版本（首次 v1→v2 写盘成功后立即更新为 2）。
+    /// 解锁/加载时的文档格式版本（首次 v1/v2 → v3 写盘成功后立即更新为 3）。
     loaded_schema_version: AtomicU32,
-    /// 本次加载生命周期内是否已完成 v1→v2 强制备份。
+    /// 本次加载生命周期内是否已完成升级前强制备份。
     upgrade_backup_done: AtomicBool,
     /// 凭证集合；`&self` 方法经 `Mutex` 获得内部可变性，Tauri 命令层可跨线程共享。
     vault: Mutex<Vec<Credential>>,
@@ -834,14 +904,14 @@ impl CredentialStore {
         }
     }
 
-    /// 解锁/加载时的文档格式版本；首次将 v1 保存为 v2 成功后立即更新为 `2`。
+    /// 解锁/加载时的文档格式版本；首次将 v1/v2 保存为 v3 成功后立即更新为 `3`。
     pub fn loaded_schema_version(&self) -> u32 {
         self.loaded_schema_version.load(Ordering::Acquire)
     }
 
-    /// 当前是否处于 v1 待升级态（下次任意保存将触发 `bak-sec1-*` 备份并写 v2）。
+    /// 当前是否处于旧版待升级态（v1 下次保存触发 `bak-sec1-*`，v2 触发 `bak-totp-*`，统一写 v3）。
     pub fn upgrade_pending(&self) -> bool {
-        self.loaded_schema_version() == 1
+        self.loaded_schema_version() < VAULT_SCHEMA_VERSION
     }
 
     /// 当前库是否为机器绑定（无主口令）形态（命令层状态门禁/status 用）。
@@ -852,8 +922,9 @@ impl CredentialStore {
         )
     }
 
-    /// 追加共享凭证，返回其 id。
+    /// 追加共享凭证，返回其 id。写入前强校验可选 `totp`（非法值不改内存）。
     pub fn add(&self, c: Credential) -> Result<uuid::Uuid, CredError> {
+        validate_optional_totp(c.totp.as_ref())?;
         let id = c.id;
         self.vault.lock().expect("credential vault poisoned").push(c);
         Ok(id)
@@ -861,7 +932,7 @@ impl CredentialStore {
 
     /// 追加 host-owned 凭证并写入已确认绑定与标记，返回其 id。
     ///
-    /// 目标非法、owner 已被其他凭证占用或同一凭证 id 已有绑定/标记时拒绝且不改变内存。
+    /// 可选 `totp` 非法、目标非法、owner 已被其他凭证占用或同一凭证 id 已有绑定/标记时拒绝且不改变内存。
     /// 与 `add` 一致，不自动落盘。
     pub fn add_host_owned(
         &self,
@@ -870,6 +941,7 @@ impl CredentialStore {
         target: CredentialTarget,
         confirmed_at_unix_ms: Option<u64>,
     ) -> Result<uuid::Uuid, CredError> {
+        validate_optional_totp(c.totp.as_ref())?;
         target
             .validate()
             .map_err(|e| CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
@@ -1275,12 +1347,21 @@ impl CredentialStore {
     /// 按 id 取回认证材料（含秘密）的克隆；id 不存在时返回 `CredError::Io`（NotFound）。
     pub fn secret(&self, id: uuid::Uuid) -> Result<CredentialKind, CredError> {
         let vault = self.vault.lock().expect("credential vault poisoned");
-        vault.iter().find(|c| c.id == id).map(|c| c.kind.clone()).ok_or_else(|| {
-            CredError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("credential not found: {id}"),
-            ))
-        })
+        vault
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.kind.clone())
+            .ok_or_else(|| credential_not_found(id))
+    }
+
+    /// 按 id 取回可选 TOTP 配置（含秘密）的克隆；id 不存在时返回 `CredError::Io`（NotFound）。
+    pub fn totp(&self, id: uuid::Uuid) -> Result<Option<TotpConfig>, CredError> {
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        vault
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.totp.clone())
+            .ok_or_else(|| credential_not_found(id))
     }
 
     /// 全量凭证（含秘密）克隆——命令层凭证索引（credentials_list）数据源。
@@ -1311,29 +1392,29 @@ impl CredentialStore {
         Ok(removed)
     }
 
-    /// 按 id 更新凭证：名称总是替换；材料按 `kind`/`clear_key_passphrase` 合并。
+    /// 按 id 更新凭证（含可选 TOTP 变更），返回更新后的完整 [`Credential`] 克隆。
     ///
-    /// - `kind=None`：保留原秘密（`clear_key_passphrase` 仅对密钥生效）。
-    /// - 同类型口令：`Some(Password)` 直接替换口令秘密。
-    /// - 同类型密钥：空 PEM 表示保留原私钥；`passphrase=None` 表示保留原口令；
-    ///   `clear_key_passphrase=true` 优先，把密钥口令置空。
-    /// - 跨类型（口令 ↔ 密钥）：必须携带非空新秘密，否则拒绝且不改变内存集合。
+    /// - `totp = TotpUpdate::Keep`：保留原 TOTP（含跨类型切换时默认保留）；
+    /// - `totp = TotpUpdate::Replace(cfg)`：先校验 `cfg`，失败不改内存；
+    /// - `totp = TotpUpdate::Clear`：清除原 TOTP。
     ///
     /// 与 `add`/`delete` 一致，本方法只改内存集合；落盘由调用方 `save` 完成。
-    pub fn update(
+    pub fn update_with_totp(
         &self,
         id: uuid::Uuid,
         name: String,
         kind: Option<CredentialKind>,
         clear_key_passphrase: bool,
-    ) -> Result<(), CredError> {
+        totp: TotpUpdate,
+    ) -> Result<Credential, CredError> {
+        if let TotpUpdate::Replace(ref cfg) = totp {
+            validate_optional_totp(Some(cfg))?;
+        }
         let mut vault = self.vault.lock().expect("credential vault poisoned");
-        let position = vault.iter().position(|c| c.id == id).ok_or_else(|| {
-            CredError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("credential not found: {id}"),
-            ))
-        })?;
+        let position = vault
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| credential_not_found(id))?;
         // 先求新材料（借旧材料做合并），验证通过后才写入，保证失败不改变集合。
         let next_kind = {
             let existing = &vault[position];
@@ -1382,9 +1463,28 @@ impl CredentialStore {
                 }
             }
         };
+        let next_totp = match totp {
+            TotpUpdate::Keep => vault[position].totp.clone(),
+            TotpUpdate::Replace(cfg) => Some(cfg),
+            TotpUpdate::Clear => None,
+        };
         vault[position].name = name;
         vault[position].kind = next_kind;
-        Ok(())
+        vault[position].totp = next_totp;
+        Ok(vault[position].clone())
+    }
+
+    /// 按 id 更新凭证：名称总是替换；材料按 `kind`/`clear_key_passphrase` 合并；
+    /// TOTP 配置保持不变（委托给 [`Self::update_with_totp`]）。
+    pub fn update(
+        &self,
+        id: uuid::Uuid,
+        name: String,
+        kind: Option<CredentialKind>,
+        clear_key_passphrase: bool,
+    ) -> Result<(), CredError> {
+        self.update_with_totp(id, name, kind, clear_key_passphrase, TotpUpdate::Keep)
+            .map(|_| ())
     }
 
     /// 把当前凭证集合与 host-owned 绑定整体 JSON 序列化 → age 口令加密 →
@@ -1409,8 +1509,8 @@ impl CredentialStore {
     where
         F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
     {
-        // D3/F-6：若当前加载自 v1 且尚未备份，先强制创建 bak-sec1-* 备份。
-        ensure_v2_upgrade_backup_with(
+        // SEC-1 D3 / M3a C3：v1 → .bak-sec1-*，v2 → .bak-totp-*，0/>=4 fail closed。
+        ensure_upgrade_backup_with(
             &self.path,
             self.loaded_schema_version.load(Ordering::Acquire),
             &self.upgrade_backup_done,
@@ -1637,7 +1737,7 @@ impl CredentialStore {
 }
 
 /// 口令比较（避免长度不同时的短路差异；比较内容仍为内存字符串）。
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -1700,6 +1800,63 @@ mod backup_abort_tests {
             .expect("read dir")
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains(".bak-sec1-"))
+            .collect();
+        assert!(leftover.is_empty(), "partial backup must be cleaned up: {leftover:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M3a C3 补充（真实 `save_locked` 路径）：v2 备份写入失败时中止保存、
+    /// 清理半截 `.bak-totp-*`、保留原 v2 字节，且 `loaded_schema_version == 2`、
+    /// `upgrade_pending == true`、`upgrade_backup_done == false`。
+    #[test]
+    fn save_locked_aborts_and_keeps_v2_state_when_backup_write_fails() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-save-v2-backup-abort-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("vault.json");
+        let master = "test-master-passphrase";
+        let v2_json = br#"{"schema_version":2,"credentials":[]}"#;
+        let encryptor =
+            age::Encryptor::with_user_passphrase(SecretString::from(master.to_owned()));
+        let mut v2_bytes = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut v2_bytes).expect("wrap");
+        writer.write_all(v2_json).expect("write");
+        writer.finish().expect("finish");
+        std::fs::write(&path, &v2_bytes).expect("seed v2");
+
+        let store = CredentialStore::open(&path, master).expect("open v2");
+        assert_eq!(store.loaded_schema_version(), 2);
+        assert!(store.upgrade_pending());
+        assert!(!store.upgrade_backup_done.load(Ordering::Acquire));
+
+        let err = {
+            let _write = store.write_lock.lock().expect("write lock");
+            store
+                .save_locked_with_backup(|file, _bytes| {
+                    file.write_all(b"partial-totp-backup")?;
+                    Err(std::io::Error::other("simulated disk full"))
+                })
+                .expect_err("save must abort on backup failure")
+        };
+        assert!(matches!(err, CredError::Io(_)), "got {err:?}");
+        assert_eq!(
+            std::fs::read(&path).expect("read v2"),
+            v2_bytes,
+            "v2 file bytes must remain unchanged"
+        );
+        assert_eq!(store.loaded_schema_version(), 2);
+        assert!(store.upgrade_pending());
+        assert!(!store.upgrade_backup_done.load(Ordering::Acquire));
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-totp-"))
             .collect();
         assert!(leftover.is_empty(), "partial backup must be cleaned up: {leftover:?}");
         let _ = std::fs::remove_dir_all(&dir);
