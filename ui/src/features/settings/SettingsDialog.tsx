@@ -102,6 +102,8 @@ export interface SettingsDialogProps {
   onClose: () => void
   /** 打开快捷命令管理覆盖层（M2c Task 2）；缺省不渲染该分区入口。 */
   onOpenQuickCommands?: () => void
+  /** 可选初始聚焦分区（如从凭证库 DPAPI 警示跳转至安全分区）。 */
+  initialFocusSection?: 'security'
 }
 
 /** 「关闭主窗口时」三选项（F3）：顺序=每次询问 → 最小化到系统托盘 → 直接
@@ -117,12 +119,14 @@ export default function SettingsDialog({
   open,
   onClose,
   onOpenQuickCommands,
+  initialFocusSection,
 }: SettingsDialogProps) {
   if (!open) return null
   return (
     <SettingsDialogPanel
       onClose={onClose}
       onOpenQuickCommands={onOpenQuickCommands}
+      initialFocusSection={initialFocusSection}
     />
   )
 }
@@ -217,9 +221,11 @@ function parseBandwidthInput(raw: string): number | null {
 function SettingsDialogPanel({
   onClose,
   onOpenQuickCommands,
+  initialFocusSection,
 }: {
   onClose: () => void
   onOpenQuickCommands?: () => void
+  initialFocusSection?: 'security'
 }) {
   const { t } = useTranslation()
   const { theme, setTheme } = useTheme()
@@ -939,11 +945,14 @@ function SettingsDialogPanel({
   // 加密方式状态行（F2）：打开设置时读取 vault_status；读取失败按口令库呈现
   // （既有安全区不变，不误导进入机器库分支）。
   const [keySource, setKeySource] = useState<VaultKeySource>('passphrase')
+  const [upgradePending, setUpgradePending] = useState(false)
   useEffect(() => {
     let active = true
     void fetchVaultStatus().then(
       (snapshot) => {
-        if (active) setKeySource(snapshot.keySource)
+        if (!active) return
+        setKeySource(snapshot.keySource)
+        setUpgradePending(snapshot.upgrade_pending === true)
       },
       () => {},
     )
@@ -952,16 +961,30 @@ function SettingsDialogPanel({
     }
   }, [])
 
-  // 设置/移除主口令后的状态行刷新（F2）：转换成功后 key_source 随之变化。
+  // 设置/移除/修改主口令后的状态刷新（F2/SEC-1 F-9）：key_source 与 upgrade_pending 随之变化。
   const refreshKeySource = useCallback(async (): Promise<void> => {
     try {
       const snapshot = await fetchVaultStatus()
       if (!aliveRef.current) return
       setKeySource(snapshot.keySource)
+      setUpgradePending(snapshot.upgrade_pending === true)
     } catch {
       // 读取失败保持当前呈现（转换已成功，下次打开设置会重新读取）。
     }
   }, [])
+
+  // 从凭证库 DPAPI 警示直达安全分区时，滚动并聚焦「设置主口令」入口（不改变默认打开焦点）。
+  useEffect(() => {
+    if (initialFocusSection !== 'security') return
+    const section = panelRef.current?.querySelector('[data-testid="settings-section-security"]')
+    if (section instanceof HTMLElement) {
+      section.scrollIntoView?.({ block: 'start' })
+    }
+    const target = panelRef.current?.querySelector('[data-testid="settings-set-master"]')
+    if (target instanceof HTMLButtonElement) {
+      target.focus()
+    }
+  }, [initialFocusSection, keySource])
 
   // F2 主口令对话框：set=机器库设置主口令；removeConfirm=移除确认；
   // removePrompt=当前口令验证。共用 masterBusy/masterError 记账。
@@ -1087,6 +1110,7 @@ function SettingsDialogPanel({
         setConfirmNewPassphrase('')
         setMasterSuccess(t('settings.changeMasterSuccess'))
         currentPassphraseRef.current?.focus()
+        void refreshKeySource()
       },
       (raw: unknown) => {
         masterBusyRef.current = false
@@ -2103,6 +2127,15 @@ function SettingsDialogPanel({
             effect={t('settings.securityEffect')}
           >
             {/* 加密方式状态行（F2）：主口令加密 / Windows 账户加密（无主口令）。 */}
+            {upgradePending && (
+              <p
+                className="settings-security-warning"
+                role="note"
+                data-testid="settings-upgrade-warning"
+              >
+                {t('settings.upgradePendingWarning')}
+              </p>
+            )}
             <div
               className="settings-row settings-row-block"
               data-testid="settings-vault-key-source"
@@ -2119,6 +2152,12 @@ function SettingsDialogPanel({
             {keySource === 'machine' ? (
               /* 机器库（F2）：无既有口令表单；入口为「设置主口令」升级对话框。 */
               <div className="settings-block-form">
+                  className="settings-security-warning"
+                  role="note"
+                  data-testid="settings-machine-warning"
+                >
+                  {t('settings.machineVaultWarning')}
+                </p>
                 <div className="settings-row settings-row-block">
                   <div className="settings-row-text">
                     <span className="settings-label">{t('settings.masterPassphrase')}</span>

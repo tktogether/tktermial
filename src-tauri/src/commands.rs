@@ -36,20 +36,24 @@
 //! - G1 解锁不再自动删除任何凭证：孤儿 host-owned 绑定只在显式清理入口
 //!   （[`AppState::cleanup_orphan_host_bindings`]）中处理。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
-use tk_core::credentials::{CredError, Credential, CredentialKind, CredentialStore, PAYLOAD_PARSE_FAILED};
+use tk_core::credentials::{
+    ensure_v2_upgrade_backup_with, CredError, Credential, CredentialKind, CredentialStore,
+    CredentialTarget, HostBinding, HostBindingState, VaultDocument, PAYLOAD_PARSE_FAILED,
+    VAULT_SCHEMA_VERSION,
+};
 use tk_core::ssh::{
     BandwidthLimiter, HostKeyConfirm, KnownHostEntry, KnownHosts, RemoteEntry, SftpSession, SshAuth,
     SshConfig, SshError, SshSession, TransferFingerprint,
@@ -62,9 +66,14 @@ use zeroize::Zeroizing;
 use crate::local_fs::{
     LocalEntryDto, LocalProbeDto, LocalRootDto, WriteProbeError, WriteProbeFailure,
 };
+use crate::native_confirm::{
+    ConfirmationService, TargetBindingAuditAction, TargetBindingAuditResult,
+    TargetConfirmationAction, TargetConfirmationOutcome, TargetConfirmationRequest,
+    log_target_binding_audit,
+};
 use crate::session::{
-    AppError, ConnectProgressMark, HostKeyInfo, HostKeyPromptKind, HostKeyReporter, SessionEvent,
-    SessionId, SessionKind, SessionService,
+    AppError, BindingMissingReason, ConnectProgressMark, CredentialUseDenial, HostKeyInfo,
+    HostKeyPromptKind, HostKeyReporter, SessionEvent, SessionId, SessionKind, SessionService,
 };
 use crate::transfers::{
     done_event_name, progress_event_name, Direction, EventEmitter, FinalizeFn, FingerprintProbe,
@@ -396,6 +405,8 @@ pub struct AppState {
     hostkey_pending: Arc<Mutex<HashMap<String, PendingHostKey>>>,
     /// 启动时因损坏被隔离的书签备份（G2-01）；未发生隔离时为 None。
     bookmarks_recovery: Option<BookmarksRecoveryNotice>,
+    /// SEC-1 Task 3 原生目标确认服务（生产装配 Win32，测试默认 fail-closed 替身）。
+    confirmation: RwLock<Arc<ConfirmationService>>,
 }
 
 /// `CredError` → 命令层存储错误（Display 原文透传，前端按文案分类，
@@ -487,7 +498,55 @@ impl AppState {
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
             bookmarks_recovery,
+            confirmation: RwLock::new(Arc::new(ConfirmationService::unavailable())),
         })
+    }
+
+    /// 测试专用：以指定原生确认服务初始化状态（默认 fail-closed `Unavailable`）。
+    #[cfg(test)]
+    pub fn init_with_confirmation(
+        data_dir: &Path,
+        confirmation: Arc<ConfirmationService>,
+    ) -> Result<Self, AppError> {
+        let state = Self::init(data_dir)?;
+        state.set_confirmation_for_test(confirmation);
+        Ok(state)
+    }
+
+    /// 装配生产原生确认服务（Tauri setup 调用一次）。
+    pub fn install_confirmation(&self, app: AppHandle) {
+        #[cfg(windows)]
+        let service = Arc::new(ConfirmationService::new(Arc::new(
+            crate::native_confirm::Win32MessageBoxConfirmation::new(app),
+        )));
+        #[cfg(not(windows))]
+        let service = {
+            let _ = app;
+            Arc::new(ConfirmationService::unavailable())
+        };
+        *self
+            .confirmation
+            .write()
+            .expect("confirmation lock poisoned") = service;
+    }
+
+    /// 克隆当前原生确认服务（立即释放读锁，绝不跨 `.await` 持锁）。
+    pub fn confirmation(&self) -> Arc<ConfirmationService> {
+        Arc::clone(
+            &self
+                .confirmation
+                .read()
+                .expect("confirmation lock poisoned"),
+        )
+    }
+
+    /// 测试专用：替换原生确认服务（避免 CI 意外弹出真实原生窗口）。
+    #[cfg(test)]
+    pub fn set_confirmation_for_test(&self, service: Arc<ConfirmationService>) {
+        *self
+            .confirmation
+            .write()
+            .expect("confirmation lock poisoned") = service;
     }
 
     /// 启动恢复通知（G2-01）：损坏书签被隔离时返回备份文件名/路径；否则 None。
@@ -545,21 +604,34 @@ impl AppState {
     /// 解锁尝试返回 corrupt/io，保持既有损坏语义）。
     pub fn vault_status_snapshot(&self) -> VaultStatus {
         let slot = self.vault.lock().expect("vault slot poisoned");
-        let (status, key_source) = match &*slot {
-            VaultSlot::Missing => ("missing", "none"),
+        let (status, key_source, upgrade_pending, schema_version) = match &*slot {
+            VaultSlot::Missing => ("missing", "none", false, None),
             VaultSlot::Locked => (
                 "locked",
                 sniff_vault_key_source(&self.data_dir.join("vault.json")),
+                false,
+                None,
             ),
             VaultSlot::Unlocked { store, .. } => {
-                if store.is_machine_bound() {
-                    ("unlocked", "machine")
+                let key_source = if store.is_machine_bound() {
+                    "machine"
                 } else {
-                    ("unlocked", "passphrase")
-                }
+                    "passphrase"
+                };
+                (
+                    "unlocked",
+                    key_source,
+                    store.upgrade_pending(),
+                    Some(store.loaded_schema_version()),
+                )
             }
         };
-        VaultStatus { status, key_source }
+        VaultStatus {
+            status,
+            key_source,
+            upgrade_pending,
+            schema_version,
+        }
     }
 
     /// 新主口令策略（仅用于创建/迁移/重建/修改主口令；不对既有库解锁施加）：
@@ -748,8 +820,8 @@ impl AppState {
             VaultSlot::Locked => {}
         }
         let path = self.data_dir.join("vault.json");
-        let doc = match legacy_vault_doc(&path) {
-            Ok(Some(doc)) => doc,
+        let (doc, original_schema_version) = match legacy_vault_doc(&path) {
+            Ok(Some(found)) => found,
             Ok(None) => {
                 log::info!("vault_migrate_legacy status=not_legacy");
                 return Err(VaultError::invalid_state(
@@ -765,6 +837,29 @@ impl AppState {
                 return Err(mapped);
             }
         };
+        // D3/F-6：在 write_vault_doc 前调用统一强制备份 helper；备份失败中止且 v1 不变。
+        // 即使在测试注入失败时也真实进入 helper 的 create_new 与 remove_file 清理分支。
+        let backup_done = AtomicBool::new(false);
+        let backup_res = ensure_v2_upgrade_backup_with(
+            &path,
+            original_schema_version,
+            &backup_done,
+            |file, bytes| {
+                if injected_backup_failure() {
+                    file.write_all(b"partial-sec1-backup")?;
+                    return Err(std::io::Error::other("injected upgrade backup failure"));
+                }
+                file.write_all(bytes).and_then(|()| file.sync_all())
+            },
+        );
+        if let Err(e) = backup_res {
+            let mapped = VaultError::from(e);
+            log::info!(
+                "vault_migrate_legacy status={} step=upgrade_backup error={mapped}",
+                mapped.code.as_str()
+            );
+            return Err(mapped);
+        }
         if let Err(e) = write_vault_doc(&path, &doc, new_password) {
             let mapped = VaultError::from(e);
             log::info!(
@@ -774,11 +869,15 @@ impl AppState {
             return Err(mapped);
         }
         let index = doc.credentials.clone();
+        // 已备份 v1 并写成 v2：显式传 loaded_schema_version = 2 与 upgrade_backup_done = true。
         let store = Arc::new(CredentialStore::from_decrypted(
             &path,
             new_password,
             doc.credentials,
             doc.host_bindings,
+            doc.host_owned,
+            VAULT_SCHEMA_VERSION,
+            true,
         ));
         *self
             .service
@@ -1043,7 +1142,7 @@ impl AppState {
     /// 2. 读取并校验 `bookmarks.json`（缺失跳过引用清理；损坏中止且不写盘）；
     /// 3. 复制 `vault.json` → `vault.json.bak-<unix_ms>`（create_new，不覆盖）；
     /// 4. 书签存在时复制 → `bookmarks.json.bak-<同一后缀>`；
-    /// 5. 用新口令原子写空凭证库（`schema_version=1`）；失败时旧库仍在；
+    /// 5. 用新口令原子写空凭证库（`schema_version=2`）；失败时旧库仍在；
     /// 6. 一次原子写清空全部书签 `credential_id`；失败从 vault 备份恢复旧库；
     /// 7. 成功后槽位 `Unlocked`、装配服务，返回备份文件名与解除引用数。
     ///
@@ -1177,8 +1276,18 @@ impl AppState {
                 password,
                 Vec::new(),
                 HashMap::new(),
+                BTreeSet::new(),
+                VAULT_SCHEMA_VERSION,
+                true,
             ),
-            None => CredentialStore::from_decrypted_machine(&vault_path, Vec::new(), HashMap::new()),
+            None => CredentialStore::from_decrypted_machine(
+                &vault_path,
+                Vec::new(),
+                HashMap::new(),
+                BTreeSet::new(),
+                VAULT_SCHEMA_VERSION,
+                true,
+            ),
         });
         if let Err(e) = store.save() {
             let mapped = VaultError::from(e);
@@ -1362,32 +1471,103 @@ impl AppState {
     }
 
     /// 追加凭证并落盘；返回新 id。`owner` 为 None 时创建共享凭证，
-    /// Some(bookmark_id) 时创建 host-owned 凭证并绑定该主机。落盘失败时回滚
-    /// 内存（store + 索引 + 绑定）。
+    /// `Some((bookmark_id, target))` 时调用 `add_host_owned` 写入 `Confirmed` + marker + binding
+    /// （新秘密由用户刚输入，见 SEC-1 §8.1/§15.3）。
+    /// 落盘失败时以完整快照回滚（若回滚本身失败则锁回 `VaultSlot::Locked` 并清空 `service`）。
     pub fn vault_add(
         &self,
         mut credential: Credential,
-        owner: Option<uuid::Uuid>,
+        owner: Option<(uuid::Uuid, CredentialTarget)>,
     ) -> Result<uuid::Uuid, AppError> {
-        let mut slot = self.vault.lock().expect("vault slot poisoned");
-        let VaultSlot::Unlocked { store, index } = &mut *slot else {
-            return Err(vault_locked_error());
-        };
-        credential.id = uuid::Uuid::new_v4();
-        let id = credential.id;
-        match owner {
-            Some(owner) => store
-                .add_host_owned(credential.clone(), owner)
-                .map_err(cred_error)?,
-            None => store.add(credential.clone()).map_err(cred_error)?,
-        };
-        index.push(credential);
-        if let Err(e) = store.save() {
-            index.retain(|c| c.id != id);
-            let _ = store.delete(id);
-            return Err(cred_error(e));
+        if let Some((_, ref target)) = owner {
+            target
+                .validate()
+                .map_err(|e| AppError::Store(format!("invalid target: {e}")))?;
         }
-        Ok(id)
+        let owner_for_audit = owner.as_ref().map(|(owner_id, _)| *owner_id);
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        let mut rollback_failure = None;
+        let result: Result<uuid::Uuid, AppError> = {
+            let VaultSlot::Unlocked { store, index } = &mut *slot else {
+                return Err(vault_locked_error());
+            };
+            credential.id = uuid::Uuid::new_v4();
+            let id = credential.id;
+            let (before_credentials, before_bindings, before_owned) = store.document_snapshot();
+            let add_result = match owner {
+                Some((owner_bookmark_id, target)) => store.add_host_owned(
+                    credential.clone(),
+                    owner_bookmark_id,
+                    target,
+                    Some(now_unix_millis()),
+                ),
+                None => store.add(credential.clone()),
+            };
+            if let Err(e) = add_result {
+                return Err(cred_error(e));
+            }
+            index.push(credential);
+            match store.save() {
+                Ok(()) => Ok(id),
+                Err(save_err) => {
+                    match store.restore_document(
+                        before_credentials.clone(),
+                        before_bindings,
+                        before_owned,
+                    ) {
+                        Ok(()) => {
+                            *index = before_credentials;
+                            if let Some(owner_id) = owner_for_audit {
+                                log_target_binding_audit(
+                                    TargetBindingAuditAction::Create,
+                                    TargetBindingAuditResult::Failed,
+                                    id,
+                                    owner_id,
+                                    false,
+                                    now_unix_millis(),
+                                );
+                            }
+                            Err(cred_error(save_err))
+                        }
+                        Err(restore_err) => {
+                            rollback_failure = Some((save_err, restore_err));
+                            if let Some(owner_id) = owner_for_audit {
+                                log_target_binding_audit(
+                                    TargetBindingAuditAction::Create,
+                                    TargetBindingAuditResult::Failed,
+                                    id,
+                                    owner_id,
+                                    false,
+                                    now_unix_millis(),
+                                );
+                            }
+                            Err(AppError::Store("credential add rollback failed".into()))
+                        }
+                    }
+                }
+            }
+        };
+        if let Some((save_err, restore_err)) = rollback_failure {
+            log::error!(
+                "credential_add_rollback_failed save_error={save_err:?} restore_error={restore_err:?}"
+            );
+            *slot = VaultSlot::Locked;
+            *self.service.write().expect("service lock poisoned") = None;
+            return Err(AppError::Store(format!(
+                "credential add failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
+            )));
+        }
+        if let (Ok(id), Some(owner_id)) = (&result, owner_for_audit) {
+            log_target_binding_audit(
+                TargetBindingAuditAction::Create,
+                TargetBindingAuditResult::Ok,
+                *id,
+                owner_id,
+                false,
+                now_unix_millis(),
+            );
+        }
+        result
     }
 
     /// 更新凭证（名称/材料）并落盘；索引与内存集合同步，落盘失败时回滚两者。
@@ -1425,10 +1605,9 @@ impl AppState {
             let VaultSlot::Unlocked { store, index } = &mut *slot else {
                 return Err(vault_locked_error());
             };
-            // 完整文档快照（含全部凭证的空白 PEM/密钥口令与绑定）：保存失败时
-            // 整体覆盖回滚，避免“按字段合并恢复”丢失旧密钥口令。
-            let before_credentials = store.all();
-            let before_bindings = store.bindings_snapshot();
+            // 完整文档快照（含全部凭证、绑定与 host_owned 标记）：保存失败时
+            // 整体覆盖回滚，避免“按字段合并恢复”丢失旧密钥口令或标记。
+            let (before_credentials, before_bindings, before_owned) = store.document_snapshot();
             store
                 .update(id, name.clone(), kind, clear_key_passphrase)
                 .map_err(cred_error)?;
@@ -1440,7 +1619,11 @@ impl AppState {
             match store.save() {
                 Ok(()) => Ok(()),
                 Err(save_err) => {
-                    match store.restore_document(before_credentials.clone(), before_bindings) {
+                    match store.restore_document(
+                        before_credentials.clone(),
+                        before_bindings,
+                        before_owned,
+                    ) {
                         Ok(()) => {
                             *index = before_credentials;
                             Err(cred_error(save_err))
@@ -1509,74 +1692,536 @@ impl AppState {
             )));
         }
         let mut slot = self.vault.lock().expect("vault slot poisoned");
-        let VaultSlot::Unlocked { store, index } = &mut *slot else {
-            return Err(vault_locked_error());
+        let outcome = {
+            let VaultSlot::Unlocked { store, index } = &mut *slot else {
+                return Err(vault_locked_error());
+            };
+            Self::delete_credential_locked(store, index, id)
         };
-        Self::delete_credential_locked(store, index, id)
+        match outcome {
+            DeleteOutcome::Ok(removed) => Ok(removed),
+            DeleteOutcome::Err(e) => Err(e),
+            DeleteOutcome::RollbackFailed { save_err, restore_err } => {
+                log::error!(
+                    "credential_delete_rollback_failed id={id} save_error={save_err:?} restore_error={restore_err:?}"
+                );
+                *slot = VaultSlot::Locked;
+                *self.service.write().expect("service lock poisoned") = None;
+                Err(AppError::Store(format!(
+                    "credential delete failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
+                )))
+            }
+        }
     }
 
-    /// 书签写入的凭证引用校验（R1 C1/C2 后端最终防线）：取凭证生命周期
-    /// 读锁（与删除写锁互斥），`credential_id` 非空时必须在已解锁凭证索引
-    /// 中存在，否则拒绝写入。未配置凭证（`None`）不受影响。
+    /// 书签写入的凭证引用与目标守卫校验（R1 C1/C2 + SEC-1 §8.4/F-10 后端最终防线）：
+    /// 取凭证生命周期读锁（与删除写锁互斥），锁序严格为 `gate.read -> vault`，
+    /// 校验完成后释放锁再写书签。
+    ///
+    /// - 引用的凭证必须在已解锁凭证索引中存在；
+    /// - host-owned 但缺失绑定（marker-only）→ `credential_binding_missing:`；
+    /// - 跨 owner 引用 → `credential_owner_mismatch:`；
+    /// - 引用自身 owner 绑定时：
+    ///   - `Confirmed` 且目标一致 → 允许；
+    ///   - `Confirmed` 且目标变化 → `target_change_requires_confirmation:`；
+    ///   - `LegacyUnconfirmed`（含同目标保存/轻量元数据）→ `credential_binding_unconfirmed:`；
+    ///   - `missing` → `credential_binding_missing:`；
+    /// - 不引用 `binding.credential_id`（切换走/未引用）→ 允许。
     pub fn upsert_bookmark_validated(&self, bookmark: Bookmark) -> Result<(), AppError> {
         let _gate = self
             .credential_reference_gate
             .read()
             .expect("credential gate poisoned");
-        if let Some(credential_id) = bookmark.credential_id {
+        {
             let slot = self.vault.lock().expect("vault slot poisoned");
-            let VaultSlot::Unlocked { store, index } = &*slot else {
-                return Err(vault_locked_error());
-            };
-            if !index.iter().any(|c| c.id == credential_id) {
-                return Err(AppError::Store(format!(
-                    "credential not found: {credential_id}"
-                )));
+            if let Some(credential_id) = bookmark.credential_id {
+                let VaultSlot::Unlocked { store, index } = &*slot else {
+                    return Err(vault_locked_error());
+                };
+                if !index.iter().any(|c| c.id == credential_id) {
+                    return Err(AppError::Store(format!(
+                        "credential not found: {credential_id}"
+                    )));
+                }
+                if store.is_host_owned(credential_id) && store.binding_of(credential_id).is_none() {
+                    return Err(AppError::CredentialUse(
+                        CredentialUseDenial::BindingMissing {
+                            credential_id,
+                            reason: BindingMissingReason::RecordMissing,
+                        },
+                    ));
+                }
+                if let Some(owner) = store.owner_of(credential_id)
+                    && owner != bookmark.id
+                {
+                    return Err(AppError::CredentialUse(
+                        CredentialUseDenial::OwnerMismatch {
+                            credential_id,
+                            owner,
+                        },
+                    ));
+                }
             }
-            // H2：host-owned 凭证只允许其 owner 主机引用（禁止复制到其他主机）。
-            if let Some(owner) = store.owner_of(credential_id)
-                && owner != bookmark.id
+            if let VaultSlot::Unlocked { store, .. } = &*slot
+                && let Some((bound_credential_id, binding)) =
+                    store.binding_for_owner(bookmark.id)
+                && bookmark.credential_id == Some(bound_credential_id)
             {
-                return Err(AppError::Store(format!(
-                    "credential {credential_id} is host-owned by another bookmark"
-                )));
+                match (binding.state, binding.target.as_ref()) {
+                    (HostBindingState::Confirmed, Some(bound_target)) => {
+                        if bound_target.validate().is_err()
+                            || !bound_target.matches_parts(
+                                &bookmark.host,
+                                bookmark.port,
+                                &bookmark.username,
+                            )
+                        {
+                            return Err(AppError::CredentialUse(
+                                CredentialUseDenial::TargetChangeRequiresConfirmation {
+                                    credential_id: bound_credential_id,
+                                    bookmark_id: bookmark.id,
+                                },
+                            ));
+                        }
+                    }
+                    (HostBindingState::LegacyUnconfirmed, _) => {
+                        return Err(AppError::CredentialUse(
+                            CredentialUseDenial::BindingUnconfirmed {
+                                credential_id: bound_credential_id,
+                            },
+                        ));
+                    }
+                    (HostBindingState::Confirmed, None) => {
+                        return Err(AppError::CredentialUse(
+                            CredentialUseDenial::BindingMissing {
+                                credential_id: bound_credential_id,
+                                reason: BindingMissingReason::RecordMissing,
+                            },
+                        ));
+                    }
+                }
             }
         }
         self.bookmarks.upsert(bookmark).map_err(store_error)
     }
 
+    /// 守卫版书签写入（SEC-1 §8.3 完整授权矩阵，F-13 / I-3 / I-4）。
+    ///
+    /// - Stage 1（持 `gate.read -> vault`，读取快照后立刻释放所有锁）：
+    ///   - 未解锁 → `credential vault is locked`；
+    ///   - `target.validate()` / 凭证引用 / owner / marker-only 预检失败 → 不弹框拒绝；
+    ///   - 无绑定或切换走不引用旧绑定 → 直接走普通 `upsert_bookmark_validated`（不弹框）；
+    ///   - 引用自身绑定且 `Confirmed && binding.target == new_target` → 崩溃恢复/同目标保存免弹；
+    ///   - `LegacyUnconfirmed` 或 `Confirmed && binding.target != new_target` → 构造确认请求。
+    /// - Stage 2（无锁）：经 `ConfirmationService::confirm_async` 调原生确认，完整映射错误码。
+    /// - Stage 3（重新持 `gate.write -> vault`）：TOCTOU 复核绑定与书签快照，变化即 `target_confirmation_stale:`。
+    /// - Stage 4（绑定先落盘、书签后写）：直接调 `BookmarkStore::upsert`（防递归死锁），
+    ///   书签失败时完整快照回滚绑定（回滚失败按契约上报 `target_binding_recovery_incomplete:`）。
+    pub async fn bookmarks_upsert_confirmed_target(
+        &self,
+        bookmark: Bookmark,
+    ) -> Result<(), AppError> {
+        // Stage 1: 预检并采集快照，严格在弹窗前释放所有锁。
+        let pending_confirm = {
+            let _gate = self
+                .credential_reference_gate
+                .read()
+                .expect("credential gate poisoned");
+            let slot = self.vault.lock().expect("vault slot poisoned");
+            let VaultSlot::Unlocked { store, index } = &*slot else {
+                return Err(vault_locked_error());
+            };
+            let new_target = CredentialTarget::from_bookmark(&bookmark)
+                .map_err(|e| AppError::Store(format!("invalid target: {e}")))?;
+            if let Some(credential_id) = bookmark.credential_id {
+                if !index.iter().any(|c| c.id == credential_id) {
+                    return Err(AppError::Store(format!(
+                        "credential not found: {credential_id}"
+                    )));
+                }
+                if store.is_host_owned(credential_id) && store.binding_of(credential_id).is_none() {
+                    return Err(AppError::CredentialUse(
+                        CredentialUseDenial::BindingMissing {
+                            credential_id,
+                            reason: BindingMissingReason::RecordMissing,
+                        },
+                    ));
+                }
+                if let Some(owner) = store.owner_of(credential_id)
+                    && owner != bookmark.id
+                {
+                    return Err(AppError::CredentialUse(
+                        CredentialUseDenial::OwnerMismatch {
+                            credential_id,
+                            owner,
+                        },
+                    ));
+                }
+            }
+            match store.binding_for_owner(bookmark.id) {
+                None => None,
+                Some((bound_credential_id, _))
+                    if bookmark.credential_id != Some(bound_credential_id) =>
+                {
+                    None
+                }
+                Some((bound_credential_id, binding)) => match (binding.state, binding.target.clone()) {
+                    (HostBindingState::Confirmed, Some(ref bound_target))
+                        if *bound_target == new_target =>
+                    {
+                        // 崩溃恢复 / 同目标保存：无需弹框。
+                        None
+                    }
+                    (HostBindingState::Confirmed, None) => {
+                        return Err(AppError::CredentialUse(
+                            CredentialUseDenial::BindingMissing {
+                                credential_id: bound_credential_id,
+                                reason: BindingMissingReason::RecordMissing,
+                            },
+                        ));
+                    }
+                    (HostBindingState::Confirmed, Some(old_target)) => {
+                        let credential_name = index
+                            .iter()
+                            .find(|c| c.id == bound_credential_id)
+                            .map(|c| c.name.clone())
+                            .ok_or_else(|| {
+                                AppError::Store(format!(
+                                    "credential not found: {bound_credential_id}"
+                                ))
+                            })?;
+                        let prev_bm_snapshot = self
+                            .bookmarks
+                            .list()
+                            .into_iter()
+                            .find(|b| b.id == bookmark.id)
+                            .map(|b| (b.credential_id, b.host, b.port, b.username));
+                        Some((
+                            bound_credential_id,
+                            binding,
+                            prev_bm_snapshot,
+                            TargetConfirmationRequest {
+                                action: TargetConfirmationAction::Rebind,
+                                credential_id: bound_credential_id,
+                                credential_name,
+                                owner_bookmark_id: bookmark.id,
+                                old_target: Some(old_target),
+                                new_target: new_target.clone(),
+                            },
+                            new_target,
+                        ))
+                    }
+                    (HostBindingState::LegacyUnconfirmed, _) => {
+                        let credential_name = index
+                            .iter()
+                            .find(|c| c.id == bound_credential_id)
+                            .map(|c| c.name.clone())
+                            .ok_or_else(|| {
+                                AppError::Store(format!(
+                                    "credential not found: {bound_credential_id}"
+                                ))
+                            })?;
+                        let prev_bm_snapshot = self
+                            .bookmarks
+                            .list()
+                            .into_iter()
+                            .find(|b| b.id == bookmark.id)
+                            .map(|b| (b.credential_id, b.host, b.port, b.username));
+                        Some((
+                            bound_credential_id,
+                            binding,
+                            prev_bm_snapshot,
+                            TargetConfirmationRequest {
+                                action: TargetConfirmationAction::ConfirmLegacy,
+                                credential_id: bound_credential_id,
+                                credential_name,
+                                owner_bookmark_id: bookmark.id,
+                                old_target: None,
+                                new_target: new_target.clone(),
+                            },
+                            new_target,
+                        ))
+                    }
+                },
+            }
+        };
+
+        // 无绑定 / 切换走 / 已确认同目标：走普通守卫 upsert（不弹框）。
+        let Some((cred_id, expected_binding, prev_bm_snapshot, request, new_target)) =
+            pending_confirm
+        else {
+            return self.upsert_bookmark_validated(bookmark);
+        };
+
+        let audit_action = match request.action {
+            TargetConfirmationAction::Rebind => TargetBindingAuditAction::Rebind,
+            TargetConfirmationAction::ConfirmLegacy => TargetBindingAuditAction::ConfirmLegacy,
+            TargetConfirmationAction::ConvertShared => TargetBindingAuditAction::Convert,
+        };
+        let target_changed = match &request.old_target {
+            Some(old) => old != &new_target,
+            None => prev_bm_snapshot.as_ref().is_some_and(|(_, h, p, u)| {
+                !new_target.matches_parts(h, *p, u)
+            }),
+        };
+
+        // Stage 2: 锁已全部释放；调用异步原生确认（不阻塞执行器、不持锁弹窗）。
+        let confirmation = self.confirmation();
+        let outcome = confirmation.confirm_async(request).await;
+        if outcome != TargetConfirmationOutcome::Accepted {
+            let (denial, audit_result) = map_confirmation_outcome(outcome);
+            log_target_binding_audit(
+                audit_action,
+                audit_result,
+                cred_id,
+                bookmark.id,
+                target_changed,
+                now_unix_millis(),
+            );
+            return Err(AppError::CredentialUse(denial));
+        }
+
+        // Stage 3 & Stage 4: 重新获取 gate.write -> vault，TOCTOU 复核后“绑定先落盘、书签后写”。
+        let _gate = self
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        let mut force_lock = false;
+        let outcome_res: Result<(), AppError> = (|| {
+            let VaultSlot::Unlocked { store, index } = &*slot else {
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Stale,
+                    cred_id,
+                    bookmark.id,
+                    target_changed,
+                    now_unix_millis(),
+                );
+                return Err(AppError::CredentialUse(
+                    CredentialUseDenial::TargetConfirmationStale,
+                ));
+            };
+            if bookmark.credential_id != Some(cred_id)
+                || !index.iter().any(|c| c.id == cred_id)
+                || !store.is_host_owned(cred_id)
+            {
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Stale,
+                    cred_id,
+                    bookmark.id,
+                    target_changed,
+                    now_unix_millis(),
+                );
+                return Err(AppError::CredentialUse(
+                    CredentialUseDenial::TargetConfirmationStale,
+                ));
+            }
+            let current_binding = store.binding_for_owner(bookmark.id);
+            if current_binding != Some((cred_id, expected_binding.clone())) {
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Stale,
+                    cred_id,
+                    bookmark.id,
+                    target_changed,
+                    now_unix_millis(),
+                );
+                return Err(AppError::CredentialUse(
+                    CredentialUseDenial::TargetConfirmationStale,
+                ));
+            }
+            let current_bm_snapshot = self
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == bookmark.id)
+                .map(|b| (b.credential_id, b.host, b.port, b.username));
+            if current_bm_snapshot != prev_bm_snapshot {
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Stale,
+                    cred_id,
+                    bookmark.id,
+                    target_changed,
+                    now_unix_millis(),
+                );
+                return Err(AppError::CredentialUse(
+                    CredentialUseDenial::TargetConfirmationStale,
+                ));
+            }
+
+            // Stage 4a: 保存完整快照，绑定先持久化。
+            let (before_credentials, before_bindings, before_owned) = store.document_snapshot();
+            let at = now_unix_millis();
+            let mutate_res = match expected_binding.state {
+                HostBindingState::Confirmed => {
+                    store.rebind_target(cred_id, bookmark.id, new_target.clone(), Some(at))
+                }
+                HostBindingState::LegacyUnconfirmed => {
+                    store.confirm_legacy_binding(cred_id, bookmark.id, new_target.clone(), Some(at))
+                }
+            };
+            if let Err(e) = mutate_res {
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Failed,
+                    cred_id,
+                    bookmark.id,
+                    target_changed,
+                    at,
+                );
+                return Err(cred_error(e));
+            }
+            if let Err(save_err) = store.save() {
+                log::error!("target_binding_save_failed credential_id={cred_id} error={save_err:?}");
+                let restore_res = if injected_restore_failure() {
+                    Err(CredError::Io(std::io::Error::other(
+                        "injected restore_document failure",
+                    )))
+                } else {
+                    store.restore_document(before_credentials, before_bindings, before_owned)
+                };
+                if let Err(restore_err) = restore_res {
+                    log::error!(
+                        "target_binding_restore_failed credential_id={cred_id} error={restore_err:?}"
+                    );
+                    force_lock = true;
+                }
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Failed,
+                    cred_id,
+                    bookmark.id,
+                    target_changed,
+                    at,
+                );
+                return Err(AppError::CredentialUse(
+                    CredentialUseDenial::TargetBindingSaveFailed,
+                ));
+            }
+            record_confirmed_upsert_step("binding_saved");
+
+            // Stage 4b: 持 gate.write 直接调用 BookmarkStore::upsert（绝不递归调用 upsert_bookmark_validated）。
+            let bm_res = if injected_confirmed_upsert_bookmark_fail() {
+                Err(StoreError::Io(std::io::Error::other(
+                    "injected bookmark upsert failure",
+                )))
+            } else {
+                self.bookmarks.upsert(bookmark.clone())
+            };
+            if let Err(bm_err) = bm_res {
+                log::error!(
+                    "target_binding_bookmark_write_failed credential_id={cred_id} bookmark_id={} error={bm_err:?}",
+                    bookmark.id
+                );
+                let restore_res = if injected_restore_failure() {
+                    Err(CredError::Io(std::io::Error::other(
+                        "injected restore_document failure",
+                    )))
+                } else {
+                    store.restore_document(before_credentials, before_bindings, before_owned)
+                };
+                if let Err(restore_err) = restore_res {
+                    log::error!(
+                        "target_binding_rollback_restore_failed credential_id={cred_id} error={restore_err:?}"
+                    );
+                    force_lock = true;
+                    log_target_binding_audit(
+                        audit_action,
+                        TargetBindingAuditResult::Failed,
+                        cred_id,
+                        bookmark.id,
+                        target_changed,
+                        now_unix_millis(),
+                    );
+                    return Err(AppError::CredentialUse(
+                        CredentialUseDenial::TargetBindingRecoveryIncomplete,
+                    ));
+                }
+                let rollback_save_res = if injected_confirmed_upsert_rollback_save_fail() {
+                    Err(CredError::Io(std::io::Error::other(
+                        "injected rollback save failure",
+                    )))
+                } else {
+                    store.save()
+                };
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Failed,
+                    cred_id,
+                    bookmark.id,
+                    target_changed,
+                    now_unix_millis(),
+                );
+                return match rollback_save_res {
+                    Ok(()) => Err(AppError::CredentialUse(
+                        CredentialUseDenial::TargetBindingNotApplied,
+                    )),
+                    Err(rollback_save_err) => {
+                        log::error!(
+                            "target_binding_rollback_save_failed credential_id={cred_id} error={rollback_save_err:?}"
+                        );
+                        force_lock = true;
+                        Err(AppError::CredentialUse(
+                            CredentialUseDenial::TargetBindingRecoveryIncomplete,
+                        ))
+                    }
+                };
+            }
+            record_confirmed_upsert_step("bookmark_saved");
+            log_target_binding_audit(
+                audit_action,
+                TargetBindingAuditResult::Ok,
+                cred_id,
+                bookmark.id,
+                target_changed,
+                now_unix_millis(),
+            );
+            Ok(())
+        })();
+        if force_lock {
+            *slot = VaultSlot::Locked;
+            *self.service.write().expect("service lock poisoned") = None;
+        }
+        outcome_res
+    }
+
     /// 持凭证库锁的删除实现（[`Self::vault_delete`] 与
     /// [`Self::vault_delete_with_cleanup`] 共用）：store 与索引同步删除，
-    /// 落盘失败回滚两者。调用方必须已持有 `VaultSlot::Unlocked`。
+    /// 落盘失败按完整快照回滚两者。调用方必须已持有 `VaultSlot::Unlocked`。
     fn delete_credential_locked(
         store: &CredentialStore,
         index: &mut Vec<Credential>,
         id: uuid::Uuid,
-    ) -> Result<bool, AppError> {
-        // 快照：完整凭证（含秘密）与 host-owned 绑定必须在删前取，`delete`
-        // 会同时移除两者；落盘失败时按其原样恢复，避免 host-owned 凭证
-        // 回滚成 shared（绑定丢失）。
-        let snapshot = store.all().into_iter().find(|c| c.id == id);
-        let owner = store.owner_of(id);
-        let removed_store = store.delete(id).map_err(cred_error)?;
+    ) -> DeleteOutcome {
+        // 完整快照：保存失败时按原样恢复凭证、绑定与 host_owned 标记。
+        let (before_credentials, before_bindings, before_owned) = store.document_snapshot();
+        let before_index = index.clone();
+        let removed_store = match store.delete(id) {
+            Ok(removed) => removed,
+            Err(e) => return DeleteOutcome::Err(cred_error(e)),
+        };
         let removed_index = index.iter().position(|c| c.id == id).map(|i| index.remove(i));
         let removed = removed_store || removed_index.is_some();
-        if let Err(e) = store.save() {
-            if let Some(credential) = snapshot {
-                let _ = store.add(credential.clone());
-                if !index.iter().any(|c| c.id == id) {
-                    index.push(credential);
+        if let Err(save_err) = store.save() {
+            return match store.restore_document(
+                before_credentials,
+                before_bindings,
+                before_owned,
+            ) {
+                Ok(()) => {
+                    *index = before_index;
+                    DeleteOutcome::Err(cred_error(save_err))
                 }
-            }
-            // 凭证已恢复（或本就存在）后再恢复绑定：bind_owner 要求凭证存在。
-            if let Some(owner) = owner
-                && let Err(bind_err) = store.bind_owner(id, owner)
-            {
-                log::warn!("credential_delete_rollback_bind_failed id={id} error={bind_err:?}");
-            }
-            return Err(cred_error(e));
+                Err(restore_err) => DeleteOutcome::RollbackFailed {
+                    save_err,
+                    restore_err,
+                },
+            };
         }
-        Ok(removed)
+        DeleteOutcome::Ok(removed)
     }
 
     /// 删除凭证（含书签引用清理，S2）：**先**重写书签解除全部引用并落盘，
@@ -1626,7 +2271,7 @@ impl AppState {
             }
         };
         match Self::delete_credential_locked(store, index, id) {
-            Ok(removed) => {
+            DeleteOutcome::Ok(removed) => {
                 log::info!(
                     "credential_delete_cleanup id={id} status=deleted removed={removed} cleared={cleared_bookmarks}"
                 );
@@ -1637,7 +2282,7 @@ impl AppState {
                     error: None,
                 })
             }
-            Err(e) => {
+            DeleteOutcome::Err(e) => {
                 let error = e.to_string();
                 log::info!(
                     "credential_delete_cleanup id={id} status=references_cleared_delete_failed \
@@ -1649,6 +2294,16 @@ impl AppState {
                     status: CredentialDeleteStatus::ReferencesClearedDeleteFailed,
                     error: Some(error),
                 })
+            }
+            DeleteOutcome::RollbackFailed { save_err, restore_err } => {
+                log::error!(
+                    "credential_delete_cleanup_rollback_failed id={id} save_error={save_err:?} restore_error={restore_err:?}"
+                );
+                *slot = VaultSlot::Locked;
+                *self.service.write().expect("service lock poisoned") = None;
+                Err(AppError::Store(format!(
+                    "credential delete failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
+                )))
             }
         }
     }
@@ -1662,9 +2317,14 @@ impl AppState {
             return Err(vault_locked_error());
         };
         let bindings = store.bindings_snapshot();
+        let host_owned = store.host_owned_snapshot();
         Ok(index
             .iter()
-            .map(|c| summary_of(c, bindings.get(&c.id).copied()))
+            .map(|c| {
+                let binding = bindings.get(&c.id);
+                let is_owned = binding.is_some() || host_owned.contains(&c.id);
+                summary_of(c, binding, is_owned)
+            })
             .collect())
     }
 
@@ -1677,25 +2337,42 @@ impl AppState {
     /// 可清，保持原样。
     ///
     /// 调用方必须持 `credential_reference_gate` 写锁 + vault 槽位锁。先快照
-    /// 凭证与绑定，删除后一次保存；保存失败按快照全量回滚内存（凭证、索引
-    /// 与绑定）并返回错误——磁盘仍是清理前状态，可重试。日志只记录数量与
-    /// id，不记录秘密。
+    /// 凭证、绑定与 `host_owned` 标记，删除后一次保存；保存失败按完整快照回滚。
+    /// 若 `restore_document` 本身失败，返回 [`OrphanCleanupError::RollbackFailed`]，
+    /// 由持有槽位与 `AppState` 的调用方锁回 `VaultSlot::Locked` 并清空 `service`。
     pub fn cleanup_orphan_host_bindings(
         store: &CredentialStore,
         index: &mut Vec<Credential>,
         bookmarks: &BookmarkStore,
-    ) -> Result<usize, AppError> {
+    ) -> Result<usize, OrphanCleanupError> {
+        Self::cleanup_orphan_host_bindings_with_backup(store, index, bookmarks, || Ok(None))
+    }
+
+    /// [`Self::cleanup_orphan_host_bindings`] 的内部实现：仅在确认存在无引用孤儿
+    /// 即将删除时调用 `backup_before_write`（空孤儿 no-op 不写备份；备份失败中止
+    /// 且原库与内存不变）。
+    fn cleanup_orphan_host_bindings_with_backup<B>(
+        store: &CredentialStore,
+        index: &mut Vec<Credential>,
+        bookmarks: &BookmarkStore,
+        backup_before_write: B,
+    ) -> Result<usize, OrphanCleanupError>
+    where
+        B: FnOnce() -> Result<Option<String>, AppError>,
+    {
         let bindings = store.bindings_snapshot();
         if bindings.is_empty() {
             return Ok(0);
         }
-        let snapshot = store.all();
+        let (before_credentials, before_bindings, before_owned) = store.document_snapshot();
+        let before_index = index.clone();
         let listed = bookmarks.list();
-        let mut removed: Vec<(Credential, uuid::Uuid)> = Vec::new();
-        for (credential_id, owner) in bindings {
-            let Some(credential) = snapshot.iter().find(|c| c.id == credential_id).cloned() else {
+        let mut to_remove: Vec<(uuid::Uuid, uuid::Uuid)> = Vec::new();
+        for (credential_id, binding) in bindings {
+            let owner = binding.owner_bookmark_id;
+            if !before_credentials.iter().any(|c| c.id == credential_id) {
                 continue;
-            };
+            }
             // 数据安全：只要任一 bookmarks 引用该凭证就跳过清理。owner 正确
             // 引用是正常绑定；owner 已删除/改绑但其他书签仍引用（历史旁路
             // 引用、外部写入）时删除会让该引用指向不存在的凭证，故保留并告警。
@@ -1713,106 +2390,391 @@ impl AppState {
                 }
                 continue;
             }
-            store.delete(credential_id).map_err(cred_error)?;
-            index.retain(|c| c.id != credential_id);
-            removed.push((credential, owner));
+            to_remove.push((credential_id, owner));
         }
-        if removed.is_empty() {
+        if to_remove.is_empty() {
             return Ok(0);
         }
-        if let Err(e) = store.save() {
-            for (credential, owner) in &removed {
-                let _ = store.add(credential.clone());
-                if !index.iter().any(|c| c.id == credential.id) {
-                    index.push(credential.clone());
-                }
-                if let Err(bind_err) = store.bind_owner(credential.id, *owner) {
-                    log::warn!(
-                        "vault_unlock_orphan_rollback_bind_failed id={} error={bind_err:?}",
-                        credential.id
+        let backup_name = backup_before_write().map_err(OrphanCleanupError::Failed)?;
+        let mut removed: Vec<(uuid::Uuid, uuid::Uuid)> = Vec::with_capacity(to_remove.len());
+        for (credential_id, owner) in to_remove {
+            if let Err(e) = store.delete(credential_id) {
+                if let Err(restore_err) =
+                    store.restore_document(before_credentials, before_bindings, before_owned)
+                {
+                    log::error!(
+                        "vault_unlock_orphan_delete_rollback_failed error={e:?} restore_error={restore_err:?}"
                     );
+                    return Err(OrphanCleanupError::RollbackFailed {
+                        save_err: e,
+                        restore_err,
+                    });
                 }
+                *index = before_index;
+                return Err(OrphanCleanupError::Failed(cred_error(e)));
             }
-            return Err(cred_error(e));
+            index.retain(|c| c.id != credential_id);
+            removed.push((credential_id, owner));
         }
-        for (credential, owner) in &removed {
+        if let Err(save_err) = store.save() {
+            if let Err(restore_err) = store.restore_document(
+                before_credentials,
+                before_bindings,
+                before_owned,
+            ) {
+                log::error!(
+                    "vault_unlock_orphan_rollback_failed save_error={save_err:?} restore_error={restore_err:?}"
+                );
+                return Err(OrphanCleanupError::RollbackFailed {
+                    save_err,
+                    restore_err,
+                });
+            }
+            *index = before_index;
+            return Err(OrphanCleanupError::Failed(cred_error(save_err)));
+        }
+        for (credential_id, owner) in &removed {
             log::info!(
-                "vault_unlock orphan_host_owned_removed id={} owner={owner}",
-                credential.id
+                "vault_unlock orphan_host_owned_removed id={credential_id} owner={owner} backup={}",
+                backup_name.as_deref().unwrap_or("none")
             );
         }
         Ok(removed.len())
     }
 
-    /// 把既有共享凭证转为 host-owned（H2）：bookmark 必须存在且引用该凭证、
-    /// 该凭证仅此一台引用、凭证尚未 host-owned。只加绑定（不复制秘密、不改
-    /// credential_id），保存失败时移除刚写入的绑定（磁盘仍是 shared）。
-    ///
-    /// 幂等：凭证已是同一 owner 的 host-owned 时直接返回现有 summary（成功），
-    /// 重复提交不会报“already host-owned”；owner 不同仍拒绝。
-    pub fn vault_convert_to_host(
+    /// 孤儿 host-owned 清理的锁回封装：持 `gate.write -> vault` 调用
+    /// [`Self::cleanup_orphan_host_bindings_with_backup`]；仅在确认存在无引用孤儿
+    /// 即将删除时写前创建 `vault.json.bak-orphan-<unix_ms>[-<n>]` 备份（备份失败
+    /// 立即中止且原库不变）；若回滚本身失败则锁回 `VaultSlot::Locked` 并清空
+    /// `service`（fail closed）。
+    pub fn vault_cleanup_orphan_host_bindings(&self) -> Result<usize, AppError> {
+        self.vault_cleanup_orphan_host_bindings_with(|| {
+            let vault_path = self.data_dir.join("vault.json");
+            let backup_bytes = std::fs::read(&vault_path)?;
+            let unix_ms = now_unix_millis() as u128;
+            let name = write_prefixed_backup_new(
+                &self.data_dir,
+                "vault.json.bak-orphan-",
+                unix_ms,
+                &backup_bytes,
+            )?;
+            Ok(Some(name))
+        })
+    }
+
+    /// [`Self::vault_cleanup_orphan_host_bindings`] 内部实现（供测试注入写前备份钩子）。
+    fn vault_cleanup_orphan_host_bindings_with<B>(
         &self,
-        id: uuid::Uuid,
-        owner_bookmark_id: uuid::Uuid,
-    ) -> Result<CredentialSummary, AppError> {
-        // 与书签写入/凭证删除共享生命周期域锁：转换期间不允许并发改写引用。
+        backup_before_write: B,
+    ) -> Result<usize, AppError>
+    where
+        B: FnOnce() -> Result<Option<String>, AppError>,
+    {
         let _gate = self
             .credential_reference_gate
             .write()
             .expect("credential gate poisoned");
-        let slot = self.vault.lock().expect("vault slot poisoned");
-        let VaultSlot::Unlocked { store, index } = &*slot else {
-            return Err(vault_locked_error());
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        let outcome = {
+            let VaultSlot::Unlocked { store, index } = &mut *slot else {
+                return Err(vault_locked_error());
+            };
+            Self::cleanup_orphan_host_bindings_with_backup(
+                store,
+                index,
+                &self.bookmarks,
+                backup_before_write,
+            )
         };
-        let credential = index
-            .iter()
-            .find(|c| c.id == id)
-            .cloned()
-            .ok_or_else(|| AppError::Store(format!("credential {id} not found")))?;
-        let bookmarks = self.bookmarks.list();
-        let owner_bookmark = bookmarks
-            .iter()
-            .find(|b| b.id == owner_bookmark_id)
-            .ok_or_else(|| AppError::Store(format!("bookmark {owner_bookmark_id} not found")))?;
-        if owner_bookmark.credential_id != Some(id) {
-            return Err(AppError::Store(format!(
-                "credential {id} is not bound to bookmark {owner_bookmark_id}"
-            )));
+        match outcome {
+            Ok(removed) => Ok(removed),
+            Err(OrphanCleanupError::Failed(e)) => Err(e),
+            Err(OrphanCleanupError::RollbackFailed {
+                save_err,
+                restore_err,
+            }) => {
+                *slot = VaultSlot::Locked;
+                *self.service.write().expect("service lock poisoned") = None;
+                Err(AppError::Store(format!(
+                    "orphan cleanup failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
+                )))
+            }
         }
-        if let Some(existing_owner) = store.owner_of(id) {
-            if existing_owner != owner_bookmark_id {
+    }
+
+    /// 把既有共享凭证转为 host-owned（H2 / SEC-1 §8.2、M-T2-7 三阶段 + 原生确认）：
+    ///
+    /// - Stage 1（持 `gate.read -> vault`，读取快照后立刻释放锁）：
+    ///   1. 先校验 `is_host_owned`/`binding_of(id)`：
+    ///      - marker-only → `credential_binding_missing:`；
+    ///      - 已绑定其他 owner → `credential_owner_mismatch:`；
+    ///      - 已绑定同一 owner 且 `Confirmed` → 幂等返回 summary，不弹框；
+    ///      - 已绑定同一 owner 且 `LegacyUnconfirmed` → 走 `ConfirmLegacy` 确认流程（不被
+    ///        `credential_for_owner(owner).is_none()` 误挡）；
+    ///   2. 未绑定时校验 `store.credential_for_owner(owner_bookmark_id).is_none()`（否则
+    ///      前置报 `host_owner_taken:`，避免弹完框才失败）；
+    ///   3. 校验 owner 书签存在、`credential_id == Some(id)`、引用数 == 1、目标合法。
+    /// - Stage 2（无锁）：经 `ConfirmationService::confirm_async` 调原生确认，完整映射错误码。
+    /// - Stage 3（重新持 `gate.write -> vault`）：TOCTOU 复核；变化即 `target_confirmation_stale:`。
+    /// - Stage 4：保存前取 `document_snapshot()`，调用 `convert_to_host` / `confirm_legacy_binding`
+    ///   并落盘；保存失败完整快照回滚（若回滚失败则锁回 `VaultSlot::Locked` 并清空 `service`）。
+    pub async fn vault_convert_to_host(
+        &self,
+        id: uuid::Uuid,
+        owner_bookmark_id: uuid::Uuid,
+    ) -> Result<CredentialSummary, AppError> {
+        // Stage 1: 预检与快照（严格释放锁后再弹原生确认）。
+        let (credential, target, is_legacy_confirm) = {
+            let _gate = self
+                .credential_reference_gate
+                .read()
+                .expect("credential gate poisoned");
+            let slot = self.vault.lock().expect("vault slot poisoned");
+            let VaultSlot::Unlocked { store, index } = &*slot else {
+                return Err(vault_locked_error());
+            };
+            let credential = index
+                .iter()
+                .find(|c| c.id == id)
+                .cloned()
+                .ok_or_else(|| AppError::Store(format!("credential {id} not found")))?;
+
+            // 先检查凭证自身绑定状态，防止 LegacyUnconfirmed 同 owner 被 credential_for_owner 误挡。
+            if store.is_host_owned(id) && store.binding_of(id).is_none() {
+                return Err(AppError::CredentialUse(
+                    CredentialUseDenial::BindingMissing {
+                        credential_id: id,
+                        reason: BindingMissingReason::RecordMissing,
+                    },
+                ));
+            }
+            let is_legacy_confirm = if let Some(existing_binding) = store.binding_of(id) {
+                if existing_binding.owner_bookmark_id != owner_bookmark_id {
+                    return Err(AppError::CredentialUse(
+                        CredentialUseDenial::OwnerMismatch {
+                            credential_id: id,
+                            owner: existing_binding.owner_bookmark_id,
+                        },
+                    ));
+                }
+                if existing_binding.state == HostBindingState::Confirmed {
+                    // 幂等：同一 owner 已确认，不弹框直接返回。
+                    return Ok(summary_of(&credential, Some(&existing_binding), true));
+                }
+                true
+            } else {
+                // M-T2-7: 仅对未绑定共享凭证校验 owner 未被其他凭证占用（弹框前拦截）。
+                if store.credential_for_owner(owner_bookmark_id).is_some() {
+                    return Err(AppError::Store(format!(
+                        "host_owner_taken: bookmark {owner_bookmark_id} already owns a credential"
+                    )));
+                }
+                false
+            };
+
+            let bookmarks = self.bookmarks.list();
+            let owner_bookmark = bookmarks
+                .iter()
+                .find(|b| b.id == owner_bookmark_id)
+                .ok_or_else(|| AppError::Store(format!("bookmark {owner_bookmark_id} not found")))?;
+            if owner_bookmark.credential_id != Some(id) {
                 return Err(AppError::Store(format!(
-                    "credential {id} is host-owned by another bookmark"
+                    "credential {id} is not bound to bookmark {owner_bookmark_id}"
                 )));
             }
-            // 幂等成功：同一 owner 重复转换不改任何状态（磁盘已 host-owned）。
-            return Ok(summary_of(&credential, Some(existing_owner)));
+            let reference_count = bookmarks
+                .iter()
+                .filter(|b| b.credential_id == Some(id))
+                .count();
+            if reference_count != 1 {
+                return Err(AppError::Store(format!(
+                    "credential {id} is referenced by {reference_count} bookmark(s); \
+                     host-owned conversion requires exactly 1"
+                )));
+            }
+            let target = CredentialTarget::from_bookmark(owner_bookmark)
+                .map_err(|e| AppError::Store(format!("invalid target: {e}")))?;
+            (credential, target, is_legacy_confirm)
+        };
+
+        let (confirm_action, audit_action) = if is_legacy_confirm {
+            (
+                TargetConfirmationAction::ConfirmLegacy,
+                TargetBindingAuditAction::ConfirmLegacy,
+            )
+        } else {
+            (
+                TargetConfirmationAction::ConvertShared,
+                TargetBindingAuditAction::Convert,
+            )
+        };
+
+        // Stage 2: 无锁调用异步原生确认。
+        let request = TargetConfirmationRequest {
+            action: confirm_action,
+            credential_id: id,
+            credential_name: credential.name.clone(),
+            owner_bookmark_id,
+            old_target: None,
+            new_target: target.clone(),
+        };
+        let confirmation = self.confirmation();
+        let outcome = confirmation.confirm_async(request).await;
+        if outcome != TargetConfirmationOutcome::Accepted {
+            let (denial, audit_result) = map_confirmation_outcome(outcome);
+            log_target_binding_audit(
+                audit_action,
+                audit_result,
+                id,
+                owner_bookmark_id,
+                false,
+                now_unix_millis(),
+            );
+            return Err(AppError::CredentialUse(denial));
         }
-        let reference_count = bookmarks
-            .iter()
-            .filter(|b| b.credential_id == Some(id))
-            .count();
-        if reference_count != 1 {
+
+        // Stage 3 & Stage 4: 重新加 gate.write -> vault 做 TOCTOU 复核并落盘。
+        let _gate = self
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        let mut rollback_failure = None;
+        let result: Result<CredentialSummary, AppError> = {
+            let VaultSlot::Unlocked { store, index } = &*slot else {
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Stale,
+                    id,
+                    owner_bookmark_id,
+                    false,
+                    now_unix_millis(),
+                );
+                return Err(AppError::CredentialUse(
+                    CredentialUseDenial::TargetConfirmationStale,
+                ));
+            };
+            if !index.iter().any(|c| c.id == id) {
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Stale,
+                    id,
+                    owner_bookmark_id,
+                    false,
+                    now_unix_millis(),
+                );
+                return Err(AppError::CredentialUse(
+                    CredentialUseDenial::TargetConfirmationStale,
+                ));
+            }
+            let state_still_matches = if is_legacy_confirm {
+                matches!(
+                    store.binding_of(id),
+                    Some(b)
+                        if b.owner_bookmark_id == owner_bookmark_id
+                            && b.state == HostBindingState::LegacyUnconfirmed
+                )
+            } else {
+                !store.is_host_owned(id)
+                    && store.binding_of(id).is_none()
+                    && store.credential_for_owner(owner_bookmark_id).is_none()
+            };
+            let bookmarks = self.bookmarks.list();
+            let owner_bm = bookmarks.iter().find(|b| b.id == owner_bookmark_id);
+            let ref_count = bookmarks
+                .iter()
+                .filter(|b| b.credential_id == Some(id))
+                .count();
+            let target_still_matches = owner_bm
+                .filter(|b| b.credential_id == Some(id))
+                .and_then(|b| CredentialTarget::from_bookmark(b).ok())
+                .is_some_and(|t| t == target);
+            if !state_still_matches || ref_count != 1 || !target_still_matches {
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Stale,
+                    id,
+                    owner_bookmark_id,
+                    false,
+                    now_unix_millis(),
+                );
+                return Err(AppError::CredentialUse(
+                    CredentialUseDenial::TargetConfirmationStale,
+                ));
+            }
+
+            let (before_credentials, before_bindings, before_owned) = store.document_snapshot();
+            let at = now_unix_millis();
+            let apply_res = if is_legacy_confirm {
+                store.confirm_legacy_binding(id, owner_bookmark_id, target.clone(), Some(at))
+            } else {
+                store.convert_to_host(id, owner_bookmark_id, target.clone(), Some(at))
+            };
+            if let Err(e) = apply_res {
+                log_target_binding_audit(
+                    audit_action,
+                    TargetBindingAuditResult::Failed,
+                    id,
+                    owner_bookmark_id,
+                    false,
+                    at,
+                );
+                return Err(cred_error(e));
+            }
+            let confirmed_binding = HostBinding::confirmed(owner_bookmark_id, target, Some(at))
+                .expect("validated target constructs confirmed binding");
+            match store.save() {
+                Ok(()) => {
+                    log_target_binding_audit(
+                        audit_action,
+                        TargetBindingAuditResult::Ok,
+                        id,
+                        owner_bookmark_id,
+                        false,
+                        at,
+                    );
+                    Ok(summary_of(&credential, Some(&confirmed_binding), true))
+                }
+                Err(save_err) => {
+                    log_target_binding_audit(
+                        audit_action,
+                        TargetBindingAuditResult::Failed,
+                        id,
+                        owner_bookmark_id,
+                        false,
+                        at,
+                    );
+                    match store.restore_document(
+                        before_credentials,
+                        before_bindings,
+                        before_owned,
+                    ) {
+                        Ok(()) => Err(cred_error(save_err)),
+                        Err(restore_err) => {
+                            rollback_failure = Some((save_err, restore_err));
+                            Err(AppError::Store("credential convert rollback failed".into()))
+                        }
+                    }
+                }
+            }
+        };
+        if let Some((save_err, restore_err)) = rollback_failure {
+            log::error!(
+                "credential_convert_rollback_failed id={id} save_error={save_err:?} restore_error={restore_err:?}"
+            );
+            *slot = VaultSlot::Locked;
+            *self.service.write().expect("service lock poisoned") = None;
             return Err(AppError::Store(format!(
-                "credential {id} is referenced by {reference_count} bookmark(s); \
-                 host-owned conversion requires exactly 1"
+                "credential convert failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
             )));
         }
-        store
-            .convert_to_host(id, owner_bookmark_id)
-            .map_err(cred_error)?;
-        if let Err(e) = store.save() {
-            // 回滚：内存绑定撤销，保持“磁盘 shared / 内存 shared”一致。
-            store.unbind(id);
-            return Err(cred_error(e));
-        }
-        Ok(summary_of(&credential, Some(owner_bookmark_id)))
+        result
     }
 
     /// 删除某主机的 host-owned 凭证（H2b 删除主机后调用）：按 owner 绑定找到
-    /// 凭证，删除凭证 + 索引项 + 绑定并落盘。无绑定返回 false。任一书签（不限
+    /// 凭证，删除凭证 + 索引项 + 绑定 + 标记并落盘。无绑定返回 false。任一书签（不限
     /// owner 自身）仍引用此凭证时拒绝——避免留下悬空引用，先删/解除引用再清理。
-    /// 保存失败时按保存前快照恢复凭证与绑定，调用方可重试。
+    /// 保存失败时按完整快照回滚（若回滚本身失败则锁回 `VaultSlot::Locked` 并清空 `service`）。
     pub fn vault_delete_owned_for_bookmark(
         &self,
         bookmark_id: uuid::Uuid,
@@ -1822,47 +2784,337 @@ impl AppState {
             .write()
             .expect("credential gate poisoned");
         let mut slot = self.vault.lock().expect("vault slot poisoned");
+        let mut rollback_failure = None;
+        let result: Result<bool, AppError> = {
+            let VaultSlot::Unlocked { store, index } = &mut *slot else {
+                return Err(vault_locked_error());
+            };
+            let Some(id) = store.credential_for_owner(bookmark_id) else {
+                return Ok(false);
+            };
+            // 引用检查覆盖全部书签：owner 书签之外的旁路引用（直接 upsert 绕过
+            // 校验、或历史遗留）同样必须阻止删除，否则会制造悬空 credential_id。
+            let referenced = self
+                .bookmarks
+                .list()
+                .iter()
+                .filter(|b| b.credential_id == Some(id))
+                .count();
+            if referenced > 0 {
+                return Err(AppError::Store(format!(
+                    "host-owned credential is still referenced by {referenced} host(s); \
+                     delete or unlink the host(s) first"
+                )));
+            }
+            let (before_credentials, before_bindings, before_owned) = store.document_snapshot();
+            let before_index = index.clone();
+            store.delete(id).map_err(cred_error)?;
+            index.retain(|c| c.id != id);
+            match store.save() {
+                Ok(()) => Ok(true),
+                Err(save_err) => {
+                    match store.restore_document(
+                        before_credentials,
+                        before_bindings,
+                        before_owned,
+                    ) {
+                        Ok(()) => {
+                            *index = before_index;
+                            Err(cred_error(save_err))
+                        }
+                        Err(restore_err) => {
+                            rollback_failure = Some((save_err, restore_err));
+                            Err(AppError::Store(
+                                "owned credential delete rollback failed".into(),
+                            ))
+                        }
+                    }
+                }
+            }
+        };
+        if let Some((save_err, restore_err)) = rollback_failure {
+            log::error!(
+                "owned_delete_rollback_failed bookmark_id={bookmark_id} save_error={save_err:?} restore_error={restore_err:?}"
+            );
+            *slot = VaultSlot::Locked;
+            *self.service.write().expect("service lock poisoned") = None;
+            return Err(AppError::Store(format!(
+                "owned credential delete failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
+            )));
+        }
+        result
+    }
+
+    /// SEC-1 §8.6 / F-8 只读诊断：返回惰性绑定/标记、marker-only 缺失绑定与孤儿存活绑定。
+    /// 锁序严格为 `vault -> bookmarks`；输出仅含 id/name/owner/引用书签 id，不含目标值或秘密。
+    pub fn vault_diagnose_bindings(&self) -> Result<VaultBindingDiagnostics, AppError> {
+        let (bindings, host_owned, cred_names) = {
+            let slot = self.vault.lock().expect("vault slot poisoned");
+            let VaultSlot::Unlocked { store, index } = &*slot else {
+                return Err(vault_locked_error());
+            };
+            let names: HashMap<uuid::Uuid, String> =
+                index.iter().map(|c| (c.id, c.name.clone())).collect();
+            (store.bindings_snapshot(), store.host_owned_snapshot(), names)
+        };
+        let bookmarks = self.bookmarks.list();
+        let bookmark_ids: HashSet<uuid::Uuid> = bookmarks.iter().map(|b| b.id).collect();
+        let mut refs_by_cred: HashMap<uuid::Uuid, Vec<uuid::Uuid>> = HashMap::new();
+        for bookmark in &bookmarks {
+            if let Some(cid) = bookmark.credential_id {
+                refs_by_cred.entry(cid).or_default().push(bookmark.id);
+            }
+        }
+        for ids in refs_by_cred.values_mut() {
+            ids.sort();
+        }
+
+        let mut inert_bindings = Vec::new();
+        let mut missing_owned = Vec::new();
+        let mut orphan_bindings = Vec::new();
+
+        for (cred_id, binding) in &bindings {
+            if !cred_names.contains_key(cred_id) {
+                inert_bindings.push(InertBindingDiagnostic {
+                    credential_id: *cred_id,
+                    owner_bookmark_id: Some(binding.owner_bookmark_id),
+                    kind: "inert_binding",
+                });
+                continue;
+            }
+            let owner_exists = bookmark_ids.contains(&binding.owner_bookmark_id);
+            let referencing_bookmark_ids = refs_by_cred.get(cred_id).cloned().unwrap_or_default();
+            if !owner_exists || referencing_bookmark_ids.is_empty() {
+                orphan_bindings.push(OrphanBindingDiagnostic {
+                    credential_id: *cred_id,
+                    owner_bookmark_id: binding.owner_bookmark_id,
+                    owner_exists,
+                    referencing_bookmark_ids,
+                });
+            }
+        }
+
+        for cred_id in &host_owned {
+            if bindings.contains_key(cred_id) {
+                continue;
+            }
+            if let Some(name) = cred_names.get(cred_id) {
+                let referencing_bookmark_ids =
+                    refs_by_cred.get(cred_id).cloned().unwrap_or_default();
+                missing_owned.push(MissingOwnedDiagnostic {
+                    credential_id: *cred_id,
+                    name: name.clone(),
+                    referencing_bookmark_ids,
+                });
+            } else {
+                inert_bindings.push(InertBindingDiagnostic {
+                    credential_id: *cred_id,
+                    owner_bookmark_id: None,
+                    kind: "inert_marker",
+                });
+            }
+        }
+
+        inert_bindings.sort_by_key(|d| (d.kind, d.credential_id));
+        missing_owned.sort_by_key(|d| d.credential_id);
+        orphan_bindings.sort_by_key(|d| d.credential_id);
+
+        Ok(VaultBindingDiagnostics {
+            inert_bindings,
+            missing_owned,
+            orphan_bindings,
+        })
+    }
+
+    /// SEC-1 §8.6 / F-8 显式清理惰性绑定/标记：
+    /// - `ids` 为空时直接返回 `Ok(0)`（不备份、不写盘）；
+    /// - 按 `gate.write -> vault` 加锁，**先全量校验**所有 id 均为 inert
+    ///   （不存在于凭证库，且存在于 `host_bindings` 或 `host_owned`）；拒绝任何存活/共享凭证；
+    /// - 写前以 `create_new` + `-<n>` 冲突后缀创建 `vault.json.bak-inert-<unix_ms>[-<n>]`
+    ///   （失败立即中止）；
+    /// - 执行 `remove_inert_bindings` + `save`（失败完整快照回滚；回滚失败锁回 `Locked`）。
+    pub fn vault_cleanup_inert_bindings(&self, ids: Vec<uuid::Uuid>) -> Result<usize, AppError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let _gate = self
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
+        let mut rollback_failure = None;
+        let result: Result<usize, AppError> = {
+            let VaultSlot::Unlocked { store, .. } = &mut *slot else {
+                return Err(vault_locked_error());
+            };
+            let (before_credentials, before_bindings, before_owned) = store.document_snapshot();
+            for id in &ids {
+                if before_credentials.iter().any(|c| c.id == *id) {
+                    return Err(AppError::Store(format!(
+                        "cannot remove binding for existing credential {id}"
+                    )));
+                }
+                if !before_bindings.contains_key(id) && !before_owned.contains(id) {
+                    return Err(AppError::Store(format!(
+                        "binding {id} is not an inert record"
+                    )));
+                }
+            }
+            let vault_path = self.data_dir.join("vault.json");
+            let backup_bytes = std::fs::read(&vault_path)?;
+            let unix_ms = now_unix_millis() as u128;
+            let backup_name = write_prefixed_backup_new(
+                &self.data_dir,
+                "vault.json.bak-inert-",
+                unix_ms,
+                &backup_bytes,
+            )?;
+            let removed = store.remove_inert_bindings(&ids).map_err(cred_error)?;
+            match store.save() {
+                Ok(()) => {
+                    log::info!(
+                        "vault_cleanup_inert_bindings status=ok removed={removed} backup={backup_name}"
+                    );
+                    Ok(removed)
+                }
+                Err(save_err) => {
+                    match store.restore_document(
+                        before_credentials,
+                        before_bindings,
+                        before_owned,
+                    ) {
+                        Ok(()) => Err(cred_error(save_err)),
+                        Err(restore_err) => {
+                            rollback_failure = Some((save_err, restore_err));
+                            Err(AppError::Store("inert binding cleanup rollback failed".into()))
+                        }
+                    }
+                }
+            }
+        };
+        if let Some((save_err, restore_err)) = rollback_failure {
+            log::error!(
+                "vault_cleanup_inert_rollback_failed save_error={save_err:?} restore_error={restore_err:?}"
+            );
+            *slot = VaultSlot::Locked;
+            *self.service.write().expect("service lock poisoned") = None;
+            return Err(AppError::Store(format!(
+                "inert binding cleanup failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
+            )));
+        }
+        result
+    }
+
+    /// SEC-1 §8.6 / F-8 显式删除 marker-only 的 `missing` host-owned 凭证：
+    /// - 锁序严格为 `gate.write -> vault -> bookmarks`；
+    /// - 仅允许凭证存在且 `is_host_owned(id) && binding_of(id).is_none()`；
+    /// - 写前以 `create_new` + `-<n>` 冲突后缀创建 `vault.json.bak-missing-<unix_ms>[-<n>]`
+    ///   （失败立即中止，书签与凭证库不变）；
+    /// - 先清理所有书签引用（失败返回 `ReferencesNotCleared`），再删除凭证与 marker 并 `save`
+    ///   （失败完整快照回滚并返回 `ReferencesClearedDeleteFailed`；回滚失败锁回 `Locked`）。
+    pub fn vault_delete_missing_owned(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<CredentialDeleteResult, AppError> {
+        self.vault_delete_missing_owned_with(
+            id,
+            write_prefixed_backup_new,
+            |bookmarks, cred_id| bookmarks.clear_credential(cred_id),
+            Self::delete_credential_locked,
+        )
+    }
+
+    /// [`Self::vault_delete_missing_owned`] 内部实现（供测试注入各阶段失败，生产直接委托）。
+    fn vault_delete_missing_owned_with<B, C, D>(
+        &self,
+        id: uuid::Uuid,
+        write_backup: B,
+        clear_refs: C,
+        delete_locked: D,
+    ) -> Result<CredentialDeleteResult, AppError>
+    where
+        B: FnOnce(&Path, &str, u128, &[u8]) -> std::io::Result<String>,
+        C: FnOnce(&BookmarkStore, uuid::Uuid) -> Result<usize, StoreError>,
+        D: FnOnce(&CredentialStore, &mut Vec<Credential>, uuid::Uuid) -> DeleteOutcome,
+    {
+        let _gate = self
+            .credential_reference_gate
+            .write()
+            .expect("credential gate poisoned");
+        let mut slot = self.vault.lock().expect("vault slot poisoned");
         let VaultSlot::Unlocked { store, index } = &mut *slot else {
             return Err(vault_locked_error());
         };
-        let Some(id) = store.credential_for_owner(bookmark_id) else {
-            return Ok(false);
-        };
-        // 引用检查覆盖全部书签：owner 书签之外的旁路引用（直接 upsert 绕过
-        // 校验、或历史遗留）同样必须阻止删除，否则会制造悬空 credential_id。
-        let referenced = self
-            .bookmarks
-            .list()
-            .iter()
-            .filter(|b| b.credential_id == Some(id))
-            .count();
-        if referenced > 0 {
+        if !index.iter().any(|c| c.id == id) {
+            return Err(AppError::Store(format!("credential {id} not found")));
+        }
+        if !store.is_host_owned(id) || store.binding_of(id).is_some() {
             return Err(AppError::Store(format!(
-                "host-owned credential is still referenced by {referenced} host(s); \
-                 delete or unlink the host(s) first"
+                "credential {id} is not a missing-binding host-owned credential"
             )));
         }
-        // 保存前完整快照：凭证本体不依赖索引（索引可能缺项），绑定按 owner
-        // 恢复；索引仅在原本存在时插回，避免重复项。
-        let snapshot = store.all().into_iter().find(|c| c.id == id);
-        let had_index_entry = index.iter().any(|c| c.id == id);
-        if had_index_entry {
-            index.retain(|c| c.id != id);
-        }
-        store.delete(id).map_err(cred_error)?;
-        if let Err(e) = store.save() {
-            if let Some(credential) = snapshot {
-                let _ = store.add(credential.clone());
-                if had_index_entry {
-                    index.push(credential);
-                }
+        let vault_path = self.data_dir.join("vault.json");
+        let backup_bytes = std::fs::read(&vault_path)?;
+        let unix_ms = now_unix_millis() as u128;
+        let backup_name = write_backup(
+            &self.data_dir,
+            "vault.json.bak-missing-",
+            unix_ms,
+            &backup_bytes,
+        )?;
+        let cleared_bookmarks = match clear_refs(&self.bookmarks, id) {
+            Ok(cleared) => cleared,
+            Err(e) => {
+                let error = e.to_string();
+                log::info!(
+                    "vault_delete_missing_owned id={id} status=references_not_cleared cleared=0 backup={backup_name}"
+                );
+                return Ok(CredentialDeleteResult {
+                    removed: false,
+                    cleared_bookmarks: 0,
+                    status: CredentialDeleteStatus::ReferencesNotCleared,
+                    error: Some(error),
+                });
             }
-            if let Err(bind_err) = store.bind_owner(id, bookmark_id) {
-                log::warn!("owned_delete_rollback_bind_failed id={id} error={bind_err:?}");
+        };
+        match delete_locked(store, index, id) {
+            DeleteOutcome::Ok(removed) => {
+                log::info!(
+                    "vault_delete_missing_owned id={id} status=deleted removed={removed} cleared={cleared_bookmarks} backup={backup_name}"
+                );
+                Ok(CredentialDeleteResult {
+                    removed,
+                    cleared_bookmarks,
+                    status: CredentialDeleteStatus::Deleted,
+                    error: None,
+                })
             }
-            return Err(cred_error(e));
+            DeleteOutcome::Err(e) => {
+                let error = e.to_string();
+                log::info!(
+                    "vault_delete_missing_owned id={id} status=references_cleared_delete_failed cleared={cleared_bookmarks} backup={backup_name}"
+                );
+                Ok(CredentialDeleteResult {
+                    removed: false,
+                    cleared_bookmarks,
+                    status: CredentialDeleteStatus::ReferencesClearedDeleteFailed,
+                    error: Some(error),
+                })
+            }
+            DeleteOutcome::RollbackFailed {
+                save_err,
+                restore_err,
+            } => {
+                log::error!(
+                    "vault_delete_missing_owned_rollback_failed id={id} save_error={save_err:?} restore_error={restore_err:?}"
+                );
+                *slot = VaultSlot::Locked;
+                *self.service.write().expect("service lock poisoned") = None;
+                Err(AppError::Store(format!(
+                    "missing owned credential delete failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
+                )))
+            }
         }
-        Ok(true)
     }
 
     /// known_hosts 存取器（与会话层共用同一路径与进程内串行化锁）。
@@ -1889,6 +3141,62 @@ impl AppState {
     }
 }
 
+/// 凭证新增时的 `owner_bookmark_id` ↔ `target` 一致性与目标合法性校验（SEC-1 §8.1）。
+pub(crate) fn validate_credential_owner_target(
+    owner_bookmark_id: Option<uuid::Uuid>,
+    target: Option<CredentialTarget>,
+) -> Result<Option<(uuid::Uuid, CredentialTarget)>, AppError> {
+    match (owner_bookmark_id, target) {
+        (None, None) => Ok(None),
+        (Some(owner), Some(target)) => {
+            target
+                .validate()
+                .map_err(|e| AppError::Store(format!("invalid target: {e}")))?;
+            Ok(Some((owner, target)))
+        }
+        (Some(_), None) => Err(AppError::Store(
+            "target_required: host-owned credential requires target".into(),
+        )),
+        (None, Some(_)) => Err(AppError::Store(
+            "invalid target: shared credential must not specify target".into(),
+        )),
+    }
+}
+
+/// 惰性绑定/标记诊断项（不含目标值或秘密）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InertBindingDiagnostic {
+    pub credential_id: uuid::Uuid,
+    pub owner_bookmark_id: Option<uuid::Uuid>,
+    /// `"inert_binding" | "inert_marker"`。
+    pub kind: &'static str,
+}
+
+/// marker-only 的缺失绑定诊断项（不含目标值或秘密，仅含显示名称）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissingOwnedDiagnostic {
+    pub credential_id: uuid::Uuid,
+    pub name: String,
+    pub referencing_bookmark_ids: Vec<uuid::Uuid>,
+}
+
+/// 孤儿存活绑定诊断项（owner 书签不存在或无任何书签引用；不含目标值或秘密）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OrphanBindingDiagnostic {
+    pub credential_id: uuid::Uuid,
+    pub owner_bookmark_id: uuid::Uuid,
+    pub owner_exists: bool,
+    pub referencing_bookmark_ids: Vec<uuid::Uuid>,
+}
+
+/// `vault_diagnose_bindings` 只读诊断结果（SEC-1 §8.6 / F-8）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VaultBindingDiagnostics {
+    pub inert_bindings: Vec<InertBindingDiagnostic>,
+    pub missing_owned: Vec<MissingOwnedDiagnostic>,
+    pub orphan_bindings: Vec<OrphanBindingDiagnostic>,
+}
+
 /// 凭证列表项：名称 + 认证类别名（图签/台账"认证"列展示），无秘密字段。
 #[derive(Debug, Serialize)]
 pub struct CredentialSummary {
@@ -1901,12 +3209,60 @@ pub struct CredentialSummary {
     /// H2 归属："shared" | "host"。host-owned 凭证随主机管理，
     /// 不出现在凭证库用户管理面（H2b 过滤）。
     pub scope: &'static str,
-    /// host-owned 时为 owner 主机 id；shared 为 None。
+    /// host-owned 时为 owner 主机 id；shared 或 missing 为 None。
     pub owner_bookmark_id: Option<uuid::Uuid>,
+    /// SEC-1：`confirmed` 时为绑定目标快照；其余为 None。
+    pub bound_target: Option<CredentialTarget>,
+    /// SEC-1：`"confirmed" | "legacy_unconfirmed" | "missing"`；shared 为 None。
+    pub binding_state: Option<&'static str>,
 }
 
-/// 凭证 → summary（`owner` 来自 store 的 host_bindings；不含秘密）。
-fn summary_of(credential: &Credential, owner: Option<uuid::Uuid>) -> CredentialSummary {
+/// `cleanup_orphan_host_bindings` 的错误区分：回滚本身失败时必须由持有槽位与
+/// `AppState` 的调用方锁回 `VaultSlot::Locked` 并清空 `service`。
+#[derive(Debug)]
+pub enum OrphanCleanupError {
+    Failed(AppError),
+    RollbackFailed {
+        save_err: CredError,
+        restore_err: CredError,
+    },
+}
+
+/// `delete_credential_locked` 返回：区分正常结果、普通错误与“回滚本身失败”
+/// （后者要求调用方锁回 `VaultSlot::Locked` 并清空 `service`）。
+enum DeleteOutcome {
+    Ok(bool),
+    Err(AppError),
+    RollbackFailed {
+        save_err: CredError,
+        restore_err: CredError,
+    },
+}
+
+/// 凭证 → summary（`binding`/`is_host_owned` 来自 store 的绑定与标记；不含秘密）。
+fn summary_of(
+    credential: &Credential,
+    binding: Option<&HostBinding>,
+    is_host_owned: bool,
+) -> CredentialSummary {
+    let (scope, owner_bookmark_id, bound_target, binding_state) = match (binding, is_host_owned) {
+        (Some(b), _) => match b.state {
+            HostBindingState::Confirmed => (
+                "host",
+                Some(b.owner_bookmark_id),
+                b.target.clone(),
+                Some("confirmed"),
+            ),
+            HostBindingState::LegacyUnconfirmed => (
+                "host",
+                Some(b.owner_bookmark_id),
+                None,
+                Some("legacy_unconfirmed"),
+            ),
+        },
+        (None, true) => ("host", None, None, Some("missing")),
+        (None, false) => ("shared", None, None, None),
+    };
     CredentialSummary {
         id: credential.id,
         name: credential.name.clone(),
@@ -1918,8 +3274,10 @@ fn summary_of(credential: &Credential, owner: Option<uuid::Uuid>) -> CredentialS
             CredentialKind::Password { .. } => None,
             CredentialKind::Key { passphrase, .. } => Some(passphrase.is_some()),
         },
-        scope: if owner.is_some() { "host" } else { "shared" },
-        owner_bookmark_id: owner,
+        scope,
+        owner_bookmark_id,
+        bound_target,
+        binding_state,
     }
 }
 
@@ -1934,6 +3292,10 @@ pub struct VaultStatus {
     /// passphrase 呈现——解锁尝试返回 corrupt/io，保持既有损坏语义（不误导
     /// 前端进入创建流）。
     pub key_source: &'static str,
+    /// SEC-1 F-9：已解锁且磁盘仍为 v1（下次任何保存将备份并单向升级为 v2）。
+    pub upgrade_pending: bool,
+    /// SEC-1 F-9：已解锁时为加载/当前 schema 版本；锁定/缺失为 None。
+    pub schema_version: Option<u32>,
 }
 
 /// 首字节嗅探原语：`Ok(true)`=机器信封（首字节 `{`）；`Ok(false)`=口令库
@@ -2109,6 +3471,38 @@ pub fn vault_delete_backup(
     state.vault_delete_backup(&name)
 }
 
+/// SEC-1 F-8：只读诊断绑定异常（惰性绑定/标记、marker-only、孤儿存活绑定）。
+#[tauri::command]
+pub fn vault_diagnose_bindings(
+    state: State<'_, AppState>,
+) -> Result<VaultBindingDiagnostics, AppError> {
+    state.vault_diagnose_bindings()
+}
+
+/// SEC-1 F-8：注册的孤儿 host-owned 清理薄封装（内部按 `gate.write -> vault` 加锁）。
+#[tauri::command]
+pub fn cleanup_orphan_host_bindings(state: State<'_, AppState>) -> Result<usize, AppError> {
+    state.vault_cleanup_orphan_host_bindings()
+}
+
+/// SEC-1 F-8：显式清理惰性绑定/标记（全量校验 + `bak-inert-*` 备份 + 完整快照回滚）。
+#[tauri::command]
+pub fn vault_cleanup_inert_bindings(
+    ids: Vec<uuid::Uuid>,
+    state: State<'_, AppState>,
+) -> Result<usize, AppError> {
+    state.vault_cleanup_inert_bindings(ids)
+}
+
+/// SEC-1 F-8：显式删除 marker-only 的 `missing` host-owned 凭证（`bak-missing-*` 备份 + 清引用 + 完整快照回滚）。
+#[tauri::command]
+pub fn vault_delete_missing_owned(
+    id: uuid::Uuid,
+    state: State<'_, AppState>,
+) -> Result<CredentialDeleteResult, AppError> {
+    state.vault_delete_missing_owned(id)
+}
+
 /// 启动恢复通知（G2-01）：损坏书签被隔离时返回 `{ backupFile, backupPath }`，
 /// 否则返回 null；只读，不删除备份。
 #[tauri::command]
@@ -2142,10 +3536,7 @@ pub fn known_hosts_reset(state: State<'_, AppState>) -> Result<(), AppError> {
     state.known_hosts_reset()
 }
 
-// —— vault 文件级助手（age 落盘格式契约与 tk_core credentials 一致） ——
-
-/// 命令层镜像的文档格式版本（与 core `VaultDoc` 契约一致）。
-const VAULT_SCHEMA_VERSION: u32 = 1;
+// —— vault 文件级助手（直接复用 core `VaultDocument` 与 `VAULT_SCHEMA_VERSION`） ——
 
 /// 重建备份文件名前缀（后缀为 UNIX 毫秒，冲突时追加 `-<n>`）。
 const VAULT_BACKUP_PREFIX: &str = "vault.json.bak-";
@@ -2163,41 +3554,6 @@ struct BookmarksFileDoc {
     groups: Vec<Group>,
 }
 
-fn default_schema_version() -> u32 {
-    VAULT_SCHEMA_VERSION
-}
-
-/// 与 tk_core `credentials::VaultDoc` 相同的落盘形态。`VaultDoc` 为 core 私有
-/// 类型；磁盘契约是稳定面（serde 字段名 + `Vec<Credential>` 序列化），此处
-/// 按契约镜像读取，不改动 core。
-///
-/// `schema_version` 缺失按 1；读到 0 或 >1 拒绝（旧客户端不得静默丢字段）。
-/// `host_bindings` 同为核心文档字段：迁移必须原样重包，否则遗留库的
-/// host-owned 绑定会被静默丢弃（凭证退化为 shared）。旧文档缺该字段时默认空。
-///
-/// `deny_unknown_fields`：v1 契约之外出现未知字段即拒绝（迁移不得静默丢弃）。
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VaultFileDoc {
-    #[serde(default = "default_schema_version")]
-    schema_version: u32,
-    #[serde(default)]
-    credentials: Vec<Credential>,
-    #[serde(default)]
-    host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
-}
-
-/// 版本校验：仅接受 1..=当前版本（缺字段已由 serde 默认 1）；0 与 >1 均拒绝。
-fn ensure_supported_schema(doc: &VaultFileDoc) -> Result<(), CredError> {
-    if !(1..=VAULT_SCHEMA_VERSION).contains(&doc.schema_version) {
-        return Err(CredError::Corrupt(format!(
-            "unsupported vault version {}",
-            doc.schema_version
-        )));
-    }
-    Ok(())
-}
-
 /// age scrypt 口令身份。
 fn scrypt_identity(password: &str) -> age::scrypt::Identity {
     age::scrypt::Identity::new(SecretString::from(password.to_owned()))
@@ -2212,16 +3568,16 @@ fn map_age_decrypt_error(e: age::DecryptError) -> CredError {
     }
 }
 
-/// 以口令解密磁盘 `vault.json` 并解析为文档（真实 KDF + 版本校验）。
-fn decrypt_vault_doc(path: &Path, password: &str) -> Result<VaultFileDoc, CredError> {
+/// 以口令解密磁盘 `vault.json` 并解析为 core `VaultDocument`（真实 KDF + 归一与校验）。
+fn decrypt_vault_doc(path: &Path, password: &str) -> Result<VaultDocument, CredError> {
     let ciphertext = std::fs::read(path)?;
     let plaintext = Zeroizing::new(
         age::decrypt(&scrypt_identity(password), &ciphertext).map_err(map_age_decrypt_error)?,
     );
     // 载荷解析失败 → 固定短语（明文源自文件内容，serde 文本会回显未知字段名）。
-    let doc: VaultFileDoc = serde_json::from_slice(&plaintext)
+    let mut doc: VaultDocument = serde_json::from_slice(&plaintext)
         .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
-    ensure_supported_schema(&doc)?;
+    doc.normalize_and_validate()?;
     Ok(doc)
 }
 
@@ -2230,14 +3586,17 @@ fn decrypt_vault_doc(path: &Path, password: &str) -> Result<VaultFileDoc, CredEr
 /// 只有 age 的文件钥匙解包失败（`DecryptionFailed`）才视为“非遗留库”并返回
 /// `Ok(None)`；截断/MAC/header/IO 等其他解密错误按损坏/IO 分类，绝不冒充口令错误。
 ///
-/// 载荷存在性校验先于严格反序列化（`VaultFileDoc` 的 serde default 不能把
-/// `{}` 当成空库）：
+/// 载荷存在性校验先于严格反序列化：
 /// - 明文必须是 JSON object；
 /// - `credentials` 必须存在且为数组；
 /// - `host_bindings` 缺省或为 object；
+/// - `host_owned` 缺省或为数组；
 /// - 未知顶层字段在结构校验后由 `deny_unknown_fields` 拒绝（corrupt）。
-///   任一结构缺失 → `Ok(None)`（不判遗留、不写盘）。
-fn legacy_vault_doc(path: &Path) -> Result<Option<VaultFileDoc>, CredError> {
+///   任一结构缺失/类型错误 → `Ok(None)`（不判遗留、不写盘）。
+///
+/// 返回 `(doc, original_schema_version)`：在覆写 `doc.schema_version = VAULT_SCHEMA_VERSION`
+/// 之前提取并保留原始版本，供 `vault_migrate_legacy` 传入 `ensure_v2_upgrade_backup`。
+fn legacy_vault_doc(path: &Path) -> Result<Option<(VaultDocument, u32)>, CredError> {
     let ciphertext = std::fs::read(path)?;
     let plaintext = match age::decrypt(&scrypt_identity(""), &ciphertext) {
         Ok(plaintext) => plaintext,
@@ -2261,60 +3620,41 @@ fn legacy_vault_doc(path: &Path) -> Result<Option<VaultFileDoc>, CredError> {
         Some(value) if value.is_object() => {}
         Some(_) => return Ok(None),
     }
-    // 严格反序列化失败（未知顶层字段）→ 固定短语，不回显文件内容。
-    let mut doc: VaultFileDoc = serde_json::from_slice(&plaintext)
+    match object.get("host_owned") {
+        None => {}
+        Some(value) if value.is_array() => {}
+        Some(_) => return Ok(None),
+    }
+    // 严格反序列化失败（未知顶层字段/非法绑定形态）→ 固定短语，不回显文件内容。
+    let mut doc: VaultDocument = serde_json::from_slice(&plaintext)
         .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
-    ensure_supported_schema(&doc)?;
-    // 旧文档缺字段（默认 1）统一按当前版本重包写盘。
+    // 在覆写 schema_version 前先提取保留原始版本（严禁提前覆写跳过 D3 强制备份）。
+    let original_schema_version = doc.schema_version;
+    doc.normalize_and_validate()?;
     doc.schema_version = VAULT_SCHEMA_VERSION;
-    Ok(Some(doc))
+    Ok(Some((doc, original_schema_version)))
 }
 
-/// 磁盘解密文档与内存集合/绑定是否一致（G1-04）。
-///
-/// 凭证按 id 排序后序列化逐字节比较（不得只比数量）；绑定按
-/// `(credential_id, owner)` 排序比较。序列化失败按不一致处理（fail closed）。
-fn disk_document_matches_memory(doc: &VaultFileDoc, store: &CredentialStore) -> bool {
-    let mut disk_credentials = doc.credentials.clone();
-    let mut memory_credentials = store.all();
-    disk_credentials.sort_by_key(|credential| credential.id);
-    memory_credentials.sort_by_key(|credential| credential.id);
-
-    let mut disk_bindings: Vec<(uuid::Uuid, uuid::Uuid)> = doc
-        .host_bindings
-        .iter()
-        .map(|(credential_id, owner)| (*credential_id, *owner))
-        .collect();
-    let mut memory_bindings: Vec<(uuid::Uuid, uuid::Uuid)> =
-        store.bindings_snapshot().into_iter().collect();
-    disk_bindings.sort_unstable();
-    memory_bindings.sort_unstable();
-    if disk_bindings != memory_bindings {
-        return false;
-    }
-
-    match (
-        serde_json::to_vec(&disk_credentials),
-        serde_json::to_vec(&memory_credentials),
-    ) {
-        (Ok(disk), Ok(memory)) => disk == memory,
-        _ => false,
-    }
+/// 磁盘解密文档与内存集合/完整绑定/`host_owned` 标记是否一致（复用 core 单一实现）。
+fn disk_document_matches_memory(doc: &VaultDocument, store: &CredentialStore) -> bool {
+    doc.disk_matches_memory(store)
 }
 
-/// 以新口令重加密并原子写入文档（迁移/重建入口）。
-fn write_vault_doc(path: &Path, doc: &VaultFileDoc, password: &str) -> Result<(), CredError> {
-    // 借用视图：统一写当前 schema_version，不复制凭证秘密。
+/// 以新口令重加密并原子写入 v2 文档（迁移入口）。
+fn write_vault_doc(path: &Path, doc: &VaultDocument, password: &str) -> Result<(), CredError> {
+    // 借用视图：统一写当前 VAULT_SCHEMA_VERSION (2)，不复制凭证秘密。
     #[derive(Serialize)]
-    struct VaultFileDocRef<'a> {
+    struct VaultDocRef<'a> {
         schema_version: u32,
         credentials: &'a [Credential],
-        host_bindings: &'a HashMap<uuid::Uuid, uuid::Uuid>,
+        host_bindings: &'a HashMap<uuid::Uuid, tk_core::credentials::HostBinding>,
+        host_owned: &'a BTreeSet<uuid::Uuid>,
     }
-    let doc_ref = VaultFileDocRef {
+    let doc_ref = VaultDocRef {
         schema_version: VAULT_SCHEMA_VERSION,
         credentials: &doc.credentials,
         host_bindings: &doc.host_bindings,
+        host_owned: &doc.host_owned,
     };
     let json = Zeroizing::new(serde_json::to_vec(&doc_ref)?);
 
@@ -2449,6 +3789,64 @@ fn write_backup_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// 以 `create_new` + `-<n>` 冲突后缀创建指定前缀的备份文件（`bak-inert-*` / `bak-missing-*` / `bak-orphan-*`）；
+/// 刷盘完成后返回备份文件名，失败时尽力清理半截文件。
+fn write_prefixed_backup_new(
+    dir: &Path,
+    prefix: &str,
+    unix_ms: u128,
+    bytes: &[u8],
+) -> std::io::Result<String> {
+    if injected_backup_failure() {
+        return Err(std::io::Error::other("injected backup write failure"));
+    }
+    write_prefixed_backup_new_with(dir, prefix, unix_ms, bytes, |file, data| {
+        file.write_all(data).and_then(|()| file.sync_all())
+    })
+}
+
+/// [`write_prefixed_backup_new`] 内部实现（供测试注入写盘半截失败以验证 `create_new` 清理）。
+fn write_prefixed_backup_new_with<F>(
+    dir: &Path,
+    prefix: &str,
+    unix_ms: u128,
+    bytes: &[u8],
+    write_fn: F,
+) -> std::io::Result<String>
+where
+    F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+{
+    let mut attempt = 0u32;
+    loop {
+        let name = if attempt == 0 {
+            format!("{prefix}{unix_ms}")
+        } else {
+            format!("{prefix}{unix_ms}-{attempt}")
+        };
+        let path = dir.join(&name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = write_fn(&mut file, bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok(name);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt = attempt
+                    .checked_add(1)
+                    .ok_or_else(|| std::io::Error::other("backup suffix overflow"))?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// 隔离损坏的 `bookmarks.json`：原样重命名为 `bookmarks.json.bak-<unix_ms>`
 ///（冲突追加 `-<n>`，不覆盖既有备份）；返回备份文件名。重命名失败即启动失败。
 fn isolate_corrupt_bookmarks(dir: &Path, path: &Path) -> std::io::Result<String> {
@@ -2480,7 +3878,75 @@ thread_local! {
     /// 置位时模拟“书签清理失败后从 vault 备份恢复旧库失败”。
     static INJECT_RESTORE_FAILURE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// 置位时模拟守卫 upsert 中书签原子写失败（R18）。
+    static INJECT_CONFIRMED_UPSERT_BOOKMARK_FAIL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// 置位时模拟守卫 upsert 中绑定回滚 save 失败（R18）。
+    static INJECT_CONFIRMED_UPSERT_ROLLBACK_SAVE_FAIL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// 记录守卫 upsert 写入顺序步骤（R14）。
+    static CONFIRMED_UPSERT_STEPS: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// 将 `TargetConfirmationOutcome` 映射到稳定错误码与审计结果。
+fn map_confirmation_outcome(
+    outcome: TargetConfirmationOutcome,
+) -> (CredentialUseDenial, TargetBindingAuditResult) {
+    match outcome {
+        TargetConfirmationOutcome::Rejected => (
+            CredentialUseDenial::TargetConfirmationCancelled,
+            TargetBindingAuditResult::Cancelled,
+        ),
+        TargetConfirmationOutcome::Busy => (
+            CredentialUseDenial::TargetConfirmationInProgress,
+            TargetBindingAuditResult::Denied,
+        ),
+        TargetConfirmationOutcome::Unavailable => (
+            CredentialUseDenial::TargetConfirmationUnavailable,
+            TargetBindingAuditResult::Denied,
+        ),
+        TargetConfirmationOutcome::RequiresForeground => (
+            CredentialUseDenial::TargetConfirmationRequiresForeground,
+            TargetBindingAuditResult::Denied,
+        ),
+        TargetConfirmationOutcome::TargetNotDisplayable => (
+            CredentialUseDenial::TargetConfirmationTargetNotDisplayable,
+            TargetBindingAuditResult::NotDisplayable,
+        ),
+        TargetConfirmationOutcome::Accepted => {
+            unreachable!("accepted confirmation outcome handled before mapping")
+        }
+    }
+}
+
+#[cfg(test)]
+fn injected_confirmed_upsert_bookmark_fail() -> bool {
+    INJECT_CONFIRMED_UPSERT_BOOKMARK_FAIL.with(|cell| cell.get())
+}
+
+#[cfg(not(test))]
+fn injected_confirmed_upsert_bookmark_fail() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn injected_confirmed_upsert_rollback_save_fail() -> bool {
+    INJECT_CONFIRMED_UPSERT_ROLLBACK_SAVE_FAIL.with(|cell| cell.get())
+}
+
+#[cfg(not(test))]
+fn injected_confirmed_upsert_rollback_save_fail() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn record_confirmed_upsert_step(step: &'static str) {
+    CONFIRMED_UPSERT_STEPS.with(|steps| steps.borrow_mut().push(step));
+}
+
+#[cfg(not(test))]
+fn record_confirmed_upsert_step(_step: &'static str) {}
 
 #[cfg(test)]
 fn injected_backup_failure() -> bool {
@@ -2772,53 +4238,87 @@ pub enum ConnectionTestAuth {
     },
 }
 
-/// H2b-1：`connection_test` 使用已有凭证前校验 host-owned owner 上下文。
+/// SEC-1 §9.1：`connection_test` 的 host-owned 绑定与目标校验（步骤 2–9）。
 ///
-/// - 共享凭证（`owner=None`）不受限；
-/// - host-owned 凭证（`owner=Some`）只允许其 owner 书签使用：`bookmark_id`
-///   必须与 owner 一致；
-/// - 无法取得 owner 上下文（`bookmark_id=None`）时 host-owned 一律拒绝
-///   （fail closed）。
+/// 顺序：
+/// 2. `is_host_owned == false` → 共享凭证（放行，SEC-2 范围）；
+/// 3. `owner` 或 `binding` 任一缺失 → `credential_binding_missing:`；
+/// 4. `bookmark_id != Some(owner)` → `credential_owner_mismatch:`；
+/// 5. 加载 owner 书签；不存在 → `credential_binding_missing:`（owner 书签不存在）；
+/// 6. `bookmark.credential_id != Some(id)` → `credential_not_referenced:`（F1-R3）；
+/// 7. `state != Confirmed || target.is_none()` → `credential_binding_unconfirmed:`；
+/// 8. 请求参数 `(host, port, username)` != 绑定目标 → `credential_target_mismatch:`；
+/// 9. 书签当前目标 != 绑定目标 → `credential_target_mismatch:`。
 ///
-/// 纯判定：不读取秘密、不触碰网络；拒绝文案不含秘密或 owner 映射。
-fn ensure_connection_test_credential_owner(
-    credential_id: uuid::Uuid,
-    owner: Option<uuid::Uuid>,
-    bookmark_id: Option<uuid::Uuid>,
-) -> Result<(), AppError> {
-    match owner {
-        Some(owner) if bookmark_id != Some(owner) => Err(AppError::Store(format!(
-            "credential {credential_id} is host-owned; connection test requires its owning bookmark"
-        ))),
-        _ => Ok(()),
-    }
+/// 纯判定（通过闭包按需加载书签，确保共享/跨 owner 不触碰书签锁，且锁序恒为
+/// `vault -> bookmarks`）；不读取索引/秘密，不触碰网络。
+struct ConnectionTestTarget<'a> {
+    host: &'a str,
+    port: u16,
+    username: &'a str,
 }
 
-/// H2b-1 F1：host-owned 凭证的测试目标必须属于其 owner 书签。
-///
-/// `bookmark` 为按 `bookmark_id` 从后端书签存储加载的结果：host-owned 凭证
-/// 要求书签存在，且命令参数 host/port/username 与书签完全一致；共享凭证
-/// （`owner=None`）保持现状不要求书签。纯判定，不读取秘密、不触碰网络。
-fn ensure_connection_test_credential_target(
+fn ensure_connection_test_credential_binding<F>(
     credential_id: uuid::Uuid,
+    is_host_owned: bool,
     owner: Option<uuid::Uuid>,
-    bookmark: Option<&Bookmark>,
-    host: &str,
-    port: u16,
-    username: &str,
-) -> Result<(), AppError> {
-    if owner.is_none() {
+    binding: Option<&HostBinding>,
+    bookmark_id: Option<uuid::Uuid>,
+    load_owner_bookmark: F,
+    target: ConnectionTestTarget<'_>,
+) -> Result<(), AppError>
+where
+    F: FnOnce(uuid::Uuid) -> Option<Bookmark>,
+{
+    if !is_host_owned {
         return Ok(());
     }
-    let bookmark = bookmark.ok_or_else(|| {
-        AppError::Store(format!(
-            "credential {credential_id} is host-owned; its bookmark was not found"
-        ))
-    })?;
-    if bookmark.host != host || bookmark.port != port || bookmark.username != username {
-        return Err(AppError::Store(format!(
-            "credential {credential_id} is host-owned; connection test target does not match its bookmark"
-        )));
+    let (Some(owner), Some(binding)) = (owner, binding) else {
+        return Err(AppError::CredentialUse(
+            CredentialUseDenial::BindingMissing {
+                credential_id,
+                reason: BindingMissingReason::RecordMissing,
+            },
+        ));
+    };
+    if bookmark_id != Some(owner) {
+        return Err(AppError::CredentialUse(CredentialUseDenial::OwnerMismatch {
+            credential_id,
+            owner,
+        }));
+    }
+    let bookmark = load_owner_bookmark(owner).ok_or(AppError::CredentialUse(
+        CredentialUseDenial::BindingMissing {
+            credential_id,
+            reason: BindingMissingReason::OwnerBookmarkNotFound,
+        },
+    ))?;
+    if bookmark.credential_id != Some(credential_id) {
+        return Err(AppError::CredentialUse(CredentialUseDenial::NotReferenced {
+            credential_id,
+            bookmark_id: owner,
+        }));
+    }
+    let Some(bound_target) = binding
+        .target
+        .as_ref()
+        .filter(|_| binding.state == HostBindingState::Confirmed)
+    else {
+        return Err(AppError::CredentialUse(
+            CredentialUseDenial::BindingUnconfirmed { credential_id },
+        ));
+    };
+    if bound_target.validate().is_err()
+        || !bound_target.matches_parts(target.host, target.port, target.username)
+    {
+        return Err(AppError::CredentialUse(
+            CredentialUseDenial::TargetMismatch { credential_id },
+        ));
+    }
+    if !bound_target.matches_parts(&bookmark.host, bookmark.port, &bookmark.username) {
+        return Err(AppError::CredentialUse(
+            CredentialUseDenial::TargetMismatch { credential_id },
+        ));
     }
     Ok(())
 }
@@ -2931,31 +4431,29 @@ async fn connection_test_with_state(
             let VaultSlot::Unlocked { store, index } = &*slot else {
                 return Err(vault_locked_error());
             };
+            // SEC-1 §9.1：锁序严格 vault -> bookmarks；索引查找与材料转换必须在
+            // 全部绑定/引用/状态/目标校验通过之后（确保 F1-R3 与 F2 顺序契约）。
+            let is_host_owned = store.is_host_owned(*id);
             let owner = store.owner_of(*id);
-            // H2b-1：取秘密/解密前先校验 owner；跨主机 host-owned 结构化拒绝，
-            // 不进入凭证查找、材料转换与连接阶段。
-            ensure_connection_test_credential_owner(*id, owner, *bookmark_id)?;
-            // H2b-1 F1：host-owned 凭证还须绑定到 owner 书签的主机。锁序为
-            // vault → bookmarks（与既有 gate → vault → bookmarks 一致；
-            // list 内部只短暂获取文档锁，不跨 await）。
-            let bookmark = if owner.is_some() {
-                (*bookmark_id).and_then(|wanted| {
+            let binding = store.binding_of(*id);
+            ensure_connection_test_credential_binding(
+                *id,
+                is_host_owned,
+                owner,
+                binding.as_ref(),
+                *bookmark_id,
+                |wanted| {
                     state
                         .bookmarks
                         .list()
                         .into_iter()
                         .find(|bookmark| bookmark.id == wanted)
-                })
-            } else {
-                None
-            };
-            ensure_connection_test_credential_target(
-                *id,
-                owner,
-                bookmark.as_ref(),
-                &host,
-                port,
-                &username,
+                },
+                ConnectionTestTarget {
+                    host: &host,
+                    port,
+                    username: &username,
+                },
             )?;
             let credential = index
                 .iter()
@@ -3095,10 +4593,19 @@ mod connection_test_owner_tests {
         state.bookmarks.upsert(bookmark).expect("install bookmark");
     }
 
+    fn target(host: &str, port: u16, username: &str) -> CredentialTarget {
+        CredentialTarget {
+            host: host.to_string(),
+            port,
+            username: username.to_string(),
+        }
+    }
+
     /// 直接装配已解锁槽位（免主口令 KDF/落盘），返回临时目录与状态。
-    fn unlocked_state(
+    fn unlocked_state_with_bindings(
         credentials: Vec<Credential>,
-        bindings: Vec<(uuid::Uuid, uuid::Uuid)>,
+        host_bindings: HashMap<uuid::Uuid, HostBinding>,
+        host_owned: BTreeSet<uuid::Uuid>,
     ) -> (std::path::PathBuf, AppState) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3112,7 +4619,10 @@ mod connection_test_owner_tests {
         let store = CredentialStore::from_decrypted_machine(
             &dir.join("vault.json"),
             credentials.clone(),
-            bindings.into_iter().collect::<HashMap<_, _>>(),
+            host_bindings,
+            host_owned,
+            VAULT_SCHEMA_VERSION,
+            true,
         );
         let state = AppState::init(&dir).expect("init state");
         *state.vault.lock().expect("vault slot poisoned") = VaultSlot::Unlocked {
@@ -3122,107 +4632,215 @@ mod connection_test_owner_tests {
         (dir, state)
     }
 
-    /// owner 判定矩阵：跨 owner 拒绝、owner 匹配允许、共享允许、host-owned
+    /// 便捷夹具：将绑定装配为已确认（matching `10.0.0.8:22/ops`）。
+    fn unlocked_state(
+        credentials: Vec<Credential>,
+        bindings: Vec<(uuid::Uuid, uuid::Uuid)>,
+    ) -> (std::path::PathBuf, AppState) {
+        let host_bindings = bindings
+            .into_iter()
+            .map(|(credential_id, owner)| {
+                (
+                    credential_id,
+                    HostBinding::confirmed(owner, target("10.0.0.8", 22, "ops"), Some(1))
+                        .expect("confirmed"),
+                )
+            })
+            .collect();
+        unlocked_state_with_bindings(credentials, host_bindings, BTreeSet::new())
+    }
+
+    /// R1: owner 判定矩阵：跨 owner 拒绝、owner 匹配允许、共享允许、host-owned
     /// 缺上下文拒绝。
     #[test]
     fn credential_owner_matrix() {
         let credential = uid(1);
         let owner = uid(2);
         let other = uid(3);
+        let bm = owned_bookmark(owner, credential, "10.0.0.8", 22, "ops");
+        let binding =
+            HostBinding::confirmed(owner, target("10.0.0.8", 22, "ops"), Some(1)).unwrap();
 
-        let err = ensure_connection_test_credential_owner(credential, Some(owner), Some(other))
-            .expect_err("cross-owner host-owned credential must be rejected");
+        let err = ensure_connection_test_credential_binding(
+            credential,
+            true,
+            Some(owner),
+            Some(&binding),
+            Some(other),
+            |_| Some(bm.clone()),
+            ConnectionTestTarget {
+                host: "10.0.0.8",
+                port: 22,
+                username: "ops",
+            },
+        )
+        .expect_err("cross-owner host-owned credential must be rejected");
         assert!(
-            err.to_string().contains("host-owned"),
-            "denial keeps the host-owned reason: {err}"
+            err.to_string().starts_with("credential_owner_mismatch:"),
+            "denial uses stable prefix: {err}"
         );
 
-        ensure_connection_test_credential_owner(credential, Some(owner), Some(owner))
-            .expect("owner bookmark may use its host-owned credential");
+        ensure_connection_test_credential_binding(
+            credential,
+            true,
+            Some(owner),
+            Some(&binding),
+            Some(owner),
+            |_| Some(bm.clone()),
+            ConnectionTestTarget {
+                host: "10.0.0.8",
+                port: 22,
+                username: "ops",
+            },
+        )
+        .expect("owner bookmark may use its host-owned credential");
 
-        ensure_connection_test_credential_owner(credential, None, None)
-            .expect("shared credential needs no bookmark context");
-        ensure_connection_test_credential_owner(credential, None, Some(other))
-            .expect("shared credential is usable from any bookmark");
+        ensure_connection_test_credential_binding(
+            credential,
+            false,
+            None,
+            None,
+            None,
+            |_| panic!("shared credential must not load bookmarks"),
+            ConnectionTestTarget {
+                host: "elsewhere.example",
+                port: 1,
+                username: "anyone",
+            },
+        )
+        .expect("shared credential needs no bookmark context");
+        ensure_connection_test_credential_binding(
+            credential,
+            false,
+            None,
+            None,
+            Some(other),
+            |_| panic!("shared credential must not load bookmarks"),
+            ConnectionTestTarget {
+                host: "elsewhere.example",
+                port: 1,
+                username: "anyone",
+            },
+        )
+        .expect("shared credential is usable from any bookmark");
 
-        let err = ensure_connection_test_credential_owner(credential, Some(owner), None)
-            .expect_err("host-owned credential without bookmark context must be rejected");
+        let err = ensure_connection_test_credential_binding(
+            credential,
+            true,
+            Some(owner),
+            Some(&binding),
+            None,
+            |_| panic!("missing bookmark_id must reject before loading bookmarks"),
+            ConnectionTestTarget {
+                host: "10.0.0.8",
+                port: 22,
+                username: "ops",
+            },
+        )
+        .expect_err("host-owned credential without bookmark context must be rejected");
         assert!(
-            err.to_string().contains("host-owned"),
-            "denial keeps the host-owned reason: {err}"
+            err.to_string().starts_with("credential_owner_mismatch:"),
+            "denial uses stable prefix: {err}"
         );
     }
 
-    /// F1 目标绑定矩阵：host-owned 要求书签存在且 host/port/username 完全
-    /// 一致；共享凭证不受书签与目标限制。
+    /// R2: F1 目标绑定矩阵：请求参数与书签当前目标任一与绑定快照不一致 →
+    /// `credential_target_mismatch:`；owner 书签不存在 → `credential_binding_missing:`。
     #[test]
     fn credential_target_matrix() {
         let credential = uid(4);
         let owner = uid(5);
         let bookmark = owned_bookmark(owner, credential, "10.0.0.8", 22, "ops");
+        let binding =
+            HostBinding::confirmed(owner, target("10.0.0.8", 22, "ops"), Some(1)).unwrap();
 
-        ensure_connection_test_credential_target(
+        ensure_connection_test_credential_binding(
             credential,
+            true,
             Some(owner),
-            Some(&bookmark),
-            "10.0.0.8",
-            22,
-            "ops",
+            Some(&binding),
+            Some(owner),
+            |_| Some(bookmark.clone()),
+            ConnectionTestTarget {
+                host: "10.0.0.8",
+                port: 22,
+                username: "ops",
+            },
         )
         .expect("matching owner bookmark target is allowed");
 
+        // 请求参数不一致
         for (label, host, port, username) in [
             ("host", "10.0.0.9", 22, "ops"),
             ("port", "10.0.0.8", 2222, "ops"),
             ("username", "10.0.0.8", 22, "root"),
         ] {
-            let err = ensure_connection_test_credential_target(
+            let err = ensure_connection_test_credential_binding(
                 credential,
+                true,
                 Some(owner),
-                Some(&bookmark),
-                host,
-                port,
-                username,
+                Some(&binding),
+                Some(owner),
+                |_| Some(bookmark.clone()),
+                ConnectionTestTarget {
+                    host,
+                    port,
+                    username,
+                },
             )
-            .expect_err("target mismatch must be rejected");
+            .expect_err("request target mismatch must be rejected");
+            let text = err.to_string();
             assert!(
-                err.to_string().contains("does not match its bookmark"),
-                "{label} mismatch keeps the target denial reason: {err}"
+                text.starts_with("credential_target_mismatch:"),
+                "{label} mismatch uses stable prefix: {text}"
+            );
+            assert!(
+                !text.contains(host) && !text.contains("10.0.0.8"),
+                "error must not echo target: {text}"
             );
         }
 
-        let err = ensure_connection_test_credential_target(
+        // 书签被篡改（请求参数仍匹配绑定，但书签目标已改写）
+        let tampered = owned_bookmark(owner, credential, "evil.invalid", 22, "ops");
+        let err = ensure_connection_test_credential_binding(
             credential,
+            true,
             Some(owner),
-            None,
-            "10.0.0.8",
-            22,
-            "ops",
+            Some(&binding),
+            Some(owner),
+            |_| Some(tampered),
+            ConnectionTestTarget {
+                host: "10.0.0.8",
+                port: 22,
+                username: "ops",
+            },
+        )
+        .expect_err("tampered bookmark target must be rejected");
+        assert!(
+            err.to_string().starts_with("credential_target_mismatch:"),
+            "got {err}"
+        );
+        assert!(!err.to_string().contains("evil.invalid"));
+
+        // owner 书签不存在
+        let err = ensure_connection_test_credential_binding(
+            credential,
+            true,
+            Some(owner),
+            Some(&binding),
+            Some(owner),
+            |_| None,
+            ConnectionTestTarget {
+                host: "10.0.0.8",
+                port: 22,
+                username: "ops",
+            },
         )
         .expect_err("host-owned credential without a bookmark must be rejected");
         assert!(
-            err.to_string().contains("bookmark was not found"),
-            "missing bookmark keeps its reason: {err}"
+            err.to_string().starts_with("credential_binding_missing:"),
+            "missing bookmark uses stable prefix: {err}"
         );
-
-        ensure_connection_test_credential_target(
-            credential,
-            None,
-            None,
-            "elsewhere.example",
-            1,
-            "anyone",
-        )
-        .expect("shared credential ignores bookmark binding");
-        ensure_connection_test_credential_target(
-            credential,
-            None,
-            Some(&bookmark),
-            "elsewhere.example",
-            1,
-            "anyone",
-        )
-        .expect("shared credential ignores a supplied bookmark");
     }
 
     /// 线协议：`bookmarkId` 为 camelCase 可选字段；省略时按 None 处理。
@@ -3291,7 +4909,7 @@ mod connection_test_owner_tests {
 
         let text = err.to_string();
         assert!(
-            text.contains("host-owned"),
+            text.starts_with("credential_owner_mismatch:"),
             "owner denial expected, got {text}"
         );
         assert!(
@@ -3331,7 +4949,7 @@ mod connection_test_owner_tests {
 
         let text = err.to_string();
         assert!(
-            text.contains("host-owned"),
+            text.starts_with("credential_owner_mismatch:"),
             "owner denial expected, got {text}"
         );
         assert!(
@@ -3377,7 +4995,7 @@ mod connection_test_owner_tests {
 
             let text = err.to_string();
             assert!(
-                text.contains("does not match its bookmark"),
+                text.starts_with("credential_target_mismatch:"),
                 "target denial expected, got {text}"
             );
             assert!(
@@ -3419,7 +5037,7 @@ mod connection_test_owner_tests {
 
         let text = err.to_string();
         assert!(
-            text.contains("bookmark was not found"),
+            text.starts_with("credential_binding_missing:"),
             "missing bookmark denial expected, got {text}"
         );
         assert!(
@@ -3465,7 +5083,8 @@ mod connection_test_owner_tests {
             "index lookup denial expected, got {text}"
         );
         assert!(
-            !text.contains("host-owned") && !text.contains("does not match"),
+            !text.contains("credential_owner_mismatch:")
+                && !text.contains("credential_target_mismatch:"),
             "owner/bookmark checks must pass before index lookup, got {text}"
         );
         assert!(
@@ -3476,15 +5095,220 @@ mod connection_test_owner_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// R3 (F1-R3): `bookmark.credential_id != Some(id)` → `credential_not_referenced:`，
+    /// 不读索引/不转换非 UTF-8 密钥材料。
+    #[tokio::test]
+    async fn r3_unreferenced_owner_bookmark_rejected_before_secret_conversion() {
+        let credential_id = uid(62);
+        let owner = uid(63);
+        let (dir, state) = unlocked_state(
+            vec![invalid_utf8_key(credential_id)],
+            vec![(credential_id, owner)],
+        );
+        let mut bm = owned_bookmark(owner, credential_id, "10.0.0.8", 22, "ops");
+        bm.credential_id = None;
+        install_bookmark(&state, bm.clone());
+
+        let err = connection_test_with_state(
+            &state,
+            String::from("10.0.0.8"),
+            22,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: Some(owner),
+            },
+        )
+        .await
+        .expect_err("unreferenced owner bookmark must fail");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("credential_not_referenced:"),
+            "got {text}"
+        );
+        assert!(!text.to_lowercase().contains("utf-8"));
+        assert!(!text.contains("ssh error"));
+
+        // M-T2-6: owner 书签改指向另一条凭证（Some(other_cred_id)）同样返回 credential_not_referenced:。
+        let other_cred_id = uid(620);
+        bm.credential_id = Some(other_cred_id);
+        install_bookmark(&state, bm);
+        let err = connection_test_with_state(
+            &state,
+            String::from("10.0.0.8"),
+            22,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: Some(owner),
+            },
+        )
+        .await
+        .expect_err("owner bookmark referencing another credential must fail");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("credential_not_referenced:"),
+            "got {text}"
+        );
+        assert!(!text.to_lowercase().contains("utf-8"));
+        assert!(!text.contains("ssh error"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R4 (F2): 目标不匹配 + 索引缺失 → 返回 `credential_target_mismatch:`，
+    /// 不得先报 `credential not found`。
+    #[tokio::test]
+    async fn r4_f2_target_mismatch_beats_missing_index() {
+        let credential_id = uid(64);
+        let owner = uid(65);
+        let (dir, state) = unlocked_state(vec![], vec![(credential_id, owner)]);
+        install_bookmark(
+            &state,
+            owned_bookmark(owner, credential_id, "10.0.0.8", 22, "ops"),
+        );
+
+        let err = connection_test_with_state(
+            &state,
+            String::from("10.0.0.99"),
+            22,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: Some(owner),
+            },
+        )
+        .await
+        .expect_err("F2 target mismatch must beat missing index");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("credential_target_mismatch:"),
+            "F2 must report target mismatch first, got {text}"
+        );
+        assert!(!text.contains("not found"));
+        assert!(!text.contains("10.0.0.99"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R5: 遗留未确认绑定 → `credential_binding_unconfirmed:`，不读秘密/材料转换。
+    #[tokio::test]
+    async fn r5_legacy_unconfirmed_rejected_before_secret_conversion() {
+        let credential_id = uid(66);
+        let owner = uid(67);
+        let mut bindings = HashMap::new();
+        bindings.insert(credential_id, HostBinding::legacy(owner));
+        let (dir, state) = unlocked_state_with_bindings(
+            vec![invalid_utf8_key(credential_id)],
+            bindings,
+            BTreeSet::new(),
+        );
+        install_bookmark(
+            &state,
+            owned_bookmark(owner, credential_id, "10.0.0.8", 22, "ops"),
+        );
+
+        let err = connection_test_with_state(
+            &state,
+            String::from("10.0.0.8"),
+            22,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: Some(owner),
+            },
+        )
+        .await
+        .expect_err("legacy unconfirmed must fail");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("credential_binding_unconfirmed:"),
+            "got {text}"
+        );
+        assert!(!text.to_lowercase().contains("utf-8"));
+        assert!(!text.contains("ssh error"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R6: marker-only（`is_host_owned` 但无 `HostBinding`）→ `credential_binding_missing:`，
+    /// 不读秘密/材料转换，不退化为共享凭证。
+    #[tokio::test]
+    async fn r6_marker_only_binding_missing_rejected_before_secret_conversion() {
+        let credential_id = uid(68);
+        let owner = uid(69);
+        let mut owned = BTreeSet::new();
+        owned.insert(credential_id);
+        let (dir, state) = unlocked_state_with_bindings(
+            vec![invalid_utf8_key(credential_id)],
+            HashMap::new(),
+            owned,
+        );
+        install_bookmark(
+            &state,
+            owned_bookmark(owner, credential_id, "10.0.0.8", 22, "ops"),
+        );
+
+        let err = connection_test_with_state(
+            &state,
+            String::from("10.0.0.8"),
+            22,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: Some(owner),
+            },
+        )
+        .await
+        .expect_err("marker-only must fail closed");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("credential_binding_missing:"),
+            "got {text}"
+        );
+        assert!(!text.to_lowercase().contains("utf-8"));
+        assert!(!text.contains("ssh error"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R30 (F-5): 共享凭证绕过 host-owned 绑定校验并进入 `HostKeyConfirm::observe` / 拨号阶段。
+    #[tokio::test]
+    async fn r30_shared_credential_reaches_observe_connection_stage() {
+        let credential_id = uid(72);
+        let (dir, state) = unlocked_state(vec![password_credential(credential_id)], vec![]);
+        let result = connection_test_with_state(
+            &state,
+            String::from("127.0.0.1"),
+            1,
+            String::from("anyone"),
+            ConnectionTestAuth::Credential {
+                id: credential_id,
+                bookmark_id: None,
+            },
+        )
+        .await
+        .expect("shared credential passes binding checks");
+        assert!(!result.ok);
+        let error = result.error.unwrap_or_default();
+        assert!(
+            error.contains("ssh error"),
+            "shared credential must reach observe/dial stage, got {error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// F1 正向：owner、书签与命令目标完全一致时放行到连接阶段；目标为关闭
     /// 的回环端口，只验证不再返回 owner/target 拒绝，不依赖真实 SSH 成功。
     #[tokio::test]
     async fn matching_owner_target_reaches_connection_stage() {
         let credential_id = uid(70);
         let owner = uid(71);
-        let (dir, state) = unlocked_state(
+        let mut bindings = HashMap::new();
+        bindings.insert(
+            credential_id,
+            HostBinding::confirmed(owner, target("127.0.0.1", 1, "ops"), Some(1)).unwrap(),
+        );
+        let (dir, state) = unlocked_state_with_bindings(
             vec![password_credential(credential_id)],
-            vec![(credential_id, owner)],
+            bindings,
+            BTreeSet::new(),
         );
         install_bookmark(
             &state,
@@ -6441,9 +8265,8 @@ mod unlock_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Round 10 H：vault 磁盘格式契约——core CredentialStore 落盘后，
-    /// src-tauri 的 VaultFileDoc 镜像（age 解密 + serde 字段名契约）读回一致
-    /// （防 core 落盘格式变化时命令层静默失配）。
+    /// Round 10 H：vault 磁盘格式契约——core `CredentialStore` 落盘后，
+    /// 直接复用 core `VaultDocument`（age 解密 + serde 字段名契约）读回一致。
     #[test]
     fn vault_disk_contract_matches_command_layer_doc() {
         let dir = temp_dir("vault-contract");
@@ -6452,7 +8275,6 @@ mod unlock_tests {
         let credential = sample();
         let id = credential.id;
         store.add(credential).expect("add");
-        // host-owned 绑定属于同一落盘文档：镜像必须能读回，迁移重包才不丢。
         let owned = Credential {
             id: uuid::Uuid::new_v4(),
             name: String::from("host-owned"),
@@ -6462,14 +8284,20 @@ mod unlock_tests {
         };
         let owned_id = owned.id;
         let owner = uuid::Uuid::new_v4();
-        store.add_host_owned(owned, owner).expect("add host-owned");
+        let target = tk_core::credentials::CredentialTarget {
+            host: String::from("10.0.0.8"),
+            port: 22,
+            username: String::from("ops"),
+        };
+        store
+            .add_host_owned(owned, owner, target.clone(), Some(1_790_000_000_000))
+            .expect("add host-owned");
         store.save().expect("save");
 
-        // 命令层镜像读取：与 read_vault_index 同款 age 解密 + VaultFileDoc 解析。
         let ciphertext = std::fs::read(&path).expect("read vault");
         let plaintext = age::decrypt(&scrypt_identity(MASTER), &ciphertext).expect("decrypt");
-        let doc: VaultFileDoc = serde_json::from_slice(&plaintext).expect("parse contract doc");
-        assert_eq!(doc.schema_version, 1, "落盘必须写 schema_version=1");
+        let doc: VaultDocument = serde_json::from_slice(&plaintext).expect("parse contract doc");
+        assert_eq!(doc.schema_version, VAULT_SCHEMA_VERSION, "落盘必须写 schema_version=2");
         assert_eq!(doc.credentials.len(), 2, "command-layer doc reads core payload");
         let shared = doc
             .credentials
@@ -6484,27 +8312,23 @@ mod unlock_tests {
             ),
             "kind 外部标签契约（Password/Key）"
         );
-        assert_eq!(
-            doc.host_bindings.get(&owned_id),
-            Some(&owner),
-            "host_bindings 字段名/键值契约"
-        );
-        assert!(
-            !doc.host_bindings.contains_key(&id),
-            "shared credential has no binding"
-        );
+        let binding = doc
+            .host_bindings
+            .get(&owned_id)
+            .expect("host_bindings 字段名/键值契约");
+        assert_eq!(binding.owner_bookmark_id, owner);
+        assert_eq!(binding.target, Some(target));
+        assert_eq!(binding.state, tk_core::credentials::HostBindingState::Confirmed);
+        assert!(doc.host_owned.contains(&owned_id));
+        assert!(!doc.host_bindings.contains_key(&id), "shared credential has no binding");
+        assert!(!doc.host_owned.contains(&id), "shared credential has no marker");
 
-        // 旧文档缺 host_bindings/schema_version 字段：默认空/1，不报错。
-        let legacy: VaultFileDoc =
+        // 旧文档缺 host_bindings/host_owned/schema_version 字段：默认空/1，不报错。
+        let legacy: VaultDocument =
             serde_json::from_slice(br#"{"credentials":[]}"#).expect("legacy doc parses");
-        assert!(
-            legacy.host_bindings.is_empty(),
-            "missing host_bindings defaults to empty"
-        );
-        assert_eq!(
-            legacy.schema_version, 1,
-            "missing schema_version defaults to 1"
-        );
+        assert!(legacy.host_bindings.is_empty());
+        assert!(legacy.host_owned.is_empty());
+        assert_eq!(legacy.schema_version, 1, "missing schema_version defaults to 1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6584,18 +8408,16 @@ mod unlock_tests {
             .upsert(owner)
             .expect("seed owner bookmark");
 
-        // M0 遗留库：空口令加密、含 host_bindings 的本库文档形态。
-        let legacy = VaultFileDoc {
-            schema_version: 1,
-            credentials: vec![Credential {
-                id: credential_id,
-                name: String::from("legacy-owned"),
-                kind: CredentialKind::Password {
-                    secret: zeroize::Zeroizing::new(b"legacy-secret".to_vec()),
-                },
+        // M0 遗留库：空口令加密、含 v1 裸 UUID host_bindings 的本库文档形态。
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "credentials": [{
+                "id": credential_id,
+                "name": "legacy-owned",
+                "kind": { "Password": { "secret": [108, 101, 103, 97, 99, 121, 45, 115, 101, 99, 114, 101, 116] } }
             }],
-            host_bindings: HashMap::from([(credential_id, owner_id)]),
-        };
+            "host_bindings": { credential_id.to_string(): owner_id.to_string() }
+        });
         let plaintext = serde_json::to_vec(&legacy).expect("serialize legacy doc");
         let encryptor = age::Encryptor::with_user_passphrase(SecretString::from(String::new()));
         let mut out = Vec::new();
@@ -7239,8 +9061,9 @@ mod unlock_tests {
     fn host_fixture(state: &AppState, name: &str) -> (uuid::Uuid, uuid::Uuid) {
         let bookmark = bookmark_with(None, name);
         state.bookmarks.upsert(bookmark.clone()).expect("seed host bookmark");
+        let target = CredentialTarget::from_bookmark(&bookmark).expect("bookmark target");
         let credential = state
-            .vault_add(sample(), Some(bookmark.id))
+            .vault_add(sample(), Some((bookmark.id, target)))
             .expect("add host-owned credential");
         let linked = tk_core::model::Bookmark {
             credential_id: Some(credential),
@@ -7332,7 +9155,7 @@ mod unlock_tests {
             .upsert_bookmark_validated(copy)
             .expect_err("other host must not reference host-owned credential");
         assert!(
-            err.to_string().contains("host-owned by another bookmark"),
+            err.to_string().starts_with("credential_owner_mismatch:"),
             "got {err}"
         );
 
@@ -7343,13 +9166,15 @@ mod unlock_tests {
             .into_iter()
             .find(|b| b.id == owner_id)
             .expect("owner bookmark");
+        let owner_target =
+            CredentialTarget::from_bookmark(&owner_bookmark).expect("owner target");
         state
             .upsert_bookmark_validated(owner_bookmark)
             .expect("owner edit allowed");
 
         // 同一 owner 不能再绑定第二条凭证。
         let err = state
-            .vault_add(sample(), Some(owner_id))
+            .vault_add(sample(), Some((owner_id, owner_target)))
             .expect_err("duplicate owner must be rejected");
         assert!(err.to_string().contains("host owner"), "got {err}");
         assert_eq!(state.vault_list().expect("list").len(), 1);
@@ -7358,10 +9183,17 @@ mod unlock_tests {
 
     /// convert：多引用/不属于该主机/未知 bookmark/未知凭证均拒绝；仅剩单台
     /// 引用时成功，只加绑定不改 credential_id，落盘后重开仍为 host。
-    #[test]
-    fn convert_to_host_validates_and_returns_summary() {
+    #[tokio::test]
+    async fn convert_to_host_validates_and_returns_summary() {
         let dir = temp_dir("convert-host");
-        let state = AppState::init(&dir).expect("init");
+        let fake = crate::native_confirm::FakeConfirmation::fixed(
+            TargetConfirmationOutcome::Accepted,
+        );
+        let state = AppState::init_with_confirmation(
+            &dir,
+            Arc::new(ConfirmationService::new(fake.clone())),
+        )
+        .expect("init");
         state.vault_create(MASTER).expect("create vault");
         let credential = state.vault_add(sample(), None).expect("add shared");
         let b1 = bookmark_with(Some(credential), "web-01");
@@ -7371,6 +9203,7 @@ mod unlock_tests {
 
         let err = state
             .vault_convert_to_host(credential, b1.id)
+            .await
             .expect_err("multi-reference credential must be rejected");
         assert!(err.to_string().contains("referenced by 2"), "got {err}");
 
@@ -7378,11 +9211,13 @@ mod unlock_tests {
         state.bookmarks.upsert(bystander.clone()).expect("bystander");
         let err = state
             .vault_convert_to_host(credential, bystander.id)
+            .await
             .expect_err("non-referencing bookmark must be rejected");
         assert!(err.to_string().contains("not bound to bookmark"), "got {err}");
 
         let err = state
             .vault_convert_to_host(credential, uuid::Uuid::new_v4())
+            .await
             .expect_err("unknown bookmark must be rejected");
         assert!(
             err.to_string().contains("bookmark") && err.to_string().contains("not found"),
@@ -7391,6 +9226,7 @@ mod unlock_tests {
 
         let err = state
             .vault_convert_to_host(uuid::Uuid::new_v4(), b1.id)
+            .await
             .expect_err("unknown credential must be rejected");
         assert!(
             err.to_string().contains("credential") && err.to_string().contains("not found"),
@@ -7400,10 +9236,13 @@ mod unlock_tests {
         state.bookmarks.delete(b2.id).expect("remove second reference");
         let summary = state
             .vault_convert_to_host(credential, b1.id)
+            .await
             .expect("single-reference convert succeeds");
         assert_eq!(summary.id, credential);
         assert_eq!(summary.scope, "host");
         assert_eq!(summary.owner_bookmark_id, Some(b1.id));
+        assert_eq!(summary.binding_state, Some("confirmed"));
+        assert_eq!(fake.requests().len(), 1);
         assert_eq!(
             state.vault_list().expect("list").len(),
             1,
@@ -7421,13 +9260,15 @@ mod unlock_tests {
             "credential_id unchanged by convert"
         );
 
-        // 幂等：同一 owner 重复转换返回现有 summary（成功），不报 already host-owned。
+        // 幂等：同一 owner 已确认重复转换不弹框直接返回现有 summary。
         let repeat = state
             .vault_convert_to_host(credential, b1.id)
+            .await
             .expect("double convert is idempotent");
         assert_eq!(repeat.id, credential);
         assert_eq!(repeat.scope, "host");
         assert_eq!(repeat.owner_bookmark_id, Some(b1.id));
+        assert_eq!(fake.requests().len(), 1, "idempotent convert must not prompt");
         assert_eq!(
             state.vault_list().expect("list").len(),
             1,
@@ -7439,9 +9280,10 @@ mod unlock_tests {
         state.bookmarks.upsert(other_host.clone()).expect("bypass second reference");
         let err = state
             .vault_convert_to_host(credential, other_host.id)
+            .await
             .expect_err("different owner must be rejected");
         assert!(
-            err.to_string().contains("host-owned by another bookmark"),
+            err.to_string().starts_with("credential_owner_mismatch:"),
             "got {err}"
         );
         assert_eq!(
@@ -7458,14 +9300,22 @@ mod unlock_tests {
         let converted = list.iter().find(|c| c.id == credential).expect("persisted");
         assert_eq!(converted.scope, "host");
         assert_eq!(converted.owner_bookmark_id, Some(b1.id));
+        assert_eq!(converted.binding_state, Some("confirmed"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// convert 落盘失败：绑定回滚为 shared，移除阻塞后重试成功。
-    #[test]
-    fn convert_save_failure_rolls_back_binding() {
+    #[tokio::test]
+    async fn convert_save_failure_rolls_back_binding() {
         let dir = temp_dir("convert-save-fail");
-        let state = AppState::init(&dir).expect("init");
+        let fake = crate::native_confirm::FakeConfirmation::fixed(
+            TargetConfirmationOutcome::Accepted,
+        );
+        let state = AppState::init_with_confirmation(
+            &dir,
+            Arc::new(ConfirmationService::new(fake)),
+        )
+        .expect("init");
         state.vault_create(MASTER).expect("create vault");
         let credential = state.vault_add(sample(), None).expect("add shared");
         let bookmark = bookmark_with(Some(credential), "web-01");
@@ -7476,6 +9326,7 @@ mod unlock_tests {
 
         let err = state
             .vault_convert_to_host(credential, bookmark.id)
+            .await
             .expect_err("vault save must fail");
         assert!(err.to_string().contains("io error"), "got {err}");
         let list = state.vault_list().expect("list");
@@ -7486,6 +9337,7 @@ mod unlock_tests {
         std::fs::remove_dir(&vault_path).expect("remove blocking directory");
         state
             .vault_convert_to_host(credential, bookmark.id)
+            .await
             .expect("retry succeeds");
         assert_eq!(state.vault_list().expect("list")[0].scope, "host");
         let _ = std::fs::remove_dir_all(&dir);
@@ -7498,25 +9350,32 @@ mod unlock_tests {
         let state = AppState::init(&dir).expect("init");
         state.vault_create(MASTER).expect("create vault");
         let owner = uuid::Uuid::new_v4();
+        let target = CredentialTarget {
+            host: String::from("10.0.0.8"),
+            port: 22,
+            username: String::from("root"),
+        };
         let vault_path = dir.join("vault.json");
         std::fs::remove_file(&vault_path).expect("remove vault file");
         std::fs::create_dir(&vault_path).expect("block vault path with directory");
 
         let err = state
-            .vault_add(sample(), Some(owner))
+            .vault_add(sample(), Some((owner, target.clone())))
             .expect_err("vault save must fail");
         assert!(err.to_string().contains("io error"), "got {err}");
         assert!(state.vault_list().expect("list").is_empty(), "index rolled back");
 
         std::fs::remove_dir(&vault_path).expect("remove blocking directory");
         let id = state
-            .vault_add(sample(), Some(owner))
+            .vault_add(sample(), Some((owner, target.clone())))
             .expect("same owner is free after rollback");
         let list = state.vault_list().expect("list after retry");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, id);
         assert_eq!(list[0].scope, "host");
         assert_eq!(list[0].owner_bookmark_id, Some(owner));
+        assert_eq!(list[0].binding_state, Some("confirmed"));
+        assert_eq!(list[0].bound_target, Some(target));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7840,8 +9699,10 @@ mod unlock_tests {
             let VaultSlot::Unlocked { store, index } = &mut *slot else {
                 panic!("vault must be unlocked");
             };
-            let err = AppState::cleanup_orphan_host_bindings(store, index, &state.bookmarks)
-                .expect_err("cleanup save must fail");
+            let err = match AppState::cleanup_orphan_host_bindings(store, index, &state.bookmarks) {
+                Err(OrphanCleanupError::Failed(e)) => e,
+                other => panic!("expected Failed(io error), got {other:?}"),
+            };
             assert!(err.to_string().contains("io error"), "got {err}");
             assert_eq!(index.len(), 1, "index rolled back");
             assert_eq!(store.all().len(), 1, "credential rolled back");
@@ -8129,8 +9990,8 @@ mod unlock_tests {
     }
 
     /// 凭证相关错误与 summary 均不泄露秘密材料。
-    #[test]
-    fn host_credential_errors_never_leak_secret() {
+    #[tokio::test]
+    async fn host_credential_errors_never_leak_secret() {
         let dir = temp_dir("host-error-no-secret");
         let state = AppState::init(&dir).expect("init");
         state.vault_create(MASTER).expect("create vault");
@@ -8142,6 +10003,7 @@ mod unlock_tests {
 
         let err = state
             .vault_convert_to_host(credential, b1.id)
+            .await
             .expect_err("multi-reference rejected");
         assert!(
             !err.to_string().contains("S3cret!"),
@@ -8845,31 +10707,39 @@ mod unlock_tests {
         );
     }
 
-    /// schema_version > 1：命令层解密后同样拒绝（corrupt，含版本说明）。
+    /// schema_version 0 或 > 2：命令层解密后同样拒绝（corrupt，含版本说明）。
     #[test]
     fn unsupported_schema_version_is_rejected_by_command_layer() {
-        let dir = temp_dir("cmd-schema2");
-        let vault_path = dir.join("vault.json");
-        write_age_vault(
-            &vault_path,
-            MASTER,
-            &serde_json::json!({ "schema_version": 2, "credentials": [] }),
-        );
+        for version in [0u32, 3u32] {
+            let dir = temp_dir(&format!("cmd-schema-{version}"));
+            let vault_path = dir.join("vault.json");
+            write_age_vault(
+                &vault_path,
+                MASTER,
+                &serde_json::json!({ "schema_version": version, "credentials": [] }),
+            );
 
-        let state = AppState::init(&dir).expect("init");
-        let err = state.vault_unlock(MASTER).expect_err("schema 2 rejected");
-        assert_vault_code(&err, VaultErrorCode::Corrupt);
-        assert!(
-            err.message.contains("unsupported vault version"),
-            "message: {}",
-            err.message
-        );
+            let state = AppState::init(&dir).expect("init");
+            let err = state
+                .vault_unlock(MASTER)
+                .expect_err("unsupported schema rejected");
+            assert_vault_code(&err, VaultErrorCode::Corrupt);
+            assert!(
+                err.message.contains(&format!("unsupported vault version {version}")),
+                "message: {}",
+                err.message
+            );
 
-        let err = decrypt_vault_doc(&vault_path, MASTER)
-            .err()
-            .expect("schema 2 rejected on read");
-        assert!(err.to_string().contains("unsupported vault version"), "got {err}");
-        let _ = std::fs::remove_dir_all(&dir);
+            let err = decrypt_vault_doc(&vault_path, MASTER)
+                .err()
+                .expect("unsupported schema rejected on read");
+            assert!(
+                err.to_string()
+                    .contains(&format!("unsupported vault version {version}")),
+                "got {err}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     // —— G1 修复轮 1：遗留库空口令/载荷校验、外部变更与磁盘比对、日志 ——
@@ -10735,6 +12605,1344 @@ mod unlock_tests {
         );
         let _ = std::fs::remove_dir_all(&dir2);
     }
+
+    // —— SEC-1 Task 1：R27–R28（全写路径强制备份、消除镜像与轮换归一） ——
+
+    fn sec1_backup_names(dir: &std::path::Path) -> Vec<String> {
+        backup_names(dir, "vault.json.bak-sec1-")
+    }
+
+    /// R27: 命令层全路径强制备份——
+    /// 1) `vault_migrate_legacy`（`legacy_vault_doc` 保留原始版本 1）备份 v1、写 v2、
+    ///    内存 `loaded_schema_version=2` / `upgrade_pending=false`，二次保存不双备份；
+    /// 2) `vault_migrate_legacy` 备份失败中止且 v1 原字节不变；
+    /// 3) `vault_change_master`（v1 库）走 `ensure_v2_upgrade_backup` 并写 v2；
+    /// 4) 共享凭证保存（v1 库）触发 `ensure_v2_upgrade_backup` 并写 v2；
+    /// 5) `vault_rebuild_with_format` 不产生 `bak-sec1-*` 双备份。
+    #[test]
+    fn r27_command_layer_mandatory_v2_upgrade_backups() {
+        // 1) vault_migrate_legacy: 备份 + 写 v2 + 内存 version=2 + 不二次备份。
+        let dir = temp_dir("r27-migrate");
+        let path = dir.join("vault.json");
+        let cred_id = uuid::Uuid::new_v4();
+        let owner = uuid::Uuid::new_v4();
+        write_age_vault(
+            &path,
+            "",
+            &serde_json::json!({
+                "schema_version": 1,
+                "credentials": [{
+                    "id": cred_id,
+                    "name": "legacy-v1",
+                    "kind": { "Password": { "secret": [1, 2, 3] } }
+                }],
+                "host_bindings": { cred_id.to_string(): owner.to_string() }
+            }),
+        );
+        let original_v1 = std::fs::read(&path).expect("read original v1");
+
+        // 验证 legacy_vault_doc 在覆写 schema_version=2 前保留原始版本 1。
+        let (doc, orig_ver) = legacy_vault_doc(&path)
+            .expect("legacy check")
+            .expect("must detect legacy v1");
+        assert_eq!(orig_ver, 1, "original_schema_version must remain 1");
+        assert_eq!(doc.schema_version, VAULT_SCHEMA_VERSION);
+        assert!(doc.host_owned.contains(&cred_id));
+
+        let state = AppState::init(&dir).expect("init");
+        state
+            .vault_migrate_legacy(NEW_MASTER)
+            .expect("migrate legacy v1");
+        let backups = sec1_backup_names(&dir);
+        assert_eq!(backups.len(), 1, "migrate must create one bak-sec1-* backup");
+        assert_eq!(
+            std::fs::read(dir.join(&backups[0])).expect("read backup"),
+            original_v1,
+            "backup must match original v1 bytes"
+        );
+        let migrated_doc = decrypt_vault_doc(&path, NEW_MASTER).expect("decrypt migrated");
+        assert_eq!(migrated_doc.schema_version, 2, "migrated disk doc must be v2");
+        assert!(migrated_doc.host_owned.contains(&cred_id));
+        {
+            let slot = state.vault.lock().expect("slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("must be unlocked after migrate");
+            };
+            assert_eq!(store.loaded_schema_version(), 2);
+            assert!(!store.upgrade_pending());
+        }
+        // 后续保存不得生成第二份 bak-sec1-*。
+        state.vault_add(sample(), None).expect("add after migrate");
+        assert_eq!(sec1_backup_names(&dir).len(), 1, "no duplicate sec1 backup");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2) vault_migrate_legacy 备份失败：中止且 v1 原字节不变。
+        let fail_dir = temp_dir("r27-migrate-backup-fail");
+        let fail_path = fail_dir.join("vault.json");
+        write_age_vault(
+            &fail_path,
+            "",
+            &serde_json::json!({ "schema_version": 1, "credentials": [] }),
+        );
+        let fail_original = std::fs::read(&fail_path).expect("read original");
+        let fail_state = AppState::init(&fail_dir).expect("init fail state");
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(1));
+        let err = fail_state
+            .vault_migrate_legacy(NEW_MASTER)
+            .expect_err("backup failure must abort migration");
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(0));
+        assert_eq!(err.code, VaultErrorCode::Io);
+        assert_eq!(
+            std::fs::read(&fail_path).expect("read after"),
+            fail_original,
+            "v1 file must remain untouched"
+        );
+        assert!(sec1_backup_names(&fail_dir).is_empty());
+        assert!(matches!(
+            *fail_state.vault.lock().expect("slot"),
+            VaultSlot::Locked
+        ));
+        let _ = std::fs::remove_dir_all(&fail_dir);
+
+        // 3) vault_change_master on v1 vault triggers bak-sec1-* and writes v2.
+        let cm_dir = temp_dir("r27-change-master-v1");
+        let cm_path = cm_dir.join("vault.json");
+        let cm_cred_id = uuid::Uuid::new_v4();
+        let cm_owner = uuid::Uuid::new_v4();
+        write_age_vault(
+            &cm_path,
+            MASTER,
+            &serde_json::json!({
+                "schema_version": 1,
+                "credentials": [{
+                    "id": cm_cred_id,
+                    "name": "cm-v1",
+                    "kind": { "Password": { "secret": [4, 5, 6] } }
+                }],
+                "host_bindings": { cm_cred_id.to_string(): cm_owner.to_string() }
+            }),
+        );
+        let cm_original = std::fs::read(&cm_path).expect("read v1");
+        let cm_state = AppState::init(&cm_dir).expect("init cm");
+        cm_state.vault_unlock(MASTER).expect("unlock v1");
+        cm_state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect("change master upgrades v1");
+        let cm_backups = sec1_backup_names(&cm_dir);
+        assert_eq!(cm_backups.len(), 1);
+        assert_eq!(
+            std::fs::read(cm_dir.join(&cm_backups[0])).expect("read cm backup"),
+            cm_original
+        );
+        let cm_doc = decrypt_vault_doc(&cm_path, NEW_MASTER).expect("decrypt cm v2");
+        assert_eq!(cm_doc.schema_version, 2);
+        assert!(cm_doc.host_owned.contains(&cm_cred_id));
+        let _ = std::fs::remove_dir_all(&cm_dir);
+
+        // 4) 共享凭证保存（v1 库）触发强制备份并升级为 v2。
+        let shared_dir = temp_dir("r27-shared-save-v1");
+        let shared_path = shared_dir.join("vault.json");
+        write_age_vault(
+            &shared_path,
+            MASTER,
+            &serde_json::json!({ "schema_version": 1, "credentials": [] }),
+        );
+        let shared_state = AppState::init(&shared_dir).expect("init shared");
+        shared_state.vault_unlock(MASTER).expect("unlock v1");
+        shared_state.vault_add(sample(), None).expect("add shared");
+        assert_eq!(sec1_backup_names(&shared_dir).len(), 1);
+        assert_eq!(
+            decrypt_vault_doc(&shared_path, MASTER).expect("decrypt").schema_version,
+            2
+        );
+        let _ = std::fs::remove_dir_all(&shared_dir);
+
+        // 5) vault_rebuild 不产生 bak-sec1-* 双备份。
+        let rb_dir = temp_dir("r27-rebuild-no-double-backup");
+        seed_vault_with_references(&rb_dir);
+        let rb_state = AppState::init(&rb_dir).expect("init rb");
+        let res = rb_state
+            .vault_rebuild_with_format(Some(NEW_MASTER), false)
+            .expect("rebuild");
+        assert!(res.backup_vault_file.is_some());
+        assert!(
+            sec1_backup_names(&rb_dir).is_empty(),
+            "rebuild must not create a second bak-sec1-* backup"
+        );
+        let _ = std::fs::remove_dir_all(&rb_dir);
+    }
+
+    /// R28: 外部改写目标/状态/marker 判定不一致；`vault_migrate_legacy`/`vault_change_master`
+    /// 执行并集归一并保留绑定；`legacy_vault_doc` 校验 `host_owned` 缺省或为数组。
+    #[test]
+    fn r28_disk_consistency_union_normalization_and_legacy_host_owned_check() {
+        // 1) 磁盘 target / state / confirmed_at / marker 被外部改写即判定不一致。
+        let dir = temp_dir("r28-external-tamper");
+        let path = dir.join("vault.json");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create");
+        let cred = sample();
+        let cred_id = cred.id;
+        let owner = uuid::Uuid::new_v4();
+        let target = tk_core::credentials::CredentialTarget {
+            host: String::from("10.0.0.8"),
+            port: 22,
+            username: String::from("ops"),
+        };
+        {
+            let mut slot = state.vault.lock().expect("slot");
+            let VaultSlot::Unlocked { store, index } = &mut *slot else {
+                panic!("unlocked");
+            };
+            store
+                .add_host_owned(cred.clone(), owner, target.clone(), Some(100))
+                .expect("add host-owned");
+            index.push(cred);
+            store.save().expect("save v2");
+        }
+
+        // 改写目标。
+        let mut tampered_target = serde_json::json!({
+            "schema_version": 2,
+            "credentials": [decrypt_vault_doc(&path, MASTER).unwrap().credentials[0]],
+            "host_owned": [cred_id],
+            "host_bindings": {
+                cred_id.to_string(): {
+                    "owner_bookmark_id": owner,
+                    "state": "confirmed",
+                    "target": { "host": "evil.example", "port": 22, "username": "ops" },
+                    "confirmed_at_unix_ms": 100
+                }
+            }
+        });
+        write_age_vault(&path, MASTER, &tampered_target);
+        let err = state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect_err("tampered target must be rejected");
+        assert_vault_code(&err, VaultErrorCode::InvalidState);
+
+        // 改写状态。
+        tampered_target["host_bindings"][cred_id.to_string()] = serde_json::json!({
+            "owner_bookmark_id": owner,
+            "state": "legacy_unconfirmed"
+        });
+        write_age_vault(&path, MASTER, &tampered_target);
+        let err = state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect_err("tampered state must be rejected");
+        assert_vault_code(&err, VaultErrorCode::InvalidState);
+
+        // 改写 marker（多出 marker-only）。
+        let mut tampered_marker = serde_json::json!({
+            "schema_version": 2,
+            "credentials": [decrypt_vault_doc(&path, MASTER).unwrap().credentials[0]],
+            "host_owned": [cred_id, uuid::Uuid::new_v4()],
+            "host_bindings": {
+                cred_id.to_string(): {
+                    "owner_bookmark_id": owner,
+                    "state": "confirmed",
+                    "target": target,
+                    "confirmed_at_unix_ms": 100
+                }
+            }
+        });
+        write_age_vault(&path, MASTER, &tampered_marker);
+        let err = state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect_err("tampered marker must be rejected");
+        assert_vault_code(&err, VaultErrorCode::InvalidState);
+
+        // 恢复合法磁盘但只留 binding（binding-only）：归一化补 marker 后 change_master 成功。
+        tampered_marker["host_owned"] = serde_json::json!([]);
+        write_age_vault(&path, MASTER, &tampered_marker);
+        state
+            .vault_change_master(MASTER, NEW_MASTER)
+            .expect("binding-only normalizes to match memory");
+        let after = decrypt_vault_doc(&path, NEW_MASTER).expect("decrypt after");
+        assert!(after.host_owned.contains(&cred_id));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2) legacy_vault_doc 校验 host_owned 缺省或为数组。
+        let bad_dir = temp_dir("r28-legacy-host-owned");
+        let bad_path = bad_dir.join("vault.json");
+        write_age_vault(
+            &bad_path,
+            "",
+            &serde_json::json!({ "credentials": [], "host_owned": {} }),
+        );
+        let orig_bad = std::fs::read(&bad_path).expect("read bad");
+        assert!(
+            legacy_vault_doc(&bad_path).expect("non-array host_owned").is_none(),
+            "host_owned object must not be treated as legacy vault"
+        );
+        assert_eq!(std::fs::read(&bad_path).expect("read after"), orig_bad);
+
+        write_age_vault(
+            &bad_path,
+            "",
+            &serde_json::json!({ "credentials": [], "host_owned": [] }),
+        );
+        assert!(
+            legacy_vault_doc(&bad_path).expect("array host_owned").is_some(),
+            "host_owned array must be accepted"
+        );
+        let _ = std::fs::remove_dir_all(&bad_dir);
+
+        // 3) vault_migrate_legacy 对 binding-only（v1 裸 UUID）与 marker-only（missing）
+        // 执行并集归一并保留标记。
+        let mig_dir = temp_dir("r28-migrate-union");
+        let mig_path = mig_dir.join("vault.json");
+        let binding_only_id = uuid::Uuid::new_v4();
+        let binding_only_owner = uuid::Uuid::new_v4();
+        let marker_only_id = uuid::Uuid::new_v4();
+        write_age_vault(
+            &mig_path,
+            "",
+            &serde_json::json!({
+                "schema_version": 2,
+                "credentials": [
+                    {
+                        "id": binding_only_id,
+                        "name": "bo",
+                        "kind": { "Password": { "secret": [1, 2] } }
+                    },
+                    {
+                        "id": marker_only_id,
+                        "name": "mo",
+                        "kind": { "Password": { "secret": [3, 4] } }
+                    }
+                ],
+                "host_owned": [marker_only_id],
+                "host_bindings": {
+                    binding_only_id.to_string(): {
+                        "owner_bookmark_id": binding_only_owner,
+                        "state": "legacy_unconfirmed"
+                    }
+                }
+            }),
+        );
+        let mig_state = AppState::init(&mig_dir).expect("init mig");
+        mig_state
+            .vault_migrate_legacy(NEW_MASTER)
+            .expect("migrate preserves union markers");
+        let migrated = decrypt_vault_doc(&mig_path, NEW_MASTER).expect("decrypt migrated");
+        assert!(
+            migrated.host_owned.contains(&binding_only_id),
+            "binding-only must gain marker via union"
+        );
+        assert!(
+            migrated.host_owned.contains(&marker_only_id),
+            "marker-only must be preserved"
+        );
+        assert!(!migrated.host_bindings.contains_key(&marker_only_id));
+        assert_eq!(
+            migrated.host_bindings[&binding_only_id].owner_bookmark_id,
+            binding_only_owner
+        );
+        let list = mig_state.vault_list().expect("list after union migrate");
+        assert_eq!(
+            list.iter().find(|c| c.id == marker_only_id).expect("mo").scope,
+            "host",
+            "marker-only must not degrade to shared"
+        );
+        let _ = std::fs::remove_dir_all(&mig_dir);
+    }
+
+    /// Important 1 回归：`vault_cleanup_orphan_host_bindings` 在 `restore_document`
+    /// 本身失败时必须锁回 `VaultSlot::Locked` 并清空 `service`（fail closed）。
+    #[test]
+    fn cleanup_orphan_restore_failure_locks_vault_and_clears_service() {
+        let dir = temp_dir("orphan-restore-fail");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (owner_id, credential_id) = host_fixture(&state, "orphan-host");
+        state.bookmarks.delete(owner_id).expect("delete owner bookmark");
+
+        // 制造不自洽内存快照（重复 id）：save 失败后 restore_document 必失败。
+        {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("vault must be unlocked");
+            };
+            store
+                .add(Credential {
+                    id: credential_id,
+                    name: String::from("dup-id"),
+                    kind: CredentialKind::Password {
+                        secret: zeroize::Zeroizing::new(b"dup".to_vec()),
+                    },
+                })
+                .expect("seed duplicate id");
+        }
+
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault file");
+        std::fs::create_dir(&vault_path).expect("block vault path");
+
+        let err = state
+            .vault_cleanup_orphan_host_bindings_with(|| Ok(None))
+            .expect_err("save and restore must both fail");
+        assert!(err.to_string().contains("rollback failed"), "got {err}");
+        assert!(err.to_string().contains("re-unlock"), "got {err}");
+        assert!(
+            matches!(*state.vault.lock().expect("vault slot"), VaultSlot::Locked),
+            "restore failure must lock vault slot"
+        );
+        assert!(state.service().is_none(), "service must be cleared");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— SEC-1 Task 2: R10–R13, R22–R26, R29, VaultStatus/CredentialSummary, F-11 ——
+
+    fn sample_target(host: &str, port: u16, username: &str) -> CredentialTarget {
+        CredentialTarget {
+            host: String::from(host),
+            port,
+            username: String::from(username),
+        }
+    }
+
+    fn write_encrypted_json_vault(path: &Path, master: &str, payload: &serde_json::Value) {
+        let plaintext = serde_json::to_vec(payload).expect("serialize payload");
+        let encryptor = age::Encryptor::with_user_passphrase(SecretString::from(master.to_owned()));
+        let mut out = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut out).expect("wrap output");
+        std::io::Write::write_all(&mut writer, &plaintext).expect("write plaintext");
+        writer.finish().expect("finish encrypt");
+        std::fs::write(path, out).expect("write vault");
+    }
+
+    /// R10/R11/R12/R13/R24/R25: `upsert_bookmark_validated` 全分支（§8.4 / F-10）。
+    #[test]
+    fn r10_r11_r12_r13_r24_r25_upsert_guard_and_tunnels_round_trip() {
+        let dir = temp_dir("sec1-upsert-guard");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+
+        let (owner_id, cred_id) = host_fixture(&state, "prod");
+        let mut owner_bm = state
+            .bookmarks
+            .list()
+            .into_iter()
+            .find(|b| b.id == owner_id)
+            .expect("owner bm");
+
+        // R24: tunnels 非空往返不丢。
+        let tunnel = tk_core::model::TunnelRule {
+            id: uuid::Uuid::new_v4(),
+            kind: tk_core::model::TunnelKind::Local,
+            bind_host: String::from("127.0.0.1"),
+            bind_port: 8080,
+            target_host: String::from("10.0.0.8"),
+            target_port: 80,
+            enabled: false,
+        };
+        owner_bm.tunnels = vec![tunnel.clone()];
+        state
+            .upsert_bookmark_validated(owner_bm.clone())
+            .expect("same-target confirmed upsert with tunnels allowed");
+        let reloaded = state
+            .bookmarks
+            .list()
+            .into_iter()
+            .find(|b| b.id == owner_id)
+            .expect("reloaded");
+        assert_eq!(reloaded.tunnels, vec![tunnel.clone()]);
+
+        // R10: Confirmed 改目标 → target_change_requires_confirmation:，书签不变。
+        let mut moved = owner_bm.clone();
+        moved.host = String::from("10.0.0.99");
+        let err = state
+            .upsert_bookmark_validated(moved)
+            .expect_err("target change must require confirmation");
+        assert!(
+            err.to_string()
+                .starts_with("target_change_requires_confirmation:"),
+            "got {err}"
+        );
+        assert_eq!(
+            state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == owner_id)
+                .unwrap()
+                .host,
+            "10.0.0.8"
+        );
+
+        // R11: 尝试“解绑→改目标→重绑”：普通 upsert 改目标或重绑到已改目标均被拒绝。
+        let mut unlinked = owner_bm.clone();
+        unlinked.credential_id = None;
+        unlinked.host = String::from("10.0.0.99");
+        state
+            .upsert_bookmark_validated(unlinked.clone())
+            .expect("R12 switching away and changing target is allowed");
+        let after_switch = state
+            .bookmarks
+            .list()
+            .into_iter()
+            .find(|b| b.id == owner_id)
+            .unwrap();
+        assert_eq!(after_switch.credential_id, None);
+        assert_eq!(after_switch.host, "10.0.0.99");
+        assert_eq!(after_switch.tunnels, vec![tunnel.clone()]);
+
+        let mut rebound = after_switch.clone();
+        rebound.credential_id = Some(cred_id);
+        let err = state
+            .upsert_bookmark_validated(rebound)
+            .expect_err("R11 rebind to changed target must be rejected");
+        assert!(
+            err.to_string()
+                .starts_with("target_change_requires_confirmation:"),
+            "got {err}"
+        );
+
+        // R13 (F-10): LegacyUnconfirmed 同目标保存与轻量元数据（favorite/name）均 fail closed。
+        let legacy_cred = state.vault_add(sample(), None).expect("add legacy seed");
+        let legacy_bm = bookmark_with(Some(legacy_cred), "legacy-host");
+        state.bookmarks.upsert(legacy_bm.clone()).expect("seed legacy bm");
+        {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("unlocked");
+            };
+            store
+                .bind_owner_legacy(legacy_cred, legacy_bm.id)
+                .expect("seed legacy binding");
+            store.save().expect("save legacy binding");
+        }
+        let converted = state
+            .vault_list()
+            .expect("list")
+            .into_iter()
+            .find(|c| c.id == legacy_cred)
+            .expect("legacy summary");
+        assert_eq!(converted.scope, "host");
+        assert_eq!(converted.binding_state, Some("legacy_unconfirmed"));
+        assert_eq!(converted.bound_target, None);
+
+        // 同目标保存
+        let err = state
+            .upsert_bookmark_validated(legacy_bm.clone())
+            .expect_err("R13 legacy same-target upsert must fail");
+        assert!(
+            err.to_string().starts_with("credential_binding_unconfirmed:"),
+            "got {err}"
+        );
+        // 仅改 favorite
+        let mut fav = legacy_bm.clone();
+        fav.favorite = true;
+        let err = state
+            .upsert_bookmark_validated(fav)
+            .expect_err("R13 favorite-only upsert on legacy must fail");
+        assert!(
+            err.to_string().starts_with("credential_binding_unconfirmed:"),
+            "got {err}"
+        );
+        // 仅改 name
+        let mut renamed = legacy_bm.clone();
+        renamed.name = String::from("legacy-renamed");
+        let err = state
+            .upsert_bookmark_validated(renamed)
+            .expect_err("R13 name-only upsert on legacy must fail");
+        assert!(
+            err.to_string().starts_with("credential_binding_unconfirmed:"),
+            "got {err}"
+        );
+        let kept = state
+            .bookmarks
+            .list()
+            .into_iter()
+            .find(|b| b.id == legacy_bm.id)
+            .unwrap();
+        assert!(!kept.favorite && kept.name == "legacy-host");
+
+        // R25: 引用 marker-only 凭证 → credential_binding_missing:，书签不写。
+        let missing_cred = state.vault_add(sample(), None).expect("add missing seed");
+        {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("unlocked");
+            };
+            let (creds, bindings, mut owned) = store.document_snapshot();
+            owned.insert(missing_cred);
+            store
+                .restore_document(creds, bindings, owned)
+                .expect("add marker-only");
+            store.save().expect("save marker-only");
+        }
+        let missing_bm = bookmark_with(Some(missing_cred), "missing-host");
+        let err = state
+            .upsert_bookmark_validated(missing_bm.clone())
+            .expect_err("R25 marker-only upsert must fail");
+        assert!(
+            err.to_string().starts_with("credential_binding_missing:"),
+            "got {err}"
+        );
+        assert!(
+            state
+                .bookmarks
+                .list()
+                .iter()
+                .all(|b| b.id != missing_bm.id)
+        );
+        // Vault list must report missing as scope="host", binding_state="missing" (not shared).
+        let list = state.vault_list().expect("list");
+        let missing_summary = list.iter().find(|c| c.id == missing_cred).expect("missing");
+        assert_eq!(missing_summary.scope, "host");
+        assert_eq!(missing_summary.binding_state, Some("missing"));
+        assert_eq!(missing_summary.owner_bookmark_id, None);
+        assert_eq!(missing_summary.bound_target, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R22: `validate_credential_owner_target` / `vault_add` 校验 owner ↔ target 与非法目标。
+    #[test]
+    fn r22_credentials_add_validates_owner_and_target() {
+        let owner = uuid::Uuid::new_v4();
+        let valid = sample_target("10.0.0.8", 22, "ops");
+        assert!(validate_credential_owner_target(None, None).unwrap().is_none());
+        assert_eq!(
+            validate_credential_owner_target(Some(owner), Some(valid.clone())).unwrap(),
+            Some((owner, valid.clone()))
+        );
+        let err = validate_credential_owner_target(Some(owner), None)
+            .expect_err("host-owned without target must fail");
+        assert!(err.to_string().contains("target_required"), "got {err}");
+        let err = validate_credential_owner_target(None, Some(valid))
+            .expect_err("shared with target must fail");
+        assert!(err.to_string().contains("shared"), "got {err}");
+        let bad = sample_target("10.0.0.8", 0, "ops");
+        assert!(validate_credential_owner_target(Some(owner), Some(bad.clone())).is_err());
+
+        let dir = temp_dir("sec1-r22-add");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let err = state
+            .vault_add(sample(), Some((owner, bad)))
+            .expect_err("invalid target must reject vault_add");
+        assert!(!err.to_string().contains("10.0.0.8"));
+        assert!(state.vault_list().expect("list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R23 (F-7): 6 条写路径保存失败均完整恢复 `credentials + host_bindings + host_owned`。
+    #[tokio::test]
+    async fn r23_all_write_paths_rollback_full_document_snapshot() {
+        let dir = temp_dir("sec1-r23-rollback");
+        let fake = crate::native_confirm::FakeConfirmation::fixed(
+            TargetConfirmationOutcome::Accepted,
+        );
+        let state = AppState::init_with_confirmation(
+            &dir,
+            Arc::new(ConfirmationService::new(fake)),
+        )
+        .expect("init");
+        state.vault_create(MASTER).expect("create vault");
+
+        let (owner_id, owned_id) = host_fixture(&state, "owned");
+        let shared_id = state.vault_add(sample(), None).expect("add shared");
+        let marker_only_id = state.vault_add(sample(), None).expect("add marker-only");
+        let orphan_owner = uuid::Uuid::new_v4();
+        let orphan_id = state
+            .vault_add(
+                sample(),
+                Some((orphan_owner, sample_target("10.0.0.20", 22, "ops"))),
+            )
+            .expect("add orphan");
+        let convert_id = state.vault_add(sample(), None).expect("add convert");
+        let convert_bm = bookmark_with(Some(convert_id), "convert-host");
+        state.bookmarks.upsert(convert_bm.clone()).expect("convert bm");
+
+        // Mark `marker_only_id` with host_owned marker only.
+        {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("unlocked");
+            };
+            let (c, b, mut o) = store.document_snapshot();
+            o.insert(marker_only_id);
+            store.restore_document(c, b, o).expect("set marker-only");
+            store.save().expect("save");
+        }
+
+        let snapshot_now = |state: &AppState| {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, index } = &*slot else {
+                panic!("unlocked");
+            };
+            (store.document_snapshot(), index.clone())
+        };
+        let (before_doc, before_index) = snapshot_now(&state);
+
+        // Block vault.json to force save failure on every write path.
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault");
+        std::fs::create_dir(&vault_path).expect("block vault");
+
+        let assert_unchanged = |label: &str| {
+            let (after_doc, after_index) = snapshot_now(&state);
+            assert_eq!(
+                serde_json::to_vec(&after_doc.0).unwrap(),
+                serde_json::to_vec(&before_doc.0).unwrap(),
+                "{label}: credentials restored"
+            );
+            assert_eq!(after_doc.1, before_doc.1, "{label}: host_bindings restored");
+            assert_eq!(after_doc.2, before_doc.2, "{label}: host_owned restored");
+            assert_eq!(
+                serde_json::to_vec(&after_index).unwrap(),
+                serde_json::to_vec(&before_index).unwrap(),
+                "{label}: index restored"
+            );
+        };
+
+        // 1. vault_add (host-owned)
+        assert!(
+            state
+                .vault_add(
+                    sample(),
+                    Some((uuid::Uuid::new_v4(), sample_target("10.0.0.50", 22, "ops")))
+                )
+                .is_err()
+        );
+        assert_unchanged("vault_add");
+
+        // 2. vault_update
+        assert!(
+            state
+                .vault_update(owned_id, String::from("new-name"), None, false)
+                .is_err()
+        );
+        assert_unchanged("vault_update");
+
+        // 3. delete_credential_locked (via vault_delete on unreferenced shared)
+        assert!(state.vault_delete(shared_id).is_err());
+        assert_unchanged("delete_credential_locked");
+
+        // 4. vault_delete_owned_for_bookmark (unreferenced orphan owner)
+        assert!(state.vault_delete_owned_for_bookmark(orphan_owner).is_err());
+        assert_unchanged("vault_delete_owned_for_bookmark");
+
+        // 5. cleanup_orphan_host_bindings
+        assert!(state.vault_cleanup_orphan_host_bindings().is_err());
+        assert_unchanged("cleanup_orphan_host_bindings");
+
+        // 6. vault_convert_to_host
+        assert!(
+            state
+                .vault_convert_to_host(convert_id, convert_bm.id)
+                .await
+                .is_err()
+        );
+        assert_unchanged("vault_convert_to_host");
+
+        // Keep unused variable check happy
+        assert!(owner_id != orphan_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R26 (F-8): 诊断只返 id/owner（无目标/秘密），inert 与 missing 显式清理含校验/备份/回滚。
+    #[test]
+    fn r26_diagnose_and_explicit_inert_missing_cleanup() {
+        let dir = temp_dir("sec1-r26-diag");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+
+        let shared_id = state.vault_add(sample(), None).expect("add shared");
+        let (_owner_id, live_owned_id) = host_fixture(&state, "live");
+        let orphan_owner = uuid::Uuid::new_v4();
+        let orphan_id = state
+            .vault_add(
+                sample(),
+                Some((orphan_owner, sample_target("10.0.0.22", 22, "ops"))),
+            )
+            .expect("add orphan");
+        let missing_id = state.vault_add(sample(), None).expect("add missing");
+        let missing_bm = bookmark_with(Some(missing_id), "missing-ref");
+        state.bookmarks.upsert(missing_bm.clone()).expect("missing bm");
+
+        let inert_binding_id = uuid::Uuid::new_v4();
+        let inert_binding_owner = uuid::Uuid::new_v4();
+        let inert_marker_id = uuid::Uuid::new_v4();
+        {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("unlocked");
+            };
+            let (creds, mut bindings, mut owned) = store.document_snapshot();
+            owned.insert(missing_id);
+            owned.insert(inert_marker_id);
+            bindings.insert(
+                inert_binding_id,
+                HostBinding::confirmed(
+                    inert_binding_owner,
+                    sample_target("secret-host.internal", 22, "secret-user"),
+                    Some(1),
+                )
+                .unwrap(),
+            );
+            store
+                .restore_document(creds, bindings, owned)
+                .expect("seed diag records");
+            store.save().expect("save");
+        }
+
+        // Diagnose: read-only, no target/secret leaked.
+        let diag = state.vault_diagnose_bindings().expect("diagnose");
+        let diag_json = serde_json::to_string(&diag).expect("serialize diag");
+        assert!(!diag_json.contains("secret-host.internal"));
+        assert!(!diag_json.contains("secret-user"));
+        assert!(!diag_json.contains("S3cret!"));
+        assert_eq!(diag.inert_bindings.len(), 2);
+        assert!(diag.inert_bindings.iter().any(|d| {
+            d.credential_id == inert_binding_id
+                && d.owner_bookmark_id == Some(inert_binding_owner)
+                && d.kind == "inert_binding"
+        }));
+        assert!(diag.inert_bindings.iter().any(|d| {
+            d.credential_id == inert_marker_id
+                && d.owner_bookmark_id.is_none()
+                && d.kind == "inert_marker"
+        }));
+        assert_eq!(diag.missing_owned.len(), 1);
+        assert_eq!(diag.missing_owned[0].credential_id, missing_id);
+        assert_eq!(
+            diag.missing_owned[0].referencing_bookmark_ids,
+            vec![missing_bm.id]
+        );
+        assert_eq!(diag.orphan_bindings.len(), 1);
+        assert_eq!(diag.orphan_bindings[0].credential_id, orphan_id);
+        assert!(!diag.orphan_bindings[0].owner_exists);
+
+        // Cleanup inert: empty ids is no-op without backup.
+        assert_eq!(state.vault_cleanup_inert_bindings(vec![]).expect("empty noop"), 0);
+        assert!(
+            state
+                .vault_list_backups()
+                .expect("backups")
+                .iter()
+                .all(|b| !b.name.contains("bak-inert-"))
+        );
+
+        // Reject live/shared credentials and unknown id (全量校验).
+        assert!(
+            state
+                .vault_cleanup_inert_bindings(vec![inert_binding_id, shared_id])
+                .is_err()
+        );
+        assert!(
+            state
+                .vault_cleanup_inert_bindings(vec![inert_binding_id, live_owned_id])
+                .is_err()
+        );
+        assert!(
+            state
+                .vault_cleanup_inert_bindings(vec![uuid::Uuid::new_v4()])
+                .is_err()
+        );
+        assert_eq!(
+            state.vault_diagnose_bindings().unwrap().inert_bindings.len(),
+            2,
+            "rejected batch must leave inert records intact"
+        );
+
+        // Injected backup failure aborts inert cleanup.
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(1));
+        assert!(
+            state
+                .vault_cleanup_inert_bindings(vec![inert_binding_id, inert_marker_id])
+                .is_err()
+        );
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(0));
+        assert_eq!(
+            state.vault_diagnose_bindings().unwrap().inert_bindings.len(),
+            2
+        );
+
+        // Successful inert cleanup creates bak-inert-* backup.
+        let removed = state
+            .vault_cleanup_inert_bindings(vec![inert_binding_id, inert_marker_id])
+            .expect("cleanup inert");
+        assert_eq!(removed, 2);
+        assert!(
+            state
+                .vault_diagnose_bindings()
+                .unwrap()
+                .inert_bindings
+                .is_empty()
+        );
+        assert!(
+            state
+                .vault_list_backups()
+                .expect("backups")
+                .iter()
+                .any(|b| b.name.starts_with("vault.json.bak-inert-"))
+        );
+
+        // Missing-owned delete: reject shared, confirmed, and non-existent.
+        assert!(state.vault_delete_missing_owned(shared_id).is_err());
+        assert!(state.vault_delete_missing_owned(live_owned_id).is_err());
+        assert!(state.vault_delete_missing_owned(uuid::Uuid::new_v4()).is_err());
+
+        // Injected backup failure aborts missing-owned delete (bookmarks untouched).
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(1));
+        assert!(state.vault_delete_missing_owned(missing_id).is_err());
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(0));
+        assert_eq!(
+            state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == missing_bm.id)
+                .unwrap()
+                .credential_id,
+            Some(missing_id)
+        );
+
+        // Successful missing-owned delete creates bak-missing-*, clears ref, deletes cred+marker.
+        let res = state
+            .vault_delete_missing_owned(missing_id)
+            .expect("delete missing owned");
+        assert_eq!(res.status, CredentialDeleteStatus::Deleted);
+        assert!(res.removed);
+        assert_eq!(res.cleared_bookmarks, 1);
+        assert!(
+            state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == missing_bm.id)
+                .unwrap()
+                .credential_id
+                .is_none()
+        );
+        assert!(
+            state
+                .vault_diagnose_bindings()
+                .unwrap()
+                .missing_owned
+                .is_empty()
+        );
+        assert!(
+            state
+                .vault_list_backups()
+                .expect("backups")
+                .iter()
+                .any(|b| b.name.starts_with("vault.json.bak-missing-"))
+        );
+
+        // Cleanup orphan: backup failure aborts and leaves vault & orphan untouched.
+        let vault_before_orphan = std::fs::read(dir.join("vault.json")).expect("read vault before orphan");
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(1));
+        let orphan_backup_err = state
+            .vault_cleanup_orphan_host_bindings()
+            .expect_err("orphan backup failure must abort");
+        INJECT_BACKUP_FAIL_ON_CALL.with(|cell| cell.set(0));
+        assert!(
+            orphan_backup_err.to_string().contains("backup"),
+            "got {orphan_backup_err}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("vault.json")).expect("read vault after failed orphan backup"),
+            vault_before_orphan,
+            "failed orphan backup must leave vault.json untouched"
+        );
+        assert!(
+            state
+                .vault_list_backups()
+                .expect("backups")
+                .iter()
+                .all(|b| !b.name.starts_with("vault.json.bak-orphan-")),
+            "failed orphan backup must not leave bak-orphan-* file"
+        );
+        assert!(
+            state
+                .vault_list()
+                .expect("list")
+                .iter()
+                .any(|c| c.id == orphan_id),
+            "orphan must remain after failed backup"
+        );
+
+        // Cleanup orphan removes orphan_id, creates bak-orphan-* with pre-write bytes, preserves live & shared.
+        assert_eq!(state.vault_cleanup_orphan_host_bindings().expect("orphan"), 1);
+        let orphan_backups: Vec<_> = state
+            .vault_list_backups()
+            .expect("backups")
+            .into_iter()
+            .filter(|b| b.name.starts_with("vault.json.bak-orphan-"))
+            .collect();
+        assert_eq!(orphan_backups.len(), 1, "expected one bak-orphan-* backup");
+        assert_eq!(
+            std::fs::read(dir.join(&orphan_backups[0].name)).expect("read orphan backup"),
+            vault_before_orphan,
+            "bak-orphan-* must capture exact pre-cleanup vault.json bytes"
+        );
+        let remaining: HashSet<uuid::Uuid> = state
+            .vault_list()
+            .expect("list")
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(remaining.contains(&shared_id));
+        assert!(remaining.contains(&live_owned_id));
+        assert!(!remaining.contains(&orphan_id));
+
+        // Cleanup orphan with no orphans is no-op and creates no extra backup.
+        assert_eq!(
+            state.vault_cleanup_orphan_host_bindings().expect("empty orphan noop"),
+            0
+        );
+        assert_eq!(
+            state
+                .vault_list_backups()
+                .expect("backups")
+                .iter()
+                .filter(|b| b.name.starts_with("vault.json.bak-orphan-"))
+                .count(),
+            1,
+            "no-op orphan cleanup must not create another backup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R26 补充（I-T2-1 + M-T2-3）：直接经 `vault_delete_missing_owned_with` 覆盖全部
+    /// 失败/回滚分支，并验证 `write_prefixed_backup_new_with` 写入半截失败清理与 `-<n>` 冲突后缀。
+    #[test]
+    fn r26_delete_missing_owned_save_failure_returns_references_cleared_delete_failed() {
+        let seed_missing = |label: &str| {
+            let dir = temp_dir(label);
+            let state = AppState::init(&dir).expect("init");
+            state.vault_create(MASTER).expect("create vault");
+            let missing_id = state.vault_add(sample(), None).expect("add");
+            let bm = bookmark_with(Some(missing_id), "missing-ref");
+            state.bookmarks.upsert(bm.clone()).expect("bm");
+            let before_doc = {
+                let slot = state.vault.lock().expect("vault slot");
+                let VaultSlot::Unlocked { store, .. } = &*slot else {
+                    panic!("unlocked");
+                };
+                let (c, b, mut o) = store.document_snapshot();
+                o.insert(missing_id);
+                store.restore_document(c, b, o).expect("marker-only");
+                store.save().expect("save");
+                store.document_snapshot()
+            };
+            (dir, state, missing_id, bm, before_doc)
+        };
+
+        // ① ReferencesClearedDeleteFailed：备份已创建、书签引用已清、save 失败后完整快照回滚，槽位仍可用。
+        {
+            let (dir, state, missing_id, bm, before_doc) = seed_missing("sec1-r26-case1");
+            let vault_path = dir.join("vault.json");
+            let res = state
+                .vault_delete_missing_owned_with(
+                    missing_id,
+                    write_prefixed_backup_new,
+                    |bookmarks, cred_id| bookmarks.clear_credential(cred_id),
+                    |store, index, cred_id| {
+                        // 在备份读取与清引用完成后制造真实 save() 失败。
+                        std::fs::remove_file(&vault_path).expect("remove vault");
+                        std::fs::create_dir(&vault_path).expect("block vault");
+                        AppState::delete_credential_locked(store, index, cred_id)
+                    },
+                )
+                .expect("should return structured delete result");
+            assert_eq!(res.status, CredentialDeleteStatus::ReferencesClearedDeleteFailed);
+            assert!(!res.removed);
+            assert_eq!(res.cleared_bookmarks, 1);
+            assert!(res.error.is_some());
+            assert!(
+                state
+                    .bookmarks
+                    .list()
+                    .into_iter()
+                    .find(|b| b.id == bm.id)
+                    .unwrap()
+                    .credential_id
+                    .is_none(),
+                "bookmark reference must be cleared"
+            );
+            assert!(
+                state
+                    .vault_list_backups()
+                    .expect("backups")
+                    .iter()
+                    .any(|b| b.name.starts_with("vault.json.bak-missing-")),
+                "backup must be created before clearing references"
+            );
+            {
+                let slot = state.vault.lock().expect("vault slot");
+                let VaultSlot::Unlocked { store, index } = &*slot else {
+                    panic!("vault slot must stay unlocked on clean rollback");
+                };
+                let after_doc = store.document_snapshot();
+                assert_eq!(
+                    serde_json::to_vec(&after_doc.0).unwrap(),
+                    serde_json::to_vec(&before_doc.0).unwrap()
+                );
+                assert_eq!(after_doc.1, before_doc.1);
+                assert_eq!(after_doc.2, before_doc.2);
+                assert_eq!(index.len(), 1);
+                assert_eq!(index[0].id, missing_id);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // ② ReferencesNotCleared：书签清理失败时，凭证、marker 与书签引用均保持原样。
+        {
+            let (dir, state, missing_id, bm, before_doc) = seed_missing("sec1-r26-case2");
+            let res = state
+                .vault_delete_missing_owned_with(
+                    missing_id,
+                    write_prefixed_backup_new,
+                    |_bookmarks, _cred_id| {
+                        Err(StoreError::Io(std::io::Error::other(
+                            "injected bookmark clear failure",
+                        )))
+                    },
+                    |_store, _index, _cred_id| panic!("must not delete when clear_refs fails"),
+                )
+                .expect("should return structured delete result");
+            assert_eq!(res.status, CredentialDeleteStatus::ReferencesNotCleared);
+            assert!(!res.removed);
+            assert_eq!(res.cleared_bookmarks, 0);
+            assert!(res.error.is_some());
+            assert_eq!(
+                state
+                    .bookmarks
+                    .list()
+                    .into_iter()
+                    .find(|b| b.id == bm.id)
+                    .unwrap()
+                    .credential_id,
+                Some(missing_id)
+            );
+            {
+                let slot = state.vault.lock().expect("vault slot");
+                let VaultSlot::Unlocked { store, index } = &*slot else {
+                    panic!("unlocked");
+                };
+                let after_doc = store.document_snapshot();
+                assert_eq!(
+                    serde_json::to_vec(&after_doc.0).unwrap(),
+                    serde_json::to_vec(&before_doc.0).unwrap()
+                );
+                assert_eq!(after_doc.1, before_doc.1);
+                assert_eq!(after_doc.2, before_doc.2);
+                assert_eq!(index.len(), 1);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // ③ RollbackFailed：save 失败且 restore_document 失败时锁回 VaultSlot::Locked 并清空 service。
+        {
+            let (dir, state, missing_id, _bm, _before_doc) = seed_missing("sec1-r26-case3");
+            let vault_path = dir.join("vault.json");
+            let err = state
+                .vault_delete_missing_owned_with(
+                    missing_id,
+                    write_prefixed_backup_new,
+                    |bookmarks, cred_id| bookmarks.clear_credential(cred_id),
+                    |store, index, cred_id| {
+                        // 制造重复 id 快照使 restore_document 必失败。
+                        store
+                            .add(Credential {
+                                id: cred_id,
+                                name: String::from("dup-id"),
+                                kind: CredentialKind::Password {
+                                    secret: zeroize::Zeroizing::new(b"dup".to_vec()),
+                                },
+                            })
+                            .expect("seed duplicate id");
+                        std::fs::remove_file(&vault_path).expect("remove vault");
+                        std::fs::create_dir(&vault_path).expect("block vault");
+                        AppState::delete_credential_locked(store, index, cred_id)
+                    },
+                )
+                .expect_err("rollback failure must return Err");
+            assert!(err.to_string().contains("rollback failed"), "got {err}");
+            assert!(err.to_string().contains("re-unlock"), "got {err}");
+            assert!(
+                matches!(*state.vault.lock().expect("vault slot"), VaultSlot::Locked),
+                "rollback failure must lock vault slot"
+            );
+            assert!(state.service().is_none(), "service must be cleared");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // M-T2-3: write_prefixed_backup_new_with 写入半截失败后清理临时备份文件；同毫秒冲突追加 -1。
+        {
+            let dir = temp_dir("sec1-r26-backup-cleanup");
+            let err = write_prefixed_backup_new_with(
+                &dir,
+                "vault.json.bak-inert-",
+                1_700_000_000_000,
+                b"partial-bytes",
+                |file, data| {
+                    file.write_all(&data[..4])?;
+                    Err(std::io::Error::other("injected partial write failure"))
+                },
+            )
+            .expect_err("partial write must error");
+            assert!(err.to_string().contains("partial write failure"));
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .expect("read dir")
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(entries.is_empty(), "partial backup file must be removed: {entries:?}");
+
+            let first = write_prefixed_backup_new(
+                &dir,
+                "vault.json.bak-inert-",
+                1_700_000_000_000,
+                b"first",
+            )
+            .expect("first backup");
+            let second = write_prefixed_backup_new(
+                &dir,
+                "vault.json.bak-inert-",
+                1_700_000_000_000,
+                b"second",
+            )
+            .expect("second backup with suffix");
+            assert_eq!(first, "vault.json.bak-inert-1700000000000");
+            assert_eq!(second, "vault.json.bak-inert-1700000000000-1");
+            assert_eq!(std::fs::read(dir.join(&first)).unwrap(), b"first");
+            assert_eq!(std::fs::read(dir.join(&second)).unwrap(), b"second");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// R29 (F-14) + VaultStatus F-9: 恢复旧 v1 备份回 `LegacyUnconfirmed` 且
+    /// `upgrade_pending=true` 阻断使用与保存；恢复旧 v2/旧书签目标不一致阻断为
+    /// `credential_target_mismatch:`。
+    #[tokio::test]
+    async fn r29_restored_old_backups_fail_closed_and_report_status() {
+        // 1. 恢复 v1 备份 → upgrade_pending=true, schema_version=Some(1), legacy_unconfirmed 阻断。
+        let dir_v1 = temp_dir("sec1-r29-v1");
+        let cred_id = uuid::Uuid::new_v4();
+        let owner_id = uuid::Uuid::new_v4();
+        write_encrypted_json_vault(
+            &dir_v1.join("vault.json"),
+            MASTER,
+            &serde_json::json!({
+                "schema_version": 1,
+                "credentials": [{
+                    "id": cred_id,
+                    "name": "legacy-host-cred",
+                    "kind": { "Password": { "secret": [115, 101, 99] } }
+                }],
+                "host_bindings": {
+                    cred_id.to_string(): owner_id
+                }
+            }),
+        );
+        let state_v1 = AppState::init(&dir_v1).expect("init v1");
+        let locked_status = state_v1.vault_status_snapshot();
+        assert_eq!(locked_status.status, "locked");
+        assert!(!locked_status.upgrade_pending);
+        assert_eq!(locked_status.schema_version, None);
+
+        state_v1.vault_unlock(MASTER).expect("unlock v1");
+        let unlocked_status = state_v1.vault_status_snapshot();
+        assert_eq!(unlocked_status.status, "unlocked");
+        assert!(unlocked_status.upgrade_pending);
+        assert_eq!(unlocked_status.schema_version, Some(1));
+
+        let bm_v1 = tk_core::model::Bookmark {
+            id: owner_id,
+            name: String::from("legacy"),
+            group_id: None,
+            host: String::from("10.0.0.8"),
+            port: 22,
+            username: String::from("ops"),
+            credential_id: Some(cred_id),
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+            tunnels: Vec::new(),
+        };
+        state_v1.bookmarks.upsert(bm_v1.clone()).expect("seed v1 bm");
+        let summary = &state_v1.vault_list().expect("list")[0];
+        assert_eq!(summary.scope, "host");
+        assert_eq!(summary.binding_state, Some("legacy_unconfirmed"));
+        assert_eq!(summary.bound_target, None);
+
+        let err = connection_test_with_state(
+            &state_v1,
+            String::from("10.0.0.8"),
+            22,
+            String::from("ops"),
+            ConnectionTestAuth::Credential {
+                id: cred_id,
+                bookmark_id: Some(owner_id),
+            },
+        )
+        .await
+        .expect_err("restored v1 backup must block connection_test");
+        assert!(
+            err.to_string().starts_with("credential_binding_unconfirmed:"),
+            "got {err}"
+        );
+        let err = state_v1
+            .upsert_bookmark_validated(bm_v1)
+            .expect_err("restored v1 backup must block upsert");
+        assert!(
+            err.to_string().starts_with("credential_binding_unconfirmed:"),
+            "got {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir_v1);
+
+        // 2. 恢复旧 v2 备份 / 旧 bookmarks.json 导致目标不一致 → credential_target_mismatch:。
+        let dir_v2 = temp_dir("sec1-r29-v2");
+        let state_v2 = AppState::init(&dir_v2).expect("init v2");
+        state_v2.vault_create(MASTER).expect("create v2");
+        let status_v2 = state_v2.vault_status_snapshot();
+        assert!(!status_v2.upgrade_pending);
+        assert_eq!(status_v2.schema_version, Some(VAULT_SCHEMA_VERSION));
+
+        let (owner2, cred2) = host_fixture(&state_v2, "prod");
+        // Simulate restoring an older bookmarks.json pointing to a different host.
+        let mut stale_bm = state_v2
+            .bookmarks
+            .list()
+            .into_iter()
+            .find(|b| b.id == owner2)
+            .unwrap();
+        stale_bm.host = String::from("10.0.0.7");
+        state_v2.bookmarks.upsert(stale_bm.clone()).expect("simulate restored stale bookmarks");
+
+        let err = connection_test_with_state(
+            &state_v2,
+            String::from("10.0.0.8"),
+            22,
+            String::from("root"),
+            ConnectionTestAuth::Credential {
+                id: cred2,
+                bookmark_id: Some(owner2),
+            },
+        )
+        .await
+        .expect_err("target mismatch after backup restore must block");
+        assert!(
+            err.to_string().starts_with("credential_target_mismatch:"),
+            "got {err}"
+        );
+        let err = state_v2
+            .upsert_bookmark_validated(stale_bm)
+            .expect_err("upsert with mismatched restored bookmark must require confirmation");
+        assert!(
+            err.to_string()
+                .starts_with("target_change_requires_confirmation:"),
+            "got {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir_v2);
+    }
 }
 
 // —— F2b Task 1：临时文件（.part）扫描与受保护删除 ——
@@ -11975,4 +15183,966 @@ mod tray_command_tests {
     assert_eq!(tray_action(true, true), TrayAction::Noop);
     assert_eq!(tray_action(false, false), TrayAction::Noop);
   }
+}
+
+#[cfg(test)]
+mod sec1_task3_tests {
+    use super::*;
+    use crate::native_confirm::FakeConfirmation;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MASTER: &str = "correct horse battery staple";
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-sec1-t3-{label}-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn sample_cred(name: &str) -> Credential {
+        Credential {
+            id: uuid::Uuid::nil(),
+            name: name.to_string(),
+            kind: CredentialKind::Password {
+                secret: Zeroizing::new(b"S3cret!".to_vec()),
+            },
+        }
+    }
+
+    fn sample_target(host: &str, port: u16, username: &str) -> CredentialTarget {
+        CredentialTarget {
+            host: host.to_string(),
+            port,
+            username: username.to_string(),
+        }
+    }
+
+    fn make_bookmark(
+        id: uuid::Uuid,
+        name: &str,
+        host: &str,
+        port: u16,
+        username: &str,
+        credential_id: Option<uuid::Uuid>,
+    ) -> Bookmark {
+        Bookmark {
+            id,
+            name: name.to_string(),
+            group_id: None,
+            host: host.to_string(),
+            port,
+            username: username.to_string(),
+            credential_id,
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+            tunnels: Vec::new(),
+        }
+    }
+
+    fn host_fixture(state: &AppState) -> (Bookmark, uuid::Uuid) {
+        let owner_id = uuid::Uuid::new_v4();
+        let target = sample_target("10.0.0.8", 22, "ops");
+        let cred_id = state
+            .vault_add(sample_cred("prod-cred"), Some((owner_id, target)))
+            .expect("add host-owned");
+        let bm = make_bookmark(owner_id, "prod", "10.0.0.8", 22, "ops", Some(cred_id));
+        state.bookmarks.upsert(bm.clone()).expect("upsert bm");
+        (bm, cred_id)
+    }
+
+    fn snapshot_vault(
+        state: &AppState,
+    ) -> (
+        Vec<Credential>,
+        HashMap<uuid::Uuid, HostBinding>,
+        BTreeSet<uuid::Uuid>,
+    ) {
+        let slot = state.vault.lock().expect("vault slot");
+        let VaultSlot::Unlocked { store, .. } = &*slot else {
+            panic!("vault must be unlocked");
+        };
+        store.document_snapshot()
+    }
+
+    fn seed_legacy(state: &AppState, cred_id: uuid::Uuid, owner_id: uuid::Uuid) {
+        let slot = state.vault.lock().expect("vault slot");
+        let VaultSlot::Unlocked { store, .. } = &*slot else {
+            panic!("unlocked");
+        };
+        store
+            .bind_owner_legacy(cred_id, owner_id)
+            .expect("bind legacy");
+        store.save().expect("save legacy");
+    }
+
+    /// R14: 守卫 upsert 接受 → 绑定先持久化、书签后写；目标一致。
+    #[tokio::test]
+    async fn r14_confirmed_upsert_persists_binding_before_bookmark() {
+        let dir = temp_dir("r14-order");
+        let fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+        let state = AppState::init_with_confirmation(
+            &dir,
+            Arc::new(ConfirmationService::new(fake.clone())),
+        )
+        .expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (mut bm, cred_id) = host_fixture(&state);
+        bm.host = String::from("10.0.0.99");
+        bm.port = 2222;
+        bm.username = String::from("deploy");
+
+        CONFIRMED_UPSERT_STEPS.with(|s| s.borrow_mut().clear());
+        state
+            .bookmarks_upsert_confirmed_target(bm.clone())
+            .await
+            .expect("accepted rebind succeeds");
+
+        let steps = CONFIRMED_UPSERT_STEPS.with(|s| s.borrow().clone());
+        assert_eq!(steps, vec!["binding_saved", "bookmark_saved"]);
+        assert_eq!(fake.requests().len(), 1);
+        assert_eq!(fake.requests()[0].action, TargetConfirmationAction::Rebind);
+        assert_eq!(
+            fake.requests()[0].old_target,
+            Some(sample_target("10.0.0.8", 22, "ops"))
+        );
+        assert_eq!(
+            fake.requests()[0].new_target,
+            sample_target("10.0.0.99", 2222, "deploy")
+        );
+
+        drop(state);
+        let reopened = AppState::init(&dir).expect("reinit");
+        reopened.vault_unlock(MASTER).expect("unlock");
+        let summary = reopened
+            .vault_list()
+            .expect("list")
+            .into_iter()
+            .find(|c| c.id == cred_id)
+            .expect("cred");
+        assert_eq!(
+            summary.bound_target,
+            Some(sample_target("10.0.0.99", 2222, "deploy"))
+        );
+        let saved_bm = reopened
+            .bookmarks
+            .list()
+            .into_iter()
+            .find(|b| b.id == bm.id)
+            .expect("bm");
+        assert_eq!(saved_bm.host, "10.0.0.99");
+        assert_eq!(saved_bm.port, 2222);
+        assert_eq!(saved_bm.username, "deploy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R15: 守卫 upsert 拒绝/不可用/前台/并发映射 → 零写入、两者不变。
+    #[tokio::test]
+    async fn r15_confirmed_upsert_rejection_and_error_mappings() {
+        let dir = temp_dir("r15-reject");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (bm, cred_id) = host_fixture(&state);
+        let mut moved = bm.clone();
+        moved.host = String::from("10.0.0.77");
+
+        let cases = [
+            (
+                TargetConfirmationOutcome::Rejected,
+                "target_confirmation_cancelled:",
+            ),
+            (
+                TargetConfirmationOutcome::Busy,
+                "target_confirmation_in_progress:",
+            ),
+            (
+                TargetConfirmationOutcome::Unavailable,
+                "target_confirmation_unavailable:",
+            ),
+            (
+                TargetConfirmationOutcome::RequiresForeground,
+                "target_confirmation_requires_foreground:",
+            ),
+            (
+                TargetConfirmationOutcome::TargetNotDisplayable,
+                "target_confirmation_target_not_displayable:",
+            ),
+        ];
+
+        for (outcome, expected_prefix) in cases {
+            state.set_confirmation_for_test(Arc::new(ConfirmationService::new(
+                FakeConfirmation::fixed(outcome),
+            )));
+            let err = state
+                .bookmarks_upsert_confirmed_target(moved.clone())
+                .await
+                .expect_err("non-accepted must fail");
+            assert!(
+                err.to_string().starts_with(expected_prefix),
+                "outcome={outcome:?} expected {expected_prefix}, got {err}"
+            );
+            let current_bm = state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == bm.id)
+                .expect("bm");
+            assert_eq!(current_bm.host, "10.0.0.8");
+            let summary = state
+                .vault_list()
+                .expect("list")
+                .into_iter()
+                .find(|c| c.id == cred_id)
+                .expect("cred");
+            assert_eq!(summary.bound_target, Some(sample_target("10.0.0.8", 22, "ops")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R16: 确认期间修改书签或绑定 → target_confirmation_stale:，零写入。
+    #[tokio::test]
+    async fn r16_confirmed_upsert_toctou_stale_rejects_without_write() {
+        // Case A: 确认期间书签目标被外部修改。
+        {
+            let dir = temp_dir("r16-bm-stale");
+            let state = Arc::new(AppState::init(&dir).expect("init"));
+            state.vault_create(MASTER).expect("create vault");
+            let (bm, cred_id) = host_fixture(&state);
+
+            let bm_for_hook = bm.clone();
+            let bookmarks_for_hook = Arc::clone(&state.bookmarks);
+            let fake = FakeConfirmation::with_handler(move |_| {
+                let mut concurrent = bm_for_hook.clone();
+                concurrent.host = String::from("10.0.0.55");
+                bookmarks_for_hook.upsert(concurrent).expect("concurrent bm edit");
+                TargetConfirmationOutcome::Accepted
+            });
+            state.set_confirmation_for_test(Arc::new(ConfirmationService::new(fake)));
+
+            let mut moved = bm.clone();
+            moved.host = String::from("10.0.0.99");
+            let err = state
+                .bookmarks_upsert_confirmed_target(moved)
+                .await
+                .expect_err("stale bookmark must fail");
+            assert!(
+                err.to_string().starts_with("target_confirmation_stale:"),
+                "got {err}"
+            );
+            let summary = state
+                .vault_list()
+                .expect("list")
+                .into_iter()
+                .find(|c| c.id == cred_id)
+                .expect("cred");
+            assert_eq!(
+                summary.bound_target,
+                Some(sample_target("10.0.0.8", 22, "ops")),
+                "binding must stay old"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Case B: 确认期间绑定被修改。
+        {
+            let dir = temp_dir("r16-binding-stale");
+            let state = Arc::new(AppState::init(&dir).expect("init"));
+            state.vault_create(MASTER).expect("create vault");
+            let (bm, cred_id) = host_fixture(&state);
+
+            let state_for_hook = Arc::clone(&state);
+            let owner_id = bm.id;
+            let fake = FakeConfirmation::with_handler(move |_| {
+                let slot = state_for_hook.vault.lock().expect("vault slot");
+                let VaultSlot::Unlocked { store, .. } = &*slot else {
+                    panic!("unlocked");
+                };
+                store
+                    .rebind_target(
+                        cred_id,
+                        owner_id,
+                        sample_target("10.0.0.66", 22, "ops"),
+                        Some(123),
+                    )
+                    .expect("concurrent rebind");
+                TargetConfirmationOutcome::Accepted
+            });
+            state.set_confirmation_for_test(Arc::new(ConfirmationService::new(fake)));
+
+            let mut moved = bm.clone();
+            moved.host = String::from("10.0.0.99");
+            let err = state
+                .bookmarks_upsert_confirmed_target(moved)
+                .await
+                .expect_err("stale binding must fail");
+            assert!(
+                err.to_string().starts_with("target_confirmation_stale:"),
+                "got {err}"
+            );
+            let current_bm = state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == bm.id)
+                .expect("bm");
+            assert_eq!(current_bm.host, "10.0.0.8", "bookmark must stay old");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// R17: 守卫 upsert 绑定保存失败 → 内存完整回滚（含 marker+binding）、书签不变。
+    #[tokio::test]
+    async fn r17_confirmed_upsert_binding_save_failure_rolls_back() {
+        let dir = temp_dir("r17-save-fail");
+        let fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+        let state = AppState::init_with_confirmation(
+            &dir,
+            Arc::new(ConfirmationService::new(fake)),
+        )
+        .expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (bm, _cred_id) = host_fixture(&state);
+        let before = snapshot_vault(&state);
+
+        let vault_path = dir.join("vault.json");
+        std::fs::remove_file(&vault_path).expect("remove vault");
+        std::fs::create_dir(&vault_path).expect("block vault");
+
+        let mut moved = bm.clone();
+        moved.host = String::from("10.0.0.99");
+        let err = state
+            .bookmarks_upsert_confirmed_target(moved)
+            .await
+            .expect_err("save failure must fail");
+        assert!(
+            err.to_string().starts_with("target_binding_save_failed:"),
+            "got {err}"
+        );
+        let after = snapshot_vault(&state);
+        assert_eq!(after.1, before.1, "host_bindings rolled back");
+        assert_eq!(after.2, before.2, "host_owned rolled back");
+        assert_eq!(
+            state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == bm.id)
+                .expect("bm")
+                .host,
+            "10.0.0.8"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R18: 守卫 upsert 书签写入失败 → 回滚成功 `target_binding_not_applied:` /
+    /// 回滚保存失败 `target_binding_recovery_incomplete:`（重开后目标不一致 fail closed）/
+    /// `restore_document` 失败锁回 `Locked`。
+    #[tokio::test]
+    async fn r18_confirmed_upsert_bookmark_failure_rollback_paths() {
+        // 1. 回滚成功 → target_binding_not_applied:（内存与磁盘均全旧）。
+        {
+            let dir = temp_dir("r18-not-applied");
+            let fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+            let state = AppState::init_with_confirmation(
+                &dir,
+                Arc::new(ConfirmationService::new(fake)),
+            )
+            .expect("init");
+            state.vault_create(MASTER).expect("create vault");
+            let (bm, cred_id) = host_fixture(&state);
+
+            let mut moved = bm.clone();
+            moved.host = String::from("10.0.0.99");
+            INJECT_CONFIRMED_UPSERT_BOOKMARK_FAIL.with(|c| c.set(true));
+            let err = state
+                .bookmarks_upsert_confirmed_target(moved)
+                .await
+                .expect_err("bookmark fail must roll back");
+            INJECT_CONFIRMED_UPSERT_BOOKMARK_FAIL.with(|c| c.set(false));
+            assert!(
+                err.to_string().starts_with("target_binding_not_applied:"),
+                "got {err}"
+            );
+            drop(state);
+            let reopened = AppState::init(&dir).expect("reinit");
+            reopened.vault_unlock(MASTER).expect("unlock");
+            let summary = reopened
+                .vault_list()
+                .expect("list")
+                .into_iter()
+                .find(|c| c.id == cred_id)
+                .expect("cred");
+            assert_eq!(summary.bound_target, Some(sample_target("10.0.0.8", 22, "ops")));
+            assert_eq!(
+                reopened
+                    .bookmarks
+                    .list()
+                    .into_iter()
+                    .find(|b| b.id == bm.id)
+                    .expect("bm")
+                    .host,
+                "10.0.0.8"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. 回滚保存失败 → target_binding_recovery_incomplete:（磁盘绑定新/书签旧 → fail closed）。
+        {
+            let dir = temp_dir("r18-recovery-incomplete");
+            let fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+            let state = AppState::init_with_confirmation(
+                &dir,
+                Arc::new(ConfirmationService::new(fake)),
+            )
+            .expect("init");
+            state.vault_create(MASTER).expect("create vault");
+            let (bm, cred_id) = host_fixture(&state);
+
+            let mut moved = bm.clone();
+            moved.host = String::from("10.0.0.99");
+            INJECT_CONFIRMED_UPSERT_BOOKMARK_FAIL.with(|c| c.set(true));
+            INJECT_CONFIRMED_UPSERT_ROLLBACK_SAVE_FAIL.with(|c| c.set(true));
+            let err = state
+                .bookmarks_upsert_confirmed_target(moved)
+                .await
+                .expect_err("rollback save fail must return recovery incomplete");
+            INJECT_CONFIRMED_UPSERT_BOOKMARK_FAIL.with(|c| c.set(false));
+            INJECT_CONFIRMED_UPSERT_ROLLBACK_SAVE_FAIL.with(|c| c.set(false));
+            assert!(
+                err.to_string().starts_with("target_binding_recovery_incomplete:"),
+                "got {err}"
+            );
+            // I-T3-1: 回滚保存失败必须锁回 Locked 并清空 service，防止内存(旧)与磁盘(新)分裂。
+            assert!(
+                matches!(*state.vault.lock().expect("vault slot"), VaultSlot::Locked),
+                "rollback save failure must lock vault slot"
+            );
+            assert!(
+                state.service().is_none(),
+                "rollback save failure must clear session service"
+            );
+            drop(state);
+
+            // 重开后磁盘为“绑定新(10.0.0.99)、书签旧(10.0.0.8)”，使用路径 fail closed。
+            let recovery_fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+            let reopened = AppState::init_with_confirmation(
+                &dir,
+                Arc::new(ConfirmationService::new(recovery_fake.clone())),
+            )
+            .expect("reinit");
+            reopened.vault_unlock(MASTER).expect("unlock");
+            let summary = reopened
+                .vault_list()
+                .expect("list")
+                .into_iter()
+                .find(|c| c.id == cred_id)
+                .expect("cred");
+            assert_eq!(summary.bound_target, Some(sample_target("10.0.0.99", 22, "ops")));
+            assert_eq!(
+                reopened
+                    .bookmarks
+                    .list()
+                    .into_iter()
+                    .find(|b| b.id == bm.id)
+                    .expect("bm")
+                    .host,
+                "10.0.0.8"
+            );
+            let test_err = connection_test_with_state(
+                &reopened,
+                String::from("10.0.0.8"),
+                22,
+                String::from("ops"),
+                ConnectionTestAuth::Credential {
+                    id: cred_id,
+                    bookmark_id: Some(bm.id),
+                },
+            )
+            .await
+            .expect_err("mismatched disk state must fail closed");
+            assert!(
+                test_err.to_string().starts_with("credential_target_mismatch:"),
+                "got {test_err}"
+            );
+
+            // 同目标再次保存：绑定已是 Confirmed 新目标，无需再次弹框即可完成恢复。
+            let mut recover_bm = bm.clone();
+            recover_bm.host = String::from("10.0.0.99");
+            reopened
+                .bookmarks_upsert_confirmed_target(recover_bm)
+                .await
+                .expect("re-saving new target completes recovery without popup");
+            assert!(
+                recovery_fake.requests().is_empty(),
+                "recovery save with already-confirmed target must not prompt"
+            );
+            assert_eq!(
+                reopened
+                    .bookmarks
+                    .list()
+                    .into_iter()
+                    .find(|b| b.id == bm.id)
+                    .expect("bm")
+                    .host,
+                "10.0.0.99"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. restore_document 本身失败 → target_binding_recovery_incomplete: 且槽位锁回 Locked、service 清空。
+        {
+            let dir = temp_dir("r18-restore-fail-locks");
+            let fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+            let state = AppState::init_with_confirmation(
+                &dir,
+                Arc::new(ConfirmationService::new(fake)),
+            )
+            .expect("init");
+            state.vault_create(MASTER).expect("create vault");
+            let (bm, _cred_id) = host_fixture(&state);
+
+            let mut moved = bm.clone();
+            moved.host = String::from("10.0.0.99");
+            INJECT_CONFIRMED_UPSERT_BOOKMARK_FAIL.with(|c| c.set(true));
+            INJECT_RESTORE_FAILURE.with(|c| c.set(true));
+            let err = state
+                .bookmarks_upsert_confirmed_target(moved)
+                .await
+                .expect_err("restore fail must lock vault");
+            INJECT_CONFIRMED_UPSERT_BOOKMARK_FAIL.with(|c| c.set(false));
+            INJECT_RESTORE_FAILURE.with(|c| c.set(false));
+            assert!(
+                err.to_string().starts_with("target_binding_recovery_incomplete:"),
+                "got {err}"
+            );
+            assert_eq!(state.vault_status_snapshot().status, "locked");
+            assert!(state.service().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// R19: vault_convert_to_host 完整授权矩阵（接受/拒绝/陈旧/TargetNotDisplayable/
+    /// 平台-前台-HWND-并发/host_owner_taken/Confirmed 同 owner 幂等/LegacyUnconfirmed 同 owner 必弹）。
+    #[tokio::test]
+    async fn r19_vault_convert_to_host_matrix() {
+        let dir = temp_dir("r19-convert-matrix");
+        let state = Arc::new(AppState::init(&dir).expect("init"));
+        state.vault_create(MASTER).expect("create vault");
+
+        // 1. M-T2-7: owner 已被其他凭证占用时，弹框前即报 host_owner_taken:。
+        let (owned_bm, _owned_cred) = host_fixture(&state);
+        let shared_cred = state.vault_add(sample_cred("shared-1"), None).expect("add shared");
+        let counter_fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+        state.set_confirmation_for_test(Arc::new(ConfirmationService::new(counter_fake.clone())));
+        let err = state
+            .vault_convert_to_host(shared_cred, owned_bm.id)
+            .await
+            .expect_err("owner already taken must fail before popup");
+        assert!(err.to_string().contains("host_owner_taken"), "got {err}");
+        assert_eq!(counter_fake.requests().len(), 0, "must not prompt");
+
+        // 2. 拒绝/不可用/前台/并发映射 → 保持 shared。
+        let shared_bm = make_bookmark(
+            uuid::Uuid::new_v4(),
+            "s-host",
+            "10.0.0.30",
+            22,
+            "ops",
+            Some(shared_cred),
+        );
+        state.bookmarks.upsert(shared_bm.clone()).expect("upsert shared bm");
+        for (outcome, expected) in [
+            (TargetConfirmationOutcome::Rejected, "target_confirmation_cancelled:"),
+            (TargetConfirmationOutcome::Busy, "target_confirmation_in_progress:"),
+            (TargetConfirmationOutcome::Unavailable, "target_confirmation_unavailable:"),
+            (
+                TargetConfirmationOutcome::RequiresForeground,
+                "target_confirmation_requires_foreground:",
+            ),
+            (
+                TargetConfirmationOutcome::TargetNotDisplayable,
+                "target_confirmation_target_not_displayable:",
+            ),
+        ] {
+            state.set_confirmation_for_test(Arc::new(ConfirmationService::new(
+                FakeConfirmation::fixed(outcome),
+            )));
+            let err = state
+                .vault_convert_to_host(shared_cred, shared_bm.id)
+                .await
+                .expect_err("must reject");
+            assert!(
+                err.to_string().starts_with(expected),
+                "expected {expected}, got {err}"
+            );
+            let s = state
+                .vault_list()
+                .expect("list")
+                .into_iter()
+                .find(|c| c.id == shared_cred)
+                .unwrap();
+            assert_eq!(s.scope, "shared");
+        }
+
+        // 3. TOCTOU 陈旧（确认期间书签目标改变）→ target_confirmation_stale:，保持 shared。
+        let bm_clone = shared_bm.clone();
+        let bms_clone = Arc::clone(&state.bookmarks);
+        state.set_confirmation_for_test(Arc::new(ConfirmationService::new(
+            FakeConfirmation::with_handler(move |_| {
+                let mut changed = bm_clone.clone();
+                changed.host = String::from("10.0.0.99");
+                bms_clone.upsert(changed).expect("edit during confirm");
+                TargetConfirmationOutcome::Accepted
+            }),
+        )));
+        let err = state
+            .vault_convert_to_host(shared_cred, shared_bm.id)
+            .await
+            .expect_err("stale must fail");
+        assert!(err.to_string().starts_with("target_confirmation_stale:"), "got {err}");
+        state.bookmarks.upsert(shared_bm.clone()).expect("restore bm");
+
+        // 4. 接受 → Confirmed，且重复调用幂等不弹框。
+        let accept_fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+        state.set_confirmation_for_test(Arc::new(ConfirmationService::new(accept_fake.clone())));
+        let summary = state
+            .vault_convert_to_host(shared_cred, shared_bm.id)
+            .await
+            .expect("convert ok");
+        assert_eq!(summary.scope, "host");
+        assert_eq!(summary.binding_state, Some("confirmed"));
+        assert_eq!(
+            summary.bound_target,
+            Some(sample_target("10.0.0.30", 22, "ops"))
+        );
+        assert_eq!(accept_fake.requests().len(), 1);
+        assert_eq!(
+            accept_fake.requests()[0].action,
+            TargetConfirmationAction::ConvertShared
+        );
+
+        let repeat = state
+            .vault_convert_to_host(shared_cred, shared_bm.id)
+            .await
+            .expect("confirmed same-owner idempotent");
+        assert_eq!(repeat.binding_state, Some("confirmed"));
+        assert_eq!(accept_fake.requests().len(), 1, "must not prompt again");
+
+        // 5. LegacyUnconfirmed 同 owner 必弹（不被 credential_for_owner 误挡）→ ConfirmLegacy。
+        let legacy_cred = state.vault_add(sample_cred("legacy"), None).expect("add legacy");
+        let legacy_bm = make_bookmark(
+            uuid::Uuid::new_v4(),
+            "l-host",
+            "10.0.0.40",
+            22,
+            "ops",
+            Some(legacy_cred),
+        );
+        state.bookmarks.upsert(legacy_bm.clone()).expect("upsert legacy bm");
+        seed_legacy(&state, legacy_cred, legacy_bm.id);
+
+        let legacy_fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+        state.set_confirmation_for_test(Arc::new(ConfirmationService::new(legacy_fake.clone())));
+        let confirmed = state
+            .vault_convert_to_host(legacy_cred, legacy_bm.id)
+            .await
+            .expect("legacy confirm via convert succeeds");
+        assert_eq!(confirmed.binding_state, Some("confirmed"));
+        assert_eq!(
+            confirmed.bound_target,
+            Some(sample_target("10.0.0.40", 22, "ops"))
+        );
+        assert_eq!(legacy_fake.requests().len(), 1);
+        assert_eq!(
+            legacy_fake.requests()[0].action,
+            TargetConfirmationAction::ConfirmLegacy
+        );
+
+        // 6. I-T3-3: marker-only (missing) 凭证 → credential_binding_missing:，不弹框、不写盘。
+        let missing_cred = state.vault_add(sample_cred("missing"), None).expect("add missing");
+        let missing_bm = make_bookmark(
+            uuid::Uuid::new_v4(),
+            "missing-host",
+            "10.0.0.45",
+            22,
+            "ops",
+            Some(missing_cred),
+        );
+        state.bookmarks.upsert(missing_bm.clone()).expect("upsert missing bm");
+        {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("unlocked");
+            };
+            let (c, b, mut o) = store.document_snapshot();
+            o.insert(missing_cred);
+            store.restore_document(c, b, o).expect("mark missing");
+            store.save().expect("save missing");
+        }
+        let missing_fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+        state.set_confirmation_for_test(Arc::new(ConfirmationService::new(missing_fake.clone())));
+        let err = state
+            .vault_convert_to_host(missing_cred, missing_bm.id)
+            .await
+            .expect_err("marker-only convert must fail");
+        assert!(
+            err.to_string().starts_with("credential_binding_missing:"),
+            "got {err}"
+        );
+        assert!(
+            missing_fake.requests().is_empty(),
+            "marker-only convert must not prompt"
+        );
+        let missing_summary = state
+            .vault_list()
+            .expect("list")
+            .into_iter()
+            .find(|c| c.id == missing_cred)
+            .expect("missing summary");
+        assert_eq!(missing_summary.binding_state, Some("missing"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R32: bookmarks_upsert_confirmed_target 完整授权矩阵分支
+    /// （未解锁、凭证不存在、非法 target、missing、切换走、同目标已确认免弹、遗留同目标必弹）。
+    #[tokio::test]
+    async fn r32_confirmed_upsert_authorization_matrix_branches() {
+        let dir = temp_dir("r32-matrix");
+        let fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+        let state = AppState::init_with_confirmation(
+            &dir,
+            Arc::new(ConfirmationService::new(fake.clone())),
+        )
+        .expect("init");
+
+        // 1. 未解锁 → vault is locked，不弹框。
+        let locked_bm = make_bookmark(uuid::Uuid::new_v4(), "locked", "10.0.0.1", 22, "ops", None);
+        let err = state
+            .bookmarks_upsert_confirmed_target(locked_bm)
+            .await
+            .expect_err("locked must fail");
+        assert!(err.to_string().contains("vault is locked"), "got {err}");
+        assert_eq!(fake.requests().len(), 0);
+
+        state.vault_create(MASTER).expect("create vault");
+        let (owned_bm, owned_cred) = host_fixture(&state);
+
+        // 2. 凭证不存在 → credential not found，不弹框。
+        let mut bad_cred = owned_bm.clone();
+        bad_cred.credential_id = Some(uuid::Uuid::new_v4());
+        let err = state
+            .bookmarks_upsert_confirmed_target(bad_cred)
+            .await
+            .expect_err("unknown cred must fail");
+        assert!(err.to_string().contains("credential not found"), "got {err}");
+        assert_eq!(fake.requests().len(), 0);
+
+        // 3. 非法 target (port = 0) → invalid target，不弹框。
+        let mut bad_target = owned_bm.clone();
+        bad_target.port = 0;
+        let err = state
+            .bookmarks_upsert_confirmed_target(bad_target)
+            .await
+            .expect_err("invalid target must fail");
+        assert!(err.to_string().contains("invalid target"), "got {err}");
+        assert_eq!(fake.requests().len(), 0);
+
+        // 4. marker-only (missing) → credential_binding_missing:，不弹框。
+        let missing_cred = state.vault_add(sample_cred("missing"), None).expect("add missing");
+        {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("unlocked");
+            };
+            let (c, b, mut o) = store.document_snapshot();
+            o.insert(missing_cred);
+            store.restore_document(c, b, o).expect("mark missing");
+            store.save().expect("save");
+        }
+        let missing_bm = make_bookmark(
+            uuid::Uuid::new_v4(),
+            "missing",
+            "10.0.0.10",
+            22,
+            "ops",
+            Some(missing_cred),
+        );
+        let err = state
+            .bookmarks_upsert_confirmed_target(missing_bm)
+            .await
+            .expect_err("missing binding must fail");
+        assert!(
+            err.to_string().starts_with("credential_binding_missing:"),
+            "got {err}"
+        );
+        assert_eq!(fake.requests().len(), 0);
+
+        // 5. 同目标已确认（崩溃恢复）→ 免弹成功。
+        state
+            .bookmarks_upsert_confirmed_target(owned_bm.clone())
+            .await
+            .expect("same-target confirmed upsert succeeds without popup");
+        assert_eq!(fake.requests().len(), 0);
+
+        // 6. 切换走（不再引用旧绑定）→ 免弹成功。
+        let mut switched = owned_bm.clone();
+        switched.credential_id = None;
+        switched.host = String::from("10.0.0.88");
+        state
+            .bookmarks_upsert_confirmed_target(switched.clone())
+            .await
+            .expect("switching away succeeds without popup");
+        assert_eq!(fake.requests().len(), 0);
+        let saved = state
+            .bookmarks
+            .list()
+            .into_iter()
+            .find(|b| b.id == owned_bm.id)
+            .expect("bm");
+        assert_eq!(saved.credential_id, None);
+        assert_eq!(saved.host, "10.0.0.88");
+        assert!(state.vault_list().expect("list").iter().any(|c| c.id == owned_cred));
+
+        // 7. 遗留同目标保存 → 必弹 ConfirmLegacy。
+        let legacy_cred = state.vault_add(sample_cred("legacy"), None).expect("add legacy");
+        let legacy_bm = make_bookmark(
+            uuid::Uuid::new_v4(),
+            "legacy",
+            "10.0.0.50",
+            22,
+            "ops",
+            Some(legacy_cred),
+        );
+        state.bookmarks.upsert(legacy_bm.clone()).expect("seed legacy bm");
+        seed_legacy(&state, legacy_cred, legacy_bm.id);
+
+        state
+            .bookmarks_upsert_confirmed_target(legacy_bm.clone())
+            .await
+            .expect("legacy same-target confirm succeeds");
+        assert_eq!(fake.requests().len(), 1);
+        assert_eq!(
+            fake.requests()[0].action,
+            TargetConfirmationAction::ConfirmLegacy
+        );
+        assert_eq!(fake.requests()[0].old_target, None);
+        assert_eq!(
+            fake.requests()[0].new_target,
+            sample_target("10.0.0.50", 22, "ops")
+        );
+        let summary = state
+            .vault_list()
+            .expect("list")
+            .into_iter()
+            .find(|c| c.id == legacy_cred)
+            .expect("legacy");
+        assert_eq!(summary.binding_state, Some("confirmed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R33 (D5): 即使先通过 `vault_update` 更新了新秘密，修改 host-owned 目标
+    /// 仍必须触发 `TargetConfirmationAction::Rebind` 原生确认；拒绝时不改写，
+    /// 接受后更新目标并保留新秘密。
+    #[tokio::test]
+    async fn r33_new_secret_target_change_still_requires_native_confirmation() {
+        let dir = temp_dir("r33-d5-new-secret");
+        let reject_fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Rejected);
+        let state = AppState::init_with_confirmation(
+            &dir,
+            Arc::new(ConfirmationService::new(reject_fake.clone())),
+        )
+        .expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (bm, cred_id) = host_fixture(&state);
+
+        // 先更新为新秘密（不改变绑定目标）。
+        let new_secret = CredentialKind::Password {
+            secret: Zeroizing::new(b"NewS3cret!2026".to_vec()),
+        };
+        state
+            .vault_update(cred_id, String::from("prod-cred"), Some(new_secret), false)
+            .expect("update credential secret");
+
+        // 改目标仍必须触发原生 Rebind 确认；拒绝后书签与绑定均不变。
+        let mut moved = bm.clone();
+        moved.host = String::from("10.0.0.123");
+        moved.port = 2222;
+        let err = state
+            .bookmarks_upsert_confirmed_target(moved.clone())
+            .await
+            .expect_err("D5 target change after new secret must still require confirmation");
+        assert!(
+            err.to_string().starts_with("target_confirmation_cancelled:"),
+            "got {err}"
+        );
+        assert_eq!(reject_fake.requests().len(), 1);
+        assert_eq!(
+            reject_fake.requests()[0].action,
+            TargetConfirmationAction::Rebind
+        );
+        assert_eq!(
+            state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == bm.id)
+                .expect("bm")
+                .host,
+            "10.0.0.8"
+        );
+        let summary = state
+            .vault_list()
+            .expect("list")
+            .into_iter()
+            .find(|c| c.id == cred_id)
+            .expect("cred");
+        assert_eq!(summary.bound_target, Some(sample_target("10.0.0.8", 22, "ops")));
+
+        // 接受后更新目标并保留新秘密。
+        let accept_fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+        state.set_confirmation_for_test(Arc::new(ConfirmationService::new(accept_fake.clone())));
+        state
+            .bookmarks_upsert_confirmed_target(moved)
+            .await
+            .expect("accepted rebind succeeds");
+        assert_eq!(accept_fake.requests().len(), 1);
+        assert_eq!(
+            accept_fake.requests()[0].action,
+            TargetConfirmationAction::Rebind
+        );
+        let summary = state
+            .vault_list()
+            .expect("list")
+            .into_iter()
+            .find(|c| c.id == cred_id)
+            .expect("cred");
+        assert_eq!(
+            summary.bound_target,
+            Some(sample_target("10.0.0.123", 2222, "ops"))
+        );
+        {
+            let slot = state.vault.lock().expect("vault slot");
+            let VaultSlot::Unlocked { store, .. } = &*slot else {
+                panic!("unlocked");
+            };
+            let stored = store.secret(cred_id).expect("read secret");
+            match stored {
+                CredentialKind::Password { secret } => {
+                    assert_eq!(&secret[..], b"NewS3cret!2026");
+                }
+                CredentialKind::Key { .. } => panic!("expected password credential"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

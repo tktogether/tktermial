@@ -75,7 +75,66 @@ export type FailureCode =
   | 'process_exited'
   | 'remote_channel_closed'
   | 'credential_decrypt'
+  | 'credential_binding_unconfirmed'
+  | 'credential_target_mismatch'
+  | 'credential_not_referenced'
+  | 'credential_binding_missing'
   | 'generic'
+
+/** SEC-1 §9.4 全部 15 个稳定错误前缀（与后端 `CredentialUseDenial::prefix` 1-to-1 对齐）。 */
+export const BINDING_ERROR_PREFIXES = [
+  'credential_owner_mismatch:',
+  'credential_binding_missing:',
+  'credential_binding_unconfirmed:',
+  'credential_target_mismatch:',
+  'credential_not_referenced:',
+  'target_change_requires_confirmation:',
+  'target_confirmation_cancelled:',
+  'target_confirmation_in_progress:',
+  'target_confirmation_unavailable:',
+  'target_confirmation_requires_foreground:',
+  'target_confirmation_stale:',
+  'target_confirmation_target_not_displayable:',
+  'target_binding_save_failed:',
+  'target_binding_not_applied:',
+  'target_binding_recovery_incomplete:',
+] as const
+
+export type BindingErrorPrefix = (typeof BINDING_ERROR_PREFIXES)[number]
+
+/** 前缀 → i18n key（bindingError.*）。 */
+const BINDING_ERROR_I18N_KEYS: Record<BindingErrorPrefix, string> = {
+  'credential_owner_mismatch:': 'bindingError.ownerMismatch',
+  'credential_binding_missing:': 'bindingError.bindingMissing',
+  'credential_binding_unconfirmed:': 'bindingError.bindingUnconfirmed',
+  'credential_target_mismatch:': 'bindingError.targetMismatch',
+  'credential_not_referenced:': 'bindingError.notReferenced',
+  'target_change_requires_confirmation:': 'bindingError.changeRequiresConfirmation',
+  'target_confirmation_cancelled:': 'bindingError.confirmationCancelled',
+  'target_confirmation_in_progress:': 'bindingError.confirmationInProgress',
+  'target_confirmation_unavailable:': 'bindingError.confirmationUnavailable',
+  'target_confirmation_requires_foreground:': 'bindingError.confirmationRequiresForeground',
+  'target_confirmation_stale:': 'bindingError.confirmationStale',
+  'target_confirmation_target_not_displayable:': 'bindingError.targetNotDisplayable',
+  'target_binding_save_failed:': 'bindingError.bindingSaveFailed',
+  'target_binding_not_applied:': 'bindingError.bindingNotApplied',
+  'target_binding_recovery_incomplete:': 'bindingError.bindingRecoveryIncomplete',
+}
+
+/** 识别错误文本是否以 SEC-1 §9.4 的 15 个稳定前缀之一开头。 */
+export function matchBindingErrorPrefix(error: unknown): BindingErrorPrefix | null {
+  const text = commandErrorText(error).trimStart()
+  for (const prefix of BINDING_ERROR_PREFIXES) {
+    if (text.startsWith(prefix)) return prefix
+  }
+  return null
+}
+
+/** 绑定/确认前缀 → 本地化 i18n key（不匹配返回 null）。 */
+export function bindingErrorI18nKey(error: unknown): string | null {
+  const prefix = matchBindingErrorPrefix(error)
+  return prefix === null ? null : BINDING_ERROR_I18N_KEYS[prefix]
+}
 
 /** 结构化失败信息（`session://closed/{id}` 载荷；pre-session 失败在 UI 边界同构）。 */
 export interface SessionFailure {
@@ -108,6 +167,10 @@ const FAILURE_FALLBACK_SUMMARY: Record<FailureCode, string> = {
   process_exited: 'process exited',
   remote_channel_closed: 'remote channel closed',
   credential_decrypt: 'credential decryption failed',
+  credential_binding_unconfirmed: 'credential target binding is unconfirmed',
+  credential_target_mismatch: 'credential target does not match binding',
+  credential_not_referenced: 'credential is not referenced by its owning host',
+  credential_binding_missing: 'credential target binding is missing',
   generic: 'session failed',
 }
 
@@ -121,6 +184,10 @@ export function failureAction(code: FailureCode): FailureAction {
   switch (code) {
     case 'credential_missing':
     case 'credential_deleted':
+    case 'credential_binding_unconfirmed':
+    case 'credential_target_mismatch':
+    case 'credential_not_referenced':
+    case 'credential_binding_missing':
       return 'editHost'
     case 'known_hosts_corrupt':
       return 'openKnownHosts'
@@ -129,11 +196,40 @@ export function failureAction(code: FailureCode): FailureAction {
   }
 }
 
-/** 本地化摘要：zh-CN 以 i18n key `failure.<code>` 为准，缺 key 时退回后端 summary。 */
+/** 完整失败信息 → 恢复动作位：先检查 §9.4 需编辑主机处置的详情前缀，再退回 code 映射。 */
+export function failureActionFor(failure: SessionFailure): FailureAction {
+  if (failure.detail.length > 0) {
+    const prefix = matchBindingErrorPrefix(failure.detail)
+    if (
+      prefix === 'target_confirmation_target_not_displayable:' ||
+      prefix === 'credential_owner_mismatch:'
+    ) {
+      return 'editHost'
+    }
+  }
+  return failureAction(failure.code)
+}
+
+/** 本地化摘要：zh-CN 以 i18n key `failure.<code>` 为准，缺 key 时退回后端 summary。
+ * SEC-1：若 `detail` 携 `credential_owner_mismatch:`，或 `code === 'generic'` 且携
+ * §9.4 绑定/确认前缀，优先返回对应 `bindingError.*` 摘要（避免 owner_mismatch 误报为绑定缺失）。 */
 export function failureSummary(
   t: (key: string) => string,
   failure: SessionFailure,
 ): string {
+  if (failure.detail.length > 0) {
+    const prefix = matchBindingErrorPrefix(failure.detail)
+    if (
+      prefix === 'credential_owner_mismatch:' ||
+      (failure.code === 'generic' && prefix !== null)
+    ) {
+      const bindingKey = bindingErrorI18nKey(failure.detail)
+      if (bindingKey !== null) {
+        const bindingText = t(bindingKey)
+        if (bindingText !== bindingKey) return bindingText
+      }
+    }
+  }
   const key = `failure.${failure.code}`
   const translated = t(key)
   return translated === key ? failure.summary : translated
@@ -153,6 +249,28 @@ function commandErrorText(error: unknown): string {
  */
 export function failureFromCommandError(error: unknown): SessionFailure {
   const detail = commandErrorText(error)
+  // SEC-1 §9.4：优先匹配全部 15 个稳定前缀（先于 `credential not found` 等通用分支）。
+  const bindingPrefix = matchBindingErrorPrefix(detail)
+  if (bindingPrefix !== null) {
+    switch (bindingPrefix) {
+      case 'credential_binding_unconfirmed:':
+        return failureForCode('credential_binding_unconfirmed', detail)
+      case 'credential_target_mismatch:':
+        return failureForCode('credential_target_mismatch', detail)
+      case 'credential_not_referenced:':
+        return failureForCode('credential_not_referenced', detail)
+      case 'credential_binding_missing:':
+        return failureForCode('credential_binding_missing', detail)
+      case 'credential_owner_mismatch:':
+        return {
+          code: 'credential_binding_missing',
+          summary: 'credential belongs to another host',
+          detail,
+        }
+      default:
+        return failureForCode('generic', detail)
+    }
+  }
   const lower = detail.toLowerCase()
   let code: FailureCode = 'generic'
   if (lower.includes('host key write failed')) {

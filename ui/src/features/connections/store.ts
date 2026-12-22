@@ -7,6 +7,30 @@
 
 import { invoke } from '@tauri-apps/api/core'
 
+/** 端口转发类型（与 tk_core model::TunnelKind 一致）。 */
+export type TunnelKind = 'local' | 'remote' | 'dynamic'
+
+/** 书签关联的单条端口转发规则（与 tk_core model::TunnelRule 一致）。 */
+export interface TunnelRule {
+  id: string
+  kind: TunnelKind
+  bind_host: string
+  bind_port: number
+  target_host: string
+  target_port: number
+  enabled: boolean
+}
+
+/** host-owned 凭证目标快照（与 tk_core credentials::CredentialTarget 一致）。 */
+export interface CredentialTarget {
+  host: string
+  port: number
+  username: string
+}
+
+/** host-owned 绑定状态（与后端 CredentialSummary.binding_state 一致）。 */
+export type BindingState = 'confirmed' | 'legacy_unconfirmed' | 'missing'
+
 /** 书签（与 tk_core model::Bookmark 一致）。 */
 export interface Bookmark {
   id: string
@@ -23,6 +47,8 @@ export interface Bookmark {
   /** 上次连接时间（epoch 秒；Round 9）：会话进入已建立态时后端戳记；
    * 空值显示"—"（旧数据缺字段经 serde default 为 null）。 */
   last_connected_at: number | null
+  /** 端口转发规则（M2b）：保存时必须透传保真，避免覆盖清空。 */
+  tunnels?: TunnelRule[]
 }
 
 /** 分组（与 tk_core model::Group 一致）。 */
@@ -43,8 +69,12 @@ export interface CredentialSummary {
   /** 归属（H2）：共享凭证 / 随主机保存（host-owned，秘密仍在加密凭证库）。
    * 旧后端/旧夹具缺省时按 shared 处理。 */
   scope?: 'shared' | 'host'
-  /** host-owned 时为 owner 主机 id；shared 为空。 */
+  /** host-owned 时为 owner 主机 id；shared 或 missing 为空。 */
   owner_bookmark_id?: string | null
+  /** SEC-1：confirmed 时为绑定目标快照；其余为 null/undefined。 */
+  bound_target?: CredentialTarget | null
+  /** SEC-1："confirmed" | "legacy_unconfirmed" | "missing"；shared 为 null/undefined。 */
+  binding_state?: BindingState | null
 }
 
 /** 新建凭证载荷：秘密仅本次保存上行，后端写入加密库。 */
@@ -57,6 +87,8 @@ export interface CredentialInput {
   kind: CredentialInputKind
   /** 有值时创建 host-owned 凭证并绑定该主机（H2；秘密不进入书签）。 */
   owner_bookmark_id?: string | null
+  /** SEC-1：host-owned 创建时必填精确目标快照；shared 必须为空。 */
+  target?: CredentialTarget | null
 }
 
 /** 更新凭证载荷：`kind` 缺省保留原秘密，`clearKeyPassphrase` 清除密钥口令。 */
@@ -99,6 +131,11 @@ export async function listBookmarks(): Promise<Bookmark[]> {
 
 export async function upsertBookmark(bookmark: Bookmark): Promise<void> {
   await invoke('bookmarks_upsert', { bookmark })
+}
+
+/** 守卫版书签写入（SEC-1 §8.3）：必要时经原生确认后“绑定先落盘、书签后写”。 */
+export async function upsertBookmarkConfirmedTarget(bookmark: Bookmark): Promise<void> {
+  await invoke('bookmarks_upsert_confirmed_target', { bookmark })
 }
 
 export async function deleteBookmark(id: string): Promise<void> {
@@ -193,6 +230,59 @@ export async function deleteOwnedCredentialForBookmark(
   bookmarkId: string,
 ): Promise<boolean> {
   return invoke<boolean>('credentials_delete_owned_for_bookmark', { bookmarkId })
+}
+
+// —— SEC-1 绑定诊断与显式清理 IPC ——
+
+/** 惰性绑定/标记诊断项（与后端 `InertBindingDiagnostic` 一致）。 */
+export interface InertBindingDiagnostic {
+  credential_id: string
+  owner_bookmark_id: string | null
+  kind: 'inert_binding' | 'inert_marker'
+}
+
+/** marker-only 的缺失绑定诊断项（与后端 `MissingOwnedDiagnostic` 一致）。 */
+export interface MissingOwnedDiagnostic {
+  credential_id: string
+  name: string
+  referencing_bookmark_ids: string[]
+}
+
+/** 孤儿存活绑定诊断项（与后端 `OrphanBindingDiagnostic` 一致）。 */
+export interface OrphanBindingDiagnostic {
+  credential_id: string
+  owner_bookmark_id: string
+  owner_exists: boolean
+  referencing_bookmark_ids: string[]
+}
+
+/** `vault_diagnose_bindings` 返回结构（与后端 `VaultBindingDiagnostics` 一致）。 */
+export interface VaultBindingDiagnostics {
+  inert_bindings: InertBindingDiagnostic[]
+  missing_owned: MissingOwnedDiagnostic[]
+  orphan_bindings: OrphanBindingDiagnostic[]
+}
+
+/** 只读诊断凭证库绑定异常（不含目标值或秘密）。 */
+export async function vaultDiagnoseBindings(): Promise<VaultBindingDiagnostics> {
+  return invoke<VaultBindingDiagnostics>('vault_diagnose_bindings')
+}
+
+/** 清理无任何主机引用的存活孤儿 host-owned 凭证（返回清理条数）。 */
+export async function cleanupOrphanHostBindings(): Promise<number> {
+  return invoke<number>('cleanup_orphan_host_bindings')
+}
+
+/** 清理指向不存在凭证的惰性绑定/标记（后端写前备份）。 */
+export async function vaultCleanupInertBindings(ids: string[]): Promise<number> {
+  return invoke<number>('vault_cleanup_inert_bindings', { ids })
+}
+
+/** 删除 marker-only 的 missing host-owned 凭证（后端写前备份并先清引用）。 */
+export async function vaultDeleteMissingOwned(
+  id: string,
+): Promise<CredentialDeleteResult> {
+  return invoke<CredentialDeleteResult>('vault_delete_missing_owned', { id })
 }
 
 // —— 分组删除的再挂接（评审修复 #1） ——

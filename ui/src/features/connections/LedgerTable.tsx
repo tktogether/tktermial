@@ -540,6 +540,7 @@ export default function LedgerTable(props: LedgerTableProps) {
                           type="button"
                           className="row-btn star-btn"
                           aria-label={t('tree.favorites')}
+                          aria-pressed={b.favorite}
                           title={t('tree.favorites')}
                           onClick={(e) => {
                             e.stopPropagation()

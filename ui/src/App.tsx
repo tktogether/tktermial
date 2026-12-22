@@ -55,6 +55,7 @@ import HostKeyDialog from './components/HostKeyDialog'
 import OverlayBackdrop from './components/OverlayBackdrop'
 import {
   addCredential,
+  cleanupOrphanHostBindings,
   convertCredentialToHost,
   deleteBookmark as apiDeleteBookmark,
   deleteCredential,
@@ -70,11 +71,18 @@ import {
   resetKnownHosts,
   updateCredential,
   upsertBookmark,
+  upsertBookmarkConfirmedTarget,
   upsertGroup,
+  vaultCleanupInertBindings,
+  vaultDeleteMissingOwned,
+  vaultDiagnoseBindings,
   type Bookmark,
   type CredentialSummary,
   type Group,
+  type InertBindingDiagnostic,
   type KnownHostRecord,
+  type MissingOwnedDiagnostic,
+  type VaultBindingDiagnostics,
 } from './features/connections/store'
 import {
   assertConnectable,
@@ -85,11 +93,13 @@ import { shouldIgnoreTitleAction } from './features/titleblock/globalEnter'
 import TabBar from './features/tabs/TabBar'
 import SplitPane from './features/tabs/SplitPane'
 import {
+  bindingErrorI18nKey,
   closeSession,
-  failureAction,
+  failureActionFor,
   failureForCode,
   failureFromCommandError,
   failureSummary,
+  matchBindingErrorPrefix,
   openSession,
   writeSessionText,
   type HostKeyResponder,
@@ -186,7 +196,7 @@ type Overlay =
   | { type: 'knownHosts' }
   | { type: 'newCredential' }
   | { type: 'editCredential'; credential: CredentialSummary }
-  | { type: 'settings' }
+  | { type: 'settings'; initialFocusSection?: 'security' }
   | { type: 'quickCommands' }
 
 /** 指纹详情目标（S5）：host:port + 完整指纹（会话当前值或已记录值）。 */
@@ -437,6 +447,10 @@ function AppShell() {
   // 密钥来源（F2）：machine 时解锁覆盖层走免口令自动解锁流；快照读取失败按
   // 口令库呈现（既有解锁流兜底）。
   const [vaultKeySource, setVaultKeySource] = useState<VaultKeySource>('passphrase')
+  // SEC-1 F-9：已解锁且磁盘仍为 v1（下次任何保存将备份并单向升级为 v2）。
+  const [vaultUpgradePending, setVaultUpgradePending] = useState(false)
+  // SEC-1 I-1：运行期检测到凭证库自动锁回时的提示（切回解锁层后可见）。
+  const [vaultLockedNotice, setVaultLockedNotice] = useState<string | null>(null)
   // 启动时主机目录损坏隔离通知（G2-01）：可关闭，不阻塞解锁/主流程。
   const [recoveryNotice, setRecoveryNotice] = useState<BookmarksRecoveryNotice | null>(
     null,
@@ -498,6 +512,23 @@ function AppShell() {
       ),
     [bookmarks, credentials],
   )
+  // SEC-1 Task 4 最小遗留入口（D7）：v1 legacy_unconfirmed 且 owner 主机仍存在。
+  const legacyUnconfirmedCredentials = useMemo(
+    () =>
+      credentials
+        .filter(
+          (credential) =>
+            credential.scope === 'host' &&
+            credential.binding_state === 'legacy_unconfirmed' &&
+            credential.owner_bookmark_id != null,
+        )
+        .map((credential) => ({
+          credential,
+          owner: bookmarks.find((b) => b.id === credential.owner_bookmark_id) ?? null,
+        }))
+        .filter((item): item is { credential: CredentialSummary; owner: Bookmark } => item.owner !== null),
+    [bookmarks, credentials],
+  )
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
   // 全局传输总览（F3 Task 2）：主窗 header 入口；独立状态，关闭不影响
@@ -535,6 +566,12 @@ function AppShell() {
   const [ownedCleanupErrors, setOwnedCleanupErrors] = useState<
     { bookmarkId: string; message: string }[]
   >([])
+  // SEC-1 F-10：星标切换失败（绑定拒绝时不自动升级守卫、不弹原生框，回退星标并提示）。
+  const [favoriteError, setFavoriteError] = useState<{
+    bookmark: Bookmark
+    message: string
+    isBindingError: boolean
+  } | null>(null)
   const upsertOwnedCleanupError = useCallback(
     (notice: { bookmarkId: string; message: string }): void => {
       setOwnedCleanupErrors((prev) => {
@@ -553,6 +590,23 @@ function AppShell() {
   const [convertBusy, setConvertBusy] = useState(false)
   const [convertError, setConvertError] = useState<string | null>(null)
   const [convertNotice, setConvertNotice] = useState<string | null>(null)
+  // SEC-1 Task 5（F-8）：绑定异常诊断、操作忙碌与二次确认目标。
+  const [diagnostics, setDiagnostics] = useState<VaultBindingDiagnostics>({
+    inert_bindings: [],
+    missing_owned: [],
+    orphan_bindings: [],
+  })
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false)
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null)
+  const [diagnosticsActionError, setDiagnosticsActionError] = useState<string | null>(null)
+  const [diagnosticsActionBusy, setDiagnosticsActionBusy] = useState(false)
+  const [pendingMissingDelete, setPendingMissingDelete] =
+    useState<MissingOwnedDiagnostic | null>(null)
+  const [pendingInertCleanup, setPendingInertCleanup] =
+    useState<InertBindingDiagnostic[] | null>(null)
+  const [pendingOrphanDiagCount, setPendingOrphanDiagCount] = useState<number | null>(null)
+  const diagnosticsRequestGenRef = useRef(0)
+  const credentialsBusy = convertBusy || diagnosticsActionBusy
   // 关闭其他/关闭右侧的批量确认（2026-12-03 spec §2；2026-12-04 裁定 U1）：
   // App 持有意图快照（kind/anchor/targetIds）与 ConfirmDialog；TabBar 只发
   // 意图。目标 >1 时先确认，1 个直接关闭；分屏页签按 1 个页签计。
@@ -700,12 +754,73 @@ function AppShell() {
   const checkVaultStatus = useCallback((): void => {
     setVaultStatus('loading')
     void fetchVaultStatus().then(
-      ({ status, keySource }) => {
+      ({ status, keySource, upgrade_pending }) => {
         setVaultKeySource(keySource)
+        setVaultUpgradePending(upgrade_pending === true)
         setVaultStatus(status)
       },
       () => setVaultStatus('status-error'),
     )
+  }, [])
+
+  /** 刷新凭证库状态快照（I-1）：同步 status/key_source/upgrade_pending；
+   * 若后端已锁回（非 unlocked且 syncLocked 为真），清脏状态并提示用户重新解锁。 */
+  const refreshVaultStatus = useCallback(
+    async (options?: { syncLocked?: boolean }): Promise<void> => {
+      const syncLocked = options?.syncLocked ?? true
+      try {
+        const snapshot = await fetchVaultStatus()
+        setVaultKeySource(snapshot.keySource)
+        setVaultUpgradePending(snapshot.upgrade_pending === true)
+        if (syncLocked && snapshot.status !== 'unlocked') {
+          setDiagnostics({ inert_bindings: [], missing_owned: [], orphan_bindings: [] })
+          setDiagnosticsError(null)
+          setConvertError(null)
+          setConvertNotice(null)
+          setCredentialRefreshError(null)
+          setDiagnosticsActionError(null)
+          setPendingMissingDelete(null)
+          setPendingInertCleanup(null)
+          setPendingOrphanDiagCount(null)
+          setOverlay(null)
+          setVaultLockedNotice(t('vault.autoLockedNotice'))
+          setVaultStatus(snapshot.status)
+        } else if (snapshot.status === 'unlocked') {
+          setVaultStatus('unlocked')
+        }
+      } catch {
+        // 保留当前状态提示，避免覆盖主操作错误。
+      }
+    },
+    [t],
+  )
+
+  /** 只读诊断绑定异常（SEC-1 F-8）：失败保留独立错误与重试入口，绝不吞错。 */
+  const loadBindingDiagnostics = useCallback(async (): Promise<void> => {
+    const gen = diagnosticsRequestGenRef.current + 1
+    diagnosticsRequestGenRef.current = gen
+    setDiagnosticsLoading(true)
+    try {
+      const raw = await vaultDiagnoseBindings()
+      if (gen !== diagnosticsRequestGenRef.current) return
+      const normalized: VaultBindingDiagnostics =
+        raw !== null && typeof raw === 'object'
+          ? {
+              inert_bindings: Array.isArray(raw.inert_bindings) ? raw.inert_bindings : [],
+              missing_owned: Array.isArray(raw.missing_owned) ? raw.missing_owned : [],
+              orphan_bindings: Array.isArray(raw.orphan_bindings) ? raw.orphan_bindings : [],
+            }
+          : { inert_bindings: [], missing_owned: [], orphan_bindings: [] }
+      setDiagnostics(normalized)
+      setDiagnosticsError(null)
+    } catch (error) {
+      if (gen !== diagnosticsRequestGenRef.current) return
+      setDiagnosticsError(describeError(error))
+    } finally {
+      if (gen === diagnosticsRequestGenRef.current) {
+        setDiagnosticsLoading(false)
+      }
+    }
   }, [])
 
   useEffect(() => {
@@ -788,11 +903,17 @@ function AppShell() {
     }
   }, [vaultStatus, refresh, refreshKnownHosts])
 
-  // 指纹详情 / 记录列表覆盖层的 Esc 关闭（S5）：确认对话框打开时不接管
-  // （Esc 归 ConfirmDialog 取消，避免同时关闭下层覆盖层）；系统级更新提示
-  // 打开时同样让出（Esc 归 UpdateDialog，不关闭下层覆盖层）。
+  // 指纹详情 / 记录列表 / 凭证库覆盖层的 Esc 关闭（S5/SEC-1）：确认对话框打开时
+  // 不接管（Esc 归 ConfirmDialog 取消，避免同时关闭下层覆盖层）；系统级更新提示
+  // 打开时同样让出（Esc 归 UpdateDialog）；凭证整理忙碌期不关闭凭证库。
   useEffect(() => {
-    if (fingerprintDetail === null && overlay?.type !== 'knownHosts') return
+    if (
+      fingerprintDetail === null &&
+      overlay?.type !== 'knownHosts' &&
+      overlay?.type !== 'credentials'
+    ) {
+      return
+    }
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
       if (updatePromptOpen) return
@@ -800,13 +921,15 @@ function AppShell() {
       if (fingerprintDetail !== null) {
         setFingerprintDetail(null)
         setKnownHostsActionError(null)
+      } else if (overlay?.type === 'credentials' && credentialsBusy) {
+        return
       } else {
         setOverlay(null)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [fingerprintDetail, overlay, updatePromptOpen])
+  }, [credentialsBusy, fingerprintDetail, overlay, updatePromptOpen])
 
   // —— 会话流（App 层统一簿记会话 id；workspace store 只记账状态） ——
 
@@ -1102,7 +1225,15 @@ function AppShell() {
               ? 'missingCredential'
               : failure.code === 'credential_deleted'
                 ? 'danglingCredential'
-                : null
+                : failure.code === 'credential_binding_unconfirmed'
+                  ? 'bindingUnconfirmed'
+                  : failure.code === 'credential_target_mismatch'
+                    ? 'targetMismatch'
+                    : failure.code === 'credential_binding_missing'
+                      ? matchBindingErrorPrefix(failure.detail) === 'credential_owner_mismatch:'
+                        ? 'ownerMismatch'
+                        : 'bindingMissing'
+                      : null
           if (credentialIssue === null) return
           await refresh().catch(() => {})
           if (openGenRef.current.get(paneId) !== gen || !paneExists(paneId)) return
@@ -1665,9 +1796,30 @@ function AppShell() {
     saveSidebarWidth(window.localStorage, SIDEBAR_WIDTH_DEFAULT)
   }, [])
   const toggleFavorite = useCallback((bookmark: Bookmark): void => {
-    // upsert 全量书签（favorite 取反）→ 落盘；编号/分组结构不受影响。
-    void upsertBookmark({ ...bookmark, favorite: !bookmark.favorite }).then(() => refresh())
-  }, [refresh])
+    // SEC-1 F-10：不自动升级守卫 upsert、不弹原生框；失败时保持原星标状态并提示。
+    void upsertBookmark({ ...bookmark, favorite: !bookmark.favorite })
+      .then(() => {
+        setFavoriteError((prev) => (prev?.bookmark.id === bookmark.id ? null : prev))
+        return refresh()
+      })
+      .catch((error: unknown) => {
+        const prefix = matchBindingErrorPrefix(error)
+        const raw = typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
+        const bindingKey = bindingErrorI18nKey(error)
+        const message =
+          prefix === 'credential_binding_missing:'
+            ? t('app.favoriteBindingMissingFailed')
+            : bindingKey !== null
+              ? t(bindingKey)
+              : t('app.favoriteUpdateFailed', { reason: raw })
+        setFavoriteError({
+          bookmark,
+          message,
+          isBindingError: prefix !== null,
+        })
+        void refresh().catch(() => {})
+      })
+  }, [refresh, t])
   // 停留状态持久化（状态变化即写；隐私模式写失败静默，会话内仍生效）。
   useEffect(() => {
     saveWorkspacePrefs(window.localStorage, prefs)
@@ -1915,7 +2067,7 @@ function AppShell() {
     if (activePane === null || activePane.status !== 'failed' || activePane.failure === null) {
       return null
     }
-    const action = failureAction(activePane.failure.code)
+    const action = failureActionFor(activePane.failure)
     if (action === 'editHost') {
       const bookmark =
         activePane.bookmarkId !== null
@@ -1990,6 +2142,7 @@ function AppShell() {
           addCredential,
           updateCredential,
           upsertBookmark,
+          upsertBookmarkConfirmedTarget,
           deleteCredential,
           deleteOwnedCredentialForBookmark,
           rollbackCleanupFailedMessage: (reason) =>
@@ -1998,6 +2151,8 @@ function AppShell() {
             t('form.orphanCleanupFailed', { reason }),
           ownerConflictMessage: () => t('form.ownerConflict'),
           cleanupFailedMessage: (reason) => t('form.cleanupFailed', { reason }),
+          targetUpdatedSecretFailedMessage: (reason) =>
+            t('form.targetUpdatedSecretFailed', { reason }),
         })
       } catch (error) {
         // 失败可能发生在书签已写入之后（旧 owned 清理失败），也可能发生在
@@ -2036,7 +2191,12 @@ function AppShell() {
         resumeFailedPaneAfterRepair(
           (pane, failure) =>
             pane.bookmarkId === input.id &&
-            (failure.code === 'credential_missing' || failure.code === 'credential_deleted'),
+            (failure.code === 'credential_missing' ||
+              failure.code === 'credential_deleted' ||
+              failure.code === 'credential_binding_unconfirmed' ||
+              failure.code === 'credential_target_mismatch' ||
+              failure.code === 'credential_not_referenced' ||
+              failure.code === 'credential_binding_missing'),
         )
       }
     },
@@ -2109,8 +2269,7 @@ function AppShell() {
     [groups, refresh],
   )
 
-  /** 刷新书签与凭证两处（R1 C4）：失败保留为独立错误（含[重试刷新]），
-   * 不覆盖删除两阶段状态。 */
+  /** 刷新书签、凭证、绑定诊断与凭证库升级状态（R1 C4 / SEC-1 F-8/F-9）。 */
   const reloadCredentialData = useCallback(async (): Promise<void> => {
     try {
       await refresh()
@@ -2118,16 +2277,117 @@ function AppShell() {
     } catch (error) {
       setCredentialRefreshError(describeError(error))
     }
-  }, [refresh])
+    await Promise.all([loadBindingDiagnostics(), refreshVaultStatus()])
+  }, [loadBindingDiagnostics, refresh, refreshVaultStatus])
 
-  /** 打开凭证库覆盖层：真实刷新两处数据（打开即确认当前引用计数），
-   * 失败保留错误并提供[重试刷新]，不静默丢弃。 */
+  /** 打开凭证库覆盖层：真实刷新书签/凭证/诊断/状态，
+   * 失败保留错误并提供重试，不静默丢弃。 */
   const openCredentials = useCallback((): void => {
     setOverlay({ type: 'credentials' })
     setConvertError(null)
     setConvertNotice(null)
+    setDiagnosticsError(null)
+    setDiagnosticsActionError(null)
     void reloadCredentialData()
   }, [reloadCredentialData])
+
+  /** 格式化诊断操作错误（匹配 locked / re-unlock / rollback failed 时附重解锁说明，绝不吞掉原文）。 */
+  const formatDiagActionError = useCallback(
+    (base: string, reason: string): string => {
+      const lower = reason.toLowerCase()
+      const shouldHint =
+        lower.includes('locked') ||
+        lower.includes('re-unlock') ||
+        lower.includes('rollback failed')
+      return shouldHint ? `${base} ${t('credentials.diagnosticsActionLockedHint')}` : base
+    },
+    [t],
+  )
+
+  /** 删除 marker-only 的 missing host-owned 凭证（SEC-1 F-8）。 */
+  const deleteMissingOwned = useCallback(
+    async (item: MissingOwnedDiagnostic): Promise<void> => {
+      setDiagnosticsActionBusy(true)
+      setDiagnosticsActionError(null)
+      try {
+        const result = await vaultDeleteMissingOwned(item.credential_id)
+        if (result.status === 'references_cleared_delete_failed') {
+          setDiagnosticsActionError(
+            t('credentials.missingOwnedDeleteRefsClearedFailed', {
+              count: result.cleared_bookmarks,
+              reason: result.error ?? '—',
+            }),
+          )
+        } else if (result.status === 'references_not_cleared') {
+          setDiagnosticsActionError(
+            t('credentials.missingOwnedDeleteRefsNotCleared', {
+              reason: result.error ?? '—',
+            }),
+          )
+        }
+      } catch (error) {
+        const reason = describeError(error)
+        setDiagnosticsActionError(
+          formatDiagActionError(
+            t('credentials.missingOwnedDeleteFailed', {
+              name: item.name,
+              reason,
+            }),
+            reason,
+          ),
+        )
+      } finally {
+        setDiagnosticsActionBusy(false)
+        await reloadCredentialData()
+      }
+    },
+    [formatDiagActionError, reloadCredentialData, t],
+  )
+
+  /** 清理指向不存在凭证的惰性绑定/标记（SEC-1 F-8）。 */
+  const cleanupInertBindings = useCallback(
+    async (items: InertBindingDiagnostic[]): Promise<void> => {
+      const ids = Array.from(new Set(items.map((item) => item.credential_id)))
+      if (ids.length === 0) return
+      setDiagnosticsActionBusy(true)
+      setDiagnosticsActionError(null)
+      try {
+        await vaultCleanupInertBindings(ids)
+      } catch (error) {
+        const reason = describeError(error)
+        setDiagnosticsActionError(
+          formatDiagActionError(
+            t('credentials.inertCleanupFailed', { reason }),
+            reason,
+          ),
+        )
+      } finally {
+        setDiagnosticsActionBusy(false)
+        await Promise.all([loadBindingDiagnostics(), refreshVaultStatus()])
+      }
+    },
+    [formatDiagActionError, loadBindingDiagnostics, refreshVaultStatus, t],
+  )
+
+  /** 清理无任何主机引用的孤儿存活随主机凭证（SEC-1 F-8）。 */
+  const cleanupOrphanFromDiagnostics = useCallback(async (): Promise<void> => {
+    setDiagnosticsActionBusy(true)
+    setDiagnosticsActionError(null)
+    try {
+      await cleanupOrphanHostBindings()
+    } catch (error) {
+      const reason = describeError(error)
+      setDiagnosticsActionError(
+        formatDiagActionError(
+          t('credentials.orphanDiagCleanupFailed', { reason }),
+          reason,
+        ),
+      )
+    } finally {
+      setDiagnosticsActionBusy(false)
+      await reloadCredentialData()
+    }
+  }, [formatDiagActionError, reloadCredentialData, t])
 
   /** 凭证库“遗留随主机凭证”清理入口（崩溃/中断遗留；后端仍会拒绝清理
    * 仍被书签引用的条目）。成功或失败都刷新凭证库状态。 */
@@ -2515,10 +2775,15 @@ function AppShell() {
     return (
       <VaultOverlay
         mode={vaultStatus === 'missing' ? 'create' : 'unlock'}
-        onUnlocked={() => setVaultStatus('unlocked')}
+        onUnlocked={() => {
+          setVaultLockedNotice(null)
+          setVaultStatus('unlocked')
+          void refreshVaultStatus({ syncLocked: false })
+        }}
         keySource={vaultKeySource}
         recoveryNotice={visibleRecoveryNotice}
         onDismissRecoveryNotice={dismissRecoveryNotice}
+        statusNotice={vaultLockedNotice}
       />
     )
   }
@@ -2740,6 +3005,31 @@ function AppShell() {
               </button>
             </div>
           ))}
+          {favoriteError !== null && (
+            <div className="app-error-bar" role="alert" data-testid="favorite-error">
+              <span>{favoriteError.message}</span>
+              {favoriteError.isBindingError && (
+                <button
+                  type="button"
+                  className="row-btn app-error-retry"
+                  onClick={() => {
+                    const target = favoriteError.bookmark
+                    setFavoriteError(null)
+                    setOverlay({ type: 'editBookmark', bookmark: target })
+                  }}
+                >
+                  {t('app.favoriteEditHost')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="row-btn app-error-retry"
+                onClick={() => setFavoriteError(null)}
+              >
+                {t('app.favoriteDismiss')}
+              </button>
+            </div>
+          )}
           {tabs.length > 0 && (
             <TabBar
               tabs={tabs}
@@ -2850,9 +3140,50 @@ function AppShell() {
         />
       )}
       {overlay?.type === 'credentials' && (
-        <OverlayBackdrop onCancel={() => setOverlay(null)} locked={convertBusy}>
-          <div className="overlay-panel" style={{ minWidth: 480 }}>
+        <OverlayBackdrop onCancel={() => setOverlay(null)} locked={credentialsBusy}>
+          <div className="overlay-panel" role="dialog" aria-label={t('credentials.title')} style={{ minWidth: 'min(480px, 100%)' }}>
             <h2 className="overlay-title">{t('credentials.title')}</h2>
+            {/* SEC-1 F-9：v1 → v2 单向升级非阻塞警示。 */}
+            {vaultUpgradePending && (
+              <div
+                className="cred-security-banner"
+                role="note"
+                data-testid="credentials-upgrade-warning"
+              >
+                <p className="cred-security-banner-text">
+                  {t('credentials.upgradePendingWarning')}
+                </p>
+              </div>
+            )}
+            {/* SEC-1 D8：DPAPI 机器绑定库安全警示及设置主口令直达入口。 */}
+            {vaultKeySource === 'machine' && (
+              <div
+                className="cred-security-banner"
+                role="note"
+                data-testid="credentials-machine-warning"
+              >
+                <p className="cred-security-banner-text">
+                  {t('credentials.machineVaultWarning')}
+                </p>
+                <span className="cred-security-banner-actions">
+                  <button
+                    type="button"
+                    className="row-btn"
+                    data-testid="credentials-go-set-master"
+                    disabled={credentialsBusy}
+                    onClick={() => {
+                      setDiagnosticsError(null)
+                      setConvertError(null)
+                      setConvertNotice(null)
+                      setCredentialRefreshError(null)
+                      setOverlay({ type: 'settings', initialFocusSection: 'security' })
+                    }}
+                  >
+                    {t('credentials.goSetMaster')}
+                  </button>
+                </span>
+              </div>
+            )}
             {/* 删除失败恢复状态（S2）：清引用成功/删凭证失败 或 清引用失败。 */}
             {credentialDeleteError !== null && (
               <p className="overlay-error" role="alert">
@@ -2868,13 +3199,15 @@ function AppShell() {
                 <span>
                   {t('credentials.refreshFailed', { reason: credentialRefreshError })}
                 </span>
-                <button
-                  type="button"
-                  className="row-btn"
-                  onClick={() => void reloadCredentialData()}
-                >
-                  {t('credentials.retryRefresh')}
-                </button>
+                <span className="row-actions cred-row-orphan-actions">
+                  <button
+                    type="button"
+                    className="row-btn"
+                    onClick={() => void reloadCredentialData()}
+                  >
+                    {t('credentials.retryRefresh')}
+                  </button>
+                </span>
               </div>
             )}
             <p className="form-note">{t('credentials.libraryNote')}</p>
@@ -2910,7 +3243,7 @@ function AppShell() {
                         className="row-btn cred-convert"
                         aria-label={t('credentials.convertOne')}
                         title={t('credentials.convertOne')}
-                        disabled={convertBusy}
+                        disabled={credentialsBusy}
                         onClick={() => setPendingConvert([c])}
                       >
                         <ArrowRightLeft size={14} strokeWidth={1.5} />
@@ -2920,7 +3253,7 @@ function AppShell() {
                       type="button"
                       className="row-btn"
                       aria-label={t('credentials.edit')}
-                      disabled={convertBusy}
+                      disabled={credentialsBusy}
                       onClick={() => setOverlay({ type: 'editCredential', credential: c })}
                     >
                       <Pencil size={14} strokeWidth={1.5} />
@@ -2929,7 +3262,7 @@ function AppShell() {
                       type="button"
                       className="row-btn"
                       aria-label={t('credentials.delete')}
-                      disabled={convertBusy}
+                      disabled={credentialsBusy}
                       onClick={() => void requestCredentialDelete(c)}
                     >
                       <Trash2 size={14} strokeWidth={1.5} />
@@ -2938,6 +3271,36 @@ function AppShell() {
                 </div>
               ))}
             </div>
+            {/* SEC-1 Task 4 最小遗留待确认入口（D7）：点击打开主机编辑表单完成确认。 */}
+            {legacyUnconfirmedCredentials.length > 0 && (
+              <div className="cred-list">
+                <span className="field-label">{t('credentials.legacyTitle')}</span>
+                <p className="form-note">{t('credentials.legacyNote')}</p>
+                {legacyUnconfirmedCredentials.map(({ credential, owner }) => (
+                  <div key={credential.id} className="cred-row cred-row-orphan">
+                    <span>{credential.name}</span>
+                    <span className="cred-kind">
+                      {credential.kind === 'password'
+                        ? t('credentials.kindPassword')
+                        : t('credentials.kindKey')}
+                    </span>
+                    <span className="cred-usage">{t('credentials.legacyState')}</span>
+                    <span className="row-actions cred-row-orphan-actions">
+                      <button
+                        type="button"
+                        className="row-btn"
+                        aria-label={t('credentials.legacyEditHost')}
+                        title={t('credentials.legacyEditHost')}
+                        disabled={credentialsBusy}
+                        onClick={() => setOverlay({ type: 'editBookmark', bookmark: owner })}
+                      >
+                        {t('credentials.legacyEditHost')}
+                      </button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
             {/* 遗留随主机凭证入口（H2b 崩溃/中断恢复）：owner 有绑定但已无
              * 任何书签引用；清理成功后从列表消失。 */}
             {orphanOwnedCredentials.length > 0 && (
@@ -2959,7 +3322,7 @@ function AppShell() {
                         className="row-btn"
                         aria-label={t('credentials.orphanCleanup')}
                         title={t('credentials.orphanCleanup')}
-                        disabled={convertBusy}
+                        disabled={credentialsBusy}
                         onClick={() => setPendingOrphanCleanup(credential)}
                       >
                         {t('credentials.orphanCleanup')}
@@ -2969,11 +3332,194 @@ function AppShell() {
                 ))}
               </div>
             )}
+            {/* SEC-1 Task 5（F-8 / U7）：绑定异常与诊断区域。 */}
+            {(diagnosticsLoading ||
+              diagnosticsError !== null ||
+              diagnosticsActionError !== null ||
+              diagnostics.missing_owned.length > 0 ||
+              diagnostics.inert_bindings.length > 0 ||
+              diagnostics.orphan_bindings.length > 0) && (
+              <div className="cred-diag-section" data-testid="binding-diagnostics">
+                <span className="field-label">{t('credentials.diagnosticsTitle')}</span>
+                {diagnosticsLoading && (
+                  <p className="form-note" role="status">
+                    {t('credentials.diagnosticsLoading')}
+                  </p>
+                )}
+                {diagnosticsError !== null && (
+                  <div
+                    className="overlay-error cred-diag-error-row"
+                    role="alert"
+                    data-testid="diagnostics-load-error"
+                  >
+                    <span>
+                      {t('credentials.diagnosticsLoadFailed', { reason: diagnosticsError })}
+                    </span>
+                    <span className="row-actions cred-row-orphan-actions">
+                      <button
+                        type="button"
+                        className="row-btn"
+                        disabled={credentialsBusy || diagnosticsLoading}
+                        onClick={() => void loadBindingDiagnostics()}
+                      >
+                        {t('credentials.diagnosticsRetry')}
+                      </button>
+                    </span>
+                  </div>
+                )}
+                {diagnosticsActionError !== null && (
+                  <p
+                    className="overlay-error"
+                    role="alert"
+                    data-testid="diagnostics-action-error"
+                  >
+                    {diagnosticsActionError}
+                  </p>
+                )}
+                {diagnostics.missing_owned.length > 0 && (
+                  <div
+                    className="cred-diag-group cred-diag-group-danger"
+                    data-testid="missing-owned-section"
+                  >
+                    <span className="field-label">{t('credentials.missingOwnedTitle')}</span>
+                    <p className="form-note">{t('credentials.missingOwnedNote')}</p>
+                    {diagnostics.missing_owned.map((item) => (
+                      <div key={item.credential_id} className="cred-row cred-row-orphan">
+                        <span className="cred-diag-name">{item.name}</span>
+                        <span className="cred-diag-id" title={item.credential_id}>
+                          {item.credential_id.length > 10
+                            ? `${item.credential_id.slice(0, 8)}…`
+                            : item.credential_id}
+                        </span>
+                        <span className="cred-usage">
+                          {item.referencing_bookmark_ids.length > 0
+                            ? t('credentials.missingOwnedRefs', {
+                                count: item.referencing_bookmark_ids.length,
+                              })
+                            : t('credentials.missingOwnedNoRefs')}
+                        </span>
+                        <span className="row-actions cred-row-orphan-actions">
+                          <button
+                            type="button"
+                            className="row-btn"
+                            disabled={credentialsBusy}
+                            onClick={() => setPendingMissingDelete(item)}
+                          >
+                            {t('credentials.missingOwnedDelete')}
+                          </button>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {diagnostics.inert_bindings.length > 0 && (
+                  <div className="cred-diag-group" data-testid="inert-bindings-section">
+                    <div className="cred-diag-head">
+                      <span className="field-label">
+                        {t('credentials.inertTitle', {
+                          count: diagnostics.inert_bindings.length,
+                        })}
+                      </span>
+                      <span className="row-actions cred-row-orphan-actions">
+                        <button
+                          type="button"
+                          className="row-btn"
+                          disabled={credentialsBusy}
+                          onClick={() =>
+                            setPendingInertCleanup(diagnostics.inert_bindings)
+                          }
+                        >
+                          {t('credentials.inertCleanup')}
+                        </button>
+                      </span>
+                    </div>
+                    <p className="form-note">{t('credentials.inertNote')}</p>
+                    {diagnostics.inert_bindings.map((item, idx) => (
+                      <div
+                        key={`${item.kind}-${item.credential_id}-${idx}`}
+                        className="cred-row cred-row-orphan"
+                      >
+                        <span className="cred-diag-id" title={item.credential_id}>
+                          {item.credential_id.length > 10
+                            ? `${item.credential_id.slice(0, 8)}…`
+                            : item.credential_id}
+                        </span>
+                        <span className="cred-kind">
+                          {item.kind === 'inert_binding'
+                            ? t('credentials.inertKindBinding')
+                            : t('credentials.inertKindMarker')}
+                        </span>
+                        <span className="cred-usage" title={item.owner_bookmark_id ?? undefined}>
+                          {item.owner_bookmark_id !== null
+                            ? t('credentials.inertOwner', {
+                                id:
+                                  item.owner_bookmark_id.length > 10
+                                    ? `${item.owner_bookmark_id.slice(0, 8)}…`
+                                    : item.owner_bookmark_id,
+                              })
+                            : t('credentials.inertNoOwner')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {diagnostics.orphan_bindings.length > 0 && (() => {
+                  const unreferencedCount = diagnostics.orphan_bindings.filter(
+                    (item) => item.referencing_bookmark_ids.length === 0,
+                  ).length
+                  return (
+                    <div className="cred-diag-group" data-testid="orphan-bindings-section">
+                      <div className="cred-diag-head">
+                        <span className="field-label">
+                          {t('credentials.orphanDiagTitle', {
+                            count: diagnostics.orphan_bindings.length,
+                          })}
+                        </span>
+                        {unreferencedCount > 0 && (
+                          <span className="row-actions cred-row-orphan-actions">
+                            <button
+                              type="button"
+                              className="row-btn"
+                              disabled={credentialsBusy}
+                              onClick={() => setPendingOrphanDiagCount(unreferencedCount)}
+                            >
+                              {t('credentials.orphanDiagCleanup', { count: unreferencedCount })}
+                            </button>
+                          </span>
+                        )}
+                      </div>
+                      <p className="form-note">{t('credentials.orphanDiagNote')}</p>
+                      {diagnostics.orphan_bindings.map((item) => (
+                        <div key={item.credential_id} className="cred-row cred-row-orphan">
+                          <span className="cred-diag-id" title={item.credential_id}>
+                            {item.credential_id.length > 10
+                              ? `${item.credential_id.slice(0, 8)}…`
+                              : item.credential_id}
+                          </span>
+                          <span className="cred-kind">
+                            {item.owner_exists
+                              ? t('credentials.orphanDiagOwnerExists')
+                              : t('credentials.orphanDiagOwnerGone')}
+                          </span>
+                          <span className="cred-usage">
+                            {item.referencing_bookmark_ids.length > 0
+                              ? t('credentials.orphanDiagReferenced', {
+                                  count: item.referencing_bookmark_ids.length,
+                                })
+                              : t('credentials.orphanDiagUnreferenced')}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                })()}
+              </div>
+            )}
             <div className="overlay-actions">
               <button
                 type="button"
                 className="btn test-spacer"
-                disabled={convertBusy || singleHostShared.length === 0}
+                disabled={credentialsBusy || singleHostShared.length === 0}
                 title={
                   singleHostShared.length === 0
                     ? t('credentials.organizeNone')
@@ -2989,7 +3535,7 @@ function AppShell() {
               <button
                 type="button"
                 className="btn"
-                disabled={convertBusy}
+                disabled={credentialsBusy}
                 onClick={() => setOverlay(null)}
               >
                 {t('credentials.cancel')}
@@ -2997,7 +3543,7 @@ function AppShell() {
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={convertBusy}
+                disabled={credentialsBusy}
                 onClick={() => setOverlay({ type: 'newCredential' })}
               >
                 <Plus size={14} strokeWidth={1.5} />
@@ -3188,7 +3734,11 @@ function AppShell() {
       {overlay?.type === 'settings' && (
         <SettingsDialog
           open
-          onClose={() => setOverlay(null)}
+          initialFocusSection={overlay.initialFocusSection}
+          onClose={() => {
+            setOverlay(null)
+            void refreshVaultStatus()
+          }}
           onOpenQuickCommands={() => setOverlay({ type: 'quickCommands' })}
         />
       )}
@@ -3310,6 +3860,64 @@ function AppShell() {
         }}
         onCancel={() => setPendingOrphanCleanup(null)}
       />
+      {/* SEC-1 F-8：删除绑定缺失（marker-only）随主机凭证二次确认。 */}
+      <ConfirmDialog
+        open={pendingMissingDelete !== null}
+        title={t('credentials.missingOwnedDeleteConfirmTitle')}
+        message={
+          pendingMissingDelete === null
+            ? ''
+            : t('credentials.missingOwnedDeleteConfirmMessage', {
+                name: pendingMissingDelete.name,
+                count: pendingMissingDelete.referencing_bookmark_ids.length,
+              })
+        }
+        danger
+        confirmLabel={t('credentials.missingOwnedDelete')}
+        onConfirm={() => {
+          const target = pendingMissingDelete
+          setPendingMissingDelete(null)
+          if (target !== null) void deleteMissingOwned(target)
+        }}
+        onCancel={() => setPendingMissingDelete(null)}
+      />
+      {/* SEC-1 F-8：清理惰性绑定/标记二次确认。 */}
+      <ConfirmDialog
+        open={pendingInertCleanup !== null}
+        title={t('credentials.inertCleanupConfirmTitle')}
+        message={
+          pendingInertCleanup === null
+            ? ''
+            : t('credentials.inertCleanupConfirmMessage', {
+                count: pendingInertCleanup.length,
+              })
+        }
+        danger
+        confirmLabel={t('credentials.inertCleanup')}
+        onConfirm={() => {
+          const target = pendingInertCleanup
+          setPendingInertCleanup(null)
+          if (target !== null) void cleanupInertBindings(target)
+        }}
+        onCancel={() => setPendingInertCleanup(null)}
+      />
+      {/* SEC-1 F-8：清理孤儿存活随主机绑定二次确认。 */}
+      <ConfirmDialog
+        open={pendingOrphanDiagCount !== null}
+        title={t('credentials.orphanDiagCleanupConfirmTitle')}
+        message={t('credentials.orphanDiagCleanupConfirmMessage', {
+          count: pendingOrphanDiagCount ?? 0,
+        })}
+        danger
+        confirmLabel={t('credentials.orphanDiagCleanup', {
+          count: pendingOrphanDiagCount ?? 0,
+        })}
+        onConfirm={() => {
+          setPendingOrphanDiagCount(null)
+          void cleanupOrphanFromDiagnostics()
+        }}
+        onCancel={() => setPendingOrphanDiagCount(null)}
+      />
       {/* 凭证删除确认（S2）：未引用=普通确认；被 N 台引用=danger 确认
        *（正文含 N 与后果、按钮"解除引用并删除"、初始焦点取消由
        * ConfirmDialog 提供）。执行后后端先清引用后删凭证，App 刷新两处。 */}
@@ -3355,7 +3963,15 @@ function AppShell() {
             : t(
                 pendingConnectBlock.reason === 'missingCredential'
                   ? 'connect.precheckMissing'
-                  : 'connect.precheckDangling',
+                  : pendingConnectBlock.reason === 'bindingUnconfirmed'
+                    ? 'connect.precheckBindingUnconfirmed'
+                    : pendingConnectBlock.reason === 'targetMismatch'
+                      ? 'connect.precheckTargetMismatch'
+                      : pendingConnectBlock.reason === 'bindingMissing'
+                        ? 'connect.precheckBindingMissing'
+                        : pendingConnectBlock.reason === 'ownerMismatch'
+                          ? 'connect.precheckOwnerMismatch'
+                          : 'connect.precheckDangling',
                 { name: pendingConnectBlock.bookmark.name },
               )
         }

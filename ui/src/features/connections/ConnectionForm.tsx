@@ -17,6 +17,7 @@ import { z } from 'zod'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import { useFormKeyboard } from './useFormKeyboard'
+import { bindingErrorI18nKey } from '../terminal/session'
 import type { Bookmark, CredentialInputKind, CredentialSummary, Group } from './store'
 
 /** connection_test 观测到的主机指纹状态（与后端 ConnectionTestHostKey 对应）。 */
@@ -154,6 +155,19 @@ export default function ConnectionForm({
   const boundIsHost = boundCredential !== null && boundCredential.scope === 'host'
   const boundIsShared = boundCredential !== null && !boundIsHost
   const boundUsage = boundCredential === null ? 0 : (credentialUsage[boundCredential.id] ?? 1)
+  // SEC-1 §11.1：绑定状态判定（fail closed：缺 binding_state 或 confirmed 缺 bound_target 按未确认处理）。
+  const bindingState = useMemo<'shared' | 'confirmed' | 'legacy_unconfirmed' | 'missing' | null>(() => {
+    if (boundCredential === null) return null
+    if (!boundIsHost) return 'shared'
+    if (boundCredential.binding_state === 'missing') return 'missing'
+    if (
+      boundCredential.binding_state === 'confirmed' &&
+      boundCredential.bound_target != null
+    ) {
+      return 'confirmed'
+    }
+    return 'legacy_unconfirmed'
+  }, [boundCredential, boundIsHost])
 
   const [authMode, setAuthMode] = useState<AuthMode>(() => {
     if (boundCredential === null) return 'none'
@@ -207,6 +221,27 @@ export default function ConnectionForm({
     boundCredential.has_passphrase === true
   /** 显式更新共享凭证（材料目标指向共享绑定）。 */
   const explicitSharedUpdate = boundIsShared && targetIsBound
+  /** SEC-1 §11.1：当前编辑目标与已确认绑定目标不一致（精确比较，不 trim/大小写归一）。 */
+  const targetChanged = useMemo(() => {
+    if (!boundIsHost || !targetIsBound || bindingState !== 'confirmed') return false
+    const bound = boundCredential?.bound_target
+    if (bound == null) return false
+    return host !== bound.host || Number(port) !== bound.port || username !== bound.username
+  }, [bindingState, boundCredential?.bound_target, boundIsHost, host, port, targetIsBound, username])
+  /** 保存时需走原生目标确认（遗留未确认或改目标；含 D5 新秘密改目标）。 */
+  const needsTargetConfirm =
+    boundIsHost &&
+    targetIsBound &&
+    (authMode === 'password' || authMode === 'key') &&
+    (bindingState === 'legacy_unconfirmed' || targetChanged)
+
+  const formatBindingError = useCallback(
+    (raw: string): string => {
+      const key = bindingErrorI18nKey(raw)
+      return key === null ? raw : t(key)
+    },
+    [t],
+  )
 
   const beginMaterial = useCallback(
     (mode: 'password' | 'key', targetId: string | null): void => {
@@ -312,6 +347,7 @@ export default function ConnectionForm({
             status: 'fail',
             message: result.error ?? 'unknown error',
             hostKey: result.hostKey,
+            noAuth,
           })
         }
       })
@@ -319,6 +355,7 @@ export default function ConnectionForm({
         setTestState({
           status: 'fail',
           message: describeError(error),
+          noAuth,
         })
       })
   }
@@ -533,6 +570,60 @@ export default function ConnectionForm({
                       count: boundUsage,
                     })}
               </div>
+              {bindingState === 'confirmed' && boundCredential.bound_target != null && (
+                <div className="form-note">
+                  {t('form.bindingConfirmed', {
+                    host: boundCredential.bound_target.host,
+                    port: boundCredential.bound_target.port,
+                    username: boundCredential.bound_target.username,
+                  })}
+                </div>
+              )}
+              {bindingState === 'legacy_unconfirmed' && (
+                <div className="form-warning" data-testid="binding-recovery-guide">
+                  <div>
+                    <strong>{t('form.bindingLegacy')}</strong>
+                    {' · '}
+                    {t('form.bindingLegacyHint')}
+                  </div>
+                  <div className="cred-target-compare">
+                    <div className="cred-target-line">
+                      {t('form.targetCurrentLabel', {
+                        target: `${host}:${port} / ${username}`,
+                      })}
+                    </div>
+                    <div>{t('form.bindingLegacyRecoveryGuide')}</div>
+                  </div>
+                </div>
+              )}
+              {bindingState === 'missing' && (
+                <div className="form-error" role="alert">
+                  <strong>{t('form.bindingMissing')}</strong>
+                  {' · '}
+                  {t('form.bindingMissingHint')}
+                </div>
+              )}
+              {bindingState === 'shared' && (
+                <div className="form-note">{t('form.bindingShared')}</div>
+              )}
+              {targetChanged && boundCredential.bound_target != null && (
+                <div className="form-warning" role="status" data-testid="binding-recovery-guide">
+                  <div>{t('form.targetChangedWarning')}</div>
+                  <div className="cred-target-compare">
+                    <div className="cred-target-line">
+                      {t('form.targetCurrentLabel', {
+                        target: `${host}:${port} / ${username}`,
+                      })}
+                    </div>
+                    <div className="cred-target-line">
+                      {t('form.targetBoundLabel', {
+                        target: `${boundCredential.bound_target.host}:${boundCredential.bound_target.port} / ${boundCredential.bound_target.username}`,
+                      })}
+                    </div>
+                    <div>{t('form.targetMismatchRecoveryGuide')}</div>
+                  </div>
+                </div>
+              )}
               {boundIsShared && (
                 <div className={explicitSharedUpdate ? 'form-warning' : 'form-note'}>
                   {explicitSharedUpdate
@@ -665,8 +756,10 @@ export default function ConnectionForm({
           )}
 
           {saveError !== null && (
-            <div className="form-error" role="alert">
-              {t('form.saveFailed', { reason: saveError })}
+            <div className="form-error" role="alert" title={saveError}>
+              {bindingErrorI18nKey(saveError) !== null
+                ? formatBindingError(saveError)
+                : t('form.saveFailed', { reason: saveError })}
             </div>
           )}
 
@@ -684,9 +777,15 @@ export default function ConnectionForm({
                   : testState.hostKey?.state === 'unrecorded'
                     ? t('form.testOkUnrecorded', { seconds: ((testState.elapsedMs ?? 0) / 1000).toFixed(1) })
                     : t('form.testOk', { seconds: ((testState.elapsedMs ?? 0) / 1000).toFixed(1) }))}
+              {testState.status === 'ok' && testState.hostKey?.state === 'unrecorded' && !testState.noAuth && (
+                <span className="hostkey-note form-warning" role="note">
+                  {t('form.testUnrecordedRisk')}
+                </span>
+              )}
               {testState.status === 'fail' && (
                 <span className="reason" title={testState.message}>
-                  {t('form.testFailPrefix')} {testState.message}
+                  {t('form.testFailPrefix')}{' '}
+                  {testState.message !== undefined ? formatBindingError(testState.message) : ''}
                 </span>
               )}
               {testState.status === 'fail' && testState.hostKey?.state === 'changed' && (
@@ -695,6 +794,11 @@ export default function ConnectionForm({
                     stored: testState.hostKey.stored ?? '—',
                     presented: testState.hostKey.presented ?? '—',
                   })}
+                </span>
+              )}
+              {testState.status === 'fail' && testState.hostKey?.state === 'unrecorded' && !testState.noAuth && (
+                <span className="hostkey-note form-warning" role="note">
+                  {t('form.testUnrecordedRisk')}
                 </span>
               )}
             </div>
@@ -716,7 +820,7 @@ export default function ConnectionForm({
               {t('form.cancel')}
             </button>
             <button type="submit" className="btn btn-primary" disabled={saving || testState.status === 'running'}>
-              {saving ? t('form.saving') : t('form.save')}
+              {saving ? t('form.saving') : needsTargetConfirm ? t('form.saveAndConfirmTarget') : t('form.save')}
             </button>
           </div>
         </form>

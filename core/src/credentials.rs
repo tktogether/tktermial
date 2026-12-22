@@ -10,8 +10,8 @@
 //! - 机器绑定加密（F2 免主口令）：除口令库外支持 Windows DPAPI CurrentUser 机器库——
 //!   整库 JSON 经 `CryptProtectData`（固定应用熵）保护后以 JSON 信封落盘（首字节
 //!   `{`，凭此与 age 口令库嗅探区分）；打开免口令，文件复制到其他电脑/账户后
-//!   无法解密（[`CredError::MachineKeyUnavailable`]）。内部 `VaultDoc`（含
-//!   schema_version=1 契约）与口令库完全一致，仅外层信封不同。
+//!   无法解密（[`CredError::MachineKeyUnavailable`]）。内部 [`VaultDocument`]
+//!   （读取支持 `1..=2`，保存写 `schema_version=2`）与口令库完全一致，仅外层信封不同。
 //! - 集合语义：`add` 按调用方给定 id 追加并返回该 id；`delete` 对不存在的 id 为无操作
 //!   并返回 `false`（实际删除返回 `true`；与 store 层语义一致）；`secret` 对不存在的 id 返回 [`CredError::Io`]
 //!   （`ErrorKind::NotFound`，如书签引用了已删除的凭证）；`update` 对不存在的 id
@@ -20,18 +20,21 @@
 //!   空白 PEM 表示保留原私钥，`passphrase=None` 表示保留原密钥口令；
 //!   `clear_key_passphrase` 优先于新口令并将密钥口令置空；跨类型切换必须携带
 //!   非空新秘密（空材料返回 `InvalidInput`，内存集合不变）。
-//! - 归属语义（H2 host-owned secret）：`host_bindings` 记录
-//!   credential_id → owner_bookmark_id；有绑定即 host-owned（随主机管理，
-//!   凭证明文仍只在本库加密保存，不进入书签）。同一 owner 至多绑定一条凭证；
-//!   旧库缺该字段默认空（全部 shared），不自动迁移。绑定属于凭证库文档，
-//!   `save` 与凭证集合一并原子落盘。
+//! - 归属语义（SEC-1 / H2 host-owned secret）：`host_owned` 持久化全部 host-owned
+//!   凭证标记，`host_bindings` 记录 credential_id → [`HostBinding`]（含 owner、
+//!   精确目标快照、确认状态与确认时间戳）。v1 文档缺 `host_owned` 且绑定为裸 UUID
+//!   字符串，读取时统一升级为 `legacy_unconfirmed`（`target: None`）并由
+//!   `host_bindings.keys()` 推导标记；首次写入 v2 前强制调用
+//!   [`ensure_v2_upgrade_backup`] 生成 `vault.json.bak-sec1-<unix_ms>`。
+//!   绑定与标记属于凭证库文档，`save` 与凭证集合一并原子落盘。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use age::secrecy::{ExposeSecret, SecretString};
 use base64::engine::general_purpose::STANDARD;
@@ -39,8 +42,13 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// 当前凭证库文档格式版本；读到更高版本即拒绝（避免旧客户端静默丢字段）。
-const VAULT_SCHEMA_VERSION: u32 = 1;
+pub use crate::credential_target::{
+    binding_allows_bookmark, binding_matches_request, CredentialTarget, HostBinding,
+    HostBindingState,
+};
+
+/// 当前凭证库文档格式版本；读取支持 `1..=2`，读到 `0` 或 `>=3` 即拒绝。
+pub const VAULT_SCHEMA_VERSION: u32 = 2;
 
 /// 机器信封 JSON 解析失败的固定短语（T2-M2）：serde 错误文本会回显文件中的
 /// 字段名（构造文件可借错误信息向日志/UI 注入内容），故解析失败一律以此
@@ -53,7 +61,7 @@ pub const ENVELOPE_PARSE_FAILED: &str = "vault envelope parse failed";
 pub const PAYLOAD_PARSE_FAILED: &str = "vault payload parse failed";
 
 fn default_schema_version() -> u32 {
-    VAULT_SCHEMA_VERSION
+    1
 }
 
 /// 单条凭证：名称与认证材料。
@@ -205,31 +213,202 @@ mod serde_zeroing_bytes_option {
     }
 }
 
-/// 整库 JSON 文档（加密前的明文形态）；具名字段便于后续扩展。
+/// 整库 JSON 文档（加密前的明文形态）；v2 起公开供命令层直接复用（消除镜像）。
 ///
-/// `deny_unknown_fields`：v1 契约之外出现未知字段即拒绝（旧客户端不得静默
+/// `deny_unknown_fields`：契约之外出现未知字段即拒绝（旧客户端不得静默
 /// 读入并丢弃未知字段，迁移也不得把它们静默抹掉）。
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct VaultDoc {
-    /// 文档格式版本；旧文档缺字段按 1 处理，保存时写 1。
+pub struct VaultDocument {
+    /// 文档格式版本；旧文档缺字段按 1 处理，保存时写 2。
     #[serde(default = "default_schema_version")]
-    schema_version: u32,
+    pub schema_version: u32,
     #[serde(default)]
-    credentials: Vec<Credential>,
-    /// host-owned 绑定：credential_id → owner_bookmark_id。旧库无此字段时
-    /// 默认空（全部凭证按 shared 处理），读取即可兼容、无需重写。
+    pub credentials: Vec<Credential>,
+    /// host-owned 绑定：credential_id → [`HostBinding`]（兼容 v1 裸 UUID 字符串）。
     #[serde(default)]
-    host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
+    pub host_bindings: HashMap<uuid::Uuid, HostBinding>,
+    /// 持久化的 host-owned 标记集合（与 `host_bindings` 分离，防止绑定丢失退化为 shared）。
+    #[serde(default)]
+    pub host_owned: BTreeSet<uuid::Uuid>,
 }
 
-/// 版本校验：仅接受 1..=当前版本（缺字段已由 serde 默认 1）；
-/// 0 与 >1 均拒绝为损坏库（message 含版本说明，供命令层映射）。
-fn ensure_supported_schema_version(version: u32) -> Result<(), CredError> {
+impl VaultDocument {
+    /// 版本校验、并集归一（`host_owned ∪ host_bindings.keys()`）、目标/状态校验与
+    /// 全部绑定（含惰性记录）owner 唯一性校验。
+    ///
+    /// 保留惰性记录（绑定或标记指向不存在的凭证）与 missing 标记（只有标记无绑定），
+    /// 仅记录不含目标/秘密的 `warn`。
+    pub fn normalize_and_validate(&mut self) -> Result<(), CredError> {
+        ensure_supported_schema_version(self.schema_version)?;
+        let mut present = HashSet::with_capacity(self.credentials.len());
+        for credential in &self.credentials {
+            if !present.insert(credential.id) {
+                return Err(CredError::Corrupt(format!(
+                    "vault has duplicate credential id {}",
+                    credential.id
+                )));
+            }
+        }
+        // 并集归一：v1 无 host_owned 字段时由 host_bindings.keys() 推导；
+        // v2 binding-only 补 marker；marker-only 保留进入 missing 状态。
+        self.host_owned.extend(self.host_bindings.keys().copied());
+
+        let mut owners = HashSet::with_capacity(self.host_bindings.len());
+        for (&credential_id, binding) in &self.host_bindings {
+            match (binding.state, &binding.target) {
+                (HostBindingState::Confirmed, None)
+                | (HostBindingState::LegacyUnconfirmed, Some(_)) => {
+                    return Err(CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)));
+                }
+                _ => {}
+            }
+            binding.validate().map_err(CredError::Corrupt)?;
+            if !owners.insert(binding.owner_bookmark_id) {
+                return Err(CredError::Corrupt(String::from(
+                    "vault has duplicate host owners",
+                )));
+            }
+            if !present.contains(&credential_id) {
+                log::warn!("vault_inert_binding credential_id={credential_id}");
+            }
+        }
+        for &credential_id in &self.host_owned {
+            if !present.contains(&credential_id) && !self.host_bindings.contains_key(&credential_id)
+            {
+                log::warn!("vault_inert_marker credential_id={credential_id}");
+            }
+        }
+        Ok(())
+    }
+
+    /// 完整比较磁盘解密文档与内存 store 是否一致（凭证字节 + 完整绑定 + `host_owned` 集合）。
+    /// 序列化失败按不一致处理（fail closed）。
+    pub fn disk_matches_memory(&self, store: &CredentialStore) -> bool {
+        // 锁序固定：vault → host_bindings → host_owned。
+        let vault = store.vault.lock().expect("credential vault poisoned");
+        let bindings = store
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let owned = store
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+
+        if self.host_owned != *owned {
+            return false;
+        }
+
+        let mut disk_bindings: Vec<(uuid::Uuid, &HostBinding)> =
+            self.host_bindings.iter().map(|(id, b)| (*id, b)).collect();
+        let mut memory_bindings: Vec<(uuid::Uuid, &HostBinding)> =
+            bindings.iter().map(|(id, b)| (*id, b)).collect();
+        disk_bindings.sort_by_key(|(id, _)| *id);
+        memory_bindings.sort_by_key(|(id, _)| *id);
+        if disk_bindings != memory_bindings {
+            return false;
+        }
+
+        let mut disk_credentials: Vec<&Credential> = self.credentials.iter().collect();
+        let mut memory_credentials: Vec<&Credential> = vault.iter().collect();
+        disk_credentials.sort_by_key(|credential| credential.id);
+        memory_credentials.sort_by_key(|credential| credential.id);
+
+        match (
+            serde_json::to_vec(&disk_credentials),
+            serde_json::to_vec(&memory_credentials),
+        ) {
+            (Ok(disk), Ok(memory)) => disk == memory,
+            _ => false,
+        }
+    }
+}
+
+/// 版本校验：仅接受 `1..=VAULT_SCHEMA_VERSION`（`1..=2`；缺字段已由 serde 默认 1）；
+/// `0` 与 `>=3` 均拒绝为损坏库（message 含版本说明，供命令层映射）。
+pub fn ensure_supported_schema_version(version: u32) -> Result<(), CredError> {
     if !(1..=VAULT_SCHEMA_VERSION).contains(&version) {
         return Err(unsupported_version(version));
     }
     Ok(())
+}
+
+/// 首次把磁盘 v1 文档写为 v2 前强制备份（D3/F-6）。
+///
+/// - 仅当 `loaded_schema_version == 1 && !backup_done` 时执行；
+/// - 原样读取磁盘密文，在同目录以 `create_new` 写入 `vault.json.bak-sec1-<unix_ms>`
+///   （文件名冲突时追加 `-<n>`）；
+/// - 仅在 `sync_all()` 成功后将 `backup_done` 置为 `true`；
+/// - 备份失败立即中止本次保存，磁盘原文件不变。
+pub fn ensure_v2_upgrade_backup(
+    path: &Path,
+    loaded_schema_version: u32,
+    backup_done: &AtomicBool,
+) -> Result<(), CredError> {
+    ensure_v2_upgrade_backup_with(path, loaded_schema_version, backup_done, |file, bytes| {
+        file.write_all(bytes).and_then(|()| file.sync_all())
+    })
+}
+
+/// 可注入写入步骤的 v1→v2 强制备份实现（供调用方/测试真实走过 `create_new`
+/// 与失败清理路径，不绕开 helper）。
+pub fn ensure_v2_upgrade_backup_with<F>(
+    path: &Path,
+    loaded_schema_version: u32,
+    backup_done: &AtomicBool,
+    write_fn: F,
+) -> Result<(), CredError>
+where
+    F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+{
+    if loaded_schema_version != 1 || backup_done.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let bytes = std::fs::read(path)?;
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "vault path has no file name",
+        )
+    })?;
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let base_name = format!("{}.bak-sec1-{unix_ms}", file_name.to_string_lossy());
+    const MAX_ATTEMPTS: u32 = 10_000;
+    let mut write_fn = Some(write_fn);
+    for attempt in 0..MAX_ATTEMPTS {
+        let candidate_name = if attempt == 0 {
+            base_name.clone()
+        } else {
+            format!("{base_name}-{attempt}")
+        };
+        let candidate_path = path.with_file_name(candidate_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate_path)
+        {
+            Ok(mut file) => {
+                let write_res = write_fn.take().expect("write_fn invoked once")(&mut file, &bytes);
+                drop(file);
+                if let Err(e) = write_res {
+                    let _ = std::fs::remove_file(&candidate_path);
+                    return Err(CredError::Io(e));
+                }
+                backup_done.store(true, Ordering::Release);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CredError::Io(e)),
+        }
+    }
+    Err(CredError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "unable to allocate unique v2 upgrade backup file name",
+    )))
 }
 
 /// 读到不支持的文档版本：拒绝为损坏库。
@@ -241,7 +420,7 @@ fn unsupported_version(version: u32) -> CredError {
 
 /// 机器库 JSON 信封的格式标识（磁盘契约；发布后不可更改）。
 const MACHINE_ENVELOPE_FORMAT: &str = "tktermial-vault";
-/// 机器库信封版本：口令库内部 VaultDoc 仍是 schema_version=1，信封自身为 2；
+/// 机器库信封版本：口令库内部 [`VaultDocument`] 支持 `1..=2`（保存写 `2`），信封自身为 2；
 /// 读到更高版本（≥3）拒绝为损坏库（不支持降级使用，见设计 D5）。
 const MACHINE_ENVELOPE_SCHEMA_VERSION: u32 = 2;
 /// 机器库密钥来源标识；唯一取值（DPAPI CurrentUser）。
@@ -249,8 +428,8 @@ const MACHINE_ENVELOPE_KEY_SOURCE: &str = "dpapi";
 
 /// 机器绑定加密库的磁盘信封（JSON；首字节 `{`，凭此与 age 口令库嗅探区分）。
 ///
-/// `blob = base64(CryptProtectData(VaultDoc JSON, 应用熵))`：信封内只有 DPAPI
-/// 密文，不含明文秘密。`deny_unknown_fields` 与 `VaultDoc` 同款严格契约。
+/// `blob = base64(CryptProtectData(VaultDocument JSON, 应用熵))`：信封内只有 DPAPI
+/// 密文，不含明文秘密。`deny_unknown_fields` 与 [`VaultDocument`] 同款严格契约。
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MachineEnvelope {
@@ -492,11 +671,17 @@ pub struct CredentialStore {
     /// 保存/轮换主口令的串行化锁：`save` 与 `change_master` 互斥，
     /// 避免“轮换中途被并发保存写入旧口令密文”。
     write_lock: Mutex<()>,
+    /// 解锁/加载时的文档格式版本（首次 v1→v2 写盘成功后立即更新为 2）。
+    loaded_schema_version: AtomicU32,
+    /// 本次加载生命周期内是否已完成 v1→v2 强制备份。
+    upgrade_backup_done: AtomicBool,
     /// 凭证集合；`&self` 方法经 `Mutex` 获得内部可变性，Tauri 命令层可跨线程共享。
     vault: Mutex<Vec<Credential>>,
-    /// host-owned 绑定（credential_id → owner_bookmark_id）。锁序固定为
-    /// `vault` → `host_bindings`：需要两把锁的方法一律先取 `vault`。
-    host_bindings: Mutex<HashMap<uuid::Uuid, uuid::Uuid>>,
+    /// host-owned 绑定（credential_id → [`HostBinding`]）。
+    /// 锁序固定为 `vault` → `host_bindings` → `host_owned`。
+    host_bindings: Mutex<HashMap<uuid::Uuid, HostBinding>>,
+    /// 持久化的 host-owned 标记集合（与 `host_bindings` 分离防丢失退化为 shared）。
+    host_owned: Mutex<BTreeSet<uuid::Uuid>>,
 }
 
 impl CredentialStore {
@@ -508,7 +693,15 @@ impl CredentialStore {
                 "credential vault already exists",
             )));
         }
-        let store = Self::from_decrypted(path, master, Vec::new(), HashMap::new());
+        let store = Self::from_decrypted(
+            path,
+            master,
+            Vec::new(),
+            HashMap::new(),
+            BTreeSet::new(),
+            VAULT_SCHEMA_VERSION,
+            true,
+        );
         store.save()?;
         Ok(store)
     }
@@ -525,7 +718,14 @@ impl CredentialStore {
                 "credential vault already exists",
             )));
         }
-        let store = Self::from_decrypted_machine(path, Vec::new(), HashMap::new());
+        let store = Self::from_decrypted_machine(
+            path,
+            Vec::new(),
+            HashMap::new(),
+            BTreeSet::new(),
+            VAULT_SCHEMA_VERSION,
+            true,
+        );
         store.save()?;
         Ok(store)
     }
@@ -565,39 +765,48 @@ impl CredentialStore {
         Self::parse_vault_doc(path, &plaintext, VaultKey::Machine)
     }
 
-    /// 共用解析尾段：JSON 解析 + 文档版本校验 + 按给定密钥状态构造 store。
+    /// 共用解析尾段：JSON 解析 + 文档版本校验 + 归一与绑定校验 + 按给定密钥状态构造 store。
     fn parse_vault_doc(path: &Path, plaintext: &[u8], key: VaultKey) -> Result<Self, CredError> {
         // 载荷解析失败 → 固定短语（明文源自文件内容，serde 文本会回显未知字段名）。
-        let VaultDoc {
-            schema_version,
-            credentials,
-            host_bindings,
-        } = serde_json::from_slice(plaintext)
+        let mut doc: VaultDocument = serde_json::from_slice(plaintext)
             .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
-        ensure_supported_schema_version(schema_version)?;
+        let loaded_schema_version = doc.schema_version;
+        doc.normalize_and_validate()?;
+        let upgrade_backup_done = loaded_schema_version >= VAULT_SCHEMA_VERSION;
         Ok(Self {
             path: path.to_path_buf(),
             key: Mutex::new(key),
             write_lock: Mutex::new(()),
-            vault: Mutex::new(credentials),
-            host_bindings: Mutex::new(host_bindings),
+            loaded_schema_version: AtomicU32::new(loaded_schema_version),
+            upgrade_backup_done: AtomicBool::new(upgrade_backup_done),
+            vault: Mutex::new(doc.credentials),
+            host_bindings: Mutex::new(doc.host_bindings),
+            host_owned: Mutex::new(doc.host_owned),
         })
     }
 
-    /// 由已解密文档直接构造 store（迁移路径）：不读盘、不重新做 KDF。
-    /// 版本校验由调用方在解密后完成。
+    /// 由已解密文档直接构造 store（迁移/重建路径）：不读盘、不重新做 KDF。
+    /// 版本校验由调用方在解密后完成；显式传入 `loaded_schema_version` 与
+    /// `upgrade_backup_done`，避免新建/重建/迁移后误触发重复备份。
     pub fn from_decrypted(
         path: &Path,
         master: &str,
         credentials: Vec<Credential>,
-        host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
+        host_bindings: HashMap<uuid::Uuid, HostBinding>,
+        mut host_owned: BTreeSet<uuid::Uuid>,
+        loaded_schema_version: u32,
+        upgrade_backup_done: bool,
     ) -> Self {
+        host_owned.extend(host_bindings.keys().copied());
         Self {
             path: path.to_path_buf(),
             key: Mutex::new(VaultKey::Passphrase(SecretString::from(master.to_owned()))),
             write_lock: Mutex::new(()),
+            loaded_schema_version: AtomicU32::new(loaded_schema_version),
+            upgrade_backup_done: AtomicBool::new(upgrade_backup_done),
             vault: Mutex::new(credentials),
             host_bindings: Mutex::new(host_bindings),
+            host_owned: Mutex::new(host_owned),
         }
     }
 
@@ -607,15 +816,32 @@ impl CredentialStore {
     pub fn from_decrypted_machine(
         path: &Path,
         credentials: Vec<Credential>,
-        host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
+        host_bindings: HashMap<uuid::Uuid, HostBinding>,
+        mut host_owned: BTreeSet<uuid::Uuid>,
+        loaded_schema_version: u32,
+        upgrade_backup_done: bool,
     ) -> Self {
+        host_owned.extend(host_bindings.keys().copied());
         Self {
             path: path.to_path_buf(),
             key: Mutex::new(VaultKey::Machine),
             write_lock: Mutex::new(()),
+            loaded_schema_version: AtomicU32::new(loaded_schema_version),
+            upgrade_backup_done: AtomicBool::new(upgrade_backup_done),
             vault: Mutex::new(credentials),
             host_bindings: Mutex::new(host_bindings),
+            host_owned: Mutex::new(host_owned),
         }
+    }
+
+    /// 解锁/加载时的文档格式版本；首次将 v1 保存为 v2 成功后立即更新为 `2`。
+    pub fn loaded_schema_version(&self) -> u32 {
+        self.loaded_schema_version.load(Ordering::Acquire)
+    }
+
+    /// 当前是否处于 v1 待升级态（下次任意保存将触发 `bak-sec1-*` 备份并写 v2）。
+    pub fn upgrade_pending(&self) -> bool {
+        self.loaded_schema_version() == 1
     }
 
     /// 当前库是否为机器绑定（无主口令）形态（命令层状态门禁/status 用）。
@@ -633,121 +859,417 @@ impl CredentialStore {
         Ok(id)
     }
 
-    /// 追加 host-owned 凭证并绑定 owner，返回其 id。
+    /// 追加 host-owned 凭证并写入已确认绑定与标记，返回其 id。
     ///
-    /// owner 已被其他凭证占用时拒绝且不改变集合；同一凭证 id 已有绑定时
-    /// 拒绝（宿主凭证在创建时即为新 id）。与 `add` 一致，不自动落盘。
+    /// 目标非法、owner 已被其他凭证占用或同一凭证 id 已有绑定/标记时拒绝且不改变内存。
+    /// 与 `add` 一致，不自动落盘。
     pub fn add_host_owned(
         &self,
         c: Credential,
         owner: uuid::Uuid,
+        target: CredentialTarget,
+        confirmed_at_unix_ms: Option<u64>,
     ) -> Result<uuid::Uuid, CredError> {
+        target
+            .validate()
+            .map_err(|e| CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+        let binding = HostBinding::confirmed(owner, target, confirmed_at_unix_ms)
+            .map_err(|e| CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
         let id = c.id;
+        // 锁序固定：vault → host_bindings → host_owned。
         let mut vault = self.vault.lock().expect("credential vault poisoned");
         let mut bindings = self
             .host_bindings
             .lock()
             .expect("credential host bindings poisoned");
-        if bindings.contains_key(&id) {
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        if bindings.contains_key(&id) || owned.contains(&id) {
             return Err(credential_already_host_owned(id));
         }
-        if bindings.values().any(|bound| *bound == owner) {
+        if bindings.values().any(|bound| bound.owner_bookmark_id == owner) {
             return Err(host_owner_taken());
         }
-        bindings.insert(id, owner);
+        if vault.iter().any(|existing| existing.id == id) {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("credential {id} already exists"),
+            )));
+        }
+        bindings.insert(id, binding);
+        owned.insert(id);
         vault.push(c);
         Ok(id)
     }
 
-    /// 凭证的 owner 主机（host-owned）；shared/未知 id 返回 None。
+    /// 凭证的完整绑定记录；missing（仅 marker）或 shared/未知 id 返回 None。
+    pub fn binding_of(&self, id: uuid::Uuid) -> Option<HostBinding> {
+        self.host_bindings
+            .lock()
+            .expect("credential host bindings poisoned")
+            .get(&id)
+            .cloned()
+    }
+
+    /// 凭证的 owner 主机（来自绑定记录）；missing/shared/未知 id 返回 None。
     pub fn owner_of(&self, id: uuid::Uuid) -> Option<uuid::Uuid> {
         self.host_bindings
             .lock()
             .expect("credential host bindings poisoned")
             .get(&id)
-            .copied()
+            .map(|b| b.owner_bookmark_id)
     }
 
-    /// 凭证是否 host-owned。
+    /// 凭证是否 host-owned（`host_owned.contains(id) || host_bindings.contains_key(id)`）。
     pub fn is_host_owned(&self, id: uuid::Uuid) -> bool {
-        self.owner_of(id).is_some()
+        // 锁序固定：host_bindings → host_owned。
+        let bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        if bindings.contains_key(&id) {
+            return true;
+        }
+        let owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        owned.contains(&id)
     }
 
-    /// owner 主机对应的凭证 id（同一 owner 至多一条）。
+    /// 安全判定用：返回 owner 对应的绑定（仅当凭证存在于 `vault` 中；惰性记录忽略）。
+    pub fn binding_for_owner(&self, owner: uuid::Uuid) -> Option<(uuid::Uuid, HostBinding)> {
+        // 锁序固定：vault → host_bindings。
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        let bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        bindings
+            .iter()
+            .find(|(id, bound)| {
+                bound.owner_bookmark_id == owner && vault.iter().any(|c| c.id == **id)
+            })
+            .map(|(id, bound)| (*id, bound.clone()))
+    }
+
+    /// owner 主机对应的凭证 id（同一 owner 至多一条；含惰性记录，供清理入口使用）。
     pub fn credential_for_owner(&self, owner: uuid::Uuid) -> Option<uuid::Uuid> {
         self.host_bindings
             .lock()
             .expect("credential host bindings poisoned")
             .iter()
-            .find(|(_, bound)| **bound == owner)
+            .find(|(_, bound)| bound.owner_bookmark_id == owner)
             .map(|(id, _)| *id)
     }
 
-    /// 全部绑定的快照（命令层生成 summary 用；不含秘密）。
-    pub fn bindings_snapshot(&self) -> HashMap<uuid::Uuid, uuid::Uuid> {
+    /// 全部绑定的快照（命令层生成 summary/诊断用；不含秘密）。
+    pub fn bindings_snapshot(&self) -> HashMap<uuid::Uuid, HostBinding> {
         self.host_bindings
             .lock()
             .expect("credential host bindings poisoned")
             .clone()
     }
 
-    /// 把既有共享凭证转为 host-owned：只加绑定，不复制秘密、不改 id。
+    /// 全部 host-owned 标记的快照（不含秘密）。
+    pub fn host_owned_snapshot(&self) -> BTreeSet<uuid::Uuid> {
+        self.host_owned
+            .lock()
+            .expect("credential host owned poisoned")
+            .clone()
+    }
+
+    /// 锁内原子获取完整文档快照（`credentials + host_bindings + host_owned`），
+    /// 供全部写入路径失败回滚复用（F-7）。
+    pub fn document_snapshot(
+        &self,
+    ) -> (Vec<Credential>, HashMap<uuid::Uuid, HostBinding>, BTreeSet<uuid::Uuid>) {
+        // 锁序固定：vault → host_bindings → host_owned。
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        let bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        (vault.clone(), bindings.clone(), owned.clone())
+    }
+
+    /// 把既有共享凭证转为 host-owned（写入已确认绑定与标记；不复制秘密、不改 id）。
     ///
     /// - 凭证不存在 → NotFound；
-    /// - 已绑定同一 owner → 幂等成功；
+    /// - 已有 marker 但无 binding（missing）→ 拒绝；
+    /// - 已绑定同一 owner 且 `Confirmed` → 幂等成功；
+    /// - 已绑定同一 owner 且 `LegacyUnconfirmed` → 补目标并升级为 `Confirmed`；
     /// - 已绑定其他 owner → 拒绝；
     /// - owner 已被其他凭证占用 → 拒绝。
-    pub fn convert_to_host(&self, id: uuid::Uuid, owner: uuid::Uuid) -> Result<(), CredError> {
+    pub fn convert_to_host(
+        &self,
+        id: uuid::Uuid,
+        owner: uuid::Uuid,
+        target: CredentialTarget,
+        confirmed_at_unix_ms: Option<u64>,
+    ) -> Result<(), CredError> {
+        target
+            .validate()
+            .map_err(|e| CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+        let confirmed = HostBinding::confirmed(owner, target, confirmed_at_unix_ms)
+            .map_err(|e| CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+        // 锁序固定：vault → host_bindings → host_owned。
         let vault = self.vault.lock().expect("credential vault poisoned");
         let mut bindings = self
             .host_bindings
             .lock()
             .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
         if !vault.iter().any(|c| c.id == id) {
             return Err(credential_not_found(id));
         }
         match bindings.get(&id) {
-            Some(existing) if *existing == owner => return Ok(()),
+            Some(existing)
+                if existing.owner_bookmark_id == owner
+                    && existing.state == HostBindingState::Confirmed =>
+            {
+                owned.insert(id);
+                return Ok(());
+            }
+            Some(existing) if existing.owner_bookmark_id == owner => {
+                // 同一 owner 的 LegacyUnconfirmed 升级为 Confirmed。
+                bindings.insert(id, confirmed);
+                owned.insert(id);
+                return Ok(());
+            }
             Some(_) => return Err(credential_already_host_owned(id)),
+            None if owned.contains(&id) => {
+                return Err(CredError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "credential binding is missing",
+                )));
+            }
             None => {}
         }
-        if bindings.values().any(|bound| *bound == owner) {
+        if bindings.values().any(|bound| bound.owner_bookmark_id == owner) {
             return Err(host_owner_taken());
         }
-        bindings.insert(id, owner);
+        bindings.insert(id, confirmed);
+        owned.insert(id);
         Ok(())
     }
 
-    /// 直接写入绑定（命令层保存失败后的回滚入口）；不自动落盘。
+    /// 过渡期辅助：写入 `LegacyUnconfirmed`（`target: None`）+ `host_owned` 标记。
     ///
-    /// 凭证必须存在；owner 不得被其他凭证占用；凭证已有其他 owner 时拒绝。
-    pub fn bind_owner(&self, id: uuid::Uuid, owner: uuid::Uuid) -> Result<(), CredError> {
+    /// 在 Task 3 原生确认落地前，无确认路径只能调用本方法（fail closed），
+    /// 不得绕过原生确认直接标记 `Confirmed`。已对同一 owner 绑定（含 `Confirmed`）
+    /// 时幂等返回且不降级。
+    pub fn bind_owner_legacy(&self, id: uuid::Uuid, owner: uuid::Uuid) -> Result<(), CredError> {
         let vault = self.vault.lock().expect("credential vault poisoned");
-        if !vault.iter().any(|c| c.id == id) {
-            return Err(credential_not_found(id));
-        }
         let mut bindings = self
             .host_bindings
             .lock()
             .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        if !vault.iter().any(|c| c.id == id) {
+            return Err(credential_not_found(id));
+        }
         match bindings.get(&id) {
-            Some(existing) if *existing == owner => return Ok(()),
+            Some(existing) if existing.owner_bookmark_id == owner => {
+                owned.insert(id);
+                return Ok(());
+            }
             Some(_) => return Err(credential_already_host_owned(id)),
+            None if owned.contains(&id) => {
+                return Err(CredError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "credential binding is missing",
+                )));
+            }
             None => {}
         }
-        if bindings.values().any(|bound| *bound == owner) {
+        if bindings.values().any(|bound| bound.owner_bookmark_id == owner) {
             return Err(host_owner_taken());
         }
-        bindings.insert(id, owner);
+        bindings.insert(id, HostBinding::legacy(owner));
+        owned.insert(id);
         Ok(())
     }
 
-    /// 移除绑定（命令层回滚入口）；返回原 owner。不自动落盘。
-    pub fn unbind(&self, id: uuid::Uuid) -> Option<uuid::Uuid> {
-        self.host_bindings
+    /// 目标变更：仅允许已确认（`Confirmed`）且 owner 匹配的绑定更新目标与时间戳。
+    pub fn rebind_target(
+        &self,
+        id: uuid::Uuid,
+        owner: uuid::Uuid,
+        target: CredentialTarget,
+        confirmed_at_unix_ms: Option<u64>,
+    ) -> Result<(), CredError> {
+        target
+            .validate()
+            .map_err(|e| CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+        let next = HostBinding::confirmed(owner, target, confirmed_at_unix_ms)
+            .map_err(|e| CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
+            .host_bindings
             .lock()
-            .expect("credential host bindings poisoned")
-            .remove(&id)
+            .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        if !vault.iter().any(|c| c.id == id) {
+            return Err(credential_not_found(id));
+        }
+        let Some(existing) = bindings.get(&id) else {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "credential binding is missing",
+            )));
+        };
+        if existing.owner_bookmark_id != owner {
+            return Err(credential_already_host_owned(id));
+        }
+        if existing.state != HostBindingState::Confirmed {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot rebind unconfirmed credential binding",
+            )));
+        }
+        bindings.insert(id, next);
+        owned.insert(id);
+        Ok(())
+    }
+
+    /// 确认遗留绑定：仅允许 `LegacyUnconfirmed` 且 owner 匹配的绑定升级为 `Confirmed`。
+    pub fn confirm_legacy_binding(
+        &self,
+        id: uuid::Uuid,
+        owner: uuid::Uuid,
+        target: CredentialTarget,
+        confirmed_at_unix_ms: Option<u64>,
+    ) -> Result<(), CredError> {
+        target
+            .validate()
+            .map_err(|e| CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+        let next = HostBinding::confirmed(owner, target, confirmed_at_unix_ms)
+            .map_err(|e| CredError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        if !vault.iter().any(|c| c.id == id) {
+            return Err(credential_not_found(id));
+        }
+        let Some(existing) = bindings.get(&id) else {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "credential binding is missing",
+            )));
+        };
+        if existing.owner_bookmark_id != owner {
+            return Err(credential_already_host_owned(id));
+        }
+        if existing.state != HostBindingState::LegacyUnconfirmed {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "credential binding is already confirmed",
+            )));
+        }
+        bindings.insert(id, next);
+        owned.insert(id);
+        Ok(())
+    }
+
+    /// 恢复完整绑定记录并同步插入 `host_owned` 标记（校验不变量与 owner 唯一）。
+    pub fn restore_binding(&self, id: uuid::Uuid, binding: HostBinding) -> Result<(), CredError> {
+        match (binding.state, &binding.target) {
+            (HostBindingState::Confirmed, None)
+            | (HostBindingState::LegacyUnconfirmed, Some(_)) => {
+                return Err(CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)));
+            }
+            _ => {}
+        }
+        binding.validate().map_err(CredError::Corrupt)?;
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        if !vault.iter().any(|c| c.id == id) {
+            return Err(credential_not_found(id));
+        }
+        if bindings
+            .iter()
+            .any(|(other_id, bound)| *other_id != id && bound.owner_bookmark_id == binding.owner_bookmark_id)
+        {
+            return Err(host_owner_taken());
+        }
+        bindings.insert(id, binding);
+        owned.insert(id);
+        Ok(())
+    }
+
+    /// 仅移除指向不存在凭证的惰性绑定/标记（显式清理入口用，F-8）。
+    ///
+    /// 若 `ids` 中任一 id 对应凭证仍存在，全量拒绝且不改变内存。
+    pub fn remove_inert_bindings(&self, ids: &[uuid::Uuid]) -> Result<usize, CredError> {
+        let vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        for id in ids {
+            if vault.iter().any(|c| c.id == *id) {
+                return Err(CredError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("cannot remove binding for existing credential {id}"),
+                )));
+            }
+        }
+        let mut removed = 0usize;
+        for id in ids {
+            let had_binding = bindings.remove(id).is_some();
+            let had_marker = owned.remove(id);
+            if had_binding || had_marker {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// 移除绑定与标记；返回原绑定。不自动落盘。
+    pub fn unbind(&self, id: uuid::Uuid) -> Option<HostBinding> {
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        owned.remove(&id);
+        bindings.remove(&id)
     }
 
     /// 按 id 取回认证材料（含秘密）的克隆；id 不存在时返回 `CredError::Io`（NotFound）。
@@ -768,17 +1290,24 @@ impl CredentialStore {
         self.vault.lock().expect("credential vault poisoned").clone()
     }
 
-    /// 按 id 删除凭证并移除其 host-owned 绑定；id 不存在时为无操作
+    /// 按 id 删除凭证并同步移除其 host-owned 绑定与标记；id 不存在时为无操作
     /// （与 store 层语义一致）。返回是否实际删除了一条凭证
     /// （S2：删除结果需区分“已删除”与“本就不存在”）。
     pub fn delete(&self, id: uuid::Uuid) -> Result<bool, CredError> {
+        // 锁序固定：vault → host_bindings → host_owned。
         let mut vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
         let removed = vault.iter().any(|c| c.id == id);
         vault.retain(|c| c.id != id);
-        self.host_bindings
-            .lock()
-            .expect("credential host bindings poisoned")
-            .remove(&id);
+        bindings.remove(&id);
+        owned.remove(&id);
         Ok(removed)
     }
 
@@ -871,19 +1400,40 @@ impl CredentialStore {
     /// 受保护 blob：blob 与文档内容一一对应，缓存复用会在并发修改下写出与文档
     /// 不一致的陈旧 blob，重新保护实现简单且无陈旧风险）。
     fn save_locked(&self) -> Result<(), CredError> {
-        let (credentials, host_bindings) = {
-            // 锁序固定：vault → host_bindings。
+        self.save_locked_with_backup(|file, bytes| {
+            file.write_all(bytes).and_then(|()| file.sync_all())
+        })
+    }
+
+    fn save_locked_with_backup<F>(&self, write_backup: F) -> Result<(), CredError>
+    where
+        F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    {
+        // D3/F-6：若当前加载自 v1 且尚未备份，先强制创建 bak-sec1-* 备份。
+        ensure_v2_upgrade_backup_with(
+            &self.path,
+            self.loaded_schema_version.load(Ordering::Acquire),
+            &self.upgrade_backup_done,
+            write_backup,
+        )?;
+        let (credentials, host_bindings, host_owned) = {
+            // 锁序固定：vault → host_bindings → host_owned。
             let vault = self.vault.lock().expect("credential vault poisoned");
             let bindings = self
                 .host_bindings
                 .lock()
                 .expect("credential host bindings poisoned");
-            (vault.clone(), bindings.clone())
+            let owned = self
+                .host_owned
+                .lock()
+                .expect("credential host owned poisoned");
+            (vault.clone(), bindings.clone(), owned.clone())
         };
-        let doc = VaultDoc {
+        let doc = VaultDocument {
             schema_version: VAULT_SCHEMA_VERSION,
             credentials,
             host_bindings,
+            host_owned,
         };
         // JSON 明文缓冲丢弃时清零；密文无需清零。
         let json = Zeroizing::new(serde_json::to_vec(&doc)?);
@@ -902,6 +1452,10 @@ impl CredentialStore {
                 write_atomic(&self.path, &envelope)?;
             }
         }
+        // 原子落盘成功后立即推进内存版本与备份标记，避免 upgrade_pending 误报或二次备份。
+        self.loaded_schema_version
+            .store(VAULT_SCHEMA_VERSION, Ordering::Release);
+        self.upgrade_backup_done.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1012,63 +1566,33 @@ impl CredentialStore {
     }
 
     /// 重新读取并 DPAPI 解密磁盘机器信封（[`Self::set_master`] 覆盖前验证）。
-    fn read_machine_disk_doc(&self) -> Result<VaultDoc, CredError> {
+    fn read_machine_disk_doc(&self) -> Result<VaultDocument, CredError> {
         let bytes = std::fs::read(&self.path)?;
         let plaintext = decode_machine_envelope(&bytes)?;
-        let doc: VaultDoc = serde_json::from_slice(&plaintext)
+        let mut doc: VaultDocument = serde_json::from_slice(&plaintext)
             .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
-        ensure_supported_schema_version(doc.schema_version)?;
+        doc.normalize_and_validate()?;
         Ok(doc)
     }
 
     /// 重新读取并用当前口令解密磁盘口令库（[`Self::remove_master`] 覆盖前验证；
     /// 真实 KDF）。
-    fn read_passphrase_disk_doc(&self, password: &str) -> Result<VaultDoc, CredError> {
+    fn read_passphrase_disk_doc(&self, password: &str) -> Result<VaultDocument, CredError> {
         let ciphertext = std::fs::read(&self.path)?;
         let plaintext = Zeroizing::new(age::decrypt(
             &age::scrypt::Identity::new(SecretString::from(password.to_owned())),
             &ciphertext,
         )
         .map_err(map_decrypt_error)?);
-        let doc: VaultDoc = serde_json::from_slice(&plaintext)
+        let mut doc: VaultDocument = serde_json::from_slice(&plaintext)
             .map_err(|_| CredError::Corrupt(String::from(PAYLOAD_PARSE_FAILED)))?;
-        ensure_supported_schema_version(doc.schema_version)?;
+        doc.normalize_and_validate()?;
         Ok(doc)
     }
 
-    /// 磁盘文档与内存集合/绑定一致性（G1-04 同款语义，转换覆盖前必须一致）：
-    /// 凭证按 id 排序后序列化逐字节比较（不得只比数量）；绑定按
-    /// `(credential_id, owner)` 排序比较；序列化失败按不一致处理（fail closed）。
-    fn ensure_disk_matches_memory(&self, disk: &VaultDoc) -> Result<(), CredError> {
-        let vault = self.vault.lock().expect("credential vault poisoned");
-        let bindings = self
-            .host_bindings
-            .lock()
-            .expect("credential host bindings poisoned");
-        let mut disk_credentials: Vec<&Credential> = disk.credentials.iter().collect();
-        let mut memory_credentials: Vec<&Credential> = vault.iter().collect();
-        disk_credentials.sort_by_key(|credential| credential.id);
-        memory_credentials.sort_by_key(|credential| credential.id);
-        let mut disk_bindings: Vec<(uuid::Uuid, uuid::Uuid)> = disk
-            .host_bindings
-            .iter()
-            .map(|(credential_id, owner)| (*credential_id, *owner))
-            .collect();
-        let mut memory_bindings: Vec<(uuid::Uuid, uuid::Uuid)> = bindings
-            .iter()
-            .map(|(credential_id, owner)| (*credential_id, *owner))
-            .collect();
-        disk_bindings.sort_unstable();
-        memory_bindings.sort_unstable();
-        let matches = disk_bindings == memory_bindings
-            && match (
-                serde_json::to_vec(&disk_credentials),
-                serde_json::to_vec(&memory_credentials),
-            ) {
-                (Ok(disk), Ok(memory)) => disk == memory,
-                _ => false,
-            };
-        if !matches {
+    /// 磁盘文档与内存集合/完整绑定/`host_owned` 标记一致性（G1-04 + F-12）。
+    fn ensure_disk_matches_memory(&self, disk: &VaultDocument) -> Result<(), CredError> {
+        if !disk.disk_matches_memory(self) {
             return Err(CredError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "credential vault on disk does not match the unlocked state; unlock again",
@@ -1077,42 +1601,37 @@ impl CredentialStore {
         Ok(())
     }
 
-    /// 以完整文档快照覆盖内存集合与绑定（保存失败的回滚入口；不落盘）。
+    /// 以完整文档快照覆盖内存集合、绑定与 `host_owned` 标记（保存失败的回滚入口；不落盘）。
     ///
-    /// 快照必须自洽：凭证 id 不得重复，绑定只能指向存在的凭证，且 owner 唯一；
-    /// 否则拒绝且不改变内存（fail closed，避免把半恢复状态当作成功）。
+    /// 允许惰性记录（凭证不存在）与 missing 标记（只有标记无绑定）；
+    /// 拒绝重复凭证 id、重复 owner（含惰性记录）、`Confirmed` 无目标、`LegacyUnconfirmed` 有目标与非法目标。
+    /// 校验通过后执行 `host_owned ∪ host_bindings.keys()` 归一再原子写入内存；校验失败不改变内存。
     pub fn restore_document(
         &self,
         credentials: Vec<Credential>,
-        host_bindings: HashMap<uuid::Uuid, uuid::Uuid>,
+        host_bindings: HashMap<uuid::Uuid, HostBinding>,
+        host_owned: BTreeSet<uuid::Uuid>,
     ) -> Result<(), CredError> {
-        let mut present = HashSet::with_capacity(credentials.len());
-        for credential in &credentials {
-            if !present.insert(credential.id) {
-                return Err(CredError::Corrupt(format!(
-                    "snapshot has duplicate credential id {}",
-                    credential.id
-                )));
-            }
-        }
-        let mut owners = HashSet::new();
-        for (credential_id, owner) in &host_bindings {
-            if !present.contains(credential_id) {
-                return Err(CredError::Corrupt(
-                    "snapshot binding references unknown credential".into(),
-                ));
-            }
-            if !owners.insert(*owner) {
-                return Err(CredError::Corrupt(
-                    "snapshot has duplicate host owners".into(),
-                ));
-            }
-        }
-        *self.vault.lock().expect("credential vault poisoned") = credentials;
-        *self
+        let mut doc = VaultDocument {
+            schema_version: VAULT_SCHEMA_VERSION,
+            credentials,
+            host_bindings,
+            host_owned,
+        };
+        doc.normalize_and_validate()?;
+        // 锁序固定：vault → host_bindings → host_owned。
+        let mut vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
             .host_bindings
             .lock()
-            .expect("credential host bindings poisoned") = host_bindings;
+            .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        *vault = doc.credentials;
+        *bindings = doc.host_bindings;
+        *owned = doc.host_owned;
         Ok(())
     }
 }
@@ -1123,4 +1642,66 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod backup_abort_tests {
+    use super::*;
+
+    /// C13 补充（真实 `save_locked` 路径）：v1 备份写入失败时中止保存、
+    /// 清理半截 `.bak-sec1-*`、保留原 v1 字节，且 `loaded_schema_version == 1`、
+    /// `upgrade_pending == true`、`upgrade_backup_done == false`。
+    #[test]
+    fn save_locked_aborts_and_keeps_v1_state_when_backup_write_fails() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tktermial-save-backup-abort-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("vault.json");
+        let master = "test-master-passphrase";
+        let v1_json = br#"{"schema_version":1,"credentials":[]}"#;
+        let encryptor =
+            age::Encryptor::with_user_passphrase(SecretString::from(master.to_owned()));
+        let mut v1_bytes = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut v1_bytes).expect("wrap");
+        writer.write_all(v1_json).expect("write");
+        writer.finish().expect("finish");
+        std::fs::write(&path, &v1_bytes).expect("seed v1");
+
+        let store = CredentialStore::open(&path, master).expect("open v1");
+        assert_eq!(store.loaded_schema_version(), 1);
+        assert!(store.upgrade_pending());
+        assert!(!store.upgrade_backup_done.load(Ordering::Acquire));
+
+        let err = {
+            let _write = store.write_lock.lock().expect("write lock");
+            store
+                .save_locked_with_backup(|file, _bytes| {
+                    file.write_all(b"partial-backup")?;
+                    Err(std::io::Error::other("simulated disk full"))
+                })
+                .expect_err("save must abort on backup failure")
+        };
+        assert!(matches!(err, CredError::Io(_)), "got {err:?}");
+        assert_eq!(
+            std::fs::read(&path).expect("read v1"),
+            v1_bytes,
+            "v1 file bytes must remain unchanged"
+        );
+        assert_eq!(store.loaded_schema_version(), 1);
+        assert!(store.upgrade_pending());
+        assert!(!store.upgrade_backup_done.load(Ordering::Acquire));
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-sec1-"))
+            .collect();
+        assert!(leftover.is_empty(), "partial backup must be cleaned up: {leftover:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -266,6 +266,8 @@ describe('assertConnectable 接通前预检', () => {
         id: 'owned',
         scope: 'host',
         owner_bookmark_id: 'b2',
+        binding_state: 'confirmed',
+        bound_target: { host: '10.0.0.8', port: 22, username: 'root' },
       }),
     ]
     expect(assertConnectable(bookmark({ credential_id: 'owned' }), credentials)).toEqual({

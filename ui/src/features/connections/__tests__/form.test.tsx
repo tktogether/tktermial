@@ -395,6 +395,8 @@ const HOST_CREDENTIALS = [
     kind: 'password' as const,
     scope: 'host' as const,
     owner_bookmark_id: 'b1',
+    binding_state: 'confirmed' as const,
+    bound_target: { host: '10.0.0.9', port: 22, username: 'root' },
   },
 ]
 
@@ -532,6 +534,8 @@ describe('S1 连接表单显式保存（凭证库为唯一真相）', () => {
             has_passphrase: true,
             scope: 'host',
             owner_bookmark_id: 'b1',
+            binding_state: 'confirmed',
+            bound_target: { host: '10.0.0.9', port: 22, username: 'root' },
           },
         ]}
         credentialUsage={{ 'owned-1': 1 }}
@@ -852,6 +856,8 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
     kind: 'password' as const,
     scope: 'host' as const,
     owner_bookmark_id: 'b1',
+    binding_state: 'confirmed' as const,
+    bound_target: { host: '10.0.0.9', port: 22, username: 'root' },
   }
 
   type BookmarkSaveMockDeps = Parameters<typeof persistBookmark>[1] & {
@@ -899,6 +905,7 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
       name: 'web-01',
       kind: { Password: { secret: 's3cret' } },
       owner_bookmark_id: 'b-new',
+      target: { host: '10.0.0.8', port: 22, username: 'ops' },
     })
     expect(deps.updateCredential).not.toHaveBeenCalled()
     expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({
@@ -923,6 +930,7 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
       name: 'web-01',
       kind: { Key: { pem: 'PEM-BODY', passphrase: 'keypass' } },
       owner_bookmark_id: 'b-new',
+      target: { host: '10.0.0.8', port: 22, username: 'ops' },
     })
     const upserted = deps.upsertBookmark.mock.calls[0]![0]!
     expect(upserted.credential_id).toBe('new-cred')
@@ -1032,6 +1040,7 @@ describe('书签保存流程（persistBookmark：host-owned 创建/更新/清理
       name: 'db-01',
       kind: { Password: { secret: 'only-this-host' } },
       owner_bookmark_id: 'b1',
+      target: { host: '10.0.0.9', port: 22, username: 'root' },
     })
     expect(deps.upsertBookmark).toHaveBeenCalledWith(expect.objectContaining({
       id: 'b1',

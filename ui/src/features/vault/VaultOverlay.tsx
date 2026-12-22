@@ -51,6 +51,8 @@ export interface VaultOverlayProps {
   recoveryNotice?: BookmarksRecoveryNotice | null
   /** 关闭通知（由上层保持已关闭状态）。 */
   onDismissRecoveryNotice?: () => void
+  /** 运行期自动锁回提示（如回滚失败触发 Locked 时展示，不吞错）。 */
+  statusNotice?: string | null
 }
 
 type VaultView = 'create' | 'unlock' | 'migrate' | 'rebuild'
@@ -169,6 +171,7 @@ export default function VaultOverlay({
   keySource,
   recoveryNotice = null,
   onDismissRecoveryNotice,
+  statusNotice = null,
 }: VaultOverlayProps) {
   const { t } = useTranslation()
   const idSeed = useId()
@@ -732,6 +735,11 @@ export default function VaultOverlay({
           <p className="overlay-hint" id={hintId}>
             {t(hintKey)}
           </p>
+          {statusNotice !== null && (
+            <p className="overlay-error" role="alert" data-testid="vault-auto-locked-notice">
+              {statusNotice}
+            </p>
+          )}
           {(view === 'migrate' || (view === 'rebuild' && rebuildSetMaster)) && (
             <p className="vault-policy">{t('vault.passphrasePolicy')}</p>
           )}

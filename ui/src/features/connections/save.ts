@@ -24,6 +24,7 @@
 //!
 //! 纯编排层：所有副作用经 deps 注入，便于测试失败路径；IPC 封装在 store.ts。
 
+import { matchBindingErrorPrefix } from '../terminal/session'
 import type { BookmarkFormInput } from './ConnectionForm'
 import type {
   Bookmark,
@@ -40,6 +41,8 @@ export interface BookmarkSaveDeps {
   addCredential: (input: CredentialInput) => Promise<string>
   updateCredential: (input: CredentialUpdateInput) => Promise<void>
   upsertBookmark: (bookmark: Bookmark) => Promise<void>
+  /** SEC-1 §8.3 守卫版书签写入（需确认时升级调用）。 */
+  upsertBookmarkConfirmedTarget?: (bookmark: Bookmark) => Promise<void>
   deleteCredential: (id: string) => Promise<void>
   /** 清理某主机的 host-owned 凭证（无绑定返回 false，幂等）。 */
   deleteOwnedCredentialForBookmark: (bookmarkId: string) => Promise<boolean>
@@ -51,6 +54,8 @@ export interface BookmarkSaveDeps {
   ownerConflictMessage: () => string
   /** 书签已保存但旧 host-owned 清理失败时的可重试说明。 */
   cleanupFailedMessage: (reason: string) => string
+  /** 目标已更新但凭证材料未更新时的说明（可选，保持兼容现有调用方）。 */
+  targetUpdatedSecretFailedMessage?: (reason: string) => string
 }
 
 function describeError(error: unknown): string {
@@ -175,8 +180,28 @@ function targetCredentialName(input: BookmarkFormInput, deps: BookmarkSaveDeps, 
 }
 
 /**
+ * 判断编辑既有 host-owned 凭证时是否必须先走原生目标确认，再更新凭证材料/名称
+ * （SEC-1 W2/D5：避免取消确认或确认不可用时原目标旧秘密已被覆写）。
+ */
+function hostOwnedNeedsConfirmationBeforeUpdate(
+  input: BookmarkFormInput,
+  previous: Bookmark | undefined,
+  existingCred: CredentialSummary | undefined,
+): boolean {
+  if (previous === undefined || existingCred === undefined) return false
+  if (existingCred.scope !== 'host') return false
+  if (existingCred.binding_state !== 'confirmed' || existingCred.bound_target == null) {
+    return true
+  }
+  const { host, port, username } = existingCred.bound_target
+  return host !== input.host || port !== input.port || username !== input.username
+}
+
+/**
  * 执行一次书签保存。返回时多个副作用已按“凭证先、书签后”的顺序完成；
- * 任一步失败都会抛出（表单据此显示错误行并保持覆盖层打开）。
+ * 例外：编辑既有 host-owned 且改目标或处于未确认/缺失状态时，先完成原生目标
+ * 确认与书签落盘，再更新凭证材料/名称（W2/D5）。任一步失败都会抛出（表单
+ * 据此显示错误行并保持覆盖层打开）。
  */
 export async function persistBookmark(
   input: BookmarkFormInput,
@@ -187,18 +212,25 @@ export async function persistBookmark(
 
   let credentialId: string | null = null
   let created: { id: string } | null = null
+  let deferredUpdate: CredentialUpdateInput | null = null
 
   if (input.auth.type === 'existing') {
     credentialId = input.auth.credentialId
   } else if (input.auth.type === 'password' || input.auth.type === 'key') {
     if (input.targetCredentialId !== undefined && input.targetCredentialId !== null) {
       credentialId = input.targetCredentialId
-      await deps.updateCredential({
+      const existingCred = deps.credentials.find((credential) => credential.id === credentialId)
+      const updatePayload: CredentialUpdateInput = {
         id: credentialId,
         name: targetCredentialName(input, deps, credentialId),
         kind: updateKind(input),
         clearKeyPassphrase: input.clearKeyPassphrase ?? false,
-      })
+      }
+      if (hostOwnedNeedsConfirmationBeforeUpdate(input, previous, existingCred)) {
+        deferredUpdate = updatePayload
+      } else {
+        await deps.updateCredential(updatePayload)
+      }
     } else {
       const kind = newKind(input)
       if (kind === undefined) {
@@ -224,7 +256,16 @@ export async function persistBookmark(
         }
       }
       const create = (): Promise<string> =>
-        deps.addCredential({ name, kind, owner_bookmark_id: input.id })
+        deps.addCredential({
+          name,
+          kind,
+          owner_bookmark_id: input.id,
+          target: {
+            host: input.host,
+            port: input.port,
+            username: input.username,
+          },
+        })
       let id: string
       try {
         id = await create()
@@ -258,20 +299,41 @@ export async function persistBookmark(
     }
   }
 
-  // 收藏星标随既有书签保留（表单不管理 favorite；星标 toggle 走独立 upsert）。
+  // 收藏星标、上次连接时间与端口转发规则随既有书签保留（SEC-1 §8.7 修复 tunnels 丢失）。
+  const nextBookmark: Bookmark = {
+    id: input.id,
+    name: input.name,
+    group_id: input.groupId,
+    host: input.host,
+    port: input.port,
+    username: input.username,
+    credential_id: credentialId,
+    color: null,
+    favorite: previous?.favorite ?? false,
+    last_connected_at: previous?.last_connected_at ?? null,
+    tunnels: input.tunnels ?? previous?.tunnels ?? [],
+  }
   try {
-    await deps.upsertBookmark({
-      id: input.id,
-      name: input.name,
-      group_id: input.groupId,
-      host: input.host,
-      port: input.port,
-      username: input.username,
-      credential_id: credentialId,
-      color: null,
-      favorite: previous?.favorite ?? false,
-      last_connected_at: previous?.last_connected_at ?? null,
-    })
+    if (deferredUpdate !== null) {
+      if (deps.upsertBookmarkConfirmedTarget === undefined) {
+        throw new Error('target_change_requires_confirmation: confirmation handler unavailable')
+      }
+      await deps.upsertBookmarkConfirmedTarget(nextBookmark)
+    } else {
+      try {
+        await deps.upsertBookmark(nextBookmark)
+      } catch (upsertError) {
+        const prefix = matchBindingErrorPrefix(upsertError)
+        const needsConfirmedUpsert =
+          prefix === 'target_change_requires_confirmation:' ||
+          prefix === 'credential_binding_unconfirmed:'
+        if (needsConfirmedUpsert && deps.upsertBookmarkConfirmedTarget !== undefined) {
+          await deps.upsertBookmarkConfirmedTarget(nextBookmark)
+        } else {
+          throw upsertError
+        }
+      }
+    }
   } catch (error) {
     if (created !== null) {
       try {
@@ -295,6 +357,22 @@ export async function persistBookmark(
       }
     }
     throw error
+  }
+
+  // 原生目标确认并落盘成功后，再更新既有 host-owned 凭证材料/名称；
+  // 失败时明确报告“目标已更新、凭证材料未更新”，不误报“未保存”。
+  if (deferredUpdate !== null) {
+    try {
+      await deps.updateCredential(deferredUpdate)
+    } catch (error) {
+      const reason = describeError(error)
+      throw new Error(
+        deps.targetUpdatedSecretFailedMessage
+          ? deps.targetUpdatedSecretFailedMessage(reason)
+          : `target updated, credential material update failed: ${reason}`,
+        { cause: error },
+      )
+    }
   }
 
   // 最终绑定是本主机的 host-owned（新建 owned / 更新本机 owned）时不清理；

@@ -11,13 +11,20 @@
 //! 且不得创建页签。引用计数/删除清理归 S2 其余部分，本模块只做可接通性判定。
 
 import type { Bookmark, CredentialSummary } from './store'
+import { matchBindingErrorPrefix } from '../terminal/session'
 
-/** 不可接通原因：未配置 / 引用的凭证已删除。 */
-export type ConnectBlockReason = 'missingCredential' | 'danglingCredential'
+/** 不可接通原因：未配置 / 引用的凭证已删除 / 绑定未确认 / 目标不一致 / 绑定缺失 / 跨主机归属不匹配。 */
+export type ConnectBlockReason =
+  | 'missingCredential'
+  | 'danglingCredential'
+  | 'bindingUnconfirmed'
+  | 'targetMismatch'
+  | 'bindingMissing'
+  | 'ownerMismatch'
 
 export type ConnectPrecheck = { ok: true } | { ok: false; reason: ConnectBlockReason }
 
-/** 判定书签当前是否可接通（credential_id 必须指向凭证库中存在的凭证）。 */
+/** 判定书签当前是否可接通（credential_id 必须指向有效且绑定匹配目标的凭证）。 */
 export function assertConnectable(
   bookmark: Bookmark,
   credentials: CredentialSummary[],
@@ -39,19 +46,41 @@ export function assertConnectable(
   ) {
     return { ok: false, reason: 'danglingCredential' }
   }
+  // SEC-1 §11.3：host-owned 绑定状态预检（fail closed——缺 binding_state 或
+  // confirmed 缺 bound_target 均按未确认阻断）。
+  if (referenced.scope === 'host') {
+    if (referenced.binding_state === 'missing') {
+      return { ok: false, reason: 'bindingMissing' }
+    }
+    if (
+      referenced.binding_state === 'legacy_unconfirmed' ||
+      referenced.binding_state == null ||
+      referenced.bound_target == null
+    ) {
+      return { ok: false, reason: 'bindingUnconfirmed' }
+    }
+    const { host, port, username } = referenced.bound_target
+    if (host !== bookmark.host || port !== bookmark.port || username !== bookmark.username) {
+      return { ok: false, reason: 'targetMismatch' }
+    }
+  }
   return { ok: true }
 }
 
 /**
- * 会话建立失败原因 → 凭证预检原因（R1 I5）。
+ * 会话建立失败原因 → 凭证预检原因（R1 I5 / SEC-1）。
  *
- * 预检通过后凭证仍可能被并发删除，`session_open` 此时以
- * `bookmark <id> has no credential`（AppError::NoCredential）或
- * `credential not found: <id>`（AppError::Store）拒绝。调用方据此刷新
- * 快照并转入"编辑主机"预检，而不是停留在通用失败 pane 上循环重试。
+ * 预检通过后凭证仍可能被并发删除或绑定状态变更。调用方据此刷新快照并
+ * 转入"编辑主机"预检，而不是停留在通用失败 pane 上循环重试。
  * 其他错误（网络/认证/PTY）返回 null，不误判为凭证问题。
  */
 export function classifyCredentialFailure(error: unknown): ConnectBlockReason | null {
+  const prefix = matchBindingErrorPrefix(error)
+  if (prefix === 'credential_owner_mismatch:') return 'ownerMismatch'
+  if (prefix === 'credential_binding_unconfirmed:') return 'bindingUnconfirmed'
+  if (prefix === 'credential_target_mismatch:') return 'targetMismatch'
+  if (prefix === 'credential_binding_missing:') return 'bindingMissing'
+  if (prefix !== null) return null
   const text =
     typeof error === 'string'
       ? error

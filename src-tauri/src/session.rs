@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use tk_core::credentials::CredentialStore;
+use tk_core::credentials::{CredentialStore, HostBindingState};
+use tk_core::model::Bookmark;
 use tk_core::ssh::{
     ChannelMsg, ConnectProgress, ConnectStage, HostKeyConfirm, HostKeyDecision, HostKeyPromptInfo,
     SshAuth, SshChannelReadHalf, SshChannelWriteHalf, SshConfig, SftpSession, SshSession,
@@ -93,6 +94,14 @@ pub enum FailureCode {
     RemoteChannelClosed,
     /// 凭证解密失败（凭证库/材料损坏）。
     CredentialDecrypt,
+    /// host-owned 凭证目标绑定尚未确认（SEC-1）。
+    CredentialBindingUnconfirmed,
+    /// host-owned 凭证目标与绑定不一致（SEC-1）。
+    CredentialTargetMismatch,
+    /// host-owned 凭证未被所属主机引用（SEC-1 F1-R3）。
+    CredentialNotReferenced,
+    /// host-owned 凭证目标绑定缺失（SEC-1 marker-only / owner 缺失）。
+    CredentialBindingMissing,
     /// 未识别的通用失败。
     Generic,
 }
@@ -120,6 +129,12 @@ impl FailureCode {
             FailureCode::ProcessExited => "process exited",
             FailureCode::RemoteChannelClosed => "remote channel closed",
             FailureCode::CredentialDecrypt => "credential decryption failed",
+            FailureCode::CredentialBindingUnconfirmed => "credential target binding is not confirmed",
+            FailureCode::CredentialTargetMismatch => "credential target does not match binding",
+            FailureCode::CredentialNotReferenced => {
+                "credential is not referenced by its owning host"
+            }
+            FailureCode::CredentialBindingMissing => "credential target binding is missing",
             FailureCode::Generic => "session failed",
         }
     }
@@ -409,6 +424,169 @@ pub struct ConnectProgressMark {
     pub ms: u64,
 }
 
+/// `credential_binding_missing:` 的固定子原因（不含目标值/秘密）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingMissingReason {
+    /// 凭证带 `host_owned` 标记但缺少绑定记录（marker-only）。
+    RecordMissing,
+    /// 绑定记录指向的 owner 书签不存在。
+    OwnerBookmarkNotFound,
+}
+
+/// host-owned 凭证绑定/目标/原生确认拒绝（SEC-1 §9.4 稳定错误前缀契约）。
+///
+/// 所有变体的 `Display` 与 IPC 字符串序列化均以稳定前缀开头，且仅含固定短语与
+/// credential/bookmark UUID，**严禁**包含 host/port/username、凭证名或秘密。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialUseDenial {
+    OwnerMismatch {
+        credential_id: Uuid,
+        owner: Uuid,
+    },
+    BindingMissing {
+        credential_id: Uuid,
+        reason: BindingMissingReason,
+    },
+    BindingUnconfirmed {
+        credential_id: Uuid,
+    },
+    TargetMismatch {
+        credential_id: Uuid,
+    },
+    NotReferenced {
+        credential_id: Uuid,
+        bookmark_id: Uuid,
+    },
+    TargetChangeRequiresConfirmation {
+        credential_id: Uuid,
+        bookmark_id: Uuid,
+    },
+    TargetConfirmationCancelled,
+    TargetConfirmationInProgress,
+    TargetConfirmationUnavailable,
+    TargetConfirmationRequiresForeground,
+    TargetConfirmationStale,
+    TargetConfirmationTargetNotDisplayable,
+    TargetBindingSaveFailed,
+    TargetBindingNotApplied,
+    TargetBindingRecoveryIncomplete,
+}
+
+impl CredentialUseDenial {
+    /// 稳定错误前缀（含冒号，与 UI `failureFromCommandError` 契约 1-to-1 对齐）。
+    pub fn prefix(&self) -> &'static str {
+        match self {
+            Self::OwnerMismatch { .. } => "credential_owner_mismatch:",
+            Self::BindingMissing { .. } => "credential_binding_missing:",
+            Self::BindingUnconfirmed { .. } => "credential_binding_unconfirmed:",
+            Self::TargetMismatch { .. } => "credential_target_mismatch:",
+            Self::NotReferenced { .. } => "credential_not_referenced:",
+            Self::TargetChangeRequiresConfirmation { .. } => "target_change_requires_confirmation:",
+            Self::TargetConfirmationCancelled => "target_confirmation_cancelled:",
+            Self::TargetConfirmationInProgress => "target_confirmation_in_progress:",
+            Self::TargetConfirmationUnavailable => "target_confirmation_unavailable:",
+            Self::TargetConfirmationRequiresForeground => "target_confirmation_requires_foreground:",
+            Self::TargetConfirmationStale => "target_confirmation_stale:",
+            Self::TargetConfirmationTargetNotDisplayable => {
+                "target_confirmation_target_not_displayable:"
+            }
+            Self::TargetBindingSaveFailed => "target_binding_save_failed:",
+            Self::TargetBindingNotApplied => "target_binding_not_applied:",
+            Self::TargetBindingRecoveryIncomplete => "target_binding_recovery_incomplete:",
+        }
+    }
+}
+
+impl std::fmt::Display for CredentialUseDenial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OwnerMismatch {
+                credential_id,
+                owner,
+            } => write!(
+                f,
+                "{} credential {credential_id} is host-owned by bookmark {owner}",
+                self.prefix()
+            ),
+            Self::BindingMissing {
+                credential_id,
+                reason: BindingMissingReason::RecordMissing,
+            } => write!(
+                f,
+                "{} credential {credential_id} binding record is missing",
+                self.prefix()
+            ),
+            Self::BindingMissing {
+                credential_id,
+                reason: BindingMissingReason::OwnerBookmarkNotFound,
+            } => write!(
+                f,
+                "{} credential {credential_id} owning bookmark was not found",
+                self.prefix()
+            ),
+            Self::BindingUnconfirmed { credential_id } => write!(
+                f,
+                "{} credential {credential_id} target binding is not confirmed",
+                self.prefix()
+            ),
+            Self::TargetMismatch { credential_id } => write!(
+                f,
+                "{} credential {credential_id} target does not match binding",
+                self.prefix()
+            ),
+            Self::NotReferenced {
+                credential_id,
+                bookmark_id,
+            } => write!(
+                f,
+                "{} credential {credential_id} is not referenced by bookmark {bookmark_id}",
+                self.prefix()
+            ),
+            Self::TargetChangeRequiresConfirmation {
+                credential_id,
+                bookmark_id,
+            } => write!(
+                f,
+                "{} bookmark {bookmark_id} target change for credential {credential_id} requires confirmation",
+                self.prefix()
+            ),
+            Self::TargetConfirmationCancelled => {
+                write!(f, "{} confirmation was cancelled", self.prefix())
+            }
+            Self::TargetConfirmationInProgress => {
+                write!(f, "{} another confirmation is already in progress", self.prefix())
+            }
+            Self::TargetConfirmationUnavailable => {
+                write!(f, "{} native confirmation is unavailable", self.prefix())
+            }
+            Self::TargetConfirmationRequiresForeground => {
+                write!(f, "{} confirmation requires foreground window", self.prefix())
+            }
+            Self::TargetConfirmationStale => {
+                write!(f, "{} target state changed during confirmation", self.prefix())
+            }
+            Self::TargetConfirmationTargetNotDisplayable => write!(
+                f,
+                "{} target cannot be safely displayed for confirmation",
+                self.prefix()
+            ),
+            Self::TargetBindingSaveFailed => {
+                write!(f, "{} failed to persist updated target binding", self.prefix())
+            }
+            Self::TargetBindingNotApplied => {
+                write!(f, "{} bookmark update failed and binding was rolled back", self.prefix())
+            }
+            Self::TargetBindingRecoveryIncomplete => write!(
+                f,
+                "{} bookmark update failed and binding rollback did not complete",
+                self.prefix()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CredentialUseDenial {}
+
 /// 会话服务错误；Tauri 命令层原样透出（序列化为错误文案）。
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -421,6 +599,9 @@ pub enum AppError {
     /// 书签未关联凭证，无法发起 SSH 认证。
     #[error("bookmark {0} has no credential")]
     NoCredential(Uuid),
+    /// host-owned 凭证绑定/目标/原生确认拒绝（SEC-1 §9.4，Display 即稳定前缀）。
+    #[error("{0}")]
+    CredentialUse(#[from] CredentialUseDenial),
     /// 存储层（书签/凭证库）错误。
     #[error("store error: {0}")]
     Store(String),
@@ -491,23 +672,56 @@ pub struct SessionService {
     next_id: AtomicU64,
 }
 
-/// I3 最后防线：host-owned 凭证只允许其 owner 书签使用。
+/// SEC-1 §9.2 最后防线：在调用 `credentials.secret()` 之前完整校验
+/// host-owned 凭证的标记、绑定、owner、书签引用、确认状态与精确目标。
 ///
-/// 前端预检会拦截跨主机 host-owned，但 IPC/旧数据/并发改绑仍可能让
-/// 非 owner 书签引用该凭证；取秘密前在此校验，避免把其他主机的秘密用于
-/// 本次认证。shared 凭证（无绑定）与 owner 自身不受影响。
-fn ensure_credential_owner(
+/// 共享凭证（`is_host_owned == false`）直接放行（SEC-2 范围）。
+pub(crate) fn ensure_session_credential_binding(
     credentials: &CredentialStore,
-    bookmark_id: Uuid,
+    bookmark: &Bookmark,
     credential_id: Uuid,
 ) -> Result<(), AppError> {
-    match credentials.owner_of(credential_id) {
-        Some(owner) if owner != bookmark_id => Err(AppError::Store(format!(
-            "credential {credential_id} is host-owned by bookmark {owner}; \
-             bookmark {bookmark_id} cannot use it"
-        ))),
-        _ => Ok(()),
+    if !credentials.is_host_owned(credential_id) {
+        return Ok(());
     }
+    let (Some(owner), Some(binding)) = (
+        credentials.owner_of(credential_id),
+        credentials.binding_of(credential_id),
+    ) else {
+        return Err(AppError::CredentialUse(CredentialUseDenial::BindingMissing {
+            credential_id,
+            reason: BindingMissingReason::RecordMissing,
+        }));
+    };
+    if owner != bookmark.id {
+        return Err(AppError::CredentialUse(CredentialUseDenial::OwnerMismatch {
+            credential_id,
+            owner,
+        }));
+    }
+    if bookmark.credential_id != Some(credential_id) {
+        return Err(AppError::CredentialUse(CredentialUseDenial::NotReferenced {
+            credential_id,
+            bookmark_id: bookmark.id,
+        }));
+    }
+    let Some(bound_target) = binding
+        .target
+        .as_ref()
+        .filter(|_| binding.state == HostBindingState::Confirmed)
+    else {
+        return Err(AppError::CredentialUse(
+            CredentialUseDenial::BindingUnconfirmed { credential_id },
+        ));
+    };
+    if bound_target.validate().is_err()
+        || !bound_target.matches_parts(&bookmark.host, bookmark.port, &bookmark.username)
+    {
+        return Err(AppError::CredentialUse(CredentialUseDenial::TargetMismatch {
+            credential_id,
+        }));
+    }
+    Ok(())
 }
 
 impl SessionService {
@@ -866,8 +1080,8 @@ impl SessionService {
             .find(|b| b.id == bookmark_id)
             .ok_or(AppError::BookmarkNotFound(bookmark_id))?;
         let credential_id = bookmark.credential_id.ok_or(AppError::NoCredential(bookmark_id))?;
-        // host-owned 所有权最后防线：跨 owner 引用在取秘密前拒绝（不得用秘密）。
-        ensure_credential_owner(&self.credentials, bookmark_id, credential_id)?;
+        // host-owned 目标绑定最后防线（SEC-1 §9.2）：在取秘密前校验完整绑定。
+        ensure_session_credential_binding(&self.credentials, &bookmark, credential_id)?;
         let kind = self
             .credentials
             .secret(credential_id)
@@ -1480,10 +1694,11 @@ mod connect_deadline_tests {
 
 #[cfg(test)]
 mod credential_owner_tests {
-    use super::{AppError, Uuid, ensure_credential_owner};
+    use super::{AppError, Uuid, ensure_session_credential_binding};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tk_core::credentials::{Credential, CredentialKind, CredentialStore};
+    use tk_core::model::Bookmark;
 
     fn temp_vault(label: &str) -> (CredentialStore, PathBuf) {
         let nanos = SystemTime::now()
@@ -1518,19 +1733,47 @@ mod credential_owner_tests {
                     },
                 },
                 owner,
+                tk_core::credentials::CredentialTarget {
+                    host: "192.0.2.1".into(),
+                    port: 22,
+                    username: "root".into(),
+                },
+                Some(1),
             )
             .expect("add host-owned");
 
-        ensure_credential_owner(&store, owner, credential_id)
+        let bookmark_for = |id: Uuid, credential_id: Uuid| Bookmark {
+            id,
+            name: "host".into(),
+            group_id: None,
+            host: "192.0.2.1".into(),
+            port: 22,
+            username: "root".into(),
+            credential_id: Some(credential_id),
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+            tunnels: Vec::new(),
+        };
+
+        ensure_session_credential_binding(&store, &bookmark_for(owner, credential_id), credential_id)
             .expect("owner may use its own credential");
 
-        let err = ensure_credential_owner(&store, other, credential_id)
-            .expect_err("another bookmark must not use host-owned credential");
-        assert!(matches!(err, AppError::Store(_)), "got {err}");
+        let err = ensure_session_credential_binding(
+            &store,
+            &bookmark_for(other, credential_id),
+            credential_id,
+        )
+        .expect_err("another bookmark must not use host-owned credential");
+        assert!(matches!(err, AppError::CredentialUse(_)), "got {err}");
         let text = err.to_string();
-        assert!(text.contains("host-owned"), "rejection names the boundary: {text}");
+        assert!(
+            text.starts_with("credential_owner_mismatch:"),
+            "rejection uses stable prefix: {text}"
+        );
         assert!(text.contains(&owner.to_string()), "rejection names the owner: {text}");
-        assert!(text.contains(&other.to_string()), "rejection names the requester: {text}");
+        assert!(text.contains(&credential_id.to_string()), "rejection names the credential: {text}");
+        assert!(!text.contains("192.0.2.1"), "rejection must not echo target: {text}");
 
         let shared_id = Uuid::new_v4();
         store
@@ -1542,8 +1785,288 @@ mod credential_owner_tests {
                 },
             })
             .expect("add shared");
-        ensure_credential_owner(&store, other, shared_id)
+        ensure_session_credential_binding(&store, &bookmark_for(other, shared_id), shared_id)
             .expect("shared credentials stay usable by any bookmark");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SEC-1 §9.4: 全部 15 个稳定错误前缀、Display 与 IPC 字符串一致、不含目标/秘密。
+    #[test]
+    fn credential_use_denial_prefixes_are_stable_and_sanitized() {
+        use super::{BindingMissingReason, CredentialUseDenial};
+        let cred_id = Uuid::new_v4();
+        let owner_id = Uuid::new_v4();
+        let cases = [
+            (
+                CredentialUseDenial::OwnerMismatch {
+                    credential_id: cred_id,
+                    owner: owner_id,
+                },
+                "credential_owner_mismatch:",
+            ),
+            (
+                CredentialUseDenial::BindingMissing {
+                    credential_id: cred_id,
+                    reason: BindingMissingReason::RecordMissing,
+                },
+                "credential_binding_missing:",
+            ),
+            (
+                CredentialUseDenial::BindingMissing {
+                    credential_id: cred_id,
+                    reason: BindingMissingReason::OwnerBookmarkNotFound,
+                },
+                "credential_binding_missing:",
+            ),
+            (
+                CredentialUseDenial::BindingUnconfirmed {
+                    credential_id: cred_id,
+                },
+                "credential_binding_unconfirmed:",
+            ),
+            (
+                CredentialUseDenial::TargetMismatch {
+                    credential_id: cred_id,
+                },
+                "credential_target_mismatch:",
+            ),
+            (
+                CredentialUseDenial::NotReferenced {
+                    credential_id: cred_id,
+                    bookmark_id: owner_id,
+                },
+                "credential_not_referenced:",
+            ),
+            (
+                CredentialUseDenial::TargetChangeRequiresConfirmation {
+                    credential_id: cred_id,
+                    bookmark_id: owner_id,
+                },
+                "target_change_requires_confirmation:",
+            ),
+            (
+                CredentialUseDenial::TargetConfirmationCancelled,
+                "target_confirmation_cancelled:",
+            ),
+            (
+                CredentialUseDenial::TargetConfirmationInProgress,
+                "target_confirmation_in_progress:",
+            ),
+            (
+                CredentialUseDenial::TargetConfirmationUnavailable,
+                "target_confirmation_unavailable:",
+            ),
+            (
+                CredentialUseDenial::TargetConfirmationRequiresForeground,
+                "target_confirmation_requires_foreground:",
+            ),
+            (
+                CredentialUseDenial::TargetConfirmationStale,
+                "target_confirmation_stale:",
+            ),
+            (
+                CredentialUseDenial::TargetConfirmationTargetNotDisplayable,
+                "target_confirmation_target_not_displayable:",
+            ),
+            (
+                CredentialUseDenial::TargetBindingSaveFailed,
+                "target_binding_save_failed:",
+            ),
+            (
+                CredentialUseDenial::TargetBindingNotApplied,
+                "target_binding_not_applied:",
+            ),
+            (
+                CredentialUseDenial::TargetBindingRecoveryIncomplete,
+                "target_binding_recovery_incomplete:",
+            ),
+        ];
+
+        for (denial, expected_prefix) in cases {
+            assert_eq!(denial.prefix(), expected_prefix);
+            let err = AppError::CredentialUse(denial);
+            let displayed = err.to_string();
+            assert!(
+                displayed.starts_with(expected_prefix),
+                "expected prefix {expected_prefix}, got {displayed}"
+            );
+            let wire = serde_json::to_value(&err).expect("serialize AppError");
+            assert_eq!(
+                wire,
+                serde_json::Value::String(displayed.clone()),
+                "IPC string must match Display verbatim"
+            );
+            assert!(!displayed.contains("192.0.2"));
+            assert!(!displayed.contains("secret"));
+            assert!(!displayed.contains("root"));
+        }
+    }
+
+    /// R7/R8/R9 (+ F1-R3/missing/cross-owner): `ensure_session_credential_binding`
+    /// 与 `SessionService::open` 在读取秘密/转换材料前强制校验完整绑定。
+    #[tokio::test]
+    async fn r7_r8_r9_session_binding_checks() {
+        use super::{SessionKind, SessionService, ensure_session_credential_binding};
+        use std::sync::Arc;
+        use tk_core::credentials::CredentialTarget;
+        use tk_core::model::Bookmark;
+        use tk_core::store::BookmarkStore;
+
+        let (store, dir) = temp_vault("r7-r8-r9");
+        let store = Arc::new(store);
+        let bookmarks =
+            Arc::new(BookmarkStore::load(&dir.join("bookmarks.json")).expect("bookmark store"));
+        let service = SessionService::new(
+            Arc::clone(&bookmarks),
+            Arc::clone(&store),
+            dir.join("known_hosts"),
+        );
+
+        let make_bm = |id: Uuid, cred: Option<Uuid>, host: &str, port: u16, user: &str| Bookmark {
+            id,
+            name: "host".into(),
+            group_id: None,
+            host: host.into(),
+            port,
+            username: user.into(),
+            credential_id: cred,
+            color: None,
+            favorite: false,
+            last_connected_at: None,
+            tunnels: Vec::new(),
+        };
+        let bad_key = |id: Uuid| Credential {
+            id,
+            name: "host-key".into(),
+            kind: CredentialKind::Key {
+                pem: b"-----BEGIN OPENSSH PRIVATE KEY-----\nbad\n-----END OPENSSH PRIVATE KEY-----\n"
+                    .to_vec()
+                    .into(),
+                passphrase: Some(vec![0xff, 0xfe].into()),
+            },
+        };
+
+        // R7: 目标不匹配（非 UTF-8 密钥证明未调用 secret()/SshAuth::try_from）。
+        let r7_cred = Uuid::new_v4();
+        let r7_owner = Uuid::new_v4();
+        store
+            .add_host_owned(
+                bad_key(r7_cred),
+                r7_owner,
+                CredentialTarget {
+                    host: "10.0.0.8".into(),
+                    port: 22,
+                    username: "ops".into(),
+                },
+                Some(1),
+            )
+            .expect("add r7");
+        let r7_moved = make_bm(r7_owner, Some(r7_cred), "10.0.0.9", 22, "ops");
+        bookmarks.upsert(r7_moved.clone()).expect("upsert r7");
+        let err = service
+            .open(SessionKind::Ssh {
+                bookmark_id: r7_owner,
+            })
+            .await
+            .expect_err("R7 mismatch must fail");
+        let msg = err.to_string();
+        assert!(msg.starts_with("credential_target_mismatch:"), "got {msg}");
+        assert!(!msg.contains("10.0.0.9") && !msg.contains("10.0.0.8"), "no target echo: {msg}");
+        assert!(!msg.to_lowercase().contains("utf-8"), "must fail before secret conversion: {msg}");
+
+        // F1-R3: 书签未引用该凭证 → credential_not_referenced:。
+        let unref = make_bm(r7_owner, None, "10.0.0.8", 22, "ops");
+        let err = ensure_session_credential_binding(&store, &unref, r7_cred)
+            .expect_err("unreferenced must fail");
+        assert!(
+            err.to_string().starts_with("credential_not_referenced:"),
+            "got {err}"
+        );
+
+        // R8: 遗留未确认 → credential_binding_unconfirmed:。
+        let r8_cred = Uuid::new_v4();
+        let r8_owner = Uuid::new_v4();
+        store.add(bad_key(r8_cred)).expect("add r8");
+        store.bind_owner_legacy(r8_cred, r8_owner).expect("legacy r8");
+        bookmarks
+            .upsert(make_bm(r8_owner, Some(r8_cred), "10.0.0.8", 22, "ops"))
+            .expect("upsert r8");
+        let err = service
+            .open(SessionKind::Ssh {
+                bookmark_id: r8_owner,
+            })
+            .await
+            .expect_err("R8 legacy must fail");
+        assert!(
+            err.to_string().starts_with("credential_binding_unconfirmed:"),
+            "got {err}"
+        );
+
+        // 绑定缺失（marker-only）→ credential_binding_missing:。
+        let missing_cred = Uuid::new_v4();
+        let missing_owner = Uuid::new_v4();
+        store.add(bad_key(missing_cred)).expect("add missing");
+        let (creds, bindings, mut owned) = store.document_snapshot();
+        owned.insert(missing_cred);
+        store
+            .restore_document(creds, bindings, owned)
+            .expect("insert marker-only");
+        bookmarks
+            .upsert(make_bm(
+                missing_owner,
+                Some(missing_cred),
+                "10.0.0.8",
+                22,
+                "ops",
+            ))
+            .expect("upsert missing");
+        let err = service
+            .open(SessionKind::Ssh {
+                bookmark_id: missing_owner,
+            })
+            .await
+            .expect_err("missing binding must fail");
+        assert!(
+            err.to_string().starts_with("credential_binding_missing:"),
+            "got {err}"
+        );
+
+        // R9: 匹配目标与已确认绑定 → 放行校验并进入拨号阶段（以非路由地址报错为证）。
+        let r9_cred = Uuid::new_v4();
+        let r9_owner = Uuid::new_v4();
+        store
+            .add_host_owned(
+                Credential {
+                    id: r9_cred,
+                    name: "r9-key".into(),
+                    kind: CredentialKind::Password {
+                        secret: b"pw".to_vec().into(),
+                    },
+                },
+                r9_owner,
+                CredentialTarget {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    username: "ops".into(),
+                },
+                Some(2),
+            )
+            .expect("add r9");
+        let r9_bm = make_bm(r9_owner, Some(r9_cred), "127.0.0.1", 1, "ops");
+        bookmarks.upsert(r9_bm.clone()).expect("upsert r9");
+        ensure_session_credential_binding(&store, &r9_bm, r9_cred)
+            .expect("R9 matching confirmed binding allowed");
+        let err = service
+            .open(SessionKind::Ssh {
+                bookmark_id: r9_owner,
+            })
+            .await
+            .expect_err("dial to closed port fails after binding check");
+        assert!(
+            matches!(err, AppError::Ssh(_)),
+            "R9 must pass binding checks and enter dial phase, got {err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1571,6 +2094,22 @@ mod failure_code_tests {
             (FailureCode::CredentialMissing, "credential_missing"),
             (FailureCode::CredentialDeleted, "credential_deleted"),
             (FailureCode::CredentialInvalid, "credential_invalid"),
+            (
+                FailureCode::CredentialBindingUnconfirmed,
+                "credential_binding_unconfirmed",
+            ),
+            (
+                FailureCode::CredentialTargetMismatch,
+                "credential_target_mismatch",
+            ),
+            (
+                FailureCode::CredentialNotReferenced,
+                "credential_not_referenced",
+            ),
+            (
+                FailureCode::CredentialBindingMissing,
+                "credential_binding_missing",
+            ),
             (FailureCode::ConnectFailed, "connect_failed"),
             (FailureCode::AuthFailed, "auth_failed"),
             (FailureCode::Timeout, "timeout"),

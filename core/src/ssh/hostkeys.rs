@@ -758,6 +758,37 @@ mod tests {
         assert!(!missing.exists(), "observe must not create known_hosts");
     }
 
+    /// R30 (F-5): 锁定 `HostKeyConfirm::observe` 风险边界——无记录主机在
+    /// `connection_test` 的观测模式下仍返回 `Ok(true)`（允许继续认证发送秘密）
+    /// 且不写盘；已记录但指纹变更时返回 `SshError::HostKeyChanged` 阻断。
+    #[test]
+    fn r30_observe_allows_unrecorded_and_blocks_changed_hostkey() {
+        let missing = temp_path("r30-observe-unrecorded");
+        let mut observe_new = HostKeyConfirm::observe(&missing);
+        let allowed = futures_block(verify_host_key(
+            &mut observe_new,
+            "unrecorded.example",
+            22,
+            &presented(),
+        ))
+        .expect("F-5 boundary: observe lets unrecorded hosts proceed to auth");
+        assert!(allowed);
+        assert!(!missing.exists(), "observe must not record unrecorded host");
+
+        let changed = temp_path("r30-observe-changed");
+        std::fs::write(&changed, "recorded.example:22 SHA256:old-fingerprint\n").unwrap();
+        let mut observe_changed = HostKeyConfirm::observe(&changed);
+        let err = futures_block(verify_host_key(
+            &mut observe_changed,
+            "recorded.example",
+            22,
+            &presented(),
+        ))
+        .expect_err("changed host key must be blocked in observe mode");
+        assert!(matches!(err, SshError::HostKeyChanged { .. }), "got {err}");
+        std::fs::remove_file(&changed).unwrap();
+    }
+
     /// S0：observe 策略对已记录且匹配的主机放行，且不重写记录文件。
     #[test]
     fn observe_matching_record_passes_without_rewriting() {

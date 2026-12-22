@@ -18,10 +18,14 @@ export type VaultStatus = 'missing' | 'locked' | 'unlocked'
  */
 export type VaultKeySource = 'none' | 'passphrase' | 'machine'
 
-/** vault_status 快照：状态 + 密钥来源（F2）。 */
+/** vault_status 快照：状态 + 密钥来源（F2）+ v1 升级状态（SEC-1 F-9）。 */
 export interface VaultStatusSnapshot {
   status: VaultStatus
   keySource: VaultKeySource
+  /** 已解锁且磁盘仍为 v1（下次任何保存将备份并单向升级为 v2）。 */
+  upgrade_pending?: boolean
+  /** 已解锁时为加载/当前 schema 版本；锁定/缺失为 null。 */
+  schema_version?: number | null
 }
 
 /** 凭证库命令的结构化错误码（与后端 serde snake_case 一致）。 */
@@ -147,12 +151,19 @@ function parseVaultKeySource(value: unknown): VaultKeySource {
   return 'passphrase'
 }
 
-/** 读取凭证库状态快照（F2）：status + keySource；失败由调用方分类处理。 */
+/** 读取凭证库状态快照（F2/SEC-1）：status + keySource + 可选升级状态。 */
 export async function fetchVaultStatus(): Promise<VaultStatusSnapshot> {
-  const result = await invoke<{ status: string; key_source?: string }>('vault_status')
+  const result = await invoke<{
+    status: string
+    key_source?: string
+    upgrade_pending?: boolean
+    schema_version?: number | null
+  }>('vault_status')
   return {
     status: result.status as VaultStatus,
     keySource: parseVaultKeySource(result.key_source),
+    ...(result.upgrade_pending !== undefined ? { upgrade_pending: result.upgrade_pending } : {}),
+    ...(result.schema_version !== undefined ? { schema_version: result.schema_version } : {}),
   }
 }
 

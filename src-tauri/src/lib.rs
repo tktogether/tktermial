@@ -3,6 +3,7 @@ use tauri::Manager;
 
 pub mod commands;
 pub mod local_fs;
+pub mod native_confirm;
 pub mod pty_job;
 pub mod session;
 pub mod store_commands;
@@ -45,6 +46,8 @@ pub fn run() {
       // 传输服务（M2a Task 4）：需要 AppHandle 转发 transfer:// 事件；钩子
       // 读取会话槽位，凭证库解锁后即可用。
       state.install_transfers(app.handle().clone());
+      // 原生目标确认（SEC-1 Task 3）：Windows 装配 Win32 MessageBoxW，非 Windows fail closed。
+      state.install_confirmation(app.handle().clone());
       app.manage(state);
       // 弹出窗口槽位（F1 Task 2）：固定标签窗口当前绑定的 sessionId。
       app.manage(commands::SftpPopoutSlot::default());
@@ -91,6 +94,11 @@ pub fn run() {
       commands::vault_rebuild,
       commands::vault_list_backups,
       commands::vault_delete_backup,
+      // SEC-1 绑定诊断与显式清理 IPC（F-8）
+      commands::vault_diagnose_bindings,
+      commands::cleanup_orphan_host_bindings,
+      commands::vault_cleanup_inert_bindings,
+      commands::vault_delete_missing_owned,
       // 启动书签损坏隔离恢复通知（G2-01）
       commands::bookmarks_recovery_notice,
       // 主机指纹记录（S5 展示/清除/损坏文件重建）
@@ -140,6 +148,7 @@ pub fn run() {
       // 台账/目录/凭证库（Task 11）
       store_commands::bookmarks_list,
       store_commands::bookmarks_upsert,
+      store_commands::bookmarks_upsert_confirmed_target,
       store_commands::bookmarks_delete,
       store_commands::groups_list,
       store_commands::groups_upsert,

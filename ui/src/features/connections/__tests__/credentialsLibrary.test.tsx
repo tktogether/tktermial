@@ -19,7 +19,12 @@ import { listen } from '@tauri-apps/api/event'
 import { downloadDir } from '@tauri-apps/api/path'
 import App from '../../../App'
 import { useWorkspace } from '../../../stores/workspace'
-import type { Bookmark, CredentialSummary } from '../store'
+import type {
+  Bookmark,
+  CredentialDeleteResult,
+  CredentialSummary,
+  VaultBindingDiagnostics,
+} from '../store'
 import '../../../i18n'
 
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn() }))
@@ -103,6 +108,25 @@ type BackendState = {
   ownerConflictFail: boolean
   /** 整理请求挂起（验证忙碌期间背板不可关闭）。 */
   convertDeferred?: Promise<void>
+  /** SEC-1 Task 5 诊断与安全状态桩。 */
+  vaultStatusMode: 'unlocked' | 'locked'
+  vaultKeySource: 'passphrase' | 'machine' | 'none'
+  vaultUpgradePending: boolean
+  vaultSchemaVersion: number | null
+  diagnostics: VaultBindingDiagnostics
+  diagnosticsFail: boolean
+  diagnosticsCalls: number
+  diagnosticsHandler?: (callIndex: number) => Promise<VaultBindingDiagnostics>
+  deleteMissingCalls: string[]
+  deleteMissingResult?: CredentialDeleteResult
+  deleteMissingFail?: string
+  deleteMissingDeferred?: Promise<CredentialDeleteResult>
+  cleanupInertCalls: string[][]
+  cleanupInertFail?: string
+  cleanupInertDeferred?: Promise<number>
+  cleanupOrphanDiagCalls: number
+  cleanupOrphanDiagFail?: string
+  refreshFailAfterAction?: boolean
 }
 
 function seedState(): BackendState {
@@ -139,6 +163,16 @@ function seedState(): BackendState {
     upsertFail: false,
     deleteCredentialFail: false,
     ownerConflictFail: false,
+    vaultStatusMode: 'unlocked',
+    vaultKeySource: 'passphrase',
+    vaultUpgradePending: false,
+    vaultSchemaVersion: 2,
+    diagnostics: { inert_bindings: [], missing_owned: [], orphan_bindings: [] },
+    diagnosticsFail: false,
+    diagnosticsCalls: 0,
+    deleteMissingCalls: [],
+    cleanupInertCalls: [],
+    cleanupOrphanDiagCalls: 0,
   }
 }
 
@@ -148,7 +182,88 @@ function installBackend(): void {
   invokeMock.mockImplementation(async (command: string, args?: unknown) => {
     switch (command) {
       case 'vault_status':
-        return { status: 'unlocked' }
+        return {
+          status: state.vaultStatusMode,
+          key_source: state.vaultKeySource,
+          upgrade_pending: state.vaultUpgradePending,
+          schema_version: state.vaultSchemaVersion,
+        }
+      case 'vault_diagnose_bindings':
+        state.diagnosticsCalls += 1
+        if (state.diagnosticsHandler !== undefined) {
+          return await state.diagnosticsHandler(state.diagnosticsCalls)
+        }
+        if (state.diagnosticsFail) throw new Error('vault locked')
+        return state.diagnostics
+      case 'vault_delete_missing_owned': {
+        const { id } = args as { id: string }
+        state.deleteMissingCalls.push(id)
+        if (state.deleteMissingDeferred !== undefined) {
+          return await state.deleteMissingDeferred
+        }
+        if (state.deleteMissingFail !== undefined) {
+          throw new Error(state.deleteMissingFail)
+        }
+        const res: CredentialDeleteResult = state.deleteMissingResult ?? {
+          removed: true,
+          cleared_bookmarks: 1,
+          status: 'deleted',
+          error: null,
+        }
+        if (res.status === 'deleted') {
+          state.credentials = state.credentials.filter((c) => c.id !== id)
+          state.diagnostics = {
+            ...state.diagnostics,
+            missing_owned: state.diagnostics.missing_owned.filter(
+              (item) => item.credential_id !== id,
+            ),
+          }
+          if (state.refreshFailAfterAction) {
+            state.diagnosticsFail = true
+          }
+        }
+        return res
+      }
+      case 'vault_cleanup_inert_bindings': {
+        const { ids } = args as { ids: string[] }
+        state.cleanupInertCalls.push(ids)
+        if (state.cleanupInertDeferred !== undefined) {
+          return await state.cleanupInertDeferred
+        }
+        if (state.cleanupInertFail !== undefined) {
+          throw new Error(state.cleanupInertFail)
+        }
+        const removeSet = new Set(ids)
+        const removed = state.diagnostics.inert_bindings.filter((item) =>
+          removeSet.has(item.credential_id),
+        ).length
+        state.diagnostics = {
+          ...state.diagnostics,
+          inert_bindings: state.diagnostics.inert_bindings.filter(
+            (item) => !removeSet.has(item.credential_id),
+          ),
+        }
+        return removed
+      }
+      case 'cleanup_orphan_host_bindings': {
+        state.cleanupOrphanDiagCalls += 1
+        if (state.cleanupOrphanDiagFail !== undefined) {
+          throw new Error(state.cleanupOrphanDiagFail)
+        }
+        const unrefIds = new Set(
+          state.diagnostics.orphan_bindings
+            .filter((item) => item.referencing_bookmark_ids.length === 0)
+            .map((item) => item.credential_id),
+        )
+        state.credentials = state.credentials.filter((c) => !unrefIds.has(c.id))
+        state.diagnostics = {
+          ...state.diagnostics,
+          orphan_bindings: state.diagnostics.orphan_bindings.filter(
+            (item) => !unrefIds.has(item.credential_id),
+          ),
+        }
+        return unrefIds.size
+      }
       case 'bookmarks_list':
         return state.bookmarks
       case 'groups_list':
@@ -973,5 +1088,476 @@ describe('H2b 删除主机后清理 host-owned 凭证', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
     expect(state.credentials.some((credential) => credential.id === 'owned-1')).toBe(false)
     expect(state.credentials.some((credential) => credential.id === 'owned-2')).toBe(false)
+  })
+})
+
+describe('U7（SEC-1 Task 5）：绑定异常诊断与清理确认', () => {
+  it('打开凭证库自动调用 vault_diagnose_bindings 并展示三类诊断（不露目标/秘密）', async () => {
+    state.diagnostics = {
+      missing_owned: [
+        {
+          credential_id: 'miss-1111-2222-3333',
+          name: '缺失凭证甲',
+          referencing_bookmark_ids: ['b1', 'b2'],
+        },
+      ],
+      inert_bindings: [
+        {
+          credential_id: 'inert-aaaa-bbbb-cccc',
+          owner_bookmark_id: 'owner-9999-8888',
+          kind: 'inert_binding',
+        },
+        {
+          credential_id: 'inert-dddd-eeee-ffff',
+          owner_bookmark_id: null,
+          kind: 'inert_marker',
+        },
+      ],
+      orphan_bindings: [
+        {
+          credential_id: 'orph-1111-2222',
+          owner_bookmark_id: 'gone-owner-1',
+          owner_exists: false,
+          referencing_bookmark_ids: [],
+        },
+        {
+          credential_id: 'orph-3333-4444',
+          owner_bookmark_id: 'b4',
+          owner_exists: true,
+          referencing_bookmark_ids: ['b4'],
+        },
+      ],
+    }
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    const diag = await screen.findByTestId('binding-diagnostics')
+    expect(state.diagnosticsCalls).toBeGreaterThanOrEqual(1)
+    expect(diag.textContent).toContain('缺失凭证甲')
+    expect(diag.textContent).toContain('2 台主机')
+    expect(diag.textContent).toContain('vault.json.bak-sec1-')
+    expect(diag.textContent).toContain('残留绑定')
+    expect(diag.textContent).toContain('残留标记')
+    expect(diag.textContent).toContain('inert-aa')
+    expect(diag.textContent).toContain('inert-dd')
+    expect(diag.textContent).toContain('orph-111')
+    expect(diag.textContent).toContain('orph-333')
+    // 不暴露目标值或秘密字段。
+    expect(diag.textContent).not.toContain('10.0.0.8')
+    // 动作按钮复用 .cred-row-orphan-actions .row-btn。
+    expect(diag.querySelectorAll('.cred-row-orphan-actions .row-btn').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('missing_owned：取消/Esc 不删除且不关凭证库；确认后调 vault_delete_missing_owned 并刷新', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {})
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => false)
+    const promptSpy = vi.spyOn(window, 'prompt').mockImplementation(() => null)
+    try {
+      state.credentials.push({
+        id: 'miss-1',
+        name: '缺失绑定密钥',
+        kind: 'key',
+        scope: 'host',
+        owner_bookmark_id: null,
+        binding_state: 'missing',
+        bound_target: null,
+      })
+      state.diagnostics = {
+        missing_owned: [
+          {
+            credential_id: 'miss-1',
+            name: '缺失绑定密钥',
+            referencing_bookmark_ids: ['b1'],
+          },
+        ],
+        inert_bindings: [],
+        orphan_bindings: [],
+      }
+      render(<App />)
+      await screen.findByTestId('ledger-b5')
+      await openCredentialLibrary()
+
+      const section = await screen.findByTestId('missing-owned-section')
+      const delBtn = within(section).getByRole('button', { name: '删除凭证' })
+      delBtn.focus()
+      fireEvent.click(delBtn)
+
+      const dialog = await screen.findByRole('alertdialog')
+      expect(dialog.textContent).toContain('vault.json.bak-missing-')
+      expect(dialog.textContent).toContain('1 台主机')
+      expect(dialog.textContent).toMatch(/不可撤销|无法撤销/)
+      expect(document.activeElement).toBe(within(dialog).getByRole('button', { name: '取消' }))
+
+      // Esc 关闭确认框，不关闭凭证库、不调用删除，并回焦触发按钮。
+      fireEvent.keyDown(window, { key: 'Escape' })
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+      expect(screen.getByRole('dialog', { name: '凭证库' })).toBeTruthy()
+      expect(state.deleteMissingCalls).toEqual([])
+      expect(document.activeElement).toBe(delBtn)
+
+      // 点击取消同样不调用删除并回焦触发按钮。
+      fireEvent.click(delBtn)
+      const dialog2 = await screen.findByRole('alertdialog')
+      fireEvent.click(within(dialog2).getByRole('button', { name: '取消' }))
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+      expect(state.deleteMissingCalls).toEqual([])
+      expect(document.activeElement).toBe(delBtn)
+
+      // 确认执行删除并刷新。
+      fireEvent.click(delBtn)
+      const dialog3 = await screen.findByRole('alertdialog')
+      fireEvent.click(within(dialog3).getByRole('button', { name: '删除凭证' }))
+      await waitFor(() => expect(state.deleteMissingCalls).toEqual(['miss-1']))
+      await waitFor(() => expect(screen.queryByTestId('missing-owned-section')).toBeNull())
+      expect(alertSpy).not.toHaveBeenCalled()
+      expect(confirmSpy).not.toHaveBeenCalled()
+      expect(promptSpy).not.toHaveBeenCalled()
+    } finally {
+      alertSpy.mockRestore()
+      confirmSpy.mockRestore()
+      promptSpy.mockRestore()
+    }
+  })
+
+  it('missing_owned 两阶段失败与异常：覆写 ReferencesClearedDeleteFailed / ReferencesNotCleared / 备份失败不吞错', async () => {
+    state.diagnostics = {
+      missing_owned: [
+        { credential_id: 'miss-1', name: '缺失凭证一', referencing_bookmark_ids: ['b1', 'b2'] },
+      ],
+      inert_bindings: [],
+      orphan_bindings: [],
+    }
+    state.deleteMissingResult = {
+      removed: false,
+      cleared_bookmarks: 2,
+      status: 'references_cleared_delete_failed',
+      error: 'vault write failed',
+    }
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    const trigger = async () => {
+      const section = await screen.findByTestId('missing-owned-section')
+      fireEvent.click(within(section).getByRole('button', { name: '删除凭证' }))
+      const dialog = await screen.findByRole('alertdialog')
+      fireEvent.click(within(dialog).getByRole('button', { name: '删除凭证' }))
+    }
+
+    await trigger()
+    const alert1 = await screen.findByTestId('diagnostics-action-error')
+    expect(alert1.textContent).toContain('引用已解除（2 台主机）')
+    expect(alert1.textContent).toContain('vault write failed')
+
+    // ReferencesNotCleared
+    state.deleteMissingResult = {
+      removed: false,
+      cleared_bookmarks: 0,
+      status: 'references_not_cleared',
+      error: 'bookmarks write failed',
+    }
+    await trigger()
+    await waitFor(() =>
+      expect(screen.getByTestId('diagnostics-action-error').textContent).toContain(
+        'bookmarks write failed',
+      ),
+    )
+
+    // 抛错（例如备份失败或锁回）且后续刷新也失败时，动作错误仍可见不被吞掉。
+    state.deleteMissingResult = undefined
+    state.deleteMissingFail = 'backup failed: disk full'
+    state.diagnosticsFail = true
+    await trigger()
+    await waitFor(() =>
+      expect(screen.getByTestId('diagnostics-action-error').textContent).toContain(
+        'backup failed: disk full',
+      ),
+    )
+    expect(screen.getByTestId('diagnostics-load-error')).toBeTruthy()
+  })
+
+  it('inert_bindings：取消不调用；确认调 vault_cleanup_inert_bindings(ids) 并刷新；失败保留错误与重试', async () => {
+    state.diagnostics = {
+      missing_owned: [],
+      inert_bindings: [
+        { credential_id: 'inert-1', owner_bookmark_id: 'o-1', kind: 'inert_binding' },
+        { credential_id: 'inert-2', owner_bookmark_id: null, kind: 'inert_marker' },
+      ],
+      orphan_bindings: [],
+    }
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    const section = await screen.findByTestId('inert-bindings-section')
+    const cleanBtn = within(section).getByRole('button', { name: '清理惰性记录' })
+    fireEvent.click(cleanBtn)
+    let dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('vault.json.bak-inert-')
+    expect(dialog.textContent).toContain('2')
+    expect(dialog.textContent).toContain('不影响')
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(state.cleanupInertCalls).toEqual([])
+
+    // 先注入失败，确认保留错误条。
+    state.cleanupInertFail = 'bak-inert failed'
+    fireEvent.click(cleanBtn)
+    dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '清理惰性记录' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('diagnostics-action-error').textContent).toContain(
+        'bak-inert failed',
+      ),
+    )
+    expect(screen.getByTestId('inert-bindings-section')).toBeTruthy()
+
+    // 解除失败后重试成功并刷新清空区域。
+    state.cleanupInertFail = undefined
+    fireEvent.click(cleanBtn)
+    dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '清理惰性记录' }))
+    await waitFor(() =>
+      expect(state.cleanupInertCalls).toEqual([
+        ['inert-1', 'inert-2'],
+        ['inert-1', 'inert-2'],
+      ]),
+    )
+    await waitFor(() => expect(screen.queryByTestId('inert-bindings-section')).toBeNull())
+  })
+
+  it('orphan_bindings：无引用条目经确认调 cleanup_orphan_host_bindings 并刷新', async () => {
+    state.diagnostics = {
+      missing_owned: [],
+      inert_bindings: [],
+      orphan_bindings: [
+        {
+          credential_id: 'orph-free',
+          owner_bookmark_id: 'gone-owner',
+          owner_exists: false,
+          referencing_bookmark_ids: [],
+        },
+        {
+          credential_id: 'orph-ref',
+          owner_bookmark_id: 'b4',
+          owner_exists: true,
+          referencing_bookmark_ids: ['b4'],
+        },
+      ],
+    }
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    const section = await screen.findByTestId('orphan-bindings-section')
+    const cleanBtn = within(section).getByRole('button', { name: '清理全部孤儿绑定（1）' })
+    fireEvent.click(cleanBtn)
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog.textContent).toContain('1 条无任何主机引用')
+    fireEvent.click(within(dialog).getByRole('button', { name: '清理全部孤儿绑定（1）' }))
+
+    await waitFor(() => expect(state.cleanupOrphanDiagCalls).toBe(1))
+    await waitFor(() => expect(section.textContent).not.toContain('orph-fre'))
+    expect(section.textContent).toContain('orph-ref')
+    expect(section.textContent).toContain('仍被主机引用')
+  })
+
+  it('diagnostics 乱序竞态：晚到的旧结果不覆盖新结果', async () => {
+    let resolveFirst!: (value: VaultBindingDiagnostics) => void
+    state.diagnosticsHandler = (callIndex) => {
+      if (callIndex === 1) {
+        return new Promise<VaultBindingDiagnostics>((resolve) => {
+          resolveFirst = resolve
+        })
+      }
+      return Promise.resolve({
+        missing_owned: [],
+        inert_bindings: [{ credential_id: 'fresh-new', owner_bookmark_id: null, kind: 'inert_marker' }],
+        orphan_bindings: [],
+      })
+    }
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+    await waitFor(() => expect(state.diagnosticsCalls).toBe(1))
+
+    // 关闭并重开凭证库发起第 2 次诊断请求，且第 2 次先返回。
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '凭证库' })).toBeNull())
+    await openCredentialLibrary()
+    await waitFor(() => expect(state.diagnosticsCalls).toBe(2))
+    expect((await screen.findByTestId('inert-bindings-section')).textContent).toContain('fresh-new')
+
+    // 晚到的第 1 次结果不得覆盖新结果。
+    resolveFirst({
+      missing_owned: [],
+      inert_bindings: [{ credential_id: 'stale-old', owner_bookmark_id: null, kind: 'inert_binding' }],
+      orphan_bindings: [],
+    })
+    await waitFor(() => expect(screen.getByTestId('inert-bindings-section').textContent).toContain('fresh-new'))
+    expect(screen.getByTestId('inert-bindings-section').textContent).not.toContain('stale-old')
+  })
+
+  it('回滚锁回：re-unlock 错误附重解锁提示，且 status 变为 locked 时切回解锁层并清脏态', async () => {
+    state.diagnostics = {
+      missing_owned: [
+        { credential_id: 'miss-lock', name: '锁回测试凭证', referencing_bookmark_ids: [] },
+      ],
+      inert_bindings: [],
+      orphan_bindings: [],
+    }
+    state.deleteMissingFail = 'rollback failed: please re-unlock the vault'
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    // 先保持 unlocked，确认 re-unlock / rollback failed 命中重解锁提示。
+    const section = await screen.findByTestId('missing-owned-section')
+    fireEvent.click(within(section).getByRole('button', { name: '删除凭证' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除凭证' }))
+    const err = await screen.findByTestId('diagnostics-action-error')
+    expect(err.textContent).toContain('re-unlock the vault')
+    expect(err.textContent).toContain('重新解锁后重试')
+
+    // 模拟后端锁回：再次执行刷新时 vault_status 返回 locked，应立即切回解锁层并展示自动锁定提示。
+    state.vaultStatusMode = 'locked'
+    fireEvent.click(within(section).getByRole('button', { name: '删除凭证' }))
+    const dialog2 = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog2).getByRole('button', { name: '删除凭证' }))
+    const notice = await screen.findByTestId('vault-auto-locked-notice')
+    expect(notice.getAttribute('role')).toBe('alert')
+    expect(notice.textContent).toContain('自动锁定')
+    expect(screen.queryByRole('dialog', { name: '凭证库' })).toBeNull()
+  })
+
+  it('诊断加载失败显示可重试错误；点击重试后恢复', async () => {
+    state.diagnosticsFail = true
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    const err = await screen.findByTestId('diagnostics-load-error')
+    expect(err.getAttribute('role')).toBe('alert')
+    expect(err.textContent).toContain('vault locked')
+
+    state.diagnosticsFail = false
+    state.diagnostics = {
+      missing_owned: [],
+      inert_bindings: [{ credential_id: 'inert-retry', owner_bookmark_id: null, kind: 'inert_marker' }],
+      orphan_bindings: [],
+    }
+    fireEvent.click(within(err).getByRole('button', { name: '重试诊断' }))
+    expect(await screen.findByTestId('inert-bindings-section')).toBeTruthy()
+    expect(screen.queryByTestId('diagnostics-load-error')).toBeNull()
+  })
+
+  it('清理忙碌期间：Escape 与点击背板不关闭凭证库', async () => {
+    let release!: (value: number) => void
+    state.cleanupInertDeferred = new Promise<number>((resolve) => {
+      release = resolve
+    })
+    state.diagnostics = {
+      missing_owned: [],
+      inert_bindings: [{ credential_id: 'inert-busy', owner_bookmark_id: null, kind: 'inert_marker' }],
+      orphan_bindings: [],
+    }
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    const section = await screen.findByTestId('inert-bindings-section')
+    fireEvent.click(within(section).getByRole('button', { name: '清理惰性记录' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '清理惰性记录' }))
+    await waitFor(() => expect(state.cleanupInertCalls).toHaveLength(1))
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    const backdrop = document.querySelector('.overlay-backdrop') as HTMLElement
+    fireEvent.mouseDown(backdrop)
+    fireEvent.mouseUp(backdrop)
+    expect(screen.getByRole('dialog', { name: '凭证库' })).toBeTruthy()
+
+    // 忙碌期间共享凭证行 3 个按钮均须 disabled。
+    const singleRow = screen.getByText('单机口令').closest('.cred-row') as HTMLElement
+    expect((within(singleRow).getByRole('button', { name: '转为随主机保存' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(singleRow).getByRole('button', { name: '编辑' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(singleRow).getByRole('button', { name: '删除' }) as HTMLButtonElement).disabled).toBe(true)
+
+    release(1)
+    await waitFor(() => expect(state.diagnosticsCalls).toBeGreaterThanOrEqual(2))
+  })
+})
+
+describe('U12（SEC-1 Task 5）：v1 升级提示与 D8 机器库警示', () => {
+  it('upgrade_pending === true 时在凭证库顶部显示备份与单向升级警示；变为 false 刷新后自动隐藏', async () => {
+    state.vaultUpgradePending = true
+    state.vaultSchemaVersion = 1
+    state.diagnostics = {
+      missing_owned: [],
+      inert_bindings: [{ credential_id: 'inert-up', owner_bookmark_id: null, kind: 'inert_marker' }],
+      orphan_bindings: [],
+    }
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    const banner = await screen.findByTestId('credentials-upgrade-warning')
+    expect(banner.textContent).toContain('vault.json.bak-sec1-')
+    expect(banner.textContent).toContain('v2')
+    expect(banner.textContent).toMatch(/旧版|旧版本/)
+    expect(banner.textContent).toContain('修改主口令')
+
+    // 模拟一次凭证库写入（清理惰性记录）将磁盘升级为 v2，刷新后原地隐藏警示。
+    state.vaultUpgradePending = false
+    state.vaultSchemaVersion = 2
+    const section = await screen.findByTestId('inert-bindings-section')
+    fireEvent.click(within(section).getByRole('button', { name: '清理惰性记录' }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '清理惰性记录' }))
+    await waitFor(() => expect(screen.queryByTestId('credentials-upgrade-warning')).toBeNull())
+  })
+
+  it('key_source === machine 时在凭证库显示 DPAPI 警示并直达设置页安全分区；passphrase/none 不显示', async () => {
+    state.vaultKeySource = 'machine'
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    const banner = await screen.findByTestId('credentials-machine-warning')
+    expect(banner.textContent).toContain('DPAPI')
+    expect(banner.textContent).toMatch(/同一 Windows 账户|同账户/)
+    fireEvent.click(within(banner).getByTestId('credentials-go-set-master'))
+    expect(await screen.findByTestId('settings-section-security')).toBeTruthy()
+    expect(await screen.findByTestId('settings-machine-warning')).toBeTruthy()
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId('settings-set-master')),
+    )
+  })
+
+  it.each(['passphrase', 'none'] as const)('key_source === %s 时凭证库不显示 DPAPI 警示', async (source) => {
+    state.vaultKeySource = source
+    render(<App />)
+    await screen.findByTestId('ledger-b5')
+    await openCredentialLibrary()
+
+    expect(screen.queryByTestId('credentials-machine-warning')).toBeNull()
+  })
+
+  it('CSS 令牌检查：新增安全提示、诊断与按钮样式无硬编码色值且支持窄栏换行', () => {
+    const css = readFileSync(
+      join(import.meta.dirname, '..', '..', '..', 'styles', 'components.css'),
+      'utf-8',
+    ).replace(/\/\*[\s\S]*?\*\//g, '')
+    const sec1Start = css.indexOf('.cred-security-banner')
+    const orphanStart = css.indexOf('.cred-row-orphan-actions')
+    expect(sec1Start).toBeGreaterThan(-1)
+    expect(orphanStart).toBeGreaterThan(-1)
+    const sec1Block = css.slice(sec1Start)
+    const orphanBlock = css.slice(orphanStart, css.indexOf('}', orphanStart) + 1)
+    expect(sec1Block).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+    expect(sec1Block).toContain('overflow-wrap: anywhere')
+    expect(orphanBlock).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
   })
 })

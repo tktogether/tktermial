@@ -662,6 +662,12 @@ async fn ssh_open_rejects_cross_owner_host_owned_credential_before_connecting() 
                 },
             },
             owner,
+            tk_core::credentials::CredentialTarget {
+                host: "192.0.2.1".into(),
+                port: 22,
+                username: "root".into(),
+            },
+            Some(1),
         )
         .expect("add host-owned");
     bookmarks
@@ -688,8 +694,12 @@ async fn ssh_open_rejects_cross_owner_host_owned_credential_before_connecting() 
         .open_with(SessionKind::Ssh { bookmark_id }, None, Some(reporter))
         .await
         .expect_err("cross-owner host-owned credential must be rejected");
-    assert!(matches!(err, AppError::Store(_)), "got {err}");
+    assert!(matches!(err, AppError::CredentialUse(_)), "got {err}");
     let text = err.to_string();
+    assert!(
+        text.starts_with("credential_owner_mismatch:"),
+        "rejection uses stable prefix: {text}"
+    );
     assert!(text.contains("host-owned"), "rejection names the boundary: {text}");
     assert!(text.contains(&owner.to_string()), "rejection names the owner: {text}");
     let _ = std::fs::remove_dir_all(&dir);

@@ -3842,3 +3842,87 @@ describe('安全分区：加密方式与免主口令（F2）', () => {
     expect(list.textContent).not.toContain('此备份由当前 Windows 账户加密')
   })
 })
+
+describe('SEC-1 Task 5：U12 设置页安全警示', () => {
+  const security = () => screen.getByTestId('settings-section-security')
+
+  function openDialog(): void {
+    render(
+      <ThemeProvider>
+        <SettingsDialog open onClose={() => {}} />
+      </ThemeProvider>,
+    )
+  }
+
+  it('upgrade_pending === true 显示 v1 备份与单向升级警示；修改主口令刷新为 false 后隐藏', async () => {
+    let upgraded = false
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        return {
+          status: 'unlocked',
+          key_source: 'passphrase',
+          upgrade_pending: !upgraded,
+          schema_version: upgraded ? 2 : 1,
+        }
+      }
+      if (command === 'vault_change_master') {
+        upgraded = true
+        return undefined
+      }
+      if (command === 'vault_list_backups') return []
+      return undefined
+    })
+    openDialog()
+
+    const warning = await within(security()).findByTestId('settings-upgrade-warning')
+    expect(warning.textContent).toContain('vault.json.bak-sec1-')
+    expect(warning.textContent).toContain('v2')
+    expect(warning.textContent).toMatch(/旧版|旧版本/)
+
+    fireEvent.change(within(security()).getByLabelText('当前主口令'), {
+      target: { value: 'old-strong-passphrase' },
+    })
+    fireEvent.change(within(security()).getByLabelText('新主口令'), {
+      target: { value: 'new-strong-passphrase' },
+    })
+    fireEvent.change(within(security()).getByLabelText('确认新主口令'), {
+      target: { value: 'new-strong-passphrase' },
+    })
+    fireEvent.click(within(security()).getByTestId('settings-change-master'))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认修改' }))
+
+    await waitFor(() =>
+      expect(within(security()).queryByTestId('settings-upgrade-warning')).toBeNull(),
+    )
+  })
+
+  it('key_source === machine 显示 DPAPI 同账户可解密警示；passphrase 不显示', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        return { status: 'unlocked', key_source: 'machine', upgrade_pending: false, schema_version: 2 }
+      }
+      if (command === 'vault_list_backups') return []
+      return undefined
+    })
+    openDialog()
+
+    const warning = await within(security()).findByTestId('settings-machine-warning')
+    expect(warning.textContent).toContain('DPAPI')
+    expect(warning.textContent).toMatch(/同一 Windows 账户|同账户/)
+    expect(within(security()).getByTestId('settings-set-master')).toBeTruthy()
+
+    cleanup()
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'vault_status') {
+        return { status: 'unlocked', key_source: 'passphrase', upgrade_pending: false, schema_version: 2 }
+      }
+      if (command === 'vault_list_backups') return []
+      return undefined
+    })
+    openDialog()
+
+    await within(security()).findByTestId('settings-vault-key-source')
+    expect(within(security()).queryByTestId('settings-machine-warning')).toBeNull()
+  })
+})

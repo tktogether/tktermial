@@ -13,14 +13,17 @@
 
 use serde::Serialize;
 use tauri::State;
-use tk_core::credentials::{Credential, CredentialKind};
+use tk_core::credentials::{Credential, CredentialKind, CredentialTarget};
 use tk_core::model::{Bookmark, Group, QuickCommand};
 use tk_core::store::{
     QuickCommandStoreError, QuickCommandValidationError, QuickCommandsStatus,
 };
 use zeroize::Zeroizing;
 
-use crate::commands::{AppState, CredentialDeleteResult, CredentialSummary, store_error};
+use crate::commands::{
+    AppState, CredentialDeleteResult, CredentialSummary, store_error,
+    validate_credential_owner_target,
+};
 use crate::session::AppError;
 
 /// 凭证新增载荷：秘密仅本次保存上行（Password secret / Key pem + 可选
@@ -32,6 +35,8 @@ pub struct CredentialInput {
     pub kind: CredentialInputKind,
     #[serde(default)]
     pub owner_bookmark_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub target: Option<CredentialTarget>,
 }
 
 /// 与 core `CredentialKind` 对应的上行形态（外部标签序列化，与 SessionKind
@@ -58,6 +63,15 @@ pub fn bookmarks_list(state: State<'_, AppState>) -> Vec<Bookmark> {
 #[tauri::command]
 pub fn bookmarks_upsert(bookmark: Bookmark, state: State<'_, AppState>) -> Result<(), AppError> {
     state.upsert_bookmark_validated(bookmark)
+}
+
+/// 守卫版书签写入（SEC-1 §8.3）：必要时经原生确认后“绑定先落盘、书签后写”。
+#[tauri::command]
+pub async fn bookmarks_upsert_confirmed_target(
+    bookmark: Bookmark,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.bookmarks_upsert_confirmed_target(bookmark).await
 }
 
 /// 按 id 删除书签（幂等）。
@@ -309,13 +323,14 @@ pub fn credentials_add(
     credential: CredentialInput,
     state: State<'_, AppState>,
 ) -> Result<uuid::Uuid, AppError> {
+    let owner = validate_credential_owner_target(credential.owner_bookmark_id, credential.target)?;
     state.vault_add(
         Credential {
             id: uuid::Uuid::nil(),
             name: credential.name,
             kind: into_core_kind(credential.kind),
         },
-        credential.owner_bookmark_id,
+        owner,
     )
 }
 
@@ -357,15 +372,15 @@ pub fn credentials_delete_with_cleanup(
     state.vault_delete_with_cleanup(id)
 }
 
-/// 把仅被单台主机引用的共享凭证转为 host-owned（H2）：只加绑定，不复制
-/// 秘密、不改 credential_id；返回更新后的 summary。
+/// 把仅被单台主机引用的共享凭证转为 host-owned（H2/SEC-1 §8.2）：三阶段 +
+/// 原生确认；只加绑定与目标快照，不复制秘密、不改 credential_id。
 #[tauri::command]
-pub fn credentials_convert_to_host(
+pub async fn credentials_convert_to_host(
     id: uuid::Uuid,
     owner_bookmark_id: uuid::Uuid,
     state: State<'_, AppState>,
 ) -> Result<CredentialSummary, AppError> {
-    state.vault_convert_to_host(id, owner_bookmark_id)
+    state.vault_convert_to_host(id, owner_bookmark_id).await
 }
 
 /// 删除某主机的 host-owned 凭证（H2b 删除主机后调用）：凭证、绑定一并删除

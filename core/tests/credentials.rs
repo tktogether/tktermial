@@ -1,14 +1,37 @@
 //! credentials 集成测试：roundtrip、错误口令、落盘无明文秘密、截断文件报 Corrupt。
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
-use tk_core::credentials::{Credential, CredentialKind, CredError, CredentialStore};
+use tk_core::credentials::{
+    ensure_v2_upgrade_backup, ensure_v2_upgrade_backup_with, CredError, Credential,
+    CredentialKind, CredentialStore, CredentialTarget, HostBinding, HostBindingState,
+    VaultDocument, PAYLOAD_PARSE_FAILED, VAULT_SCHEMA_VERSION,
+};
 use uuid::Uuid;
+
+fn sample_target(host: &str, port: u16, username: &str) -> CredentialTarget {
+    CredentialTarget {
+        host: String::from(host),
+        port,
+        username: String::from(username),
+    }
+}
+
+fn sec1_backups(dir: &Path, file_name: &str) -> Vec<String> {
+    let prefix = format!("{file_name}.bak-sec1-");
+    fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(&prefix))
+        .collect()
+}
 
 const MASTER: &str = "correct-horse-battery-staple";
 /// 修改主口令的目标口令（满足命令层 12–1024 策略）。
@@ -614,31 +637,34 @@ fn host_owned_binding_roundtrip_and_owner_uniqueness() {
     let owned_id = owned.id;
 
     let store = CredentialStore::create(&path, MASTER).expect("create vault");
+    let target = sample_target("10.0.0.8", 22, "ops");
     store
-        .add_host_owned(owned, owner)
+        .add_host_owned(owned, owner, target.clone(), Some(1_790_000_000_000))
         .expect("add host-owned credential");
     assert!(store.is_host_owned(owned_id));
     assert_eq!(store.owner_of(owned_id), Some(owner));
     assert_eq!(store.credential_for_owner(owner), Some(owned_id));
     assert_eq!(store.bindings_snapshot().len(), 1);
+    assert!(store.host_owned_snapshot().contains(&owned_id));
 
     let second = sample_password(Uuid::new_v4());
     let second_id = second.id;
     let err = store
-        .add_host_owned(second, owner)
+        .add_host_owned(second, owner, target.clone(), Some(1))
         .expect_err("duplicate owner must be rejected");
     assert!(
         err.to_string().contains("host owner"),
         "duplicate owner error must explain binding conflict, got {err}"
     );
     assert_eq!(store.owner_of(second_id), None, "rejected add leaves no binding");
+    assert!(!store.is_host_owned(second_id), "rejected add leaves no marker");
     assert!(
         !store.all().iter().any(|c| c.id == second_id),
         "rejected add leaves no credential"
     );
 
     let err = store
-        .bind_owner(owned_id, other_owner)
+        .bind_owner_legacy(owned_id, other_owner)
         .expect_err("host-owned credential cannot be rebound to another owner");
     assert!(
         err.to_string().contains("already host-owned"),
@@ -653,6 +679,11 @@ fn host_owned_binding_roundtrip_and_owner_uniqueness() {
         Some(owner),
         "host binding persists across save/open"
     );
+    let binding = reopened.binding_of(owned_id).expect("binding present");
+    assert_eq!(binding.owner_bookmark_id, owner);
+    assert_eq!(binding.target, Some(target));
+    assert_eq!(binding.state, HostBindingState::Confirmed);
+    assert_eq!(binding.confirmed_at_unix_ms, Some(1_790_000_000_000));
     assert_eq!(reopened.bindings_snapshot().len(), 1);
     assert_eq!(reopened.credential_for_owner(owner), Some(owned_id));
     assert!(matches!(
@@ -677,11 +708,17 @@ fn convert_to_host_binds_existing_credential_without_copying_secret() {
     store.add(shared).expect("add shared credential");
     assert_eq!(store.owner_of(shared_id), None);
 
+    let target = sample_target("10.0.0.9", 2222, "deploy");
     store
-        .convert_to_host(shared_id, owner)
+        .convert_to_host(shared_id, owner, target.clone(), Some(1234))
         .expect("convert shared credential");
     assert!(store.is_host_owned(shared_id));
     assert_eq!(store.owner_of(shared_id), Some(owner));
+    assert!(store.host_owned_snapshot().contains(&shared_id));
+    assert_eq!(
+        store.binding_of(shared_id),
+        Some(HostBinding::confirmed(owner, target.clone(), Some(1234)).unwrap())
+    );
     assert_eq!(store.all().len(), 1, "convert must not copy the credential");
     assert!(matches!(
         store.secret(shared_id).expect("secret kept"),
@@ -689,11 +726,11 @@ fn convert_to_host_binds_existing_credential_without_copying_secret() {
     ));
     // 同一 owner 重复转换幂等。
     store
-        .convert_to_host(shared_id, owner)
+        .convert_to_host(shared_id, owner, target.clone(), Some(5678))
         .expect("same-owner convert is idempotent");
 
     let err = store
-        .convert_to_host(shared_id, Uuid::new_v4())
+        .convert_to_host(shared_id, Uuid::new_v4(), target.clone(), Some(1))
         .expect_err("host-owned credential cannot move to another owner");
     assert!(
         err.to_string().contains("already host-owned"),
@@ -702,7 +739,7 @@ fn convert_to_host_binds_existing_credential_without_copying_secret() {
 
     let unknown = Uuid::new_v4();
     let err = store
-        .convert_to_host(unknown, Uuid::new_v4())
+        .convert_to_host(unknown, Uuid::new_v4(), target.clone(), Some(1))
         .expect_err("unknown credential must be rejected");
     assert!(err.to_string().contains("not found"), "got {err}");
 
@@ -710,15 +747,20 @@ fn convert_to_host_binds_existing_credential_without_copying_secret() {
     let other_id = other.id;
     store.add(other).expect("add second shared credential");
     let err = store
-        .convert_to_host(other_id, owner)
+        .convert_to_host(other_id, owner, target.clone(), Some(1))
         .expect_err("owner already bound must be rejected");
     assert!(err.to_string().contains("host owner"), "got {err}");
     assert_eq!(store.owner_of(other_id), None, "failed convert leaves no binding");
+    assert!(!store.is_host_owned(other_id), "failed convert leaves no marker");
 
     store.save().expect("save converted vault");
     let reopened = CredentialStore::open(&path, MASTER).expect("reopen vault");
     assert_eq!(reopened.owner_of(shared_id), Some(owner));
     assert_eq!(reopened.credential_for_owner(owner), Some(shared_id));
+    assert_eq!(
+        reopened.binding_of(shared_id).and_then(|b| b.target),
+        Some(target)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -736,22 +778,32 @@ fn bind_unbind_and_delete_keep_binding_consistent() {
     let store = CredentialStore::create(&path, MASTER).expect("create vault");
     store.add(credential).expect("add shared");
 
-    store.bind_owner(id, owner).expect("bind shared credential");
+    store
+        .bind_owner_legacy(id, owner)
+        .expect("bind shared credential");
     assert_eq!(store.owner_of(id), Some(owner));
-    assert_eq!(store.unbind(id), Some(owner), "unbind returns previous owner");
+    assert_eq!(
+        store.unbind(id).map(|b| b.owner_bookmark_id),
+        Some(owner),
+        "unbind returns previous binding"
+    );
     assert_eq!(store.unbind(id), None, "second unbind is a no-op");
     assert!(!store.is_host_owned(id));
 
     let err = store
-        .bind_owner(Uuid::new_v4(), owner)
+        .bind_owner_legacy(Uuid::new_v4(), owner)
         .expect_err("unknown credential cannot be bound");
     assert!(err.to_string().contains("not found"), "got {err}");
 
-    store.bind_owner(id, owner).expect("rebind before delete");
+    store
+        .bind_owner_legacy(id, owner)
+        .expect("rebind before delete");
     assert!(store.delete(id).expect("delete owned credential"));
     assert_eq!(store.owner_of(id), None, "delete removes binding");
+    assert!(!store.is_host_owned(id), "delete removes host_owned marker");
     assert_eq!(store.credential_for_owner(owner), None);
     assert!(store.bindings_snapshot().is_empty());
+    assert!(store.host_owned_snapshot().is_empty());
     assert!(store.all().is_empty());
 
     let _ = fs::remove_dir_all(&dir);
@@ -791,9 +843,9 @@ fn tmp_entries(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 旧文档缺 `schema_version` 字段：默认为 1 可读；保存后写 1。
+/// 旧文档缺 `schema_version` 字段：默认为 1 可读；保存时先备份再写 2。
 #[test]
-fn schema_version_defaults_to_one_and_save_writes_one() {
+fn schema_version_defaults_to_one_and_save_writes_two() {
     let dir = temp_dir("schema-default");
     let path = dir.join("vault.age");
     let id = Uuid::new_v4();
@@ -807,19 +859,24 @@ fn schema_version_defaults_to_one_and_save_writes_one() {
     write_age_doc(&path, MASTER, &legacy);
 
     let store = CredentialStore::open(&path, MASTER).expect("旧文档缺字段按 1 兼容");
+    assert_eq!(store.loaded_schema_version(), 1);
+    assert!(store.upgrade_pending());
     assert_eq!(store.all().len(), 1);
     store.save().expect("save upgraded doc");
+    assert_eq!(store.loaded_schema_version(), 2);
+    assert!(!store.upgrade_pending());
+    assert_eq!(sec1_backups(&dir, "vault.age").len(), 1);
 
     let saved = read_age_doc(&path, MASTER);
     assert_eq!(
         saved["schema_version"],
-        serde_json::json!(1),
-        "保存必须写入 schema_version=1"
+        serde_json::json!(2),
+        "保存必须写入 schema_version=2"
     );
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// 读到更高 schema_version：拒绝为损坏库，文案含 unsupported vault version。
+/// 读到更高 schema_version（3）：拒绝为损坏库，文案含 unsupported vault version。
 #[test]
 fn unsupported_schema_version_is_reported_as_corrupt() {
     let dir = temp_dir("schema-unsupported");
@@ -827,15 +884,15 @@ fn unsupported_schema_version_is_reported_as_corrupt() {
     write_age_doc(
         &path,
         MASTER,
-        &serde_json::json!({ "schema_version": 2, "credentials": [] }),
+        &serde_json::json!({ "schema_version": 3, "credentials": [] }),
     );
 
     let Some(err) = CredentialStore::open(&path, MASTER).err() else {
-        panic!("schema 2 must be rejected");
+        panic!("schema 3 must be rejected");
     };
     match err {
         CredError::Corrupt(message) => assert!(
-            message.contains("unsupported vault version"),
+            message.contains("unsupported vault version 3"),
             "corrupt message must explain unsupported version, got {message}"
         ),
         other => panic!("expected Corrupt, got {other:?}"),
@@ -952,12 +1009,22 @@ fn from_decrypted_builds_store_without_rereading_disk() {
     let id = Uuid::new_v4();
     let owner = Uuid::new_v4();
     let credentials = vec![sample_password(id)];
-    let bindings = std::collections::HashMap::from([(id, owner)]);
+    let binding = HostBinding::confirmed(owner, sample_target("10.0.0.8", 22, "ops"), Some(99))
+        .expect("confirmed binding");
+    let bindings = HashMap::from([(id, binding)]);
 
-    let store =
-        CredentialStore::from_decrypted(&path, MASTER, credentials, bindings.clone());
+    let store = CredentialStore::from_decrypted(
+        &path,
+        MASTER,
+        credentials,
+        bindings.clone(),
+        BTreeSet::new(),
+        VAULT_SCHEMA_VERSION,
+        true,
+    );
     assert_eq!(store.all().len(), 1);
     assert_eq!(store.owner_of(id), Some(owner), "绑定原样保留");
+    assert!(store.is_host_owned(id), "并集归一补齐 marker");
     assert!(matches!(
         store.secret(id).expect("secret kept"),
         CredentialKind::Password { .. }
@@ -969,7 +1036,8 @@ fn from_decrypted_builds_store_without_rereading_disk() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// restore_document：完整文档快照覆盖内存集合与绑定；不自洽快照拒绝且不改内存。
+/// restore_document：完整文档快照覆盖内存集合、绑定与 marker；允许惰性/missing；
+/// 拒绝重复凭证 id / 重复 owner / 非法绑定且不改内存。
 #[test]
 fn restore_document_restores_full_snapshot_and_rejects_inconsistent_one() {
     let dir = temp_dir("restore-document");
@@ -980,30 +1048,52 @@ fn restore_document_restores_full_snapshot_and_rejects_inconsistent_one() {
     let owned = sample_key(Uuid::new_v4());
     let owned_id = owned.id;
     let owner = Uuid::new_v4();
+    let target = sample_target("10.0.0.8", 22, "ops");
     store.add(shared).expect("add shared");
-    store.add_host_owned(owned, owner).expect("add host-owned");
+    store
+        .add_host_owned(owned, owner, target.clone(), Some(10))
+        .expect("add host-owned");
     store.save().expect("save");
 
-    let snapshot = store.all();
-    let bindings = store.bindings_snapshot();
+    let (snapshot, bindings, markers) = store.document_snapshot();
     store.delete(shared_id).expect("delete shared");
     store.delete(owned_id).expect("delete owned");
     assert!(store.all().is_empty());
+    assert!(store.host_owned_snapshot().is_empty());
 
     store
-        .restore_document(snapshot.clone(), bindings.clone())
+        .restore_document(snapshot.clone(), bindings.clone(), markers.clone())
         .expect("restore snapshot");
     assert_eq!(store.all().len(), 2, "凭证恢复");
     assert_eq!(store.owner_of(owned_id), Some(owner), "绑定恢复");
+    assert_eq!(
+        store.binding_of(owned_id).and_then(|b| b.target),
+        Some(target)
+    );
+    assert!(store.host_owned_snapshot().contains(&owned_id), "marker 恢复");
 
-    let before = store.all();
-    let bad = CredentialStore::from_decrypted(&path, MASTER, Vec::new(), bindings.clone());
-    let err = bad
-        .restore_document(Vec::new(), bindings)
-        .expect_err("binding referencing unknown credential must be rejected");
-    assert!(err.to_string().contains("unknown credential"), "got {err}");
-    assert!(bad.all().is_empty(), "失败不改变内存集合");
-    assert_eq!(before.len(), 2);
+    // 允许惰性记录（绑定指向不存在的凭证）并归一补 marker。
+    let inert_store = CredentialStore::from_decrypted(
+        &path,
+        MASTER,
+        Vec::new(),
+        HashMap::new(),
+        BTreeSet::new(),
+        VAULT_SCHEMA_VERSION,
+        true,
+    );
+    inert_store
+        .restore_document(Vec::new(), bindings.clone(), BTreeSet::new())
+        .expect("inert binding allowed in restore_document");
+    assert!(inert_store.is_host_owned(owned_id));
+
+    // 拒绝重复 owner（含惰性绑定）。
+    let mut dup_bindings = bindings;
+    dup_bindings.insert(Uuid::new_v4(), HostBinding::legacy(owner));
+    let err = inert_store
+        .restore_document(Vec::new(), dup_bindings, BTreeSet::new())
+        .expect_err("duplicate owner must be rejected");
+    assert!(err.to_string().contains("duplicate host owners"), "got {err}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1074,7 +1164,7 @@ fn restore_document_rejects_duplicate_credential_ids() {
     ];
 
     let err = store
-        .restore_document(snapshot, std::collections::HashMap::new())
+        .restore_document(snapshot, HashMap::new(), BTreeSet::new())
         .expect_err("duplicate ids must be rejected");
     assert!(err.to_string().contains("duplicate credential id"), "got {err}");
     assert!(store.all().is_empty(), "失败不改变内存集合");
@@ -1635,5 +1725,1005 @@ fn machine_vault_unsupported_platform_reports_clear_error() {
         matches!(err, CredError::MachineKeyUnavailable(_)),
         "got {err:?}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// —— SEC-1 Task 1：C1–C16 覆盖（v2 绑定模型、schema 边界、强制备份、轮换归一） ——
+
+/// 写入机器信封（使用测试 DPAPI? 不，通过真实 `create_machine` 不可注入自定义载荷，
+/// 因此仅在 Windows 下借助 `windows-sys` 加密构造信封测试载荷 v1/v2）。
+#[cfg(windows)]
+fn write_machine_doc(path: &Path, doc: &serde_json::Value) {
+    use base64::Engine as _;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    const APP_ENTROPY: &[u8] = b"TKtermial/credential-vault/machine-binding/v2";
+    let plaintext = serde_json::to_vec(doc).expect("serialize doc");
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: plaintext.len() as u32,
+        pbData: plaintext.as_ptr() as *mut u8,
+    };
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: APP_ENTROPY.len() as u32,
+        pbData: APP_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            ptr::null(),
+            &entropy,
+            ptr::null(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    assert_ne!(ok, 0, "CryptProtectData failed");
+    let blob =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    unsafe { LocalFree(output.pbData.cast()) };
+    let envelope = serde_json::json!({
+        "format": "tktermial-vault",
+        "schema_version": 2,
+        "key_source": "dpapi",
+        "blob": base64::engine::general_purpose::STANDARD.encode(blob),
+    });
+    fs::write(path, serde_json::to_vec(&envelope).expect("serialize envelope"))
+        .expect("write machine vault");
+}
+
+/// C1: v2 创建 host-owned + target，save/open 往返一致。
+#[test]
+fn c1_v2_host_owned_target_roundtrip() {
+    let dir = temp_dir("c1-roundtrip");
+    let path = dir.join("vault.json");
+    let owner = Uuid::new_v4();
+    let target = sample_target("db-01.internal", 2222, "ops");
+    let cred = sample_password(Uuid::new_v4());
+    let cred_id = cred.id;
+
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+    assert_eq!(store.loaded_schema_version(), VAULT_SCHEMA_VERSION);
+    assert!(!store.upgrade_pending());
+    store
+        .add_host_owned(cred, owner, target.clone(), Some(1_790_000_001_234))
+        .expect("add host-owned");
+    store.save().expect("save");
+    assert!(sec1_backups(&dir, "vault.json").is_empty(), "new v2 vault must not create sec1 backup");
+
+    let reopened = CredentialStore::open(&path, MASTER).expect("reopen");
+    assert_eq!(reopened.loaded_schema_version(), 2);
+    assert!(!reopened.upgrade_pending());
+    assert!(reopened.is_host_owned(cred_id));
+    assert!(reopened.host_owned_snapshot().contains(&cred_id));
+    let binding = reopened.binding_of(cred_id).expect("binding present");
+    assert_eq!(binding.owner_bookmark_id, owner);
+    assert_eq!(binding.target, Some(target.clone()));
+    assert_eq!(binding.state, HostBindingState::Confirmed);
+    assert_eq!(binding.confirmed_at_unix_ms, Some(1_790_000_001_234));
+    assert_eq!(reopened.binding_for_owner(owner), Some((cred_id, binding)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C2: v1 文档（缺 host_owned + 裸 UUID 绑定）解析为 LegacyUnconfirmed、target=None、推导 marker，
+/// 首次保存先备份并升级为 v2。
+#[test]
+fn c2_v1_doc_with_uuid_binding_upgrades_to_legacy_unconfirmed() {
+    let dir = temp_dir("c2-v1-legacy");
+    let path = dir.join("vault.json");
+    let cred_id = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let v1 = serde_json::json!({
+        "schema_version": 1,
+        "credentials": [{
+            "id": cred_id,
+            "name": "legacy-host-cred",
+            "kind": { "Password": { "secret": [1, 2, 3] } }
+        }],
+        "host_bindings": {
+            cred_id.to_string(): owner.to_string()
+        }
+    });
+    write_age_doc(&path, MASTER, &v1);
+    let original_bytes = fs::read(&path).expect("read original v1");
+
+    let store = CredentialStore::open(&path, MASTER).expect("open v1");
+    assert_eq!(store.loaded_schema_version(), 1);
+    assert!(store.upgrade_pending());
+    assert!(store.is_host_owned(cred_id));
+    assert!(store.host_owned_snapshot().contains(&cred_id), "marker derived from host_bindings");
+    let binding = store.binding_of(cred_id).expect("legacy binding present");
+    assert_eq!(binding.owner_bookmark_id, owner);
+    assert_eq!(binding.target, None);
+    assert_eq!(binding.state, HostBindingState::LegacyUnconfirmed);
+    assert_eq!(binding.confirmed_at_unix_ms, None);
+
+    store.save().expect("save upgrades to v2");
+    assert_eq!(store.loaded_schema_version(), 2);
+    assert!(!store.upgrade_pending());
+    let backups = sec1_backups(&dir, "vault.json");
+    assert_eq!(backups.len(), 1, "exactly one bak-sec1-* backup");
+    assert_eq!(fs::read(dir.join(&backups[0])).expect("read backup"), original_bytes);
+
+    let saved = read_age_doc(&path, MASTER);
+    assert_eq!(saved["schema_version"], 2);
+    assert_eq!(saved["host_owned"], serde_json::json!([cred_id]));
+    assert_eq!(
+        saved["host_bindings"][cred_id.to_string()]["state"],
+        "legacy_unconfirmed"
+    );
+    assert!(saved["host_bindings"][cred_id.to_string()].get("target").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C3: v2 序列化形态。
+#[test]
+fn c3_v2_serialization_shape() {
+    let dir = temp_dir("c3-shape");
+    let path = dir.join("vault.json");
+    let c1 = sample_password(Uuid::new_v4());
+    let c1_id = c1.id;
+    let o1 = Uuid::new_v4();
+    let c2 = sample_password(Uuid::new_v4());
+    let c2_id = c2.id;
+    let o2 = Uuid::new_v4();
+    let target = sample_target("10.0.0.8", 22, "ops");
+
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+    store
+        .add_host_owned(c1, o1, target.clone(), Some(777))
+        .expect("add confirmed");
+    store.add(c2).expect("add legacy base");
+    store.bind_owner_legacy(c2_id, o2).expect("bind legacy");
+    store.save().expect("save");
+
+    let raw = read_age_doc(&path, MASTER);
+    assert_eq!(raw["schema_version"], 2);
+    assert!(raw["host_owned"].is_array());
+    let owned_arr = raw["host_owned"].as_array().expect("host_owned array");
+    assert_eq!(owned_arr.len(), 2);
+    assert!(owned_arr.iter().any(|v| v == &serde_json::json!(c1_id)));
+    assert!(owned_arr.iter().any(|v| v == &serde_json::json!(c2_id)));
+
+    let b1 = &raw["host_bindings"][c1_id.to_string()];
+    assert_eq!(b1["owner_bookmark_id"], serde_json::json!(o1));
+    assert_eq!(b1["state"], "confirmed");
+    assert_eq!(b1["target"], serde_json::json!(target));
+    assert_eq!(b1["confirmed_at_unix_ms"], 777);
+
+    let b2 = &raw["host_bindings"][c2_id.to_string()];
+    assert_eq!(b2["owner_bookmark_id"], serde_json::json!(o2));
+    assert_eq!(b2["state"], "legacy_unconfirmed");
+    assert!(b2.get("target").is_none());
+    assert!(b2.get("confirmed_at_unix_ms").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C4: 版本边界 schema_version=0 与 schema_version=3 拒绝且文件不变。
+#[test]
+fn c4_schema_version_zero_and_three_rejected() {
+    let dir = temp_dir("c4-versions");
+    for version in [0u32, 3u32] {
+        let path = dir.join(format!("vault-v{version}.json"));
+        write_age_doc(
+            &path,
+            MASTER,
+            &serde_json::json!({ "schema_version": version, "credentials": [] }),
+        );
+        let original = fs::read(&path).expect("read original");
+        match CredentialStore::open(&path, MASTER).err().expect("must reject") {
+            CredError::Corrupt(msg) => assert!(
+                msg.contains(&format!("unsupported vault version {version}")),
+                "got {msg}"
+            ),
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+        assert_eq!(fs::read(&path).expect("read after"), original);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C5: 非法 schema 一律 Corrupt(PAYLOAD_PARSE_FAILED)，不回显字段名/内容。
+#[test]
+fn c5_invalid_binding_schemas_report_fixed_parse_phrase() {
+    let dir = temp_dir("c5-invalid-schema");
+    let cid = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let cases = vec![
+        (
+            "missing-owner",
+            serde_json::json!({
+                "schema_version": 2,
+                "credentials": [],
+                "host_bindings": {
+                    cid.to_string(): { "state": "legacy_unconfirmed" }
+                }
+            }),
+            "owner_bookmark_id",
+        ),
+        (
+            "unknown-top-field",
+            serde_json::json!({
+                "schema_version": 2,
+                "credentials": [],
+                "secret_injected_top": 123
+            }),
+            "secret_injected_top",
+        ),
+        (
+            "unknown-binding-field",
+            serde_json::json!({
+                "schema_version": 2,
+                "credentials": [],
+                "host_bindings": {
+                    cid.to_string(): {
+                        "owner_bookmark_id": owner,
+                        "state": "legacy_unconfirmed",
+                        "secret_injected_binding": "oops"
+                    }
+                }
+            }),
+            "secret_injected_binding",
+        ),
+        (
+            "confirmed-without-target",
+            serde_json::json!({
+                "schema_version": 2,
+                "credentials": [],
+                "host_bindings": {
+                    cid.to_string(): {
+                        "owner_bookmark_id": owner,
+                        "state": "confirmed"
+                    }
+                }
+            }),
+            "confirmed",
+        ),
+        (
+            "legacy-with-target",
+            serde_json::json!({
+                "schema_version": 2,
+                "credentials": [],
+                "host_bindings": {
+                    cid.to_string(): {
+                        "owner_bookmark_id": owner,
+                        "state": "legacy_unconfirmed",
+                        "target": { "host": "secret.example", "port": 22, "username": "root" }
+                    }
+                }
+            }),
+            "secret.example",
+        ),
+        (
+            "omitted-state-with-target",
+            serde_json::json!({
+                "schema_version": 2,
+                "credentials": [],
+                "host_bindings": {
+                    cid.to_string(): {
+                        "owner_bookmark_id": owner,
+                        "target": { "host": "secret2.example", "port": 22, "username": "root" }
+                    }
+                }
+            }),
+            "secret2.example",
+        ),
+        (
+            "legacy-with-null-target",
+            serde_json::json!({
+                "schema_version": 2,
+                "credentials": [],
+                "host_bindings": {
+                    cid.to_string(): {
+                        "owner_bookmark_id": owner,
+                        "state": "legacy_unconfirmed",
+                        "target": null
+                    }
+                }
+            }),
+            "target",
+        ),
+        (
+            "confirmed-with-null-target",
+            serde_json::json!({
+                "schema_version": 2,
+                "credentials": [],
+                "host_bindings": {
+                    cid.to_string(): {
+                        "owner_bookmark_id": owner,
+                        "state": "confirmed",
+                        "target": null
+                    }
+                }
+            }),
+            "target",
+        ),
+    ];
+
+    for (label, doc, forbidden_echo) in cases {
+        let path = dir.join(format!("{label}.json"));
+        write_age_doc(&path, MASTER, &doc);
+        match CredentialStore::open(&path, MASTER)
+            .err()
+            .unwrap_or_else(|| panic!("{label} must be rejected"))
+        {
+            CredError::Corrupt(msg) => {
+                assert_eq!(msg, PAYLOAD_PARSE_FAILED, "{label}: got {msg}");
+                assert!(!msg.contains(forbidden_echo), "{label}: echoed {forbidden_echo}");
+            }
+            other => panic!("{label}: expected Corrupt, got {other:?}"),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C6: owner 重复（含惰性绑定参与唯一性）→ Corrupt。
+#[test]
+fn c6_duplicate_owner_including_inert_binding_rejected() {
+    let dir = temp_dir("c6-dup-owner");
+    let path = dir.join("vault.json");
+    let live = sample_password(Uuid::new_v4());
+    let live_id = live.id;
+    let inert_id = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let doc = serde_json::json!({
+        "schema_version": 2,
+        "credentials": [live],
+        "host_owned": [live_id, inert_id],
+        "host_bindings": {
+            live_id.to_string(): {
+                "owner_bookmark_id": owner,
+                "state": "legacy_unconfirmed"
+            },
+            inert_id.to_string(): {
+                "owner_bookmark_id": owner,
+                "state": "legacy_unconfirmed"
+            }
+        }
+    });
+    write_age_doc(&path, MASTER, &doc);
+    let err = CredentialStore::open(&path, MASTER)
+        .err()
+        .expect("duplicate owner with inert binding must fail");
+    assert!(matches!(err, CredError::Corrupt(_)), "got {err:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C7: 惰性记录加载成功、使用判定忽略、`restore_document` 保留、`remove_inert_bindings` 仅删指定惰性项。
+#[test]
+fn c7_inert_bindings_and_markers_behavior() {
+    let dir = temp_dir("c7-inert");
+    let path = dir.join("vault.json");
+    let live = sample_password(Uuid::new_v4());
+    let live_id = live.id;
+    let inert_binding_id = Uuid::new_v4();
+    let inert_marker_id = Uuid::new_v4();
+    let inert_owner = Uuid::new_v4();
+    let doc = serde_json::json!({
+        "schema_version": 2,
+        "credentials": [live],
+        "host_owned": [inert_marker_id],
+        "host_bindings": {
+            inert_binding_id.to_string(): {
+                "owner_bookmark_id": inert_owner,
+                "state": "legacy_unconfirmed"
+            }
+        }
+    });
+    write_age_doc(&path, MASTER, &doc);
+
+    let store = CredentialStore::open(&path, MASTER).expect("inert records allowed");
+    assert!(store.is_host_owned(inert_binding_id));
+    assert!(store.is_host_owned(inert_marker_id));
+    // 安全判定忽略惰性记录，清理接口可见。
+    assert_eq!(store.binding_for_owner(inert_owner), None);
+    assert_eq!(store.credential_for_owner(inert_owner), Some(inert_binding_id));
+
+    // restore_document 保留惰性记录。
+    let (creds, bindings, markers) = store.document_snapshot();
+    store
+        .restore_document(creds, bindings, markers)
+        .expect("restore keeps inert records");
+    assert!(store.is_host_owned(inert_binding_id));
+    assert!(store.is_host_owned(inert_marker_id));
+
+    // remove_inert_bindings 拒绝删存活凭证（且不改内存）。
+    let err = store
+        .remove_inert_bindings(&[inert_binding_id, live_id])
+        .expect_err("must reject live credential id");
+    assert!(err.to_string().contains("existing credential"), "got {err}");
+    assert!(store.is_host_owned(inert_binding_id));
+
+    // 仅删指定惰性项。
+    assert_eq!(store.remove_inert_bindings(&[inert_binding_id]).expect("remove inert binding"), 1);
+    assert!(!store.is_host_owned(inert_binding_id));
+    assert!(store.is_host_owned(inert_marker_id));
+    assert_eq!(store.remove_inert_bindings(&[inert_marker_id]).expect("remove inert marker"), 1);
+    assert!(!store.is_host_owned(inert_marker_id));
+    assert_eq!(store.all().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C8: `add_host_owned` 非法 target、重复 owner、重复 id 拒绝且不留残余。
+#[test]
+fn c8_add_host_owned_rejects_invalid_and_conflicts() {
+    let dir = temp_dir("c8-add-host-owned");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+    let owner = Uuid::new_v4();
+
+    let bad_cred = sample_password(Uuid::new_v4());
+    let bad_id = bad_cred.id;
+    let err = store
+        .add_host_owned(bad_cred, owner, sample_target("10.0.0.8", 0, "ops"), Some(1))
+        .expect_err("port 0 rejected");
+    assert!(!err.to_string().contains("10.0.0.8"));
+    assert!(store.all().is_empty());
+    assert!(!store.is_host_owned(bad_id));
+
+    let first = sample_password(Uuid::new_v4());
+    let first_id = first.id;
+    store
+        .add_host_owned(first, owner, sample_target("10.0.0.8", 22, "ops"), Some(1))
+        .expect("first ok");
+
+    // 重复 id。
+    let dup_id = sample_password(first_id);
+    assert!(store
+        .add_host_owned(dup_id, Uuid::new_v4(), sample_target("10.0.0.9", 22, "ops"), Some(2))
+        .is_err());
+    // 重复 owner。
+    let dup_owner = sample_password(Uuid::new_v4());
+    let dup_owner_id = dup_owner.id;
+    assert!(store
+        .add_host_owned(dup_owner, owner, sample_target("10.0.0.9", 22, "ops"), Some(2))
+        .is_err());
+    assert!(!store.is_host_owned(dup_owner_id));
+    assert_eq!(store.all().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C9: `convert_to_host` 带 target 写 marker+binding 且 Confirmed；幂等同 owner；
+/// 其他 owner 与 missing 拒绝。
+#[test]
+fn c9_convert_to_host_matrix() {
+    let dir = temp_dir("c9-convert");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+    let shared = sample_password(Uuid::new_v4());
+    let shared_id = shared.id;
+    let missing = sample_password(Uuid::new_v4());
+    let missing_id = missing.id;
+    let owner = Uuid::new_v4();
+    let target = sample_target("10.0.0.8", 22, "ops");
+
+    store.add(shared).expect("add shared");
+    store.add(missing).expect("add missing");
+    // 构造 marker-only missing 状态。
+    let (creds, bindings, mut markers) = store.document_snapshot();
+    markers.insert(missing_id);
+    store
+        .restore_document(creds, bindings, markers)
+        .expect("set missing marker");
+
+    let err = store
+        .convert_to_host(missing_id, Uuid::new_v4(), target.clone(), Some(1))
+        .expect_err("missing must reject");
+    assert!(err.to_string().contains("missing"), "got {err}");
+
+    store
+        .convert_to_host(shared_id, owner, target.clone(), Some(100))
+        .expect("convert ok");
+    assert!(store.host_owned_snapshot().contains(&shared_id));
+    assert_eq!(
+        store.binding_of(shared_id).expect("binding").state,
+        HostBindingState::Confirmed
+    );
+    // 幂等同 owner。
+    store
+        .convert_to_host(shared_id, owner, target.clone(), Some(200))
+        .expect("idempotent");
+    // 不同 owner 拒绝。
+    assert!(store
+        .convert_to_host(shared_id, Uuid::new_v4(), target, Some(300))
+        .is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C10: `rebind_target` 与 `confirm_legacy_binding` 仅允许正确 owner 与状态。
+#[test]
+fn c10_rebind_and_confirm_legacy_binding() {
+    let dir = temp_dir("c10-rebind-confirm");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+    let cred = sample_password(Uuid::new_v4());
+    let id = cred.id;
+    let owner = Uuid::new_v4();
+    let wrong_owner = Uuid::new_v4();
+    let t1 = sample_target("10.0.0.1", 22, "ops");
+    let t2 = sample_target("10.0.0.2", 2222, "admin");
+
+    store.add(cred).expect("add");
+    store.bind_owner_legacy(id, owner).expect("bind legacy");
+
+    // LegacyUnconfirmed 不能 rebind_target。
+    assert!(store.rebind_target(id, owner, t1.clone(), Some(1)).is_err());
+    // 错误 owner 不能 confirm_legacy_binding。
+    assert!(store
+        .confirm_legacy_binding(id, wrong_owner, t1.clone(), Some(1))
+        .is_err());
+    // 正确 confirm。
+    store
+        .confirm_legacy_binding(id, owner, t1.clone(), Some(10))
+        .expect("confirm ok");
+    assert_eq!(
+        store.binding_of(id),
+        Some(HostBinding::confirmed(owner, t1, Some(10)).unwrap())
+    );
+    // 已确认不能再次 confirm_legacy_binding。
+    assert!(store
+        .confirm_legacy_binding(id, owner, t2.clone(), Some(20))
+        .is_err());
+    // 错误 owner 不能 rebind。
+    assert!(store
+        .rebind_target(id, wrong_owner, t2.clone(), Some(20))
+        .is_err());
+    // 正确 rebind。
+    store
+        .rebind_target(id, owner, t2.clone(), Some(30))
+        .expect("rebind ok");
+    assert_eq!(
+        store.binding_of(id),
+        Some(HostBinding::confirmed(owner, t2, Some(30)).unwrap())
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C11: `restore_binding` 与 `restore_document` 完整恢复且拒绝非法快照。
+#[test]
+fn c11_restore_binding_and_invalid_restore_document() {
+    let dir = temp_dir("c11-restore");
+    let path = dir.join("vault.json");
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+    let cred = sample_password(Uuid::new_v4());
+    let id = cred.id;
+    let owner = Uuid::new_v4();
+    let target = sample_target("10.0.0.8", 22, "ops");
+    let binding = HostBinding::confirmed(owner, target.clone(), Some(55)).unwrap();
+
+    store.add(cred).expect("add");
+    store.restore_binding(id, binding.clone()).expect("restore binding");
+    assert!(store.is_host_owned(id));
+    assert_eq!(store.binding_of(id), Some(binding));
+
+    // 非法绑定（Confirmed 无 target）拒绝且不改内存。
+    let mut bad_bindings = HashMap::new();
+    bad_bindings.insert(
+        id,
+        HostBinding {
+            owner_bookmark_id: owner,
+            target: None,
+            state: HostBindingState::Confirmed,
+            confirmed_at_unix_ms: None,
+        },
+    );
+    let err = store
+        .restore_document(Vec::new(), bad_bindings, BTreeSet::new())
+        .expect_err("confirmed without target rejected");
+    assert_eq!(err.to_string(), format!("credential vault is corrupt: {PAYLOAD_PARSE_FAILED}"));
+    assert_eq!(store.all().len(), 1, "failed restore must not alter memory");
+    assert_eq!(store.binding_of(id).and_then(|b| b.target), Some(target));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C12: `VaultDocument::disk_matches_memory` 比较完整绑定与 `host_owned` 集合。
+#[test]
+fn c12_disk_matches_memory_compares_full_binding_and_markers() {
+    let dir = temp_dir("c12-disk-match");
+    let path = dir.join("vault.json");
+    let cred = sample_password(Uuid::new_v4());
+    let id = cred.id;
+    let owner = Uuid::new_v4();
+    let target = sample_target("10.0.0.8", 22, "ops");
+
+    let store = CredentialStore::create(&path, MASTER).expect("create");
+    store
+        .add_host_owned(cred, owner, target.clone(), Some(100))
+        .expect("add");
+    let (credentials, bindings, markers) = store.document_snapshot();
+    let matching = VaultDocument {
+        schema_version: VAULT_SCHEMA_VERSION,
+        credentials: credentials.clone(),
+        host_bindings: bindings.clone(),
+        host_owned: markers.clone(),
+    };
+    assert!(matching.disk_matches_memory(&store));
+
+    // target 不同 → 不一致。
+    let mut diff_target = bindings.clone();
+    diff_target.insert(
+        id,
+        HostBinding::confirmed(owner, sample_target("10.0.0.9", 22, "ops"), Some(100)).unwrap(),
+    );
+    assert!(
+        !VaultDocument {
+            schema_version: 2,
+            credentials: credentials.clone(),
+            host_bindings: diff_target,
+            host_owned: markers.clone(),
+        }
+        .disk_matches_memory(&store)
+    );
+
+    // state 不同 → 不一致。
+    let mut diff_state = bindings.clone();
+    diff_state.insert(id, HostBinding::legacy(owner));
+    assert!(
+        !VaultDocument {
+            schema_version: 2,
+            credentials: credentials.clone(),
+            host_bindings: diff_state,
+            host_owned: markers.clone(),
+        }
+        .disk_matches_memory(&store)
+    );
+
+    // confirmed_at 不同 → 不一致。
+    let mut diff_ts = bindings.clone();
+    diff_ts.insert(id, HostBinding::confirmed(owner, target, Some(999)).unwrap());
+    assert!(
+        !VaultDocument {
+            schema_version: 2,
+            credentials: credentials.clone(),
+            host_bindings: diff_ts,
+            host_owned: markers.clone(),
+        }
+        .disk_matches_memory(&store)
+    );
+
+    // host_owned 集合不同（多出/缺少 marker）→ 不一致。
+    // 注：序列化失败分支（serde_json::to_vec 返回 Err）在有效 Rust Credential 类型上不可注入，
+    // 已在 VaultDocument::disk_matches_memory 的 `(Ok, Ok) => ..., _ => false` 分支按 fail closed 实现。
+    let mut extra_marker = markers.clone();
+    extra_marker.insert(Uuid::new_v4());
+    assert!(
+        !VaultDocument {
+            schema_version: 2,
+            credentials: credentials.clone(),
+            host_bindings: bindings.clone(),
+            host_owned: extra_marker,
+        }
+        .disk_matches_memory(&store)
+    );
+    assert!(
+        !VaultDocument {
+            schema_version: 2,
+            credentials,
+            host_bindings: bindings,
+            host_owned: BTreeSet::new(),
+        }
+        .disk_matches_memory(&store)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C13: 首次 v2 保存备份（含共享凭证保存触发 v1→v2）、冲突追加 `-<n>`、
+/// 备份失败中止且 v1 不变、二次保存不重复备份。
+#[test]
+fn c13_upgrade_backup_conflict_suffix_failure_abort_and_single_shot() {
+    let dir = temp_dir("c13-backup");
+    let path = dir.join("vault.json");
+    let shared_id = Uuid::new_v4();
+    let v1 = serde_json::json!({
+        "schema_version": 1,
+        "credentials": [{
+            "id": shared_id,
+            "name": "shared-only",
+            "kind": { "Password": { "secret": [9, 8, 7] } }
+        }]
+    });
+    write_age_doc(&path, MASTER, &v1);
+    let original = fs::read(&path).expect("read original v1");
+
+    // 无关共享凭证添加保存同样触发 v1→v2 备份与升级。
+    let store = CredentialStore::open(&path, MASTER).expect("open v1");
+    assert!(store.upgrade_pending());
+    store.add(sample_password(Uuid::new_v4())).expect("add shared");
+    store.save().expect("save upgrades");
+    assert_eq!(store.loaded_schema_version(), 2);
+    assert!(!store.upgrade_pending());
+    let backups = sec1_backups(&dir, "vault.json");
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read(dir.join(&backups[0])).expect("backup content"), original);
+
+    // 二次保存不再创建备份。
+    store.add(sample_password(Uuid::new_v4())).expect("add another");
+    store.save().expect("second save");
+    assert_eq!(sec1_backups(&dir, "vault.json").len(), 1);
+
+    // 备份写入失败：真实走过 create_new -> 写入半截 -> remove_file 清理，原 v1 不变且 backup_done=false。
+    let fail_dir = temp_dir("c13-backup-write-fail");
+    let fail_path = fail_dir.join("vault.json");
+    write_age_doc(&fail_path, MASTER, &v1);
+    let fail_orig = fs::read(&fail_path).expect("read fail v1");
+    let done = AtomicBool::new(false);
+    let err = ensure_v2_upgrade_backup_with(&fail_path, 1, &done, |file, _bytes| {
+        file.write_all(b"partial-sec1-backup")?;
+        Err(std::io::Error::other("simulated backup io failure"))
+    })
+    .expect_err("backup write failure must abort");
+    assert!(matches!(err, CredError::Io(_)), "got {err:?}");
+    assert!(!done.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(fs::read(&fail_path).expect("read v1 after"), fail_orig);
+    assert!(
+        sec1_backups(&fail_dir, "vault.json").is_empty(),
+        "partial bak-sec1-* file must be removed"
+    );
+    let _ = fs::remove_dir_all(&fail_dir);
+
+    // 真实 store.save() 读取 v1 原文件失败：中止保存且保持 loaded_schema_version=1 / upgrade_pending=true。
+    let missing_store_dir = temp_dir("c13-save-missing-v1");
+    let missing_v1_path = missing_store_dir.join("vault.json");
+    write_age_doc(&missing_v1_path, MASTER, &v1);
+    let missing_store = CredentialStore::open(&missing_v1_path, MASTER).expect("open v1");
+    fs::remove_file(&missing_v1_path).expect("simulate unreadable/missing source");
+    assert!(missing_store.save().is_err());
+    assert_eq!(missing_store.loaded_schema_version(), 1);
+    assert!(missing_store.upgrade_pending());
+    assert!(sec1_backups(&missing_store_dir, "vault.json").is_empty());
+    let _ = fs::remove_dir_all(&missing_store_dir);
+
+    // 备份失败中止保存且 v1 原文件不变（使用不存在文件触发 read 失败）。
+    let missing_path = dir.join("nonexistent-v1.json");
+    let done = AtomicBool::new(false);
+    assert!(ensure_v2_upgrade_backup(&missing_path, 1, &done).is_err());
+    assert!(!done.load(std::sync::atomic::Ordering::Acquire));
+
+    // 同毫秒冲突追加 `-1`。
+    let conflict_path = dir.join("conflict.json");
+    fs::write(&conflict_path, b"orig-v1").expect("seed conflict source");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    // 预置若干连续毫秒的占位文件确保命中冲突后缀分支。
+    for offset in 0..50 {
+        let p = dir.join(format!("conflict.json.bak-sec1-{}", now_ms + offset));
+        fs::write(&p, b"preexisting").expect("seed colliding backup");
+    }
+    let done = AtomicBool::new(false);
+    ensure_v2_upgrade_backup(&conflict_path, 1, &done).expect("conflict handled with suffix");
+    assert!(done.load(std::sync::atomic::Ordering::Acquire));
+    let suffixed: Vec<String> = sec1_backups(&dir, "conflict.json")
+        .into_iter()
+        .filter(|name| fs::read(dir.join(name)).ok().as_deref() == Some(b"orig-v1"))
+        .collect();
+    assert_eq!(suffixed.len(), 1, "backup written with unique suffix: {suffixed:?}");
+    assert!(suffixed[0].ends_with("-1"), "expected -1 suffix, got {}", suffixed[0]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C14: 机器信封 v2 × 载荷 v1 与信封 v2 × 载荷 v2 往返与升级。
+#[cfg(windows)]
+#[test]
+fn c14_machine_envelope_v2_with_payload_v1_and_v2() {
+    let dir = temp_dir("c14-machine-v1-v2");
+    let path = dir.join("vault.json");
+    let cred_id = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    write_machine_doc(
+        &path,
+        &serde_json::json!({
+            "schema_version": 1,
+            "credentials": [{
+                "id": cred_id,
+                "name": "m-legacy",
+                "kind": { "Password": { "secret": [4, 5, 6] } }
+            }],
+            "host_bindings": { cred_id.to_string(): owner.to_string() }
+        }),
+    );
+
+    let store = CredentialStore::open_machine(&path).expect("open machine envelope v2 / payload v1");
+    assert_eq!(store.loaded_schema_version(), 1);
+    assert!(store.upgrade_pending());
+    assert_eq!(
+        store.binding_of(cred_id).expect("legacy binding").state,
+        HostBindingState::LegacyUnconfirmed
+    );
+    store.save().expect("upgrade machine vault payload to v2");
+    assert_eq!(store.loaded_schema_version(), 2);
+    assert!(!store.upgrade_pending());
+    assert_eq!(sec1_backups(&dir, "vault.json").len(), 1);
+
+    let reopened = CredentialStore::open_machine(&path).expect("reopen upgraded machine vault");
+    assert_eq!(reopened.loaded_schema_version(), 2);
+    assert!(reopened.is_host_owned(cred_id));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C15: `change_master`/`set_master`/`remove_master` 在 v1 上触发备份、归一并保留完整绑定。
+#[cfg(windows)]
+#[test]
+fn c15_master_transitions_backup_normalize_and_preserve_bindings() {
+    let dir = temp_dir("c15-transitions");
+    let path = dir.join("vault.json");
+    let cred_id = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    write_age_doc(
+        &path,
+        MASTER,
+        &serde_json::json!({
+            "schema_version": 1,
+            "credentials": [{
+                "id": cred_id,
+                "name": "v1-owned",
+                "kind": { "Password": { "secret": [1, 2, 3, 4] } }
+            }],
+            "host_bindings": { cred_id.to_string(): owner.to_string() }
+        }),
+    );
+
+    let store = CredentialStore::open(&path, MASTER).expect("open v1");
+    store.change_master(MASTER, ROTATED).expect("change_master upgrades v1");
+    assert_eq!(sec1_backups(&dir, "vault.json").len(), 1);
+    assert_eq!(store.loaded_schema_version(), 2);
+    assert!(store.is_host_owned(cred_id));
+
+    store.remove_master(ROTATED).expect("remove_master keeps binding");
+    store.set_master(MASTER).expect("set_master keeps binding");
+    let reopened = CredentialStore::open(&path, MASTER).expect("reopen");
+    assert_eq!(reopened.owner_of(cred_id), Some(owner));
+    assert!(reopened.host_owned_snapshot().contains(&cred_id));
+    assert_eq!(
+        reopened.binding_of(cred_id).expect("binding").state,
+        HostBindingState::LegacyUnconfirmed
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C15 补充：从 v1 机器库直接 `set_master` 触发强制备份、并集归一并保留绑定。
+#[cfg(windows)]
+#[test]
+fn c15_v1_machine_set_master_triggers_backup_and_normalizes() {
+    let dir = temp_dir("c15-v1-machine-set-master");
+    let path = dir.join("vault.json");
+    let cred_id = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    write_machine_doc(
+        &path,
+        &serde_json::json!({
+            "schema_version": 1,
+            "credentials": [{
+                "id": cred_id,
+                "name": "v1-machine-owned",
+                "kind": { "Password": { "secret": [7, 8, 9] } }
+            }],
+            "host_bindings": { cred_id.to_string(): owner.to_string() }
+        }),
+    );
+    let original_v1 = fs::read(&path).expect("read original v1 machine vault");
+
+    let store = CredentialStore::open_machine(&path).expect("open v1 machine");
+    assert_eq!(store.loaded_schema_version(), 1);
+    assert!(store.upgrade_pending());
+    store.set_master(ROTATED).expect("set_master directly upgrades v1 machine");
+
+    let backups = sec1_backups(&dir, "vault.json");
+    assert_eq!(backups.len(), 1, "set_master on v1 must create bak-sec1-*");
+    assert_eq!(fs::read(dir.join(&backups[0])).expect("read backup"), original_v1);
+    assert_eq!(store.loaded_schema_version(), 2);
+    assert!(!store.upgrade_pending());
+    assert!(store.host_owned_snapshot().contains(&cred_id));
+
+    let reopened = CredentialStore::open(&path, ROTATED).expect("reopen passphrase v2");
+    assert_eq!(reopened.loaded_schema_version(), 2);
+    assert!(reopened.host_owned_snapshot().contains(&cred_id));
+    assert_eq!(reopened.owner_of(cred_id), Some(owner));
+    assert_eq!(
+        reopened.binding_of(cred_id).expect("binding").state,
+        HostBindingState::LegacyUnconfirmed
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C15 补充：从 v1 口令库直接 `remove_master` 触发强制备份、并集归一并保留绑定。
+#[cfg(windows)]
+#[test]
+fn c15_v1_passphrase_remove_master_triggers_backup_and_normalizes() {
+    let dir = temp_dir("c15-v1-pass-remove-master");
+    let path = dir.join("vault.json");
+    let cred_id = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    write_age_doc(
+        &path,
+        MASTER,
+        &serde_json::json!({
+            "schema_version": 1,
+            "credentials": [{
+                "id": cred_id,
+                "name": "v1-pass-owned",
+                "kind": { "Password": { "secret": [3, 4, 5] } }
+            }],
+            "host_bindings": { cred_id.to_string(): owner.to_string() }
+        }),
+    );
+    let original_v1 = fs::read(&path).expect("read original v1 passphrase vault");
+
+    let store = CredentialStore::open(&path, MASTER).expect("open v1 passphrase");
+    assert_eq!(store.loaded_schema_version(), 1);
+    assert!(store.upgrade_pending());
+    store
+        .remove_master(MASTER)
+        .expect("remove_master directly upgrades v1 passphrase");
+
+    let backups = sec1_backups(&dir, "vault.json");
+    assert_eq!(backups.len(), 1, "remove_master on v1 must create bak-sec1-*");
+    assert_eq!(fs::read(dir.join(&backups[0])).expect("read backup"), original_v1);
+    assert_eq!(store.loaded_schema_version(), 2);
+    assert!(!store.upgrade_pending());
+    assert!(store.host_owned_snapshot().contains(&cred_id));
+
+    let reopened = CredentialStore::open_machine(&path).expect("reopen machine v2");
+    assert_eq!(reopened.loaded_schema_version(), 2);
+    assert!(reopened.host_owned_snapshot().contains(&cred_id));
+    assert_eq!(reopened.owner_of(cred_id), Some(owner));
+    assert_eq!(
+        reopened.binding_of(cred_id).expect("binding").state,
+        HostBindingState::LegacyUnconfirmed
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// C16: `host_owned` 标记：v2 往返保留、marker-only 为 missing、binding-only 归一补 marker、`delete` 同时移除。
+#[test]
+fn c16_host_owned_marker_semantics() {
+    let dir = temp_dir("c16-markers");
+    let path = dir.join("vault.json");
+    let missing_cred = sample_password(Uuid::new_v4());
+    let missing_id = missing_cred.id;
+    let binding_only_cred = sample_password(Uuid::new_v4());
+    let binding_only_id = binding_only_cred.id;
+    let owner = Uuid::new_v4();
+
+    write_age_doc(
+        &path,
+        MASTER,
+        &serde_json::json!({
+            "schema_version": 2,
+            "credentials": [missing_cred, binding_only_cred],
+            "host_owned": [missing_id],
+            "host_bindings": {
+                binding_only_id.to_string(): {
+                    "owner_bookmark_id": owner,
+                    "state": "legacy_unconfirmed"
+                }
+            }
+        }),
+    );
+
+    let store = CredentialStore::open(&path, MASTER).expect("open");
+    // marker-only → is_host_owned=true, binding_of=None (missing)。
+    assert!(store.is_host_owned(missing_id));
+    assert_eq!(store.binding_of(missing_id), None);
+    // binding-only → 归一补 marker。
+    assert!(store.is_host_owned(binding_only_id));
+    assert!(store.host_owned_snapshot().contains(&binding_only_id));
+
+    // delete 同时移除 marker 与 binding。
+    assert!(store.delete(missing_id).expect("delete missing"));
+    assert!(!store.is_host_owned(missing_id));
+    assert!(store.delete(binding_only_id).expect("delete binding-only"));
+    assert!(!store.is_host_owned(binding_only_id));
+    assert!(store.host_owned_snapshot().is_empty());
+    assert!(store.bindings_snapshot().is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
