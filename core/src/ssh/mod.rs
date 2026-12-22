@@ -31,21 +31,205 @@ pub use sftp::{source_fingerprint, RemoteEntry, SftpSession, TransferFingerprint
 /// 通道消息类型（`russh::Channel` 的 `wait` 流产出）；从 ssh 模块重导出，
 /// 供终端层与测试使用而不必直接依赖 russh 路径。
 pub use russh::ChannelMsg;
+/// 服务器发起通道的拒绝原因枚举；供上层远程转发回调使用。
+pub use russh::ChannelOpenFailure;
+/// 服务器发起通道的应答句柄；供上层远程转发回调使用。
+pub use russh::client::ChannelOpenHandle;
 
 /// Ssh 会话通道读写半的类型别名（`SshSession::shell_channel` 返回的通道经
 /// `split` 产出读半/写半；读半由事件泵私有，写半供 write/resize/close 使用）。
 /// 以别名重导出使会话服务（Task 8）无需直接依赖 russh。
 pub type SshChannelReadHalf = russh::ChannelReadHalf;
 pub type SshChannelWriteHalf = russh::ChannelWriteHalf<russh::client::Msg>;
+/// SSH 转发通道的 `AsyncRead + AsyncWrite` 流类型别名。
+pub type SshChannelStream = russh::ChannelStream<russh::client::Msg>;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use russh::client::{self, Handle};
 use russh::keys::PublicKeyOrCertificate;
 use zeroize::Zeroizing;
 
 use crate::credentials::CredentialKind;
+
+/// 未请求服务端主动通道拒绝告警的限频汇总窗口。
+const REJECT_WARN_WINDOW: Duration = Duration::from_secs(60);
+
+/// 服务端通过 `forwarded-tcpip` 发起且已命中活跃注册表的连接请求。
+///
+/// `reply` 若在未调用 `accept`/`reject` 前被 drop，russh 会自动发送
+/// `ChannelOpenFailure::AdministrativelyProhibited`。
+pub struct ForwardedTcpIpRequest {
+    pub channel: russh::Channel<russh::client::Msg>,
+    pub reply: ChannelOpenHandle,
+    pub connected_address: String,
+    pub connected_port: u16,
+    pub originator_address: String,
+    pub originator_port: u32,
+}
+
+/// 活跃 `forwarded-tcpip` 注册表回调：必须在回调内保持非阻塞（通常仅做
+/// `try_acquire_owned` 与 `tokio::spawn`），不得直接执行拨号或阻塞 IO。
+pub type ForwardedTcpIpCallback = Arc<dyn Fn(ForwardedTcpIpRequest) + Send + Sync>;
+
+#[derive(Default)]
+struct RejectLogWindow {
+    window_started: Option<Instant>,
+    suppressed: u64,
+}
+
+/// 每会话专属的 `forwarded-tcpip` 活跃转发注册表（默认空，fail-closed）。
+///
+/// 内部使用 `std::sync::Mutex`，仅在内存中做查表/增删与 `Arc::clone`，
+/// **绝不**跨越 `.await` 持锁。同时内置按通道类型分桶的 60s 限频告警状态，
+/// 防止恶意服务端刷通道打爆日志。
+#[derive(Default)]
+pub struct ForwardedTcpIpRegistry {
+    entries: Mutex<HashMap<(String, u16), ForwardedTcpIpCallback>>,
+    reject_logs: Mutex<HashMap<&'static str, RejectLogWindow>>,
+}
+
+impl fmt::Debug for ForwardedTcpIpRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        f.debug_struct("ForwardedTcpIpRegistry")
+            .field("active_forwards", &len)
+            .finish()
+    }
+}
+
+impl ForwardedTcpIpRegistry {
+    /// 创建一个空的 fail-closed 注册表。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn normalize_key(bind_host: &str, bind_port: u16) -> (String, u16) {
+        (bind_host.trim().to_ascii_lowercase(), bind_port)
+    }
+
+    /// 原子检查并注册 `(bind_host.trim().to_ascii_lowercase(), bind_port)`。
+    ///
+    /// 若该键已被占用，立即返回 `false` 且绝不覆盖既有回调。
+    pub fn try_register(
+        &self,
+        bind_host: &str,
+        bind_port: u16,
+        callback: ForwardedTcpIpCallback,
+    ) -> bool {
+        let key = Self::normalize_key(bind_host, bind_port);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let std::collections::hash_map::Entry::Vacant(slot) = guard.entry(key) {
+            slot.insert(callback);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 移除指定 `(bind_host, bind_port)` 的活跃注册项；存在并移除时返回 `true`。
+    pub fn unregister(&self, bind_host: &str, bind_port: u16) -> bool {
+        let key = Self::normalize_key(bind_host, bind_port);
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+            .is_some()
+    }
+
+    /// 按精确规范化键查找回调（锁内仅 `Arc::clone`，不跨 `.await`）。
+    pub fn get(&self, bind_host: &str, bind_port: u16) -> Option<ForwardedTcpIpCallback> {
+        let key = Self::normalize_key(bind_host, bind_port);
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    /// 清空全部活跃注册项。
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// 当前已注册的活跃转发条数。
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// 注册表是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 限频记录指定类型的未请求通道拒绝事件。
+    ///
+    /// 返回 `Some(suppressed)` 表示调用方应立即输出 warn（其中 `suppressed`
+    /// 为上一 60s 窗口内被抑制的次数）；返回 `None` 表示本次处于窗口内已被合并。
+    pub fn check_reject_log_at(&self, kind: &'static str, now: Instant) -> Option<u64> {
+        let mut guard = self.reject_logs.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.entry(kind).or_default();
+        match state.window_started {
+            None => {
+                state.window_started = Some(now);
+                state.suppressed = 0;
+                Some(0)
+            }
+            Some(started) if now.duration_since(started) >= REJECT_WARN_WINDOW => {
+                let suppressed = state.suppressed;
+                state.window_started = Some(now);
+                state.suppressed = 0;
+                Some(suppressed)
+            }
+            Some(_) => {
+                state.suppressed = state.suppressed.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    fn warn_rejected<F: FnOnce() -> String>(&self, kind: &'static str, make_detail: F) {
+        if let Some(suppressed) = self.check_reject_log_at(kind, Instant::now()) {
+            let detail = make_detail();
+            if suppressed > 0 {
+                log::warn!(
+                    "rejected unsolicited ssh channel kind={kind} detail={detail} suppressed_prev_window={suppressed}"
+                );
+            } else {
+                log::warn!(
+                    "rejected unsolicited ssh channel kind={kind} detail={detail}"
+                );
+            }
+        }
+    }
+}
+
+/// 过滤日志字段中的控制/Bidi/零宽字符并限制长度，防止恶意服务端注入日志。
+fn sanitize_log_field(value: &str) -> String {
+    const MAX_LEN: usize = 128;
+    let mut out = String::with_capacity(value.len().min(MAX_LEN));
+    for ch in value.chars().take(MAX_LEN) {
+        if crate::credential_target::is_forbidden_target_char(ch) || ch.is_control() {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 /// SSH 连接配置与认证材料。
 #[derive(Clone)]
@@ -140,7 +324,8 @@ fn apply_tcp_keepalive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
     socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
-/// russh 客户端回调：主机指纹校验走 [`hostkeys`] 策略。
+/// russh 客户端回调：主机指纹校验走 [`hostkeys`] 策略；全部 7 个
+/// 默认 accept 的服务端主动开通道回调均显式覆写为 fail-closed。
 struct SessionHandler {
     host: String,
     port: u16,
@@ -148,7 +333,16 @@ struct SessionHandler {
     /// 握手校验通过时记录服务器出示指纹（供已建立态图签显示；E2 顺手①
     /// 避免会话建立后二次读盘导致清除/重建窗口下显示"—"）。
     verified_fingerprint: Arc<Mutex<Option<String>>>,
+    /// 本会话专属的 `forwarded-tcpip` 活跃注册表（初始为空，默认拒绝）。
+    forwarded_registry: Arc<ForwardedTcpIpRegistry>,
 }
+
+// 编译期确认 `russh::client::Handle<SessionHandler>` 满足 `Send + Sync`：
+// 满足时 `SshTunnelClient` 直接持有 `Arc<Handle<SessionHandler>>` 实现无锁并发。
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<Handle<SessionHandler>>;
+};
 
 impl client::Handler for SessionHandler {
     type Error = SshError;
@@ -168,6 +362,159 @@ impl client::Handler for SessionHandler {
                 Some(hostkeys::fingerprint_of(server_public_key));
         }
         Ok(accepted)
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), SshError> {
+        let Some(port) = u16::try_from(connected_port).ok().filter(|&p| p != 0) else {
+            self.forwarded_registry.warn_rejected("forwarded_tcpip", || {
+                format!(
+                    "addr={} port={connected_port} reason=invalid_port",
+                    sanitize_log_field(connected_address)
+                )
+            });
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        let Some(callback) = self.forwarded_registry.get(connected_address, port) else {
+            self.forwarded_registry.warn_rejected("forwarded_tcpip", || {
+                format!(
+                    "addr={} port={port} reason=unregistered",
+                    sanitize_log_field(connected_address)
+                )
+            });
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        let request = ForwardedTcpIpRequest {
+            channel,
+            reply,
+            connected_address: connected_address.to_string(),
+            connected_port: port,
+            originator_address: originator_address.to_string(),
+            originator_port,
+        };
+        // 不阻塞 russh 事件循环：将回调调度到独立异步任务中执行。
+        tokio::spawn(async move {
+            callback(request);
+        });
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        _channel: russh::Channel<russh::client::Msg>,
+        socket_path: &str,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), SshError> {
+        self.forwarded_registry
+            .warn_rejected("forwarded_streamlocal", || {
+                format!("socket={}", sanitize_log_field(socket_path))
+            });
+        reply
+            .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _channel: russh::Channel<russh::client::Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), SshError> {
+        self.forwarded_registry
+            .warn_rejected("agent_forward", || String::from("unsolicited"));
+        reply
+            .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_session(
+        &mut self,
+        _channel: russh::Channel<russh::client::Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), SshError> {
+        self.forwarded_registry
+            .warn_rejected("session", || String::from("unsolicited"));
+        reply
+            .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_direct_tcpip(
+        &mut self,
+        _channel: russh::Channel<russh::client::Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), SshError> {
+        self.forwarded_registry.warn_rejected("direct_tcpip", || {
+            format!(
+                "host={} port={port_to_connect}",
+                sanitize_log_field(host_to_connect)
+            )
+        });
+        reply
+            .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_direct_streamlocal(
+        &mut self,
+        _channel: russh::Channel<russh::client::Msg>,
+        socket_path: &str,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), SshError> {
+        self.forwarded_registry
+            .warn_rejected("direct_streamlocal", || {
+                format!("socket={}", sanitize_log_field(socket_path))
+            });
+        reply
+            .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        _channel: russh::Channel<russh::client::Msg>,
+        originator_address: &str,
+        originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), SshError> {
+        self.forwarded_registry.warn_rejected("x11", || {
+            format!(
+                "originator={} port={originator_port}",
+                sanitize_log_field(originator_address)
+            )
+        });
+        reply
+            .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
     }
 }
 
@@ -203,12 +550,109 @@ impl ConnectStage {
 /// 调用，实现体必须轻量（只做转发/记录，不做阻塞工作）。
 pub type ConnectProgress = Arc<dyn Fn(ConnectStage, u64) + Send + Sync>;
 
+/// SSH 隧道协议原语客户端（轻量可 `Clone`，与 [`SshSession`] 共享底层 `Handle` 与注册表）。
+///
+/// 因 `russh::client::Handle<SessionHandler>` 满足 `Send + Sync`，所有操作均无锁并发
+/// 执行：挂起的 `direct-tcpip` 打开绝不会阻塞 `disconnect()` 或 SFTP 操作。
+#[derive(Clone)]
+pub struct SshTunnelClient {
+    handle: Arc<Handle<SessionHandler>>,
+    forwarded_registry: Arc<ForwardedTcpIpRegistry>,
+}
+
+impl fmt::Debug for SshTunnelClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshTunnelClient")
+            .field("closed", &self.handle.is_closed())
+            .field("registered_forwards", &self.forwarded_registry.len())
+            .finish()
+    }
+}
+
+impl SshTunnelClient {
+    /// 打开一条 `direct-tcpip` 转发通道并返回 `AsyncRead + AsyncWrite` 流。
+    ///
+    /// 调用 russh 前统一对 `target_host` 与 `originator_addr` 执行 `.trim()` 归一化。
+    pub async fn open_direct_tcpip(
+        &self,
+        target_host: &str,
+        target_port: u16,
+        originator_addr: &str,
+        originator_port: u16,
+    ) -> Result<SshChannelStream, SshError> {
+        let host = target_host.trim();
+        let originator = originator_addr.trim();
+        let channel = self
+            .handle
+            .channel_open_direct_tcpip(
+                host,
+                u32::from(target_port),
+                originator,
+                u32::from(originator_port),
+            )
+            .await?;
+        Ok(channel.into_stream())
+    }
+
+    /// 请求服务器开启远程端口转发（`tcpip-forward`）。
+    ///
+    /// - 调用 russh 前对 `bind_host` 执行 `.trim()` 归一化。
+    /// - `bind_port == 0` 时返回服务器实际分配的端口（校验在 `1..=65535`）；
+    /// - `bind_port > 0` 时返回 `bind_port`；服务器拒绝时返回 `Err`。
+    pub async fn tcpip_forward(&self, bind_host: &str, bind_port: u16) -> Result<u16, SshError> {
+        let host = bind_host.trim();
+        let assigned = self
+            .handle
+            .tcpip_forward(host, u32::from(bind_port))
+            .await?;
+        if bind_port == 0 {
+            u16::try_from(assigned)
+                .ok()
+                .filter(|&port| port != 0)
+                .ok_or_else(|| {
+                    SshError::Connect(format!(
+                        "server returned invalid assigned forward port: {assigned}"
+                    ))
+                })
+        } else {
+            Ok(bind_port)
+        }
+    }
+
+    /// 请求服务器取消远程端口转发（`cancel-tcpip-forward`）。
+    ///
+    /// 调用 russh 前对 `bind_host` 执行 `.trim()` 归一化。
+    pub async fn cancel_tcpip_forward(
+        &self,
+        bind_host: &str,
+        bind_port: u16,
+    ) -> Result<(), SshError> {
+        let host = bind_host.trim();
+        self.handle
+            .cancel_tcpip_forward(host, u32::from(bind_port))
+            .await?;
+        Ok(())
+    }
+
+    /// 底层 SSH 连接是否已关闭。
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+
+    /// 获取本会话专属的 `forwarded-tcpip` 活跃注册表（默认为空，fail-closed）。
+    pub fn forwarded_registry(&self) -> Arc<ForwardedTcpIpRegistry> {
+        Arc::clone(&self.forwarded_registry)
+    }
+}
+
 /// 一条已认证的 SSH 会话。
 ///
 /// 由 [`SshSession::connect`] 建立；句柄持有连接的通道，丢弃前应显式
 /// [`SshSession::disconnect`]（丢弃句柄也会令底层会话任务退出并关闭连接）。
 pub struct SshSession {
-    handle: Handle<SessionHandler>,
+    handle: Arc<Handle<SessionHandler>>,
+    /// 本会话专属的 `forwarded-tcpip` 活跃注册表（初始为空，默认拒绝）。
+    forwarded_registry: Arc<ForwardedTcpIpRegistry>,
     /// 握手校验通过时服务器出示的指纹（已建立态图签显示用，不二次读盘）。
     verified_fingerprint: Option<String>,
 }
@@ -227,6 +671,14 @@ impl SshSession {
     /// 供上层"已建立"态图签直接展示，不依赖 known_hosts 二次读盘。
     pub fn verified_fingerprint(&self) -> Option<&str> {
         self.verified_fingerprint.as_deref()
+    }
+
+    /// 获取可跨任务无锁并发使用的隧道协议原语客户端。
+    pub fn tunnel_client(&self) -> SshTunnelClient {
+        SshTunnelClient {
+            handle: Arc::clone(&self.handle),
+            forwarded_registry: Arc::clone(&self.forwarded_registry),
+        }
     }
 
     /// 连接服务器并完成主机指纹校验与认证。
@@ -272,11 +724,13 @@ impl SshSession {
         // 握手：SSH 版本交换 + KEX + 主机指纹校验（SessionHandler 内）。
         let start = std::time::Instant::now();
         let verified_fingerprint = Arc::new(Mutex::new(None));
+        let forwarded_registry = Arc::new(ForwardedTcpIpRegistry::new());
         let handler = SessionHandler {
             host: cfg.host.clone(),
             port: cfg.port,
             confirm: host_key_confirm,
             verified_fingerprint: Arc::clone(&verified_fingerprint),
+            forwarded_registry: Arc::clone(&forwarded_registry),
         };
         let mut handle = client::connect_stream(Arc::new(client_config()), stream, handler).await?;
         if let Some(progress) = progress {
@@ -290,7 +744,8 @@ impl SshSession {
             progress(ConnectStage::Auth, start.elapsed().as_millis() as u64);
         }
         Ok(Self {
-            handle,
+            handle: Arc::new(handle),
+            forwarded_registry,
             verified_fingerprint: verified_fingerprint
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -318,15 +773,18 @@ impl SshSession {
             );
         }
         let verified_fingerprint = Arc::new(Mutex::new(None));
+        let forwarded_registry = Arc::new(ForwardedTcpIpRegistry::new());
         let handler = SessionHandler {
             host: cfg.host.clone(),
             port: cfg.port,
             confirm: host_key_confirm,
             verified_fingerprint: Arc::clone(&verified_fingerprint),
+            forwarded_registry: Arc::clone(&forwarded_registry),
         };
         let handle = client::connect_stream(Arc::new(client_config()), stream, handler).await?;
         Ok(Self {
-            handle,
+            handle: Arc::new(handle),
+            forwarded_registry,
             verified_fingerprint: verified_fingerprint
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

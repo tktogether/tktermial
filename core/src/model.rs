@@ -168,7 +168,7 @@ fn validate_tunnel_rule(position: usize, rule: &TunnelRule) -> Result<(), String
                     "bind_port 必须在 1–65535 之间",
                 ));
             }
-            if !rule.target_host.trim().is_empty() {
+            if !rule.target_host.is_empty() {
                 return Err(tunnel_rule_error(position, rule, "target_host 必须为空"));
             }
             if rule.target_port != 0 {
@@ -190,7 +190,8 @@ fn validate_tunnel_rule(position: usize, rule: &TunnelRule) -> Result<(), String
     Ok(())
 }
 
-/// 校验主机字段并返回 trim 后的值：非空、长度不超过 255 个字符。
+/// 校验主机字段并返回 trim 后的值：非空、Unicode/UTF-16 长度不超过 255、
+/// 不含禁用控制/Bidi/零宽字符、trim 后不含内部空白。
 fn checked_tunnel_host<'a>(
     position: usize,
     rule: &TunnelRule,
@@ -205,18 +206,37 @@ fn checked_tunnel_host<'a>(
             &format!("{field} 不能为空"),
         ));
     }
-    if trimmed.chars().count() > MAX_TUNNEL_HOST_CHARS {
+    if trimmed.chars().count() > MAX_TUNNEL_HOST_CHARS
+        || trimmed.encode_utf16().count() > MAX_TUNNEL_HOST_CHARS
+    {
         return Err(tunnel_rule_error(
             position,
             rule,
             &format!("{field} 超过 {MAX_TUNNEL_HOST_CHARS} 个字符"),
         ));
     }
+    if value
+        .chars()
+        .any(crate::credential_target::is_forbidden_target_char)
+    {
+        return Err(tunnel_rule_error(
+            position,
+            rule,
+            &format!("{field} 包含非法控制字符"),
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(tunnel_rule_error(
+            position,
+            rule,
+            &format!("{field} 不能包含空白字符"),
+        ));
+    }
     Ok(trimmed)
 }
 
 fn is_loopback_tunnel_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "::1" | "localhost")
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
 }
 
 fn tunnel_rule_error(position: usize, rule: &TunnelRule, message: &str) -> String {
@@ -441,7 +461,96 @@ mod tunnel_tests {
 
         let mut blank_target = dynamic_rule();
         blank_target.target_host = String::from("  ");
-        assert_ok(&[blank_target]);
+        let err = assert_err(&[blank_target]);
+        assert!(err.contains("target_host"), "error names field: {err}");
+        assert!(err.contains("必须为空"), "error states empty target: {err}");
+    }
+
+    #[test]
+    fn loopback_host_case_insensitive_and_rejects_variants() {
+        for allowed in ["127.0.0.1", "::1", "localhost", "LOCALHOST", "LocalHost", " LOCALHOST "] {
+            assert_ok(&[rule(TunnelKind::Local, allowed, 8080, "10.0.0.8", 80)]);
+            assert_ok(&[rule(TunnelKind::Dynamic, allowed, 1080, "", 0)]);
+        }
+
+        for rejected in [
+            "localhost.",
+            "127.0.0.2",
+            "::ffff:127.0.0.1",
+            "[::1]",
+            "0.0.0.0",
+            "::",
+        ] {
+            let err = assert_err(&[rule(TunnelKind::Local, rejected, 8080, "10.0.0.8", 80)]);
+            assert!(
+                err.contains("bind_host"),
+                "expected bind_host error for {rejected}: {err}"
+            );
+            let err = assert_err(&[rule(TunnelKind::Dynamic, rejected, 1080, "", 0)]);
+            assert!(
+                err.contains("bind_host"),
+                "expected bind_host error for {rejected}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_rejects_utf16_overflow_internal_whitespace_and_forbidden_chars() {
+        // 127 emoji = 127 chars, 254 UTF-16 code units -> allowed.
+        let mut ok_utf16 = remote_rule();
+        ok_utf16.bind_host = "😀".repeat(127);
+        ok_utf16.target_host = "😀".repeat(127);
+        assert_eq!(ok_utf16.bind_host.encode_utf16().count(), 254);
+        assert_ok(&[ok_utf16]);
+
+        // 128 emoji = 128 chars, 256 UTF-16 code units -> rejected.
+        let mut bad_bind_utf16 = remote_rule();
+        bad_bind_utf16.bind_host = "😀".repeat(128);
+        assert_eq!(bad_bind_utf16.bind_host.encode_utf16().count(), 256);
+        let err = assert_err(&[bad_bind_utf16]);
+        assert!(err.contains("bind_host"), "error names field: {err}");
+        assert!(err.contains("255"), "error states limit: {err}");
+
+        let mut bad_target_utf16 = remote_rule();
+        bad_target_utf16.target_host = "😀".repeat(128);
+        let err = assert_err(&[bad_target_utf16]);
+        assert!(err.contains("target_host"), "error names field: {err}");
+        assert!(err.contains("255"), "error states limit: {err}");
+
+        // Internal whitespace after trim -> rejected.
+        for bad in ["127.0.0.1 extra", "example\thost", "foo\u{00A0}bar", "a b"] {
+            let mut r = remote_rule();
+            r.bind_host = String::from(bad);
+            assert_err(&[r]);
+            let mut r = remote_rule();
+            r.target_host = String::from(bad);
+            assert_err(&[r]);
+        }
+
+        // Forbidden characters (C0/C1, Bidi, zero-width, invisible, tag chars).
+        for ch in [
+            '\u{0000}', '\u{0007}', '\u{000A}', '\u{000D}', '\u{001F}', '\u{007F}', '\u{0085}',
+            '\u{009F}', '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}',
+            '\u{2069}', '\u{00AD}', '\u{034F}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}',
+            '\u{3164}', '\u{FEFF}', '\u{E0000}', '\u{E0041}', '\u{E007F}',
+        ] {
+            let mut r = remote_rule();
+            r.target_host = format!("srv{ch}01.example");
+            assert_err(&[r]);
+
+            let mut r = remote_rule();
+            r.bind_host = format!("{ch}127.0.0.1");
+            assert_err(&[r]);
+        }
+
+        // Leading/trailing forbidden control char stripped by trim must still be rejected.
+        let mut trailing_crlf = local_rule();
+        trailing_crlf.bind_host = String::from("127.0.0.1\r\n");
+        assert_err(&[trailing_crlf]);
+
+        let mut leading_tab = local_rule();
+        leading_tab.target_host = String::from("\t10.0.0.8");
+        assert_err(&[leading_tab]);
     }
 
     #[test]

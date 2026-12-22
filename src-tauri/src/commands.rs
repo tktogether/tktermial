@@ -58,7 +58,7 @@ use tk_core::ssh::{
     BandwidthLimiter, HostKeyConfirm, KnownHostEntry, KnownHosts, RemoteEntry, SftpSession, SshAuth,
     SshConfig, SshError, SshSession, TransferFingerprint,
 };
-use tk_core::model::{Bookmark, Group};
+use tk_core::model::{validate_tunnel_rules, Bookmark, Group};
 use tk_core::store::{BookmarkStore, GroupStore, QuickCommandStore, StoreError};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -79,6 +79,9 @@ use crate::transfers::{
     done_event_name, progress_event_name, Direction, EventEmitter, FinalizeFn, FingerprintProbe,
     PartLenProbe, RemovePartFn, TransferEvent, TransferHooks, TransferItem, TransferRunner,
     TransferService, TransferState,
+};
+use crate::tunnels::{
+    TunnelEventEmitter, TunnelManager, TunnelStatusSnapshot, TUNNEL_STATUS_EVENT,
 };
 
 /// 下载源指纹缓存（Task 3 交接点 3）：服务侧探测为同步注入，下载源在远端，
@@ -397,6 +400,8 @@ pub struct AppState {
     /// 传输服务（Task 4）：Tauri setup 内 [`AppState::install_transfers`] 装配
     /// （需要 AppHandle 转发事件）；测试装配的 AppState 可为 None。
     transfers: RwLock<Option<Arc<TransferService>>>,
+    /// 端口转发隧道管理器（M2b）：Tauri setup 内 [`AppState::install_tunnels`] 装配。
+    tunnels: RwLock<Option<Arc<TunnelManager>>>,
     /// 下载源指纹缓存（同步探针读取；命令层异步刷新）。
     download_fingerprints: DownloadFingerprints,
     /// 首连/变更指纹确认的待答复表（Round 10/S3/S4）：token → 答复通道与审计
@@ -495,6 +500,7 @@ impl AppState {
             credential_reference_gate: Arc::new(RwLock::new(())),
             service: Arc::new(RwLock::new(None)),
             transfers: RwLock::new(None),
+            tunnels: RwLock::new(None),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
             bookmarks_recovery,
@@ -595,6 +601,20 @@ impl AppState {
             .read()
             .expect("transfers lock poisoned")
             .clone()
+    }
+
+    /// 装配端口转发隧道管理器（M2b，Tauri setup 调用一次）。
+    pub fn install_tunnels(&self, app: AppHandle) {
+        let emitter: TunnelEventEmitter = Arc::new(move |snapshot| {
+            let _ = app.emit(TUNNEL_STATUS_EVENT, snapshot);
+        });
+        *self.tunnels.write().expect("tunnels lock poisoned") =
+            Some(Arc::new(TunnelManager::new(emitter)));
+    }
+
+    /// 已装配的隧道管理器；未装配（仅测试装配路径）时 `None`。
+    pub fn tunnels(&self) -> Option<Arc<TunnelManager>> {
+        self.tunnels.read().expect("tunnels lock poisoned").clone()
     }
 
     /// 凭证库状态快照（vault_status 命令数据源）：status + key_source。
@@ -1735,6 +1755,7 @@ impl AppState {
     ///   - `missing` → `credential_binding_missing:`；
     /// - 不引用 `binding.credential_id`（切换走/未引用）→ 允许。
     pub fn upsert_bookmark_validated(&self, bookmark: Bookmark) -> Result<(), AppError> {
+        validate_tunnel_rules(&bookmark.tunnels).map_err(AppError::Store)?;
         let _gate = self
             .credential_reference_gate
             .read()
@@ -1840,6 +1861,8 @@ impl AppState {
             };
             let new_target = CredentialTarget::from_bookmark(&bookmark)
                 .map_err(|e| AppError::Store(format!("invalid target: {e}")))?;
+            // M2b：在 Stage 1（弹出 Win32 目标确认框之前）先校验隧道规则。
+            validate_tunnel_rules(&bookmark.tunnels).map_err(AppError::Store)?;
             if let Some(credential_id) = bookmark.credential_id {
                 if !index.iter().any(|c| c.id == credential_id) {
                     return Err(AppError::Store(format!(
@@ -4012,6 +4035,7 @@ fn spawn_emitter(
     id: SessionId,
     mut rx: mpsc::Receiver<SessionEvent>,
     transfers: Option<Arc<TransferService>>,
+    tunnels: Option<Arc<TunnelManager>>,
 ) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
@@ -4022,6 +4046,12 @@ fn spawn_emitter(
                 SessionEvent::Closed(failure) => {
                     if let Some(transfers) = &transfers {
                         transfers.on_session_closed(id);
+                    }
+                    if let Some(tunnels) = &tunnels {
+                        let tunnels = Arc::clone(tunnels);
+                        tauri::async_runtime::spawn(async move {
+                            tunnels.stop_session(id).await;
+                        });
                     }
                     // S6：载荷为结构化对象 {code,summary,detail}；UI 按 code
                     // 本地化摘要，detail 保留原文（title/日志）。
@@ -4064,6 +4094,12 @@ pub async fn session_open(
     let service = state.service().ok_or_else(vault_locked_error)?;
     // 传输服务（Task 4）：Closed 事件挂接 on_session_closed；未装配时仅跳过。
     let transfers = state.transfers();
+    let tunnels = state.tunnels();
+    // M2b：在 move `kind` 之前提取 SSH 书签 id。
+    let ssh_bookmark_id = match &kind {
+        SessionKind::Ssh { bookmark_id } => Some(*bookmark_id),
+        SessionKind::Local { .. } => None,
+    };
     // 进度通道：capacity 8 > 阶段数 5，全程 try_send 不阻塞连接路径。
     let (progress_tx, mut progress_rx) = mpsc::channel::<ConnectProgressMark>(8);
     // 首连/变更指纹回报（Round 10/S3/S4）：token 与进度共用（前端同一 uuid
@@ -4101,7 +4137,34 @@ pub async fn session_open(
         }
     }
     let (id, rx) = result?;
-    spawn_emitter(app, id, rx, transfers);
+    // M2b：必须在 spawn_emitter 之前同步登记并启动会话隧道，消除连接刚建立即
+    // 断开时 Closed 早于 start_session 到达的竞态；书签若在连接期被删除则仅跳过
+    // 规则启动，不使已建立的 SSH 会话失败。
+    if let (Some(bm_id), Some(tunnels_mgr)) = (ssh_bookmark_id, tunnels.as_ref()) {
+        let rules = match state.bookmarks.list().into_iter().find(|b| b.id == bm_id) {
+            Some(bm) => {
+                if let Err(err) = validate_tunnel_rules(&bm.tunnels) {
+                    log::warn!("skipping invalid tunnel rules for session {id}: {err}");
+                    Vec::new()
+                } else {
+                    bm.tunnels
+                }
+            }
+            None => {
+                log::info!(
+                    "bookmark deleted mid-connect; starting empty tunnel session for {id}"
+                );
+                Vec::new()
+            }
+        };
+        match service.tunnel_client(id) {
+            Ok(client) => tunnels_mgr.start_session(id, client, rules),
+            Err(err) => {
+                log::warn!("tunnel client unavailable for ssh session {id}: {err}");
+            }
+        }
+    }
+    spawn_emitter(app, id, rx, transfers, tunnels);
     Ok(id)
 }
 
@@ -4216,11 +4279,56 @@ pub async fn session_resize(
 #[tauri::command]
 pub async fn session_close(id: SessionId, state: State<'_, AppState>) -> Result<(), AppError> {
     let service = state.service().ok_or_else(vault_locked_error)?;
+    // M2b：必须先停止该会话全部隧道（带 3s 超时发 cancel_tcpip_forward 并释放
+    // 本地监听 socket），再断开 SSH 连接；顺序相反将导致取消请求无法送达服务器。
+    if let Some(tunnels) = state.tunnels() {
+        tunnels.stop_session(id).await;
+    }
     let result = service.close(id).await;
     if let Some(transfers) = state.transfers() {
         transfers.on_session_closed(id);
     }
     result
+}
+
+// —— 端口转发隧道（M2b） ——
+
+/// 查询指定会话的端口转发规则运行时快照（按配置顺序）。
+#[tauri::command]
+pub fn tunnel_list(
+    session_id: SessionId,
+    state: State<'_, AppState>,
+) -> Result<Vec<TunnelStatusSnapshot>, AppError> {
+    let Some(tunnels) = state.tunnels() else {
+        return Ok(Vec::new());
+    };
+    tunnels.list_session(session_id)
+}
+
+/// 按启动快照停止并重新启动单条端口转发规则。
+#[tauri::command]
+pub async fn tunnel_restart(
+    session_id: SessionId,
+    rule_id: uuid::Uuid,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let tunnels = state
+        .tunnels()
+        .ok_or_else(|| AppError::Tunnel("tunnel manager not initialized".into()))?;
+    tunnels.restart_rule(session_id, rule_id).await
+}
+
+/// 幂等停止单条端口转发规则并释放端口/远端转发（不修改持久化 `enabled` 字段）。
+#[tauri::command]
+pub async fn tunnel_stop(
+    session_id: SessionId,
+    rule_id: uuid::Uuid,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let Some(tunnels) = state.tunnels() else {
+        return Ok(());
+    };
+    tunnels.stop_rule(session_id, rule_id).await
 }
 
 // —— 测试连接（Round 4：表单内联连通性验证，材料不落库） ——
@@ -16155,6 +16263,87 @@ mod sec1_task3_tests {
                 CredentialKind::Key { .. } => panic!("expected password credential"),
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M2b: `upsert_bookmark_validated` 拒绝非法隧道规则（不写盘）。
+    #[test]
+    fn m2b_upsert_bookmark_validated_rejects_invalid_tunnels() {
+        let dir = temp_dir("m2b-upsert-invalid-tunnel");
+        let state = AppState::init(&dir).expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let mut bm = make_bookmark(
+            uuid::Uuid::new_v4(),
+            "tunnel-host",
+            "10.0.0.8",
+            22,
+            "ops",
+            None,
+        );
+        bm.tunnels = vec![tk_core::model::TunnelRule {
+            id: uuid::Uuid::new_v4(),
+            kind: tk_core::model::TunnelKind::Local,
+            bind_host: String::from("0.0.0.0"),
+            bind_port: 8080,
+            target_host: String::from("127.0.0.1"),
+            target_port: 80,
+            enabled: true,
+        }];
+        let err = state
+            .upsert_bookmark_validated(bm)
+            .expect_err("non-loopback local tunnel must be rejected");
+        assert!(matches!(err, AppError::Store(_)), "got {err:?}");
+        assert!(state.bookmarks.list().is_empty(), "must not persist invalid bookmark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M2b: `bookmarks_upsert_confirmed_target` 必须在 Stage 1（弹出 Win32 确认框之前）
+    /// 拒绝非法隧道规则，绝不触发确认弹窗。
+    #[tokio::test]
+    async fn m2b_confirmed_target_rejects_invalid_tunnels_before_dialog() {
+        let dir = temp_dir("m2b-confirmed-invalid-tunnel");
+        let fake = FakeConfirmation::fixed(TargetConfirmationOutcome::Accepted);
+        let state = AppState::init_with_confirmation(
+            &dir,
+            Arc::new(ConfirmationService::new(fake.clone())),
+        )
+        .expect("init");
+        state.vault_create(MASTER).expect("create vault");
+        let (bm, _cred_id) = host_fixture(&state);
+
+        // 同时变更目标与附带非法隧道：必须在 Stage 1 直接拦截，不得弹确认框！
+        let mut moved = bm.clone();
+        moved.host = String::from("10.0.0.99");
+        moved.tunnels = vec![tk_core::model::TunnelRule {
+            id: uuid::Uuid::new_v4(),
+            kind: tk_core::model::TunnelKind::Dynamic,
+            bind_host: String::from("127.0.0.1"),
+            bind_port: 1080,
+            target_host: String::from("  "),
+            target_port: 0,
+            enabled: true,
+        }];
+        let err = state
+            .bookmarks_upsert_confirmed_target(moved)
+            .await
+            .expect_err("invalid tunnels must fail in Stage 1");
+        assert!(matches!(err, AppError::Store(_)), "got {err:?}");
+        assert_eq!(
+            fake.requests().len(),
+            0,
+            "native confirmation dialog must NOT be opened when tunnels are invalid"
+        );
+        // 原书签保持未改写。
+        assert_eq!(
+            state
+                .bookmarks
+                .list()
+                .into_iter()
+                .find(|b| b.id == bm.id)
+                .expect("bm")
+                .host,
+            "10.0.0.8"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

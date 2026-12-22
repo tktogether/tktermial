@@ -411,6 +411,19 @@ export default function TerminalView({
         e.preventDefault()
         return false
       }
+      // Ctrl+Shift+U 归右侧隧道面板（M2b Task 3）：终端一律不处理，防止
+      // 字母 U 或控制序列误写入 pty。
+      if (
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.isComposing &&
+        e.key.toLowerCase() === 'u'
+      ) {
+        e.preventDefault()
+        return false
+      }
       // Ctrl+Tab / Ctrl+Shift+Tab 归 App 页签循环（U7）：终端一律不处理，
       // 即便事件未被上层捕获也不得把 Tab/Shift+Tab 写入 pty。
       if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === 'Tab') {

@@ -118,6 +118,9 @@ import {
   replaceTransferHostSession,
 } from './features/sftp/transferSession'
 import { useTransferEvents } from './features/sftp/useTransferEvents'
+import { useTunnelEvents } from './features/tunnels/useTunnelEvents'
+import { useTunnelStore } from './features/tunnels/store'
+import { parseSessionId } from './features/tunnels/types'
 import { useTransferStore } from './features/sftp/transferStore'
 import { useTransferHistoryStore } from './features/sftp/transferHistory'
 import { clearPersistedPopoutViewContexts } from './features/sftp/sftpViewContext'
@@ -669,6 +672,8 @@ function AppShell() {
   const updatePromptOpen = useUpdateStore((s) => s.promptOpen)
   // 传输进度/完成事件订阅（Task 11）：正 id 行挂接后端事件，增删跟随。
   useTransferEvents()
+  // M2b 端口转发全局状态事件订阅（单实例，revision 去陈旧）。
+  useTunnelEvents()
   // 在途 open 的代际守卫（按 pane 计）：pane 已关闭/被取代时晚到 resolve 回收。
   const openGenRef = useRef(new Map<string, number>())
   // 意外断线自动重连（Task 14）按 pane 记账：pending 定时器、连续尝试次数、
@@ -1326,7 +1331,14 @@ function AppShell() {
           }
           // Task 11：SSH 会话登记 hostId → sessionId（传输恢复门控）；
           // 本地会话无书签，不参与恢复。
-          if ('Ssh' in kind) registerTransferHostSession(kind.Ssh.bookmark_id, id)
+          if ('Ssh' in kind) {
+            registerTransferHostSession(kind.Ssh.bookmark_id, id)
+            const numericSessionId = parseSessionId(id)
+            if (numericSessionId !== null) {
+              useTunnelStore.getState().activateSession(numericSessionId)
+              void useTunnelStore.getState().fetchSession(numericSessionId)
+            }
+          }
           // Round 9：SSH 已建立态后端戳记书签 last_connected_at——刷新书签
           // 列表令台账"上次连接"列与图签"上次会话"即时更新（本地会话无戳记，
           // 刷新为幂等无害）。
@@ -1675,6 +1687,8 @@ function AppShell() {
       // Task 11：closeTab 返回的每个 sessionId 解除 host 登记并暂停任务
       //（closed 事件可能因 pane 已移除而丢失，不能只依赖事件路径）。
       notifyTransferSessionClosed(id)
+      const numericSessionId = parseSessionId(id)
+      if (numericSessionId !== null) useTunnelStore.getState().clearSession(numericSessionId)
       attemptCloseSession(id, titleBySession.get(id) ?? t('tabs.untitled'))
     }
     if (hadFocus && tabsBefore.length > 1) {
@@ -1812,6 +1826,8 @@ function AppShell() {
     if (sessionId !== null) {
       // Task 11：关闭 pane 同样解除登记并暂停该会话任务。
       notifyTransferSessionClosed(sessionId)
+      const numericSessionId = parseSessionId(sessionId)
+      if (numericSessionId !== null) useTunnelStore.getState().clearSession(numericSessionId)
       attemptCloseSession(sessionId, paneTitle)
     }
   }, [attemptCloseSession, cancelAutoReconnect, clearDeliberateDisconnect, removeHostkeyPrompts, t])
@@ -1832,6 +1848,8 @@ function AppShell() {
         ?.panes.find((p) => p.id === paneId)
       // pane 已移除时 sessionId 由关闭页签/pane 的返回队列路径处理。
       notifyTransferSessionClosed(pane?.sessionId)
+      const closedNumericId = parseSessionId(pane?.sessionId)
+      if (closedNumericId !== null) useTunnelStore.getState().clearSession(closedNumericId)
       if (pane === undefined || pane.status !== 'established') return
       // 意外 established 断线：旧稳定窗口立即失效，连续计数保留并累计。
       clearAutoReconnectStableTimer(paneId)
@@ -1869,6 +1887,15 @@ function AppShell() {
         .tabs.find((tab) => tab.id === tabId)
         ?.panes.find((p) => p.id === paneId)
       replaceTransferHostSession(pane?.bookmarkId ?? null, pane?.sessionId ?? null, sessionId)
+      const oldNumericId = parseSessionId(pane?.sessionId)
+      if (oldNumericId !== null) useTunnelStore.getState().clearSession(oldNumericId)
+      if (pane !== undefined && 'Ssh' in pane.kind) {
+        const nextNumericId = parseSessionId(sessionId)
+        if (nextNumericId !== null) {
+          useTunnelStore.getState().activateSession(nextNumericId)
+          void useTunnelStore.getState().fetchSession(nextNumericId)
+        }
+      }
       useWorkspace.getState().setPaneSession(tabId, paneId, sessionId)
     },
     [],

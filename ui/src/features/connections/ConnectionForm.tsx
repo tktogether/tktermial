@@ -18,7 +18,13 @@ import ConfirmDialog from '../../components/ConfirmDialog'
 import OverlayBackdrop from '../../components/OverlayBackdrop'
 import { useFormKeyboard } from './useFormKeyboard'
 import { bindingErrorI18nKey } from '../terminal/session'
-import type { Bookmark, CredentialInputKind, CredentialSummary, Group } from './store'
+import type { Bookmark, CredentialInputKind, CredentialSummary, Group, TunnelRule } from './store'
+import TunnelRulesEditor from '../tunnels/TunnelRulesEditor'
+import {
+  normalizeTunnelRulesForSave,
+  validateTunnelRules,
+  type TunnelRuleErrors,
+} from '../tunnels/validation'
 
 /** connection_test 观测到的主机指纹状态（与后端 ConnectionTestHostKey 对应）。 */
 interface ConnectionTestHostKey {
@@ -54,6 +60,8 @@ export interface BookmarkFormInput {
   targetCredentialId?: string | null
   /** 仅密钥凭证更新：清除既有密钥口令。 */
   clearKeyPassphrase?: boolean
+  /** 端口转发规则（M2b）：保存时仅在下次连接/重连生效。 */
+  tunnels?: TunnelRule[]
 }
 
 /** 凭证表单上行载荷（CredentialForm 消费；kind 缺省=保留原秘密）。 */
@@ -187,6 +195,14 @@ export default function ConnectionForm({
   const [pem, setPem] = useState('')
   const [passphrase, setPassphrase] = useState('')
   const [clearPassphrase, setClearPassphrase] = useState(false)
+  const [tunnels, setTunnels] = useState<TunnelRule[]>(() => bookmark?.tunnels ?? [])
+  const [tunnelValidation, setTunnelValidation] = useState<{
+    formError: string | null
+    byRuleId: Record<string, TunnelRuleErrors>
+    hasErrors: boolean
+  }>({ formError: null, byRuleId: {}, hasErrors: false })
+  const [tunnelSubmittedOnce, setTunnelSubmittedOnce] = useState(false)
+  const [tunnelExpandRequestId, setTunnelExpandRequestId] = useState(0)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -401,9 +417,15 @@ export default function ConnectionForm({
     if (requiresNewPem && pem.trim().length === 0) {
       nextErrors.pem = 'keyPemRequired'
     }
+    const nextTunnelValidation = validateTunnelRules(tunnels)
+    setTunnelValidation(nextTunnelValidation)
+    if (nextTunnelValidation.hasErrors) {
+      setTunnelSubmittedOnce(true)
+      setTunnelExpandRequestId((prev) => prev + 1)
+    }
     setErrors(nextErrors)
     setSaveError(null)
-    if (Object.keys(nextErrors).length > 0) return
+    if (Object.keys(nextErrors).length > 0 || nextTunnelValidation.hasErrors) return
 
     const auth: BookmarkAuthInput =
       authMode === 'none'
@@ -422,6 +444,7 @@ export default function ConnectionForm({
       username: parsed.success ? parsed.data.username : username,
       groupId: groupId === '' ? null : groupId,
       auth,
+      tunnels: normalizeTunnelRulesForSave(tunnels),
       ...(authMode === 'password' || authMode === 'key'
         ? {
             targetCredentialId,
@@ -750,6 +773,19 @@ export default function ConnectionForm({
               <div className="form-note">{t('form.secretHostNote')}</div>
             </>
           )}
+
+          <TunnelRulesEditor
+            rules={tunnels}
+            onChange={(nextRules) => {
+              setTunnels(nextRules)
+              if (tunnelSubmittedOnce) {
+                setTunnelValidation(validateTunnelRules(nextRules))
+              }
+            }}
+            errorsByRuleId={tunnelValidation.byRuleId}
+            formError={tunnelValidation.formError}
+            expandRequestId={tunnelExpandRequestId}
+          />
 
           {testUnavailableNote !== null && (
             <div className="form-note">{testUnavailableNote}</div>

@@ -26,6 +26,7 @@ use tk_core::model::Bookmark;
 use tk_core::ssh::{
     ChannelMsg, ConnectProgress, ConnectStage, HostKeyConfirm, HostKeyDecision, HostKeyPromptInfo,
     SshAuth, SshChannelReadHalf, SshChannelWriteHalf, SshConfig, SftpSession, SshSession,
+    SshTunnelClient,
 };
 use tk_core::store::BookmarkStore;
 use tokio::sync::mpsc;
@@ -614,6 +615,9 @@ pub enum AppError {
     /// 传输服务错误（任务不存在/状态不允许操作/续传校验失败等）。
     #[error("transfer error: {0}")]
     Transfer(String),
+    /// 端口转发隧道错误（M2b）。
+    #[error("tunnel error: {0}")]
+    Tunnel(String),
     /// 本地 IO 错误。
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -644,6 +648,8 @@ struct LocalIo {
 struct SshIo {
     /// 通道写半：write/resize/close（russh 侧全部为 `&self` 方法）。
     write: SshChannelWriteHalf,
+    /// 无锁隧道协议原语客户端（与底层 `Arc<Handle>` 共享，不经 `session` 互斥锁）。
+    tunnel_client: SshTunnelClient,
     /// 连接句柄：保持 SSH 连接存活，close 时断开（幂等）。
     /// 异步锁（guard 需跨 `disconnect().await` 持有，std 锁会使 future 失去 Send）。
     session: tokio::sync::Mutex<SshSession>,
@@ -833,6 +839,18 @@ impl SessionService {
             .sftp()
             .await
             .map_err(|e| AppError::Ssh(e.to_string()))
+    }
+
+    /// 获取活跃 SSH 会话的无锁隧道协议原语客户端（M2b）。
+    ///
+    /// 会话不存在返回 [`AppError::SessionNotFound`]；非 SSH 会话返回
+    /// [`AppError::Tunnel`]。不获取 `ssh.session` 异步互斥锁。
+    pub fn tunnel_client(&self, id: SessionId) -> Result<SshTunnelClient, AppError> {
+        let io = self.get(id)?;
+        let SessionIoKind::Ssh(ssh) = &io.kind else {
+            return Err(AppError::Tunnel(format!("session {id} is not an ssh session")));
+        };
+        Ok(ssh.tunnel_client.clone())
     }
 
     /// 修改远端路径权限（F5 Task 4）。
@@ -1220,11 +1238,13 @@ impl SessionService {
         tokio::spawn(forward_until_attach(rx, tx_out, gate_rx));
 
         let id = self.alloc_id();
+        let tunnel_client = session.tunnel_client();
         self.sessions.lock().expect("session map poisoned").insert(
             id,
             Arc::new(SessionIo {
                 kind: SessionIoKind::Ssh(SshIo {
                     write: write_half,
+                    tunnel_client,
                     session: tokio::sync::Mutex::new(session),
                 }),
                 gate_tx,

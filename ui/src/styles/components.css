@@ -1151,7 +1151,13 @@ tr:hover .host-cell .copy-btn,
 /* 会话断开态：提示 + 可执行关闭入口（纵向排布）。 */
 .sftp-panel-disconnected { flex-direction: column; gap: 12px; }
 .sftp-panel-disconnected .sftp-close-pane { min-height: 32px; padding: 0 14px; }
+.sftp-panel-rail-group {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
 .sftp-panel-rail {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1165,6 +1171,67 @@ tr:hover .host-cell .copy-btn,
 }
 .sftp-panel-rail:hover { background: var(--cell); color: var(--text); }
 .sftp-panel-rail:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.sftp-panel-rail-badge {
+  position: absolute;
+  top: 6px;
+  right: 3px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: 600 11px/1 var(--font-mono);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.sftp-panel-rail-badge.failed { color: var(--danger-text); border-color: var(--danger-text); }
+.sftp-panel-rail-badge.listening { color: var(--green-text); border-color: var(--green); }
+.sftp-panel-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.sftp-panel-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim-strong);
+  font: 500 12px/1 var(--font-ui);
+  cursor: pointer;
+}
+.sftp-panel-tab:hover { background: var(--cell); color: var(--text); }
+.sftp-panel-tab.active {
+  background: var(--sel);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.sftp-panel-tab:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.sftp-panel-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  font: 600 11px/1 var(--font-mono);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.sftp-panel-tab-badge.failed { color: var(--danger-text); border-color: var(--danger-text); }
+.sftp-panel-tab-badge.listening { color: var(--green-text); border-color: var(--green); }
+.sftp-panel-tabpanel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 
 /* ===== SFTP 弹出大窗口（F1 Task 2） =====
  * 独立无边框窗口：复用文件头 52px 标题栏语法（拖拽区/标识/主机名/窗口
@@ -4480,3 +4547,264 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   min-width: 0;
 }
 
+/* ===== M2b 端口转发规则编辑器（ConnectionForm 折叠区） ===== */
+.tunnel-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.tunnel-editor-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font: 500 12px/1.3 var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+.tunnel-editor-toggle:hover { background: var(--hover-step); }
+.tunnel-editor-toggle:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.tunnel-editor-summary { flex: 1; min-width: 0; }
+.tunnel-editor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.tunnel-editor-empty {
+  padding: 8px 0;
+  font: 12px/1.5 var(--font-ui);
+  color: var(--note-text);
+}
+.tunnel-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tunnel-rule-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+}
+.tunnel-rule-card.disabled {
+  border-color: var(--line);
+  background: var(--disabled-surface);
+}
+.tunnel-rule-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tunnel-rule-index {
+  flex-shrink: 0;
+  font: 500 12px/1 var(--font-mono);
+  color: var(--dim-strong);
+}
+.tunnel-rule-kind {
+  flex: 1;
+  min-width: 120px;
+  min-height: 30px;
+  padding: 0 8px;
+}
+.tunnel-rule-enabled {
+  flex-shrink: 0;
+  font: 12px/1 var(--font-ui);
+  white-space: nowrap;
+}
+.tunnel-rule-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim-strong);
+  cursor: pointer;
+}
+.tunnel-rule-delete:hover {
+  background: var(--cell);
+  border-color: var(--danger-text);
+  color: var(--danger-text);
+}
+.tunnel-rule-delete:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.tunnel-rule-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+.tunnel-rule-grid .input { min-height: 32px; }
+.tunnel-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.tunnel-add-btn { min-height: 32px; padding: 0 12px; font-size: 12px; }
+
+/* ===== M2b 会话右侧隧道运行时状态面板 ===== */
+.tunnel-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.tunnel-panel-hint {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--note-text);
+  font: 11px/1.4 var(--font-ui);
+}
+.tunnel-panel-error {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--cell);
+  color: var(--danger-text);
+  font: 12px/1.4 var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.tunnel-inline-btn {
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  font: 11px/1.2 var(--font-ui);
+  cursor: pointer;
+}
+.tunnel-inline-btn:hover { background: var(--hover-step); }
+.tunnel-inline-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.tunnel-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tunnel-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  min-width: 0;
+}
+.tunnel-item.tunnel-state-failed { border-color: var(--danger-text); }
+.tunnel-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.tunnel-kind-badge {
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  background: var(--cell);
+  color: var(--text);
+  font: 500 11px/1.2 var(--font-ui);
+}
+.tunnel-state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: 500 11px/1.2 var(--font-ui);
+  color: var(--dim-strong);
+}
+.tunnel-state-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--dim-strong);
+}
+.tunnel-state-badge.state-listening { color: var(--green-text); }
+.tunnel-state-badge.state-listening .tunnel-state-dot { background: var(--green); }
+.tunnel-state-badge.state-connecting { color: var(--warn); }
+.tunnel-state-badge.state-connecting .tunnel-state-dot { background: var(--warn); }
+.tunnel-state-badge.state-failed { color: var(--danger-text); }
+.tunnel-state-badge.state-failed .tunnel-state-dot { background: var(--danger-text); }
+.tunnel-conn-count {
+  margin-left: auto;
+  font: 11px/1.2 var(--font-mono);
+  color: var(--dim-strong);
+}
+.tunnel-item-addrs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tunnel-addr-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font: 12px/1.4 var(--font-mono);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.tunnel-addr-target { color: var(--dim-strong); }
+.tunnel-assigned-tag {
+  padding: 1px 4px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--dim-strong);
+  font: 11px/1.2 var(--font-ui);
+}
+.tunnel-item-error {
+  color: var(--danger-text);
+  font: 11px/1.4 var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.tunnel-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tunnel-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  font: 11px/1 var(--font-ui);
+  cursor: pointer;
+}
+.tunnel-action-btn:hover:not(:disabled) { background: var(--hover-step); }
+.tunnel-action-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+.tunnel-action-btn:disabled {
+  background: var(--disabled-surface);
+  border-color: var(--line);
+  color: var(--disabled-text);
+  cursor: default;
+}

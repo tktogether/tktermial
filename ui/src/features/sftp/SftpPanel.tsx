@@ -27,10 +27,13 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { invoke } from '@tauri-apps/api/core'
-import { ExternalLink, PanelRight } from 'lucide-react'
+import { ArrowLeftRight, ExternalLink, PanelRight } from 'lucide-react'
 import { useWorkspace } from '../../stores/workspace'
 import SftpContent, { type SftpContentPhase } from './SftpContent'
 import type { ConflictHandler } from './transferApi'
+import TunnelPanel from '../tunnels/TunnelPanel'
+import { useTunnelStore } from '../tunnels/store'
+import { parseSessionId } from '../tunnels/types'
 import {
   PANEL_WIDTH_DEFAULT,
   PANEL_WIDTH_MIN,
@@ -101,14 +104,28 @@ export default function SftpPanel({
   })
 
   const [open, setOpen] = useState(false)
+  const [mode, setMode] = useState<'files' | 'tunnels'>('files')
   const [width, setWidth] = useState(() => loadWidth(window.localStorage))
   // 父容器（`.split-shell`）可用宽度：首帧/未测量为 0（上限保持 640）。
   // 渲染宽度 = 期望宽度按可用宽度夹取；持久化仍存用户期望宽度。
   const [availableWidth, setAvailableWidth] = useState(0)
   const asideRef = useRef<HTMLElement>(null)
   const paneReady = pane !== null
+  const isLocalPane = pane !== null && 'Local' in pane.kind
+  const activeSessionId = pane === null ? null : parseSessionId(pane.sessionId)
+  const tunnelSnapshots = useTunnelStore((state) =>
+    isLocalPane || activeSessionId === null
+      ? undefined
+      : state.snapshotsBySession[activeSessionId],
+  )
   // 不可用原因的可访问说明（M3：aria-label + aria-describedby，不只靠 title）。
   const popoutHintId = useId()
+  const filesTabId = useId()
+  const tunnelsTabId = useId()
+  const filesPanelId = useId()
+  const tunnelsPanelId = useId()
+  const filesTabRef = useRef<HTMLButtonElement>(null)
+  const tunnelsTabRef = useRef<HTMLButtonElement>(null)
   // 弹出窗口命令失败（应用内 action-error；不使用原生弹窗）。
   const [popoutError, setPopoutError] = useState<{
     message: string
@@ -140,19 +157,49 @@ export default function SftpPanel({
     setPopoutError(null)
   }, [activePaneId])
 
-  // Ctrl+Shift+F 全局开关：输入框聚焦时仍生效（与页签快捷键同一纪律）；
-  // 覆盖层/对话框打开时不接管（表单优先，与 App 键盘层一致）。
+  // Ctrl+Shift+F / Ctrl+Shift+U 全局开关：输入框聚焦时仍生效（与页签快捷键同一纪律）；
+  // 统一加 !altKey && !isComposing 守卫；覆盖层/对话框打开时不接管（表单优先）。
+  // Esc 在焦点位于隧道面板内且无子覆盖层时折叠面板。
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (!(e.ctrlKey || e.metaKey) || !e.shiftKey) return
-      if (e.key.toLowerCase() !== 'f') return
       if (document.querySelector('[role="alertdialog"], .overlay-backdrop') !== null) return
-      e.preventDefault()
-      setOpen((previous) => !previous)
+
+      if (e.key === 'Escape' && open && !isLocalPane && mode === 'tunnels') {
+        const active = document.activeElement
+        if (asideRef.current !== null && active !== null && asideRef.current.contains(active)) {
+          e.preventDefault()
+          setOpen(false)
+        }
+        return
+      }
+
+      if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey || e.isComposing) return
+      const key = e.key.toLowerCase()
+      if (key === 'f') {
+        e.preventDefault()
+        if (!open) {
+          setMode('files')
+          setOpen(true)
+        } else if (mode === 'tunnels' && !isLocalPane) {
+          setMode('files')
+        } else {
+          setOpen(false)
+        }
+      } else if (key === 'u' && !isLocalPane) {
+        e.preventDefault()
+        if (!open) {
+          setMode('tunnels')
+          setOpen(true)
+        } else if (mode === 'files') {
+          setMode('tunnels')
+        } else {
+          setOpen(false)
+        }
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [isLocalPane, mode, open])
 
   // pane 尚不存在（页签关闭的瞬时态）：不渲染（hook 顺序保持不变）。
   if (pane === null) return null
@@ -161,11 +208,25 @@ export default function SftpPanel({
   // 会话断开：陈旧远端文件列表不可继续显示为可用；给出关闭分屏这一可执行
   // 退出路径（重开由用户在台账/图签重新发起连接）。
   const disconnected = pane.status === 'disconnected'
-  // pane.sessionId（string）→ 后端 u64；解析失败/非正安全整数 = 无效会话。
-  const parsedSession = pane.sessionId === null ? NaN : Number(pane.sessionId)
-  const sessionId = Number.isSafeInteger(parsedSession) && parsedSession > 0 ? parsedSession : null
+  // Minor #3：复用顶部解析好的 activeSessionId（避免重复解析）。
+  const sessionId = activeSessionId
   const hostId = pane.bookmarkId
   const title = t('sftp.panelTitle')
+  const effectiveMode: 'files' | 'tunnels' = local ? 'files' : mode
+  const tunnelFailedCount =
+    local || disconnected || tunnelSnapshots === undefined
+      ? 0
+      : tunnelSnapshots.filter((item) => item.state === 'failed').length
+  const tunnelListeningCount =
+    local || disconnected || tunnelSnapshots === undefined
+      ? 0
+      : tunnelSnapshots.filter((item) => item.state === 'listening').length
+  const tunnelRailAriaLabel =
+    tunnelFailedCount > 0
+      ? `${t('tunnels.panelExpand')}（${t('tunnels.badgeFailed', { count: tunnelFailedCount })}）`
+      : tunnelListeningCount > 0
+        ? `${t('tunnels.panelExpand')}（${t('tunnels.badgeListening', { count: tunnelListeningCount })}）`
+        : t('tunnels.panelExpand')
   // 视图上下文键：主窗按页签 + 活动 pane 隔离（同一会话切 pane 也不串用）。
   const contextKey = `${tabId}:${activePaneId}`
   // 与既有内容渲染条件一致（本机 > 断开 > 有效会话 > 未建立）。
@@ -216,6 +277,28 @@ export default function SftpPanel({
     })
   }
 
+  /** WAI-ARIA Tabs 键盘导航：ArrowLeft/ArrowRight/Home/End 切换并移动焦点。 */
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault()
+      const next: 'files' | 'tunnels' = effectiveMode === 'files' ? 'tunnels' : 'files'
+      setMode(next)
+      if (next === 'files') {
+        filesTabRef.current?.focus()
+      } else {
+        tunnelsTabRef.current?.focus()
+      }
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      setMode('files')
+      filesTabRef.current?.focus()
+    } else if (e.key === 'End') {
+      e.preventDefault()
+      setMode('tunnels')
+      tunnelsTabRef.current?.focus()
+    }
+  }
+
   return (
     <aside
       ref={asideRef}
@@ -244,83 +327,210 @@ export default function SftpPanel({
           />
           <div className="sftp-panel-inner">
             <div className="sftp-panel-header">
-              <span className="sftp-panel-title">{title}</span>
+              {local ? (
+                <span className="sftp-panel-title">{title}</span>
+              ) : (
+                <div
+                  className="sftp-panel-tabs"
+                  role="tablist"
+                  aria-label={t('tunnels.panelModeLabel')}
+                  onKeyDown={handleTabKeyDown}
+                >
+                  <button
+                    ref={filesTabRef}
+                    id={filesTabId}
+                    type="button"
+                    role="tab"
+                    tabIndex={effectiveMode === 'files' ? 0 : -1}
+                    aria-selected={effectiveMode === 'files'}
+                    aria-controls={filesPanelId}
+                    className={`sftp-panel-tab${effectiveMode === 'files' ? ' active' : ''}`}
+                    onClick={() => setMode('files')}
+                  >
+                    {title}
+                  </button>
+                  <button
+                    ref={tunnelsTabRef}
+                    id={tunnelsTabId}
+                    type="button"
+                    role="tab"
+                    tabIndex={effectiveMode === 'tunnels' ? 0 : -1}
+                    aria-selected={effectiveMode === 'tunnels'}
+                    aria-controls={tunnelsPanelId}
+                    className={`sftp-panel-tab${effectiveMode === 'tunnels' ? ' active' : ''}`}
+                    onClick={() => setMode('tunnels')}
+                  >
+                    <span>{t('tunnels.panelTitle')}</span>
+                    {tunnelFailedCount > 0 && (
+                      <span
+                        className="sftp-panel-tab-badge failed"
+                        aria-hidden="true"
+                      >
+                        {tunnelFailedCount}
+                      </span>
+                    )}
+                    {tunnelFailedCount === 0 && tunnelListeningCount > 0 && (
+                      <span
+                        className="sftp-panel-tab-badge listening"
+                        aria-hidden="true"
+                      >
+                        {tunnelListeningCount}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              )}
               <span className="sftp-panel-host" title={pane.hostPort}>
                 {pane.title}
               </span>
-              <button
-                type="button"
-                className="sftp-panel-collapse"
-                aria-label={
-                  popoutAvailable
-                    ? t('sftp.popoutOpen')
-                    : t('sftp.popoutUnavailableLabel')
-                }
-                title={
-                  popoutAvailable ? t('sftp.popoutOpen') : t('sftp.popoutUnavailable')
-                }
-                aria-describedby={popoutAvailable ? undefined : popoutHintId}
-                disabled={!popoutAvailable}
-                onClick={requestPopout}
-              >
-                <ExternalLink size={14} strokeWidth={1.5} />
-              </button>
-              {!popoutAvailable && (
-                <span
-                  id={popoutHintId}
-                  className="visually-hidden"
-                  data-testid="sftp-popout-unavailable-hint"
-                >
-                  {t('sftp.popoutUnavailableHint')}
-                </span>
+              {effectiveMode === 'files' && (
+                <>
+                  <button
+                    type="button"
+                    className="sftp-panel-collapse"
+                    aria-label={
+                      popoutAvailable
+                        ? t('sftp.popoutOpen')
+                        : t('sftp.popoutUnavailableLabel')
+                    }
+                    title={
+                      popoutAvailable ? t('sftp.popoutOpen') : t('sftp.popoutUnavailable')
+                    }
+                    aria-describedby={popoutAvailable ? undefined : popoutHintId}
+                    disabled={!popoutAvailable}
+                    onClick={requestPopout}
+                  >
+                    <ExternalLink size={14} strokeWidth={1.5} />
+                  </button>
+                  {!popoutAvailable && (
+                    <span
+                      id={popoutHintId}
+                      className="visually-hidden"
+                      data-testid="sftp-popout-unavailable-hint"
+                    >
+                      {t('sftp.popoutUnavailableHint')}
+                    </span>
+                  )}
+                </>
               )}
               <button
                 type="button"
                 className="sftp-panel-collapse"
-                aria-label={t('sftp.panelCollapse')}
-                title={t('sftp.panelCollapse')}
+                aria-label={
+                  effectiveMode === 'tunnels'
+                    ? t('tunnels.panelCollapse')
+                    : t('sftp.panelCollapse')
+                }
+                title={
+                  effectiveMode === 'tunnels'
+                    ? t('tunnels.panelCollapse')
+                    : t('sftp.panelCollapse')
+                }
                 onClick={() => setOpen(false)}
               >
                 <PanelRight size={14} strokeWidth={1.5} />
               </button>
             </div>
-            {popoutError !== null && (
+            {effectiveMode === 'files' ? (
               <div
-                className="sftp-panel-error"
-                data-testid="sftp-popout-error"
-                role="alert"
-                title={popoutError.detail}
+                className="sftp-panel-tabpanel"
+                role={local ? undefined : 'tabpanel'}
+                id={local ? undefined : filesPanelId}
+                aria-labelledby={local ? undefined : filesTabId}
               >
-                {popoutError.message}
+                {popoutError !== null && (
+                  <div
+                    className="sftp-panel-error"
+                    data-testid="sftp-popout-error"
+                    role="alert"
+                    title={popoutError.detail}
+                  >
+                    {popoutError.message}
+                  </div>
+                )}
+                <SftpContent
+                  contextKey={contextKey}
+                  hostId={hostId}
+                  sessionId={sessionId}
+                  phase={phase}
+                  disconnectDetail={pane.failure?.detail ?? undefined}
+                  layout="remote"
+                  onOpenSettings={onOpenSettings}
+                  onClosePane={
+                    onClosePane === undefined
+                      ? undefined
+                      : () => onClosePane(tabId, activePaneId)
+                  }
+                  onConflictHandlerReady={onConflictHandlerReady}
+                />
+              </div>
+            ) : (
+              <div
+                className="sftp-panel-tabpanel"
+                role="tabpanel"
+                id={tunnelsPanelId}
+                aria-labelledby={tunnelsTabId}
+              >
+                <TunnelPanel
+                  sessionId={sessionId}
+                  phase={phase}
+                  onClosePane={
+                    onClosePane === undefined
+                      ? undefined
+                      : () => onClosePane(tabId, activePaneId)
+                  }
+                />
               </div>
             )}
-            <SftpContent
-              contextKey={contextKey}
-              hostId={hostId}
-              sessionId={sessionId}
-              phase={phase}
-              disconnectDetail={pane.failure?.detail ?? undefined}
-              layout="remote"
-              onOpenSettings={onOpenSettings}
-              onClosePane={
-                onClosePane === undefined
-                  ? undefined
-                  : () => onClosePane(tabId, activePaneId)
-              }
-              onConflictHandlerReady={onConflictHandlerReady}
-            />
           </div>
         </>
       ) : (
-        <button
-          type="button"
-          className="sftp-panel-rail"
-          aria-label={t('sftp.panelExpand')}
-          title={`${t('sftp.panelExpand')}（Ctrl+Shift+F）`}
-          onClick={() => setOpen(true)}
-        >
-          <PanelRight size={16} strokeWidth={1.5} />
-        </button>
+        <div className="sftp-panel-rail-group">
+          <button
+            type="button"
+            className="sftp-panel-rail"
+            aria-label={t('sftp.panelExpand')}
+            title={`${t('sftp.panelExpand')}（Ctrl+Shift+F）`}
+            onClick={() => {
+              setMode('files')
+              setOpen(true)
+            }}
+          >
+            <PanelRight size={16} strokeWidth={1.5} />
+          </button>
+          {!local && (
+            <button
+              type="button"
+              className="sftp-panel-rail"
+              data-testid="tunnel-panel-rail-btn"
+              aria-label={tunnelRailAriaLabel}
+              title={`${t('tunnels.panelExpand')}（Ctrl+Shift+U）`}
+              onClick={() => {
+                setMode('tunnels')
+                setOpen(true)
+              }}
+            >
+              <ArrowLeftRight size={16} strokeWidth={1.5} />
+              {tunnelFailedCount > 0 ? (
+                <span
+                  className="sftp-panel-rail-badge failed"
+                  data-testid="tunnel-rail-badge"
+                  aria-hidden="true"
+                >
+                  {tunnelFailedCount}
+                </span>
+              ) : tunnelListeningCount > 0 ? (
+                <span
+                  className="sftp-panel-rail-badge listening"
+                  data-testid="tunnel-rail-badge"
+                  aria-hidden="true"
+                >
+                  {tunnelListeningCount}
+                </span>
+              ) : null}
+            </button>
+          )}
+        </div>
       )}
     </aside>
   )

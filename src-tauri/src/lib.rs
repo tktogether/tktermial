@@ -11,6 +11,7 @@ pub mod session;
 pub mod store_commands;
 pub mod transfers;
 pub mod tray;
+pub mod tunnels;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -48,6 +49,8 @@ pub fn run() {
       // 传输服务（M2a Task 4）：需要 AppHandle 转发 transfer:// 事件；钩子
       // 读取会话槽位，凭证库解锁后即可用。
       state.install_transfers(app.handle().clone());
+      // 端口转发隧道管理器（M2b）：需要 AppHandle 转发全局 tunnel://status 事件。
+      state.install_tunnels(app.handle().clone());
       // 原生目标确认（SEC-1 Task 3）：Windows 装配 Win32 MessageBoxW，非 Windows fail closed。
       state.install_confirmation(app.handle().clone());
       app.manage(state);
@@ -118,6 +121,10 @@ pub fn run() {
       commands::transfer_retry,
       commands::transfer_set_concurrency,
       commands::transfer_set_bandwidth,
+      // 端口转发隧道（M2b）
+      commands::tunnel_list,
+      commands::tunnel_restart,
+      commands::tunnel_stop,
       // 完成 SHA256 校验开关（F5 Task 5-3b）
       commands::transfer_set_sha256,
       commands::remote_list,
