@@ -95,6 +95,7 @@ import { useUpdateStore } from '../update/updateStore'
 import { useUpdateSettings } from '../update/updateSettings'
 import type { UpdateErrorCode } from '../update/updateClient'
 import AppLockSettingsSection from '../appLock/AppLockSettingsSection'
+import TerminalEnhanceSection from './TerminalEnhanceSection'
 
 export interface SettingsDialogProps {
   /** 是否打开；关闭即卸载并丢弃草稿。 */
@@ -1593,6 +1594,8 @@ function SettingsDialogPanel({
               </div>
             </div>
           </SettingsSection>
+
+          <TerminalEnhanceSection />
 
           {(onExportHosts !== undefined ||
             onImportHosts !== undefined ||

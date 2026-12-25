@@ -54,6 +54,15 @@
   - [ ] `LOCK-W7`：锁定态下物理鼠标右键点击系统托盘图标，确认「锁定应用」置灰可见且「退出 TKtermial」可直接退出；
   - [ ] `LOCK-W7`：触发原生 Win32 `MessageBoxW` 在途期间空闲超时不抢占自动锁屏、物理键鼠确认/取消后行为正常，且挂起 `TwoFactorPromptDialog` 时锁屏自动取消无错误 toast（物理 UI 复核）。
 
+### 7. M3 B6（M3b-3）— `SH-W2` / `SH-W4` / `SH-W7` 物理桌面与真实 Shell 交互项
+- 关联报告：[2026-12-25-m3-b6-shell-log-highlight-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-25-m3-b6-shell-log-highlight-report.md)
+- 已通过部分：自动化隔离验收（Round 1 + Round 2 复验）已闭环全部 `SH-W1..SH-W8`（含 Bug #1/#2/#3 复验闭环）。
+- **待补测步骤**：
+  - [ ] `SH-W2`：物理键盘按 `Ctrl+Shift+ArrowUp/Down`（弹出层打开与关闭态）与中文 IME 组合态下跳块及零 PTY 泄漏；
+  - [ ] `SH-W4` / `SH-W7`：点击「在资源管理器中显示日志目录」「在资源管理器中显示配置目录」及备份「在资源管理器中显示」，人工目视确认 Windows 资源管理器窗口弹出前台并高亮选中目标；
+  - [ ] `SH-W1..W2`：在真实外部 Linux（bash / zsh / fish）与 Windows PowerShell 中手动粘贴只读集成片段，端到端验证多行命令、复杂 prompt 与 `OSC 133` 交互。
+  - [ ] `SH-W3` / `SH-W5`：Bug #1–#3 修复复验时补充真实 10k 行高速输出体感与 emoji/全角字体对齐复核。
+
 ---
 
 ## 二、外部真实 OpenSSH 主机 B 补测项

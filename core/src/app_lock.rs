@@ -21,7 +21,7 @@ use std::fmt;
 use std::io::{self, Read};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::credentials::constant_time_eq;
+use crate::fs_guard::{self, FsGuardError};
 
 /// 当前 `app_lock.json` 格式版本。
 pub const APP_LOCK_SCHEMA_VERSION: u32 = 1;
@@ -63,8 +64,6 @@ pub const MAX_APP_LOCK_FILE_BYTES: u64 = 64 * 1024;
 
 /// 允许的备份隔离标签白名单。
 const ALLOWED_BACKUP_TAGS: [&str; 2] = ["corrupt", "reset"];
-/// 备份文件名冲突最大尝试次数。
-const MAX_BACKUP_ATTEMPTS: u32 = 10_000;
 
 /// 应用锁密钥派生算法标识（固定 `pbkdf2-hmac-sha256`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -489,17 +488,16 @@ struct VersionProbe {
 /// - 符号链接/非普通文件/超过 [`MAX_APP_LOCK_FILE_BYTES`]/JSON 损坏/未知字段/非法参数 → `Err(AppLockError::Corrupt)`；
 /// - IO 错误 → `Err(AppLockError::Io)`。
 pub fn load_app_lock(path: &Path) -> Result<Option<AppLockFile>, AppLockError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(AppLockError::Corrupt);
-            }
-            if meta.len() > MAX_APP_LOCK_FILE_BYTES {
-                return Err(AppLockError::Corrupt);
-            }
+    let meta = match fs_guard::ensure_not_reparse_file_meta(path) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Ok(None),
+        Err(FsGuardError::ReparsePoint | FsGuardError::NotFile) => {
+            return Err(AppLockError::Corrupt);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(AppLockError::Io),
+    };
+    if meta.len() > MAX_APP_LOCK_FILE_BYTES {
+        return Err(AppLockError::Corrupt);
     }
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -538,13 +536,11 @@ pub fn save_app_lock_atomic(path: &Path, file: &AppLockFile) -> Result<(), AppLo
     if path.file_name().is_none() {
         return Err(AppLockError::InvalidConfig);
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(AppLockError::InvalidConfig);
-            }
+    match fs_guard::ensure_not_reparse_file(path) {
+        Ok(()) => {}
+        Err(FsGuardError::ReparsePoint | FsGuardError::NotFile) => {
+            return Err(AppLockError::InvalidConfig);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(AppLockError::Io),
     }
     let bytes = serde_json::to_vec_pretty(file).map_err(|_| AppLockError::InvalidConfig)?;
@@ -570,13 +566,11 @@ pub fn backup_and_remove_app_lock_with<F>(
 where
     F: FnOnce(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<()>,
 {
-    let unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    backup_and_remove_app_lock_at_with(path, tag, unix_ms, write_fn)
+    fs_guard::backup_and_remove_file_with(path, tag, &ALLOWED_BACKUP_TAGS, write_fn)
+        .map_err(map_fs_guard_backup_err)
 }
 
+#[cfg(test)]
 fn backup_and_remove_app_lock_at_with<F>(
     path: &Path,
     tag: &str,
@@ -586,59 +580,29 @@ fn backup_and_remove_app_lock_at_with<F>(
 where
     F: FnOnce(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<()>,
 {
-    if !ALLOWED_BACKUP_TAGS.contains(&tag) {
-        return Err(AppLockError::InvalidConfig);
+    fs_guard::backup_and_remove_file_at_with(path, tag, &ALLOWED_BACKUP_TAGS, unix_ms, write_fn)
+        .map_err(map_fs_guard_backup_err)
+}
+
+fn map_fs_guard_backup_err(err: FsGuardError) -> AppLockError {
+    match err {
+        FsGuardError::InvalidPath
+        | FsGuardError::InvalidTag
+        | FsGuardError::ReparsePoint
+        | FsGuardError::NotFile => AppLockError::InvalidConfig,
+        FsGuardError::NotDir | FsGuardError::NotFound | FsGuardError::Io => AppLockError::Io,
     }
-    let file_name = path.file_name().ok_or(AppLockError::InvalidConfig)?;
-    let meta = std::fs::symlink_metadata(path).map_err(|_| AppLockError::Io)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(AppLockError::InvalidConfig);
-    }
-    let mut src = std::fs::File::open(path).map_err(|_| AppLockError::Io)?;
-    let base_name = format!("{}.bak-{tag}-{unix_ms}", file_name.to_string_lossy());
-    let mut write_fn = Some(write_fn);
-    for attempt in 0..MAX_BACKUP_ATTEMPTS {
-        let candidate_name = if attempt == 0 {
-            base_name.clone()
-        } else {
-            format!("{base_name}-{attempt}")
-        };
-        let candidate_path = path.with_file_name(candidate_name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate_path)
-        {
-            Ok(mut dst) => {
-                let write_res =
-                    write_fn.take().expect("write_fn invoked once")(&mut src, &mut dst);
-                drop(dst);
-                // Windows 下移除原文件前必须关闭源文件句柄，避免共享冲突。
-                drop(src);
-                if write_res.is_err() {
-                    let _ = std::fs::remove_file(&candidate_path);
-                    return Err(AppLockError::Io);
-                }
-                std::fs::remove_file(path).map_err(|_| AppLockError::Io)?;
-                return Ok(candidate_path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(AppLockError::Io),
-        }
-    }
-    Err(AppLockError::Io)
 }
 
 /// 删除 `app_lock.json`（关闭应用锁时调用）；文件不存在返回 `Ok(false)`；
-/// 符号链接或非普通文件返回 `Err(AppLockError::InvalidConfig)`。
+/// 符号链接、重解析点或非普通文件返回 `Err(AppLockError::InvalidConfig)`。
 pub fn delete_app_lock(path: &Path) -> Result<bool, AppLockError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(AppLockError::InvalidConfig);
-            }
+    match fs_guard::ensure_not_reparse_file_meta(path) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(false),
+        Err(FsGuardError::ReparsePoint | FsGuardError::NotFile) => {
+            return Err(AppLockError::InvalidConfig);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(AppLockError::Io),
     }
     match std::fs::remove_file(path) {

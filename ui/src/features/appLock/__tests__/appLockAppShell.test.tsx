@@ -349,4 +349,27 @@ describe('App.tsx 应用锁集成与模态仲裁', () => {
     view.unmount()
     expect(invokeMock).toHaveBeenCalledWith('app_lock_set_update_busy', { busy: false })
   })
+
+  it('M3 B6 (F-1): 启动非锁屏自动调用 highlight_rules_get；解锁转换无条件重载', async () => {
+    currentLockStatus = makeStatus({ enabled: true, locked: false })
+    render(<App />)
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('highlight_rules_get')
+    })
+
+    // 锁屏 → 解锁（即使 loaded 为 false 也必须无条件重载）。
+    act(() => {
+      lockEventHandler?.({ payload: makeStatus({ enabled: true, locked: true }) })
+    })
+    invokeMock.mockClear()
+    const { useHighlightStore } = await import('../../terminal/highlightStore')
+    useHighlightStore.setState({ loaded: false })
+
+    act(() => {
+      lockEventHandler?.({ payload: makeStatus({ enabled: true, locked: false }) })
+    })
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('highlight_rules_get')
+    })
+  })
 })

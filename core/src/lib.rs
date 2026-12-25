@@ -3,9 +3,12 @@
 pub mod app_lock;
 pub mod credential_target;
 pub mod credentials;
+pub mod fs_guard;
+pub mod highlight;
 pub mod import_export;
 pub mod model;
 pub mod monitor;
+pub mod session_log;
 pub mod ssh;
 pub mod store;
 pub mod totp;

@@ -126,6 +126,10 @@ import { useTransferEvents } from './features/sftp/useTransferEvents'
 import { useTunnelEvents } from './features/tunnels/useTunnelEvents'
 import { useTunnelStore } from './features/tunnels/store'
 import { useMonitorStore } from './features/monitor/monitorStore'
+import { useCommandBlocksStore } from './features/terminal/shellIntegration'
+import { useHighlightStore } from './features/terminal/highlightStore'
+import { listenSessionLogStatus } from './features/sessionLog/api'
+import { useSessionLogStore } from './features/sessionLog/sessionLogStore'
 import { parseSessionId } from './features/tunnels/types'
 import { useTransferStore } from './features/sftp/transferStore'
 import { useTransferHistoryStore } from './features/sftp/transferHistory'
@@ -1809,10 +1813,12 @@ function AppShell() {
       // Task 11：closeTab 返回的每个 sessionId 解除 host 登记并暂停任务
       //（closed 事件可能因 pane 已移除而丢失，不能只依赖事件路径）。
       notifyTransferSessionClosed(id)
+      useCommandBlocksStore.getState().clearSession(id)
       const numericSessionId = parseSessionId(id)
       if (numericSessionId !== null) {
         useTunnelStore.getState().clearSession(numericSessionId)
         useMonitorStore.getState().clearSession(numericSessionId)
+        useSessionLogStore.getState().clearSession(numericSessionId)
       }
       attemptCloseSession(id, titleBySession.get(id) ?? t('tabs.untitled'))
     }
@@ -1952,10 +1958,12 @@ function AppShell() {
     if (sessionId !== null) {
       // Task 11：关闭 pane 同样解除登记并暂停该会话任务。
       notifyTransferSessionClosed(sessionId)
+      useCommandBlocksStore.getState().clearSession(sessionId)
       const numericSessionId = parseSessionId(sessionId)
       if (numericSessionId !== null) {
         useTunnelStore.getState().clearSession(numericSessionId)
         useMonitorStore.getState().clearSession(numericSessionId)
+        useSessionLogStore.getState().clearSession(numericSessionId)
       }
       attemptCloseSession(sessionId, paneTitle)
     }
@@ -1977,10 +1985,14 @@ function AppShell() {
         ?.panes.find((p) => p.id === paneId)
       // pane 已移除时 sessionId 由关闭页签/pane 的返回队列路径处理。
       notifyTransferSessionClosed(pane?.sessionId)
+      if (pane?.sessionId !== null && pane?.sessionId !== undefined) {
+        useCommandBlocksStore.getState().clearSession(pane.sessionId)
+      }
       const closedNumericId = parseSessionId(pane?.sessionId)
       if (closedNumericId !== null) {
         useTunnelStore.getState().clearSession(closedNumericId)
         useMonitorStore.getState().clearSession(closedNumericId)
+        useSessionLogStore.getState().clearSession(closedNumericId)
       }
       if (pane === undefined || pane.status !== 'established') return
       // 意外 established 断线：旧稳定窗口立即失效，连续计数保留并累计。
@@ -2019,10 +2031,14 @@ function AppShell() {
         .tabs.find((tab) => tab.id === tabId)
         ?.panes.find((p) => p.id === paneId)
       replaceTransferHostSession(pane?.bookmarkId ?? null, pane?.sessionId ?? null, sessionId)
+      if (pane?.sessionId !== null && pane?.sessionId !== undefined) {
+        useCommandBlocksStore.getState().clearSession(pane.sessionId)
+      }
       const oldNumericId = parseSessionId(pane?.sessionId)
       if (oldNumericId !== null) {
         useTunnelStore.getState().clearSession(oldNumericId)
         useMonitorStore.getState().clearSession(oldNumericId)
+        useSessionLogStore.getState().clearSession(oldNumericId)
       }
       if (pane !== undefined && 'Ssh' in pane.kind) {
         const nextNumericId = parseSessionId(sessionId)
@@ -3112,6 +3128,33 @@ function AppShell() {
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [])
 
+  // M3 B6：全局订阅 session-log://status（锁屏期间丢弃/忽略）。
+  useEffect(() => {
+    if (appLocked) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void listenSessionLogStatus((dto) => {
+      if (useAppLockStore.getState().status?.locked === true) return
+      useSessionLogStore.getState().applyStatusEvent(dto)
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [appLocked])
+
+  // M3 B6（F-1）：非锁屏就绪态首次挂载与每次解锁后，无条件加载高亮规则，
+  // 确保重启后无需打开设置页终端高亮即生效，且及时感知损坏/未来版本文件。
+  useEffect(() => {
+    if (appLocked) return
+    void useHighlightStore.getState().loadRules()
+  }, [appLocked])
+
   // M3 B4：响应锁定 / 解锁状态转换（清理覆盖层与草稿、60s 自有剪贴板、解锁后对账 transfer_list 与 tunnel_list）。
   useEffect(() => {
     const wasLocked = prevAppLockedRef.current
@@ -3119,6 +3162,9 @@ function AppShell() {
     if (appLocked && !wasLocked) {
       dispatchAppLockUiClose()
       useMonitorStore.getState().clearAll()
+      useCommandBlocksStore.getState().clearAll()
+      useSessionLogStore.getState().clearTransientOnLock()
+      useHighlightStore.getState().clearTransientOnLock()
       void useAppLockStore.getState().clearOwnedSensitiveClipboardIfNeeded()
       setOverlay(null)
       setOverviewOpen(false)
@@ -3181,6 +3227,19 @@ function AppShell() {
       }
       for (const sid of sessionIds) {
         void tunnelStore.fetchSession(sid)
+      }
+      // M3 B6：解锁转换后对账活跃会话日志状态与已加载高亮规则。
+      const activeLogIds: number[] = []
+      for (const tab of useWorkspace.getState().tabs) {
+        for (const pane of tab.panes) {
+          if (pane.sessionId !== null) {
+            const num = parseSessionId(pane.sessionId)
+            if (num !== null) activeLogIds.push(num)
+          }
+        }
+      }
+      if (activeLogIds.length > 0) {
+        void useSessionLogStore.getState().reconcileSessions(activeLogIds)
       }
       void refreshVaultStatus({ syncLocked: true })
     }

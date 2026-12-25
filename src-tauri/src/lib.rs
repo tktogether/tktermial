@@ -10,6 +10,7 @@ pub mod monitor;
 pub mod native_confirm;
 pub mod pty_job;
 pub mod session;
+pub mod session_log;
 pub mod store_commands;
 pub mod transfers;
 pub mod tray;
@@ -53,6 +54,8 @@ pub fn run() {
       state.install_transfers(app.handle().clone());
       // 端口转发隧道管理器（M2b）：需要 AppHandle 转发全局 tunnel://status 事件。
       state.install_tunnels(app.handle().clone());
+      // 会话日志服务（M3 B6）：需要 AppHandle 转发 session-log://status 事件（受 locked_flag 门控）。
+      state.install_session_log(app.handle().clone());
       // 原生目标确认（SEC-1 Task 3）：Windows 装配 Win32 MessageBoxW，非 Windows fail closed。
       state.install_confirmation(app.handle().clone());
       // 托盘「锁定应用」菜单项句柄（M3 B4 I6）：与 app_lock 锁完全解耦。
@@ -207,6 +210,16 @@ pub fn run() {
       commands::app_lock_reset_destructive,
       commands::app_lock_focus_main,
       commands::app_lock_set_update_busy,
+      // 会话日志与自定义高亮规则（M3 B6 / M3b-3）：9 命令（全门禁）
+      commands::session_log_start,
+      commands::session_log_stop,
+      commands::session_log_status,
+      commands::session_log_list,
+      commands::session_log_delete,
+      commands::session_log_pick_path,
+      commands::highlight_rules_get,
+      commands::highlight_rules_save,
+      commands::highlight_rules_reset,
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

@@ -34,6 +34,7 @@ const harness = vi.hoisted(() => ({
     }
   }>,
   terminals: [] as Array<{
+    options: Record<string, unknown>
     focus: ReturnType<typeof vi.fn>
     hasSelection: ReturnType<typeof vi.fn>
     getSelection: ReturnType<typeof vi.fn>
@@ -122,7 +123,15 @@ const listeners = new Map<string, (event: TestEvent) => void>()
 const BOOKMARK_ID = '3f9d1c7e-8a4b-4c2d-9e0f-1a2b3c4d5e6f'
 const SSH_KIND = { Ssh: { bookmark_id: BOOKMARK_ID } }
 const LINK = 'https://example.com/docs?q=1'
-const EXISTING_ITEMS = ['复制', '粘贴', '清屏', '断开连接']
+const EXISTING_ITEMS = [
+  '复制',
+  '粘贴',
+  '清屏',
+  '开始记录会话日志',
+  '自选路径记录日志（纯文本）…',
+  '自选路径记录日志（原始）…',
+  '断开连接',
+]
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth')
 const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
@@ -257,6 +266,11 @@ function emit(name: string, payload: SessionFailure): void {
 }
 
 describe('T2 终端链接右键', () => {
+  it('Bug #1: 构造 Terminal 时传入 allowProposedApi: true 以启用 xterm 6.0.0 registerDecoration', async () => {
+    await renderTerminal('7')
+    expect(harness.terminals[0]?.options.allowProposedApi).toBe(true)
+  })
+
   it('hover 后右键：菜单含链接项且位于既有项之前（role=menu/menuitem）', async () => {
     const view = await renderTerminal()
     const host = hostOf(view.container)

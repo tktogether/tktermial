@@ -60,6 +60,11 @@ use tk_core::ssh::{
     TwoFactorPromptInfo, MAX_KBD_RESPONSE_BYTES,
 };
 use tk_core::totp::{generate_totp_at, parse_otpauth_uri, TotpAlgorithm};
+use tk_core::highlight::{
+    HIGHLIGHT_FILE_NAME, HighlightError as CoreHighlightError, HighlightLoadState, HighlightRule,
+    backup_and_reset_highlight_rules, load_highlight_rules, save_highlight_rules_atomic,
+};
+use tk_core::session_log::SessionLogFormat;
 use tk_core::model::{validate_tunnel_rules, Bookmark, Group};
 use tk_core::store::{BookmarkStore, GroupStore, QuickCommandStore, StoreError};
 use tokio::sync::mpsc;
@@ -69,6 +74,10 @@ use crate::local_fs::{
     LocalDirListingDto, LocalProbeDto, LocalRootDto, WriteProbeError, WriteProbeFailure,
 };
 use crate::monitor::{MonitorSampleDto, MonitorService};
+use crate::session_log::{
+    SESSION_LOG_STATUS_EVENT, SessionLogError, SessionLogErrorCode, SessionLogListDto,
+    SessionLogService, SessionLogStatusDto, SessionLogStatusEmitter,
+};
 use crate::app_lock::{
     APP_LOCK_CHANGED_EVENT, APP_LOCK_STATIC_POPOUT_TITLE, AppLockController, AppLockError,
     AppLockErrorCode, AppLockStatusDto, EmitGate, LockOutputBuffer, VaultRecoverySnapshot,
@@ -660,6 +669,10 @@ pub struct AppState {
     tunnels: RwLock<Option<Arc<TunnelManager>>>,
     /// SSH exec 只读监控采样协调器（M3 B5，纯内存瞬态）。
     pub monitor: Arc<MonitorService>,
+    /// 会话日志旁路写盘托管服务（M3 B6，默认关闭）。
+    pub session_log: Arc<SessionLogService>,
+    /// 高亮规则磁盘写串行锁（M3 B6：锁内重读判错 fail closed，防前端竞态覆写损坏文件）。
+    pub highlight_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// 下载源指纹缓存（同步探针读取；命令层异步刷新）。
     download_fingerprints: DownloadFingerprints,
     /// 首连/变更指纹确认的待答复表（Round 10/S3/S4）：token → 答复通道与审计
@@ -760,6 +773,7 @@ impl AppState {
             VaultSlot::Missing
         };
         let app_lock = Arc::new(AppLockController::load_from_disk(data_dir));
+        let session_log = Arc::new(SessionLogService::new(data_dir, app_lock.locked_flag()));
         let initial_gate = if app_lock.is_locked() {
             EmitGate::Buffering(LockOutputBuffer::default())
         } else {
@@ -777,6 +791,8 @@ impl AppState {
             transfers: RwLock::new(None),
             tunnels: RwLock::new(None),
             monitor: Arc::new(MonitorService::new()),
+            session_log,
+            highlight_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
             two_factor_pending: Arc::new(Mutex::new(HashMap::new())),
@@ -891,6 +907,7 @@ impl AppState {
     /// 严禁在持有 `app_lock`、`emit_gate`、`vault` 或 `service` 锁期间 `await`。
     pub(crate) async fn lock_vault_and_teardown(&self) {
         self.monitor.clear_all();
+        self.session_log.stop_all().await;
         if let Some(tunnels) = self.tunnels() {
             tunnels.stop_all().await;
         }
@@ -1020,6 +1037,19 @@ impl AppState {
     /// 已装配的隧道管理器；未装配（仅测试装配路径）时 `None`。
     pub fn tunnels(&self) -> Option<Arc<TunnelManager>> {
         self.tunnels.read().expect("tunnels lock poisoned").clone()
+    }
+
+    /// 装配会话日志状态事件发射器（M3 B6，Tauri setup 调用一次）。
+    pub fn install_session_log(&self, app: AppHandle) {
+        let locked_flag = self.app_lock.locked_flag();
+        let emitter: SessionLogStatusEmitter = Arc::new(move |status| {
+            // D-SH-5：锁屏期间零 session-log://status 事件泄漏。
+            if locked_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = app.emit(SESSION_LOG_STATUS_EVENT, status);
+        });
+        self.session_log.install_emitter(emitter);
     }
 
     /// 凭证库状态快照（vault_status 命令数据源）：status + key_source。
@@ -4522,19 +4552,35 @@ fn restore_vault_from_backup(backup: &Path, vault: &Path) -> std::io::Result<()>
 ///
 /// `Closed` 同时通知传输服务：该会话的 Running 任务转 Paused（保留 `.part`
 /// 与 offset），后续 resume/retry 因会话已关闭被拒绝。
+struct EmitterDeps {
+    transfers: Option<Arc<TransferService>>,
+    tunnels: Option<Arc<TunnelManager>>,
+    monitor: Option<Arc<MonitorService>>,
+    session_log: Option<Arc<SessionLogService>>,
+    emit_gate: Arc<tokio::sync::Mutex<EmitGate>>,
+}
+
 fn spawn_emitter(
     app: AppHandle,
     id: SessionId,
     mut rx: mpsc::Receiver<SessionEvent>,
-    transfers: Option<Arc<TransferService>>,
-    tunnels: Option<Arc<TunnelManager>>,
-    monitor: Option<Arc<MonitorService>>,
-    emit_gate: Arc<tokio::sync::Mutex<EmitGate>>,
+    deps: EmitterDeps,
 ) {
+    let EmitterDeps {
+        transfers,
+        tunnels,
+        monitor,
+        session_log,
+        emit_gate,
+    } = deps;
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
             match event {
                 SessionEvent::Output(data) => {
+                    // D-SH-4：旁路日志投递必须在 emit_gate 锁外完成且绝不阻塞。
+                    if let Some(session_log) = &session_log {
+                        session_log.try_enqueue_output(id, &data);
+                    }
                     let mut gate = emit_gate.lock().await;
                     match &mut *gate {
                         EmitGate::Live => {
@@ -4549,6 +4595,12 @@ fn spawn_emitter(
                     // I2：Closed 后台副作用在 emit_gate 锁外立即执行，防死锁。
                     if let Some(monitor) = &monitor {
                         monitor.clear_session(id);
+                    }
+                    if let Some(session_log) = &session_log {
+                        let session_log = Arc::clone(session_log);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = session_log.stop_session(id).await;
+                        });
                     }
                     if let Some(transfers) = &transfers {
                         transfers.on_session_closed(id);
@@ -4611,6 +4663,7 @@ pub async fn session_open(
     let transfers = state.transfers();
     let tunnels = state.tunnels();
     let monitor = Arc::clone(&state.monitor);
+    let session_log = Arc::clone(&state.session_log);
     let locked_flag = state.app_lock.locked_flag();
     let emit_gate = Arc::clone(&state.emit_gate);
     // M2b：在 move `kind` 之前提取 SSH 书签 id。
@@ -4719,7 +4772,18 @@ pub async fn session_open(
             }
         }
     }
-    spawn_emitter(app, id, rx, transfers, tunnels, Some(monitor), emit_gate);
+    spawn_emitter(
+        app,
+        id,
+        rx,
+        EmitterDeps {
+            transfers,
+            tunnels,
+            monitor: Some(monitor),
+            session_log: Some(session_log),
+            emit_gate,
+        },
+    );
     Ok(id)
 }
 
@@ -5015,6 +5079,7 @@ pub async fn session_close(id: SessionId, state: State<'_, AppState>) -> Result<
     }
     let result = service.close(id).await;
     state.monitor.clear_session(id);
+    let _ = state.session_log.stop_session(id).await;
     if let Some(transfers) = state.transfers() {
         transfers.on_session_closed(id);
     }
@@ -5114,6 +5179,299 @@ pub async fn monitor_sample(
         state.monitor.clear_session(session_id);
     }
     Ok(dto)
+}
+
+// —— 会话日志与自定义高亮规则（M3 B6 / M3b-3） ——
+
+/// 高亮规则 IPC 结构化错误码（`snake_case`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HighlightErrorCode {
+    AppLocked,
+    InvalidRule,
+    TooManyRules,
+    Corrupt,
+    UnsupportedVersion,
+    ReparsePoint,
+    Io,
+}
+
+/// 高亮规则 IPC 结构化错误（零路径/文件内容泄漏）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightError {
+    pub code: HighlightErrorCode,
+}
+
+impl HighlightError {
+    pub const fn new(code: HighlightErrorCode) -> Self {
+        Self { code }
+    }
+
+    pub const fn app_locked() -> Self {
+        Self::new(HighlightErrorCode::AppLocked)
+    }
+}
+
+impl From<CoreHighlightError> for HighlightError {
+    fn from(err: CoreHighlightError) -> Self {
+        let code = match err {
+            CoreHighlightError::InvalidRule => HighlightErrorCode::InvalidRule,
+            CoreHighlightError::TooManyRules => HighlightErrorCode::TooManyRules,
+            CoreHighlightError::Corrupt => HighlightErrorCode::Corrupt,
+            CoreHighlightError::UnsupportedVersion => HighlightErrorCode::UnsupportedVersion,
+            CoreHighlightError::ReparsePoint => HighlightErrorCode::ReparsePoint,
+            CoreHighlightError::Io => HighlightErrorCode::Io,
+        };
+        Self::new(code)
+    }
+}
+
+/// 高亮规则读取/保存载荷（`camelCase`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightRulesPayloadDto {
+    pub state: HighlightLoadState,
+    pub rules: Vec<HighlightRule>,
+}
+
+/// 高亮规则重置结果载荷（`Missing` 态 `backupPath: null`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightRulesResetResultDto {
+    pub state: HighlightLoadState,
+    pub rules: Vec<HighlightRule>,
+    pub backup_path: Option<String>,
+}
+
+pub(crate) fn highlight_rules_save_at(
+    path: &Path,
+    rules: &[HighlightRule],
+) -> Result<HighlightRulesPayloadDto, HighlightError> {
+    // I-4：服务端写串行锁内重读磁盘判错 fail closed，绝不信任前端传入状态。
+    let current = load_highlight_rules(path);
+    match current.state {
+        HighlightLoadState::Ok | HighlightLoadState::Missing => {}
+        HighlightLoadState::Corrupt => {
+            return Err(HighlightError::new(HighlightErrorCode::Corrupt));
+        }
+        HighlightLoadState::UnsupportedVersion => {
+            return Err(HighlightError::new(HighlightErrorCode::UnsupportedVersion));
+        }
+        HighlightLoadState::Io => {
+            return Err(HighlightError::new(HighlightErrorCode::Io));
+        }
+    }
+    let normalized = save_highlight_rules_atomic(path, rules)?;
+    Ok(HighlightRulesPayloadDto {
+        state: HighlightLoadState::Ok,
+        rules: normalized,
+    })
+}
+
+pub(crate) fn highlight_rules_reset_at(
+    path: &Path,
+) -> Result<HighlightRulesResetResultDto, HighlightError> {
+    let result = backup_and_reset_highlight_rules(path)?;
+    Ok(HighlightRulesResetResultDto {
+        state: HighlightLoadState::Ok,
+        rules: result.rules,
+        backup_path: result
+            .backup_path
+            .map(|p| p.to_string_lossy().into_owned()),
+    })
+}
+
+/// 开启指定会话的旁路日志落盘（入口 + 返回前双 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn session_log_start(
+    session_id: SessionId,
+    label: Option<String>,
+    format: SessionLogFormat,
+    custom_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SessionLogStatusDto, SessionLogError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    let service = Arc::clone(&state.session_log);
+    let status = tokio::task::spawn_blocking(move || {
+        service.start_session(
+            session_id,
+            label.as_deref(),
+            format,
+            custom_path.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| SessionLogError::new(SessionLogErrorCode::Io))??;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    Ok(status)
+}
+
+/// 停止指定会话的日志并等待写盘线程完成排空与关句柄（入口 + 返回前双 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn session_log_stop(
+    session_id: SessionId,
+    state: State<'_, AppState>,
+) -> Result<SessionLogStatusDto, SessionLogError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    let status = state.session_log.stop_session(session_id).await;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    Ok(status)
+}
+
+/// 查询指定会话当前或最近一次日志状态（入口 + 返回前双 `ensure_unlocked()`）。
+#[tauri::command]
+pub fn session_log_status(
+    session_id: SessionId,
+    state: State<'_, AppState>,
+) -> Result<SessionLogStatusDto, SessionLogError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    let status = state.session_log.status(session_id);
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    Ok(status)
+}
+
+/// 列出默认会话日志目录内文件（若目录不存在自动创建；入口 + 返回前双 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn session_log_list(
+    state: State<'_, AppState>,
+) -> Result<SessionLogListDto, SessionLogError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    let service = Arc::clone(&state.session_log);
+    let listed = tokio::task::spawn_blocking(move || service.list_files())
+        .await
+        .map_err(|_| SessionLogError::new(SessionLogErrorCode::Io))??;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    Ok(listed)
+}
+
+/// 删除默认日志目录内的单段普通日志文件（入口 + 返回前双 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn session_log_delete(
+    file_name: String,
+    state: State<'_, AppState>,
+) -> Result<(), SessionLogError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    let service = Arc::clone(&state.session_log);
+    tokio::task::spawn_blocking(move || service.delete_file(&file_name))
+        .await
+        .map_err(|_| SessionLogError::new(SessionLogErrorCode::Io))??;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    Ok(())
+}
+
+/// 打开无 `OFN_OVERWRITEPROMPT` 的 Win32 日志路径选择器（入口 + 返回前双 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn session_log_pick_path(
+    app: AppHandle,
+    suggested_name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, SessionLogError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    let picked = crate::file_picker::pick_session_log_file_impl(&app, suggested_name)
+        .await
+        .map_err(|e| match e {
+            crate::file_picker::FilePickerError::AppLocked => SessionLogError::app_locked(),
+            crate::file_picker::FilePickerError::Unavailable => {
+                SessionLogError::new(SessionLogErrorCode::Unavailable)
+            }
+            crate::file_picker::FilePickerError::InvalidPath => {
+                SessionLogError::new(SessionLogErrorCode::InvalidPath)
+            }
+            _ => SessionLogError::new(SessionLogErrorCode::Io),
+        })?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SessionLogError::app_locked())?;
+    Ok(picked)
+}
+
+/// 读取自定义高亮规则（损坏/未来版本 fail closed；入口 + 返回前双 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn highlight_rules_get(
+    state: State<'_, AppState>,
+) -> Result<HighlightRulesPayloadDto, HighlightError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| HighlightError::app_locked())?;
+    let path = state.data_dir.join(HIGHLIGHT_FILE_NAME);
+    let loaded = tokio::task::spawn_blocking(move || load_highlight_rules(&path))
+        .await
+        .map_err(|_| HighlightError::new(HighlightErrorCode::Io))?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| HighlightError::app_locked())?;
+    Ok(HighlightRulesPayloadDto {
+        state: loaded.state,
+        rules: loaded.rules,
+    })
+}
+
+/// 保存自定义高亮规则（串行锁内重读磁盘判错 fail closed；入口 + 锁内 + 返回前三重 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn highlight_rules_save(
+    rules: Vec<HighlightRule>,
+    state: State<'_, AppState>,
+) -> Result<HighlightRulesPayloadDto, HighlightError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| HighlightError::app_locked())?;
+    let _write_guard = state.highlight_write_lock.lock().await;
+    state
+        .ensure_unlocked()
+        .map_err(|_| HighlightError::app_locked())?;
+    let path = state.data_dir.join(HIGHLIGHT_FILE_NAME);
+    let saved = tokio::task::spawn_blocking(move || highlight_rules_save_at(&path, &rules))
+        .await
+        .map_err(|_| HighlightError::new(HighlightErrorCode::Io))??;
+    state
+        .ensure_unlocked()
+        .map_err(|_| HighlightError::app_locked())?;
+    Ok(saved)
+}
+
+/// 备份并重置自定义高亮规则为空 v1（`Missing` 返回 `backupPath: null`；入口 + 锁内 + 返回前三重 `ensure_unlocked()`）。
+#[tauri::command]
+pub async fn highlight_rules_reset(
+    state: State<'_, AppState>,
+) -> Result<HighlightRulesResetResultDto, HighlightError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| HighlightError::app_locked())?;
+    let _write_guard = state.highlight_write_lock.lock().await;
+    state
+        .ensure_unlocked()
+        .map_err(|_| HighlightError::app_locked())?;
+    let path = state.data_dir.join(HIGHLIGHT_FILE_NAME);
+    let reset = tokio::task::spawn_blocking(move || highlight_rules_reset_at(&path))
+        .await
+        .map_err(|_| HighlightError::new(HighlightErrorCode::Io))??;
+    state
+        .ensure_unlocked()
+        .map_err(|_| HighlightError::app_locked())?;
+    Ok(reset)
 }
 
 // —— 测试连接（Round 4：表单内联连通性验证，材料不落库） ——
@@ -18680,15 +19038,16 @@ mod m3_b4_app_lock_integration_tests {
     }
 
     /// 静态门禁覆盖校验（I-5）：核验 7 个裸返回升阶、12 个 State 注入、
-    /// **全部 88 个** `APP_LOCK_GATED_COMMANDS` 的真实命令入口均含 `ensure_unlocked()` 或 `is_app_locked()`、
-    /// **全部 7 个**变异入口均获取共享单飞守卫、且 `transfer://`/`tunnel://status` 发射点断言真实
-    /// `locked_flag.load(Ordering::Acquire)` 表达式（而非注释文本）。
+    /// **全部 98 个** `APP_LOCK_GATED_COMMANDS` 的真实命令入口均含 `ensure_unlocked()` 或 `is_app_locked()`、
+    /// **全部 7 个**变异入口均获取共享单飞守卫、且 `transfer://`/`tunnel://status`/`session-log://status`
+    /// 发射点断言真实 `locked_flag.load(Ordering::Acquire)` 表达式（而非注释文本）。
     #[test]
     fn static_source_audit_for_gates_upgrades_and_emit_suppression() {
         let commands_rs = include_str!("commands.rs").replace("\r\n", "\n");
         let store_rs = include_str!("store_commands.rs").replace("\r\n", "\n");
         let ie_rs = include_str!("import_export_commands.rs").replace("\r\n", "\n");
         let picker_rs = include_str!("file_picker.rs").replace("\r\n", "\n");
+        let session_log_rs = include_str!("session_log.rs").replace("\r\n", "\n");
 
         // 1. 7 个裸返回命令已升为 Result<..., AppError>
         for (src, sig) in [
@@ -18703,9 +19062,16 @@ mod m3_b4_app_lock_integration_tests {
             assert!(src.contains(sig), "missing upgraded signature: {sig}");
         }
 
-        // 2. 全部 89 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
-        let all_cmds = [commands_rs.as_str(), store_rs.as_str(), ie_rs.as_str(), picker_rs.as_str()].join("\n");
-        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 89);
+        // 2. 全部 98 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
+        let all_cmds = [
+            commands_rs.as_str(),
+            store_rs.as_str(),
+            ie_rs.as_str(),
+            picker_rs.as_str(),
+            session_log_rs.as_str(),
+        ]
+        .join("\n");
+        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 98);
         for cmd in crate::app_lock::APP_LOCK_GATED_COMMANDS {
             let sync_marker = format!("#[tauri::command]\npub fn {cmd}(");
             let async_marker = format!("#[tauri::command]\npub async fn {cmd}(");
@@ -18784,7 +19150,21 @@ mod m3_b4_app_lock_integration_tests {
         let em_idx = commands_rs
             .find("fn spawn_emitter(")
             .expect("spawn_emitter exists");
-        let em_body: String = commands_rs[em_idx..].chars().take(1800).collect();
+        let em_body: String = commands_rs[em_idx..].chars().take(2400).collect();
+        let output_idx = em_body
+            .find("SessionEvent::Output(data) => {")
+            .expect("Output branch exists");
+        let output_tail = &em_body[output_idx..];
+        let enqueue_pos = output_tail
+            .find("session_log.try_enqueue_output(id, &data);")
+            .expect("Output must bypass session_log.try_enqueue_output");
+        let output_gate_pos = output_tail
+            .find("emit_gate.lock().await")
+            .expect("Output acquires emit_gate");
+        assert!(
+            enqueue_pos < output_gate_pos,
+            "session_log.try_enqueue_output must run outside emit_gate lock"
+        );
         let closed_idx = em_body
             .find("SessionEvent::Closed(failure) => {")
             .expect("Closed branch exists");
@@ -18792,6 +19172,9 @@ mod m3_b4_app_lock_integration_tests {
         let clear_pos = closed_tail
             .find("monitor.clear_session(id);")
             .expect("Closed must clear monitor session");
+        let stop_log_pos = closed_tail
+            .find("session_log.stop_session(id).await")
+            .expect("Closed must drain session_log");
         let gate_pos = closed_tail
             .find("emit_gate.lock().await")
             .expect("Closed acquires emit_gate");
@@ -18799,14 +19182,22 @@ mod m3_b4_app_lock_integration_tests {
             clear_pos < gate_pos,
             "monitor.clear_session must run outside emit_gate lock"
         );
+        assert!(
+            stop_log_pos < gate_pos,
+            "session_log.stop_session must run outside emit_gate lock"
+        );
 
         let lv_idx = commands_rs
             .find("pub(crate) async fn lock_vault_and_teardown(")
             .expect("lock_vault_and_teardown exists");
-        let lv_body: String = commands_rs[lv_idx..].chars().take(600).collect();
+        let lv_body: String = commands_rs[lv_idx..].chars().take(800).collect();
         assert!(
             lv_body.contains("self.monitor.clear_all();"),
             "lock_vault_and_teardown must call self.monitor.clear_all()"
+        );
+        assert!(
+            lv_body.contains("self.session_log.stop_all().await;"),
+            "lock_vault_and_teardown must call self.session_log.stop_all().await"
         );
 
         let pa_idx = commands_rs
@@ -18821,10 +19212,14 @@ mod m3_b4_app_lock_integration_tests {
         let sc_idx = commands_rs
             .find("pub async fn session_close(")
             .expect("session_close exists");
-        let sc_body: String = commands_rs[sc_idx..].chars().take(700).collect();
+        let sc_body: String = commands_rs[sc_idx..].chars().take(900).collect();
         assert!(
             sc_body.contains("state.monitor.clear_session(id);"),
             "session_close must clear monitor session"
+        );
+        assert!(
+            sc_body.contains("state.session_log.stop_session(id).await;"),
+            "session_close must drain session_log"
         );
 
         let ms_idx = commands_rs
@@ -18835,6 +19230,84 @@ mod m3_b4_app_lock_integration_tests {
             ms_body.matches("state.ensure_unlocked()").count() >= 3,
             "monitor_sample must guard entry, post-exec, and pre-return with state.ensure_unlocked()"
         );
+
+        // 8. M3 B6 session-log://status 发射门控与 9 个新 IPC 返回前复核
+        let isl_idx = commands_rs
+            .find("pub fn install_session_log(")
+            .expect("install_session_log exists");
+        let isl_body: String = commands_rs[isl_idx..].chars().take(600).collect();
+        assert!(
+            isl_body.contains("if locked_flag.load(Ordering::Acquire) {\n                return;\n            }"),
+            "install_session_log emitter must suppress emit when locked"
+        );
+        assert!(
+            session_log_rs.contains("self.locked_flag.load(Ordering::Acquire)"),
+            "SessionLogService must check locked_flag before emitting status"
+        );
+        assert!(
+            session_log_rs.contains("!ctx.locked_flag.load(Ordering::Acquire)"),
+            "SessionLogService writer must check locked_flag before emitting status"
+        );
+        for (cmd, min_checks) in [
+            ("session_log_start", 2usize),
+            ("session_log_stop", 2),
+            ("session_log_status", 2),
+            ("session_log_list", 2),
+            ("session_log_delete", 2),
+            ("session_log_pick_path", 2),
+            ("highlight_rules_get", 2),
+            ("highlight_rules_save", 3),
+            ("highlight_rules_reset", 3),
+        ] {
+            let sync_marker = format!("#[tauri::command]\npub fn {cmd}(");
+            let async_marker = format!("#[tauri::command]\npub async fn {cmd}(");
+            let idx = commands_rs
+                .find(&sync_marker)
+                .or_else(|| commands_rs.find(&async_marker))
+                .unwrap_or_else(|| panic!("missing M3 B6 command {cmd}"));
+            let body: String = commands_rs[idx..].chars().take(1200).collect();
+            let count = body.matches("ensure_unlocked()").count();
+            assert!(
+                count >= min_checks,
+                "{cmd} must check ensure_unlocked() at least {min_checks} times (got {count})"
+            );
+        }
+    }
+
+    #[test]
+    fn highlight_rules_save_rejects_corrupt_and_reset_returns_backup_path() {
+        let dir = temp_dir("highlight-ipc");
+        let path = dir.join(HIGHLIGHT_FILE_NAME);
+
+        // Missing 态 reset 返回 backup_path: None。
+        let missing_reset = highlight_rules_reset_at(&path).expect("reset missing");
+        assert_eq!(missing_reset.state, HighlightLoadState::Ok);
+        assert!(missing_reset.rules.is_empty());
+        assert!(missing_reset.backup_path.is_none());
+
+        // 损坏文件：save 必须 fail closed 拒绝覆盖，原字节不动。
+        let corrupt = b"{not-valid-json";
+        std::fs::write(&path, corrupt).unwrap();
+        let err = highlight_rules_save_at(&path, &[]).expect_err("must reject corrupt overwrite");
+        assert_eq!(err.code, HighlightErrorCode::Corrupt);
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+
+        // 损坏文件：reset 备份为 .bak-corrupt-* 并返回 Some(backup_path)。
+        let reset = highlight_rules_reset_at(&path).expect("reset corrupt");
+        assert_eq!(reset.state, HighlightLoadState::Ok);
+        let bak_path = PathBuf::from(reset.backup_path.expect("backup path must be Some"));
+        assert_eq!(std::fs::read(&bak_path).unwrap(), corrupt);
+        assert_eq!(load_highlight_rules(&path).state, HighlightLoadState::Ok);
+
+        // 未来 schema_version：save 拒绝覆盖且原字节不动。
+        let future = br#"{"schema_version":99,"future":true}"#;
+        std::fs::write(&path, future).unwrap();
+        let err_v =
+            highlight_rules_save_at(&path, &[]).expect_err("must reject unsupported version");
+        assert_eq!(err_v.code, HighlightErrorCode::UnsupportedVersion);
+        assert_eq!(std::fs::read(&path).unwrap(), future);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// C-1：PBKDF2 耗时期间触发手动/自动锁定后，commit_mutation_if_unlocked 必须拒绝写盘/删盘，

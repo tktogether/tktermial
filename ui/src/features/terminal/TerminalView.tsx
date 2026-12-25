@@ -75,6 +75,16 @@ import {
   useTerminalSettingsStore,
   type TerminalSettings,
 } from '../settings/terminalSettings'
+import {
+  ShellIntegrationController,
+  useCommandBlocksStore,
+  type CommandBlockSnapshot,
+} from './shellIntegration'
+import { HighlightRenderer } from './highlightRenderer'
+import { useHighlightStore } from './highlightStore'
+import CommandBlocksBar from './CommandBlocksBar'
+import { useSessionLogStore } from '../sessionLog/sessionLogStore'
+import { parseSessionId } from '../tunnels/types'
 
 // 终端主题（T13 接管，Round 3 扩展）：xterm theme 不支持 var()，运行时经
 // getComputedStyle 读取 tokens.css 变量并合入两主题 ANSI 16×2 调色板与选区
@@ -93,6 +103,7 @@ const CTX_MENU_WIDTH_FALLBACK = 132
 const CTX_ITEM_HEIGHT = 36
 const CTX_MENU_PADDING_Y = 8
 const CTX_VIEWPORT_MARGIN = 4
+const EMPTY_BLOCKS: readonly CommandBlockSnapshot[] = []
 
 export interface TerminalViewProps {
   /** 会话 id（session_open 返回 u64 的十进制字符串）。 */
@@ -160,6 +171,24 @@ export default function TerminalView({
   const [disconnect, setDisconnect] = useState<DisconnectInfo | null>(null)
   // 重连进行中：禁用按钮，防止双击开出两个会话（旧会话已结束，无法回收）。
   const [reconnecting, setReconnecting] = useState(false)
+  // M3 B6：命令块弹出层与当前选中块 id（纯内存）。
+  const [blocksPopoverOpen, setBlocksPopoverOpen] = useState(false)
+  const [selectedBlockId, setSelectedBlockId] = useState<number | null>(null)
+  const shellCtrlRef = useRef<ShellIntegrationController | null>(null)
+  const highlightRendererRef = useRef<HighlightRenderer | null>(null)
+  const stepBlockRef = useRef<(direction: 'prev' | 'next') => void>(() => {})
+  const blocks = useCommandBlocksStore((s) => s.blocksBySession[activeId] ?? EMPTY_BLOCKS)
+  const highlightRules = useHighlightStore((s) => s.rules)
+  const numericSessionId = parseSessionId(activeId)
+  const logStatus = useSessionLogStore((s) =>
+    numericSessionId !== null ? (s.statusBySession[numericSessionId] ?? null) : null,
+  )
+  const logError = useSessionLogStore((s) =>
+    numericSessionId !== null ? (s.errorBySession[numericSessionId] ?? null) : null,
+  )
+  const logBusy = useSessionLogStore((s) =>
+    numericSessionId !== null ? (s.busyBySession[numericSessionId] ?? false) : false,
+  )
   // 应用内右键菜单（Round 4 续，Xterminal 语义）：屏幕坐标 + 剪贴板可用性。
   // 选区文本在菜单打开时捕获（xterm 右键按下会清掉实时选区）。
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null)
@@ -351,6 +380,8 @@ export default function TerminalView({
     setSyncedSessionId(sessionId)
     setActiveId(sessionId)
     setDisconnect(null)
+    setBlocksPopoverOpen(false)
+    setSelectedBlockId(null)
     // T2：换会话（页签重开/上层换绑）立即关闭链接右键菜单并丢弃快照；
     // hoveredUriRef 由绑定 effect 的清理统一清空。
     setCtxMenu(null)
@@ -379,6 +410,8 @@ export default function TerminalView({
     // 终端设置在挂载时读取当前值构造；后续变化由下方设置 effect 热更新。
     const initialSettings = useTerminalSettingsStore.getState().settings
     const term = new Terminal({
+      // xterm 6.0.0 的 registerDecoration 属 proposed API，未开启会抛错导致高亮失效。
+      allowProposedApi: true,
       theme: terminalTheme(),
       fontFamily: TERMINAL_FONT_STACK,
       fontSize: initialSettings.fontSize,
@@ -452,6 +485,20 @@ export default function TerminalView({
         e.key.toLowerCase() === 'm'
       ) {
         e.preventDefault()
+        return false
+      }
+      // Ctrl+Shift+ArrowUp / Ctrl+Shift+ArrowDown 归命令块跳转（M3 B6）：
+      // 终端一律不处理，防止向 PTY 写入方向转义序列。
+      if (
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.isComposing &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+      ) {
+        e.preventDefault()
+        stepBlockRef.current(e.key === 'ArrowUp' ? 'prev' : 'next')
         return false
       }
       // Ctrl+Tab / Ctrl+Shift+Tab 归 App 页签循环（U7）：终端一律不处理，
@@ -573,6 +620,51 @@ export default function TerminalView({
     })
     term.loadAddon(webLinksAddon)
 
+    // M3 B6：挂载被动 Shell 集成（OSC 133）控制器（桩环境无 parser 时安全跳过）。
+    const parserLike = (term as { parser?: { registerOscHandler?: unknown } }).parser
+    const bufferLike = (term as { buffer?: { active?: unknown } }).buffer
+    let shellCtrl: ShellIntegrationController | null = null
+    let unregisterShellClear: (() => void) | null = null
+    if (
+      parserLike !== undefined &&
+      typeof parserLike.registerOscHandler === 'function' &&
+      bufferLike !== undefined &&
+      bufferLike.active !== undefined
+    ) {
+      shellCtrl = new ShellIntegrationController(
+        term as unknown as ConstructorParameters<typeof ShellIntegrationController>[0],
+        {
+          onChange: (nextBlocks) => {
+            useCommandBlocksStore.getState().setBlocks(activeId, nextBlocks)
+          },
+        },
+      )
+      shellCtrlRef.current = shellCtrl
+      unregisterShellClear = useCommandBlocksStore
+        .getState()
+        .registerClearCallback(activeId, () => {
+          shellCtrl?.clear()
+        })
+    }
+
+    // M3 B6：挂载自定义高亮渲染器（桩环境无 buffer/registerDecoration 时安全跳过）。
+    let highlightRenderer: HighlightRenderer | null = null
+    if (bufferLike !== undefined && bufferLike.active !== undefined) {
+      highlightRenderer = new HighlightRenderer(
+        term as unknown as ConstructorParameters<typeof HighlightRenderer>[0],
+      )
+      highlightRenderer.setRules(useHighlightStore.getState().rules)
+      highlightRendererRef.current = highlightRenderer
+    }
+
+    const writeParsedSource = term as {
+      onWriteParsed?: (handler: () => void) => { dispose(): void }
+    }
+    const writeParsedSubscription =
+      highlightRenderer !== null && typeof writeParsedSource.onWriteParsed === 'function'
+        ? writeParsedSource.onWriteParsed(() => highlightRenderer?.scheduleRender())
+        : null
+
     // 滚动/resize 后旧 URI 失效（T2 F3）：终端滚动（滚轮/键盘滚屏）与尺寸
     // 变化清空悬停 URI 并关闭菜单；onScroll 在桩环境可能缺失，按可选处理。
     const scrollSource = term as {
@@ -580,7 +672,10 @@ export default function TerminalView({
     }
     const scrollSubscription =
       typeof scrollSource.onScroll === 'function'
-        ? scrollSource.onScroll(() => clearLinkContext())
+        ? scrollSource.onScroll(() => {
+            clearLinkContext()
+            highlightRenderer?.scheduleRender()
+          })
         : null
 
     let disposed = false
@@ -596,6 +691,8 @@ export default function TerminalView({
       } catch {
         // 落点 xterm 桩/未就绪环境：refresh 不可用时仅保留 fit。
       }
+      // F-4：窗口最小化还原后重新调度高亮渲染，防可见区装饰滞留。
+      highlightRendererRef.current?.scheduleRender()
     })
 
     void bindSession(activeId, {
@@ -604,6 +701,9 @@ export default function TerminalView({
       },
       onClosed: (failure) => {
         // 断线横幅（以收到 closed 事件为准）+ 上层回调（页签状态源）。
+        useCommandBlocksStore.getState().clearSession(activeId)
+        setBlocksPopoverOpen(false)
+        setSelectedBlockId(null)
         setDisconnect({ failure, origin: 'closed' })
         onCloseRef.current(failure)
       },
@@ -659,6 +759,13 @@ export default function TerminalView({
       // T2：终端重连重建/卸载清空悬停 URI 并关闭菜单（链接快照不得跨会话）。
       clearLinkContext()
       scrollSubscription?.dispose()
+      writeParsedSubscription?.dispose()
+      unregisterShellClear?.()
+      shellCtrl?.dispose()
+      shellCtrlRef.current = null
+      highlightRenderer?.dispose()
+      highlightRendererRef.current = null
+      useCommandBlocksStore.getState().clearSession(activeId)
       host.removeEventListener('pointerdown', onPointerDownSelection, true)
       host.removeEventListener('contextmenu', onContextMenu)
       host.removeEventListener('auxclick', onAuxClick)
@@ -698,7 +805,98 @@ export default function TerminalView({
     if (termRef.current !== null) {
       termRef.current.options.theme = terminalTheme()
     }
+    highlightRendererRef.current?.refreshTheme(theme === 'light' ? 'light' : 'dark')
   }, [theme])
+
+  // M3 B6：高亮规则变更时立即热更新可见视口装饰。
+  useEffect(() => {
+    highlightRendererRef.current?.setRules(highlightRules)
+  }, [highlightRules])
+
+  // M3 B6：锁屏 UI 关闭事件收起命令块弹出层与选中态。
+  useEffect(() => {
+    const onLockClose = (): void => {
+      setBlocksPopoverOpen(false)
+      setSelectedBlockId(null)
+    }
+    window.addEventListener(APP_LOCK_UI_CLOSE_EVENT, onLockClose)
+    return () => window.removeEventListener(APP_LOCK_UI_CLOSE_EVENT, onLockClose)
+  }, [])
+
+  const jumpToLine = useCallback(
+    (line: number | null): void => {
+      if (line === null) return
+      const term = termRef.current as { scrollToLine?: (line: number) => void } | null
+      if (term !== null && typeof term.scrollToLine === 'function') {
+        // F-4：marker.line / baseY + cursorY 为 0-based 行号，直接置顶对齐。
+        term.scrollToLine(Math.max(0, line))
+      }
+      focusTerminal()
+    },
+    [focusTerminal],
+  )
+
+  const handleStepBlock = useCallback(
+    (direction: 'prev' | 'next'): void => {
+      const ctrl = shellCtrlRef.current
+      if (ctrl !== null) {
+        const nextId = ctrl.getAdjacentBlockId(selectedBlockId, direction)
+        if (nextId === null) return
+        setSelectedBlockId(nextId)
+        jumpToLine(ctrl.getBlockLine(nextId))
+        return
+      }
+      if (blocks.length === 0) return
+      const idx = selectedBlockId === null ? -1 : blocks.findIndex((b) => b.id === selectedBlockId)
+      const target =
+        idx === -1
+          ? direction === 'prev'
+            ? blocks[blocks.length - 1]
+            : blocks[0]
+          : blocks[
+              direction === 'prev'
+                ? Math.max(0, idx - 1)
+                : Math.min(blocks.length - 1, idx + 1)
+            ]
+      setSelectedBlockId(target.id)
+      jumpToLine(target.line)
+    },
+    [blocks, selectedBlockId, jumpToLine],
+  )
+
+  useEffect(() => {
+    stepBlockRef.current = handleStepBlock
+  }, [handleStepBlock])
+
+  const handleJumpToBlock = useCallback(
+    (block: CommandBlockSnapshot): void => {
+      setSelectedBlockId(block.id)
+      jumpToLine(block.line)
+    },
+    [jumpToLine],
+  )
+
+  const handleCloseBlocksPopover = useCallback(
+    (restoreFocus: boolean): void => {
+      setBlocksPopoverOpen(false)
+      if (restoreFocus) focusTerminal()
+    },
+    [focusTerminal],
+  )
+
+  const handleStopLog = useCallback((): void => {
+    if (numericSessionId === null) return
+    void useSessionLogStore.getState().stopSession(numericSessionId)
+  }, [numericSessionId])
+
+  const handleRevealLogDir = useCallback((): void => {
+    void useSessionLogStore.getState().revealLogDir()
+  }, [])
+
+  const handleDismissLogError = useCallback((): void => {
+    if (numericSessionId === null) return
+    useSessionLogStore.getState().clearSessionError(numericSessionId)
+  }, [numericSessionId])
 
   /** 重连：优先走上层统一入口（凭证预检/连接流，R1 C3）；未提供时以相同
    * kind 参数再次 session_open，成功换绑并清横幅，失败按本次原因更新
@@ -780,6 +978,32 @@ export default function TerminalView({
   const ctxReconnect = (): void => {
     closeCtxMenu(true)
     handleReconnect()
+  }
+  const ctxStartLogPlain = (): void => {
+    if (numericSessionId !== null) {
+      void useSessionLogStore.getState().startSession({
+        sessionId: numericSessionId,
+        label: closeLabel ?? null,
+        format: 'plain',
+      })
+    }
+    closeCtxMenu(true)
+  }
+  const ctxStartLogCustom = (format: 'plain' | 'raw'): void => {
+    if (numericSessionId !== null) {
+      void useSessionLogStore.getState().pickAndStartSession({
+        sessionId: numericSessionId,
+        label: closeLabel ?? null,
+        format,
+      })
+    }
+    closeCtxMenu(true)
+  }
+  const ctxStopLog = (): void => {
+    if (numericSessionId !== null) {
+      void useSessionLogStore.getState().stopSession(numericSessionId)
+    }
+    closeCtxMenu(true)
   }
 
   /** 菜单键盘（T2，自绘菜单不迁移共享组件）：Up/Down 循环、Home/End 首末、
@@ -888,6 +1112,45 @@ export default function TerminalView({
           <button type="button" role="menuitem" className="ctx-item" onClick={ctxClear}>
             {t('terminal.ctxClear')}
           </button>
+          {disconnect === null && numericSessionId !== null && (
+            logStatus?.state === 'active' ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={ctxStopLog}
+              >
+                {t('sessionLog.ctxStop')}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ctx-item"
+                  onClick={ctxStartLogPlain}
+                >
+                  {t('sessionLog.ctxStartPlain')}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ctx-item"
+                  onClick={() => ctxStartLogCustom('plain')}
+                >
+                  {t('sessionLog.ctxStartCustomPlain')}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ctx-item"
+                  onClick={() => ctxStartLogCustom('raw')}
+                >
+                  {t('sessionLog.ctxStartCustomRaw')}
+                </button>
+              </>
+            )
+          )}
           {disconnect === null ? (
             <button
               type="button"
@@ -911,6 +1174,21 @@ export default function TerminalView({
           )}
         </div>
       )}
+      <CommandBlocksBar
+        blocks={blocks}
+        selectedBlockId={selectedBlockId}
+        popoverOpen={blocksPopoverOpen}
+        logStatus={logStatus}
+        logError={logError}
+        logBusy={logBusy}
+        onTogglePopover={() => setBlocksPopoverOpen((open) => !open)}
+        onClosePopover={handleCloseBlocksPopover}
+        onStepBlock={handleStepBlock}
+        onJumpToBlock={handleJumpToBlock}
+        onStopLog={handleStopLog}
+        onRevealLogDir={handleRevealLogDir}
+        onDismissLogError={handleDismissLogError}
+      />
       {disconnect !== null && (
         <div role="alert" className="disconnect-banner">
           <span className="disconnect-dot" aria-hidden="true" />

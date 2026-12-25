@@ -34,11 +34,20 @@ pub const JSON_FILTER_SPEC: &str = "JSON 文件 (*.json)\0*.json\0\0";
 /// 默认扩展名（用户省略 `.json` 时由系统对话框补全）。
 pub const JSON_DEFAULT_EXT: &str = "json";
 
+/// 双 null 结尾的 UTF-16 会话日志筛选器（`.log` / `.txt`）。
+pub const LOG_FILTER_SPEC: &str = "会话日志 (*.log;*.txt)\0*.log;*.txt\0\0";
+
+/// 会话日志默认扩展名。
+pub const LOG_DEFAULT_EXT: &str = "log";
+
 /// 打开文件对话框标题（固定中文，不含路径或秘密）。
 pub const OPEN_DIALOG_TITLE: &str = "导入主机配置";
 
 /// 保存文件对话框标题（固定中文，不含路径或秘密）。
 pub const SAVE_DIALOG_TITLE: &str = "导出主机配置";
+
+/// 会话日志保存路径对话框标题（固定中文，不含路径或秘密）。
+pub const SAVE_LOG_DIALOG_TITLE: &str = "选择会话日志保存路径";
 
 /// 脱敏文件选择器错误（序列化为 `{ "code": "<snake_case>" }`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +100,13 @@ pub trait FilePicker: Send + Sync {
         owner: isize,
         suggested_name: &str,
     ) -> Result<Option<String>, FilePickerError>;
+    fn pick_session_log_file(
+        &self,
+        _owner: isize,
+        _suggested_name: &str,
+    ) -> Result<Option<String>, FilePickerError> {
+        Err(FilePickerError::Unavailable)
+    }
 }
 
 /// 单飞守卫：Drop 时复位 `in_flight`（即使阻塞线程 panic 展开也不会永久卡在 `Busy`）。
@@ -189,6 +205,34 @@ impl FilePickerService {
         }
     }
 
+    /// 异步选择会话日志目标路径（不含 `OFN_OVERWRITEPROMPT`，`Ok(None)` 表示用户取消）。
+    pub async fn pick_session_log_file_async(
+        &self,
+        owner: isize,
+        suggested_name: String,
+    ) -> Result<Option<String>, FilePickerError> {
+        let Some(guard) = self.try_acquire() else {
+            return Err(FilePickerError::Busy);
+        };
+        if owner == 0 {
+            return Err(FilePickerError::Unavailable);
+        }
+        let safe_name = sanitize_suggested_log_name(Some(&suggested_name));
+        let backend = Arc::clone(&self.backend);
+        match tauri::async_runtime::spawn_blocking(move || {
+            let _guard = guard;
+            backend.pick_session_log_file(owner, &safe_name)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                log::warn!("file_picker session_log blocking task failed");
+                Err(FilePickerError::Failed)
+            }
+        }
+    }
+
     fn try_acquire(&self) -> Option<InFlightGuard> {
         self.in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -273,19 +317,38 @@ pub async fn pick_export_file(
         .await
 }
 
+/// 供 `session_log_pick_path` 复用的会话日志保存路径选择入口（不含 `OFN_OVERWRITEPROMPT`）。
+pub async fn pick_session_log_file_impl(
+    app: &tauri::AppHandle,
+    suggested_name: Option<String>,
+) -> Result<Option<String>, FilePickerError> {
+    let owner = main_window_hwnd(app);
+    let safe_name = sanitize_suggested_log_name(suggested_name.as_deref());
+    shared_file_picker()
+        .pick_session_log_file_async(owner, safe_name)
+        .await
+}
+
 // —— 纯辅助函数（跨平台可单测） ——
 
-/// 构造以双 `\0` 结尾的 `OPENFILENAMEW.lpstrFilter` 宽字符数组。
+/// 构造以双 `\0` 结尾的 `OPENFILENAMEW.lpstrFilter` 宽字符数组（参数化）。
+pub fn build_filter_wide_for(spec: &str) -> Vec<u16> {
+    spec.encode_utf16().collect()
+}
+
+/// 构造以 `\0` 结尾的 `OPENFILENAMEW.lpstrDefExt` 宽字符数组（参数化）。
+pub fn build_default_ext_wide_for(ext: &str) -> Vec<u16> {
+    ext.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 构造以双 `\0` 结尾的 `OPENFILENAMEW.lpstrFilter` 宽字符数组（JSON）。
 pub fn build_filter_wide() -> Vec<u16> {
-    JSON_FILTER_SPEC.encode_utf16().collect()
+    build_filter_wide_for(JSON_FILTER_SPEC)
 }
 
 /// 构造以 `\0` 结尾的 `OPENFILENAMEW.lpstrDefExt` 宽字符数组（`"json\0"`）。
 pub fn build_default_ext_wide() -> Vec<u16> {
-    JSON_DEFAULT_EXT
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect()
+    build_default_ext_wide_for(JSON_DEFAULT_EXT)
 }
 
 /// 构造以 `\0` 结尾的对话框标题宽字符数组。
@@ -407,6 +470,48 @@ pub fn sanitize_suggested_export_name(raw: Option<&str>) -> String {
     with_ext
 }
 
+/// 校验并返回安全的会话日志建议文件名（不含目录、ADS、危险字符或保留设备名）。
+pub fn sanitize_suggested_log_name(raw: Option<&str>) -> String {
+    let fallback = || String::from("session.log");
+    let Some(raw) = raw else {
+        return fallback();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_SUGGESTED_NAME_LEN {
+        return fallback();
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+        || trimmed.ends_with('.')
+        || trimmed.chars().any(is_forbidden_target_char)
+        || trimmed.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return fallback();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let with_ext = if lower.ends_with(".raw.log") {
+        if trimmed.len() == 8 {
+            return fallback();
+        }
+        trimmed.to_owned()
+    } else if lower.ends_with(".log") || lower.ends_with(".txt") {
+        if trimmed.len() == 4 {
+            return fallback();
+        }
+        trimmed.to_owned()
+    } else if trimmed.chars().count() + 4 <= MAX_SUGGESTED_NAME_LEN {
+        format!("{trimmed}.log")
+    } else {
+        return fallback();
+    };
+    if is_windows_reserved_stem(&with_ext) {
+        return fallback();
+    }
+    with_ext
+}
+
 fn is_windows_reserved_stem(filename: &str) -> bool {
     let stem = filename
         .split('.')
@@ -508,6 +613,11 @@ pub mod win32 {
     pub const SAVE_DIALOG_FLAGS: OPEN_FILENAME_FLAGS =
         OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
 
+    /// 会话日志保存路径对话框标志：禁止修改 CWD、现代资源管理器外观、路径必须存在，
+    /// **不含 `OFN_OVERWRITEPROMPT`**（后端 `create_new(true)` 严格拒绝覆盖既有文件）。
+    pub const SAVE_LOG_DIALOG_FLAGS: OPEN_FILENAME_FLAGS =
+        OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_PATHMUSTEXIST;
+
     /// 综合校验 owner `HWND` 有效性、可见/非最小化、OS 实时前台与同进程 PID（纯函数）。
     #[allow(clippy::too_many_arguments)]
     pub fn check_live_window_preconditions(
@@ -581,12 +691,14 @@ pub mod win32 {
         raw_hwnd: isize,
         suggested_name: Option<&str>,
         title: &str,
+        filter_spec: &str,
+        default_ext: &str,
         flags: OPEN_FILENAME_FLAGS,
         is_save: bool,
     ) -> Result<Option<String>, FilePickerError> {
         let owner_hwnd = verify_live_owner(raw_hwnd)?;
-        let filter_wide = build_filter_wide();
-        let def_ext_wide = build_default_ext_wide();
+        let filter_wide = build_filter_wide_for(filter_spec);
+        let def_ext_wide = build_default_ext_wide_for(default_ext);
         let title_wide = build_wide_z(title);
         let mut file_buf = init_file_buffer(suggested_name);
 
@@ -624,7 +736,15 @@ pub mod win32 {
 
     impl FilePicker for Win32FilePicker {
         fn pick_import_file(&self, owner: isize) -> Result<Option<String>, FilePickerError> {
-            run_dialog(owner, None, OPEN_DIALOG_TITLE, OPEN_DIALOG_FLAGS, false)
+            run_dialog(
+                owner,
+                None,
+                OPEN_DIALOG_TITLE,
+                JSON_FILTER_SPEC,
+                JSON_DEFAULT_EXT,
+                OPEN_DIALOG_FLAGS,
+                false,
+            )
         }
 
         fn pick_export_file(
@@ -633,7 +753,32 @@ pub mod win32 {
             suggested_name: &str,
         ) -> Result<Option<String>, FilePickerError> {
             let safe = sanitize_suggested_export_name(Some(suggested_name));
-            run_dialog(owner, Some(&safe), SAVE_DIALOG_TITLE, SAVE_DIALOG_FLAGS, true)
+            run_dialog(
+                owner,
+                Some(&safe),
+                SAVE_DIALOG_TITLE,
+                JSON_FILTER_SPEC,
+                JSON_DEFAULT_EXT,
+                SAVE_DIALOG_FLAGS,
+                true,
+            )
+        }
+
+        fn pick_session_log_file(
+            &self,
+            owner: isize,
+            suggested_name: &str,
+        ) -> Result<Option<String>, FilePickerError> {
+            let safe = sanitize_suggested_log_name(Some(suggested_name));
+            run_dialog(
+                owner,
+                Some(&safe),
+                SAVE_LOG_DIALOG_TITLE,
+                LOG_FILTER_SPEC,
+                LOG_DEFAULT_EXT,
+                SAVE_LOG_DIALOG_FLAGS,
+                true,
+            )
         }
     }
 }
@@ -784,6 +929,53 @@ mod tests {
                 OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT
             );
             assert_eq!(win32::SAVE_DIALOG_FLAGS & OFN_ALLOWMULTISELECT, 0);
+        }
+    }
+
+    #[test]
+    fn log_picker_filter_and_flags_exclude_overwrite_prompt() {
+        let filter = build_filter_wide_for(LOG_FILTER_SPEC);
+        assert_eq!(&filter[filter.len() - 2..], &[0, 0]);
+        let parts: Vec<String> = filter[..filter.len() - 2]
+            .split(|&u| u == 0)
+            .map(|s| String::from_utf16(s).expect("valid utf-16"))
+            .collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1], "*.log;*.txt");
+
+        let def_ext = build_default_ext_wide_for(LOG_DEFAULT_EXT);
+        assert_eq!(def_ext, "log\0".encode_utf16().collect::<Vec<u16>>());
+
+        assert_eq!(sanitize_suggested_log_name(None), "session.log");
+        assert_eq!(sanitize_suggested_log_name(Some("prod.log")), "prod.log");
+        assert_eq!(
+            sanitize_suggested_log_name(Some("prod.raw.log")),
+            "prod.raw.log"
+        );
+        assert_eq!(sanitize_suggested_log_name(Some("prod.txt")), "prod.txt");
+        assert_eq!(sanitize_suggested_log_name(Some("prod")), "prod.log");
+        assert_eq!(sanitize_suggested_log_name(Some("CON.log")), "session.log");
+        assert_eq!(
+            sanitize_suggested_log_name(Some("../evil.log")),
+            "session.log"
+        );
+        assert_eq!(
+            sanitize_suggested_log_name(Some("a:ads.log")),
+            "session.log"
+        );
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+                OFN_PATHMUSTEXIST,
+            };
+            assert_eq!(
+                win32::SAVE_LOG_DIALOG_FLAGS,
+                OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_PATHMUSTEXIST
+            );
+            assert_eq!(win32::SAVE_LOG_DIALOG_FLAGS & OFN_OVERWRITEPROMPT, 0);
+            assert_eq!(win32::SAVE_LOG_DIALOG_FLAGS & OFN_ALLOWMULTISELECT, 0);
         }
     }
 
