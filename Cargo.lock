@@ -194,6 +194,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.1",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -868,8 +869,11 @@ name = "core"
 version = "0.1.0"
 dependencies = [
  "age",
+ "argon2",
  "base64 0.23.1",
+ "chacha20poly1305",
  "data-encoding",
+ "hkdf 0.13.0",
  "log",
  "ring",
  "russh",

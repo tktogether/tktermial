@@ -583,21 +583,23 @@ mod dpapi {
     /// 固定应用熵（二进制常量，非秘密；发布后不可更改）。
     const APP_ENTROPY: &[u8] = b"TKtermial/credential-vault/machine-binding/v2";
 
-    /// 应用熵 blob（`pbData` 指向常量数据，DPAPI 只读）。
-    fn entropy_blob() -> CRYPT_INTEGER_BLOB {
-        CRYPT_INTEGER_BLOB {
-            cbData: APP_ENTROPY.len() as u32,
-            pbData: APP_ENTROPY.as_ptr() as *mut u8,
-        }
-    }
-
-    /// DPAPI 保护（CurrentUser）：返回密文副本；DPAPI 输出缓冲按字节清零后释放。
-    pub(super) fn protect(plaintext: &[u8]) -> Result<Vec<u8>, CredError> {
+    /// DPAPI 保护（CurrentUser + 调用方显式域熵）：返回密文副本；DPAPI 输出缓冲按字节清零后释放。
+    pub(crate) fn protect_with_entropy(
+        plaintext: &[u8],
+        entropy_bytes: &[u8],
+    ) -> Result<Vec<u8>, CredError> {
+        let plain_len = u32::try_from(plaintext.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "dpapi input too large"))?;
+        let entropy_len = u32::try_from(entropy_bytes.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "dpapi entropy too large"))?;
         let input = CRYPT_INTEGER_BLOB {
-            cbData: plaintext.len() as u32,
+            cbData: plain_len,
             pbData: plaintext.as_ptr() as *mut u8,
         };
-        let entropy = entropy_blob();
+        let entropy = CRYPT_INTEGER_BLOB {
+            cbData: entropy_len,
+            pbData: entropy_bytes.as_ptr() as *mut u8,
+        };
         let mut output = CRYPT_INTEGER_BLOB {
             cbData: 0,
             pbData: ptr::null_mut(),
@@ -627,14 +629,26 @@ mod dpapi {
         Ok(copied)
     }
 
-    /// DPAPI 解密（CurrentUser + 应用熵）：明文副本以 [`Zeroizing`] 包裹；
+    /// DPAPI 解密（CurrentUser + 调用方显式域熵）：明文副本以 [`Zeroizing`] 包裹；
     /// DPAPI 输出缓冲按字节清零后释放。
-    pub(super) fn unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredError> {
+    pub(crate) fn unprotect_with_entropy(
+        blob: &[u8],
+        entropy_bytes: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CredError> {
+        let blob_len = u32::try_from(blob.len()).map_err(|_| {
+            CredError::MachineKeyUnavailable(String::from("dpapi decrypt failed"))
+        })?;
+        let entropy_len = u32::try_from(entropy_bytes.len()).map_err(|_| {
+            CredError::MachineKeyUnavailable(String::from("dpapi decrypt failed"))
+        })?;
         let input = CRYPT_INTEGER_BLOB {
-            cbData: blob.len() as u32,
+            cbData: blob_len,
             pbData: blob.as_ptr() as *mut u8,
         };
-        let entropy = entropy_blob();
+        let entropy = CRYPT_INTEGER_BLOB {
+            cbData: entropy_len,
+            pbData: entropy_bytes.as_ptr() as *mut u8,
+        };
         let mut output = CRYPT_INTEGER_BLOB {
             cbData: 0,
             pbData: ptr::null_mut(),
@@ -665,6 +679,16 @@ mod dpapi {
         unsafe { LocalFree(output.pbData.cast()) };
         Ok(copied)
     }
+
+    /// DPAPI 保护（CurrentUser + vault 固定应用熵）。
+    pub(super) fn protect(plaintext: &[u8]) -> Result<Vec<u8>, CredError> {
+        protect_with_entropy(plaintext, APP_ENTROPY)
+    }
+
+    /// DPAPI 解密（CurrentUser + vault 固定应用熵）。
+    pub(super) fn unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredError> {
+        unprotect_with_entropy(blob, APP_ENTROPY)
+    }
 }
 
 /// 非 Windows 目标：机器库创建/解锁/保存一律返回明确错误（无 DPAPI）。
@@ -675,14 +699,33 @@ mod dpapi {
 
     const UNSUPPORTED: &str = "machine-bound encryption requires Windows DPAPI";
 
-    pub(super) fn protect(_plaintext: &[u8]) -> Result<Vec<u8>, CredError> {
+    pub(crate) fn protect_with_entropy(
+        _plaintext: &[u8],
+        _entropy: &[u8],
+    ) -> Result<Vec<u8>, CredError> {
         Err(CredError::MachineKeyUnavailable(UNSUPPORTED.to_owned()))
     }
 
-    pub(super) fn unprotect(_blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredError> {
+    pub(crate) fn unprotect_with_entropy(
+        _blob: &[u8],
+        _entropy: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CredError> {
         Err(CredError::MachineKeyUnavailable(UNSUPPORTED.to_owned()))
     }
+
+    pub(super) fn protect(_plaintext: &[u8]) -> Result<Vec<u8>, CredError> {
+        protect_with_entropy(_plaintext, &[])
+    }
+
+    pub(super) fn unprotect(_blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredError> {
+        unprotect_with_entropy(_blob, &[])
+    }
 }
+
+pub(crate) use dpapi::{
+    protect_with_entropy as dpapi_protect_with_entropy,
+    unprotect_with_entropy as dpapi_unprotect_with_entropy,
+};
 
 /// 进程内自增序号，保证同一次调用使用独占的临时文件名。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -974,6 +1017,92 @@ impl CredentialStore {
         owned.insert(id);
         vault.push(c);
         Ok(id)
+    }
+
+    /// 同步/快照导入入口（SEC-1）：追加 host-owned 凭证并强制置为 `LegacyUnconfirmed`
+    /// （`target: None`、`confirmed_at_unix_ms: None`）。
+    ///
+    /// 可选 `totp` 非法、owner 已被其他凭证占用或同一凭证 id 已有绑定/标记/凭证时拒绝且不改变内存。
+    /// 锁序固定：`vault → host_bindings → host_owned`。
+    pub fn add_host_owned_unconfirmed(
+        &self,
+        c: Credential,
+        owner: uuid::Uuid,
+    ) -> Result<uuid::Uuid, CredError> {
+        validate_optional_totp(c.totp.as_ref())?;
+        let binding = HostBinding::legacy(owner);
+        let id = c.id;
+        // 锁序固定：vault → host_bindings → host_owned。
+        let mut vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        if bindings.contains_key(&id) || owned.contains(&id) {
+            return Err(credential_already_host_owned(id));
+        }
+        if bindings.values().any(|bound| bound.owner_bookmark_id == owner) {
+            return Err(host_owner_taken());
+        }
+        if vault.iter().any(|existing| existing.id == id) {
+            return Err(CredError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("credential {id} already exists"),
+            )));
+        }
+        bindings.insert(id, binding);
+        owned.insert(id);
+        vault.push(c);
+        Ok(id)
+    }
+
+    /// 同步/快照覆盖导入入口（SEC-1）：写入或替换 host-owned 凭证并强制置为
+    /// `LegacyUnconfirmed`（`target: None`、`confirmed_at_unix_ms: None`）。
+    ///
+    /// 始终写入 `host_bindings` 与 `host_owned`，绝不静默降级为共享凭证；
+    /// 若 `id` 已绑定至其他 owner 或 `owner` 已被其他凭证占用则拒绝且不改变内存。
+    /// 锁序固定：`vault → host_bindings → host_owned`。
+    pub fn replace_host_owned_unconfirmed(
+        &self,
+        c: Credential,
+        owner: uuid::Uuid,
+    ) -> Result<(), CredError> {
+        validate_optional_totp(c.totp.as_ref())?;
+        let binding = HostBinding::legacy(owner);
+        let id = c.id;
+        // 锁序固定：vault → host_bindings → host_owned。
+        let mut vault = self.vault.lock().expect("credential vault poisoned");
+        let mut bindings = self
+            .host_bindings
+            .lock()
+            .expect("credential host bindings poisoned");
+        let mut owned = self
+            .host_owned
+            .lock()
+            .expect("credential host owned poisoned");
+        if let Some(existing) = bindings.get(&id)
+            && existing.owner_bookmark_id != owner
+        {
+            return Err(credential_already_host_owned(id));
+        }
+        if bindings
+            .iter()
+            .any(|(other_id, bound)| *other_id != id && bound.owner_bookmark_id == owner)
+        {
+            return Err(host_owner_taken());
+        }
+        if let Some(pos) = vault.iter().position(|existing| existing.id == id) {
+            vault[pos] = c;
+        } else {
+            vault.push(c);
+        }
+        bindings.insert(id, binding);
+        owned.insert(id);
+        Ok(())
     }
 
     /// 凭证的完整绑定记录；missing（仅 marker）或 shared/未知 id 返回 None。
@@ -1701,6 +1830,47 @@ impl CredentialStore {
         Ok(())
     }
 
+    /// 将给定文档快照序列化并按当前密钥状态加密为磁盘字节（不写盘，供多文件快照事务 Phase A 预加密使用）。
+    pub fn encode_document_bytes(
+        &self,
+        credentials: &[Credential],
+        host_bindings: &HashMap<uuid::Uuid, HostBinding>,
+        host_owned: &BTreeSet<uuid::Uuid>,
+    ) -> Result<Vec<u8>, CredError> {
+        #[derive(Serialize)]
+        struct VaultDocRef<'a> {
+            schema_version: u32,
+            credentials: &'a [Credential],
+            host_bindings: &'a HashMap<uuid::Uuid, HostBinding>,
+            host_owned: &'a BTreeSet<uuid::Uuid>,
+        }
+        let doc_ref = VaultDocRef {
+            schema_version: VAULT_SCHEMA_VERSION,
+            credentials,
+            host_bindings,
+            host_owned,
+        };
+        let json = Zeroizing::new(serde_json::to_vec(&doc_ref)?);
+        match &*self.key.lock().expect("credential key poisoned") {
+            VaultKey::Passphrase(master) => {
+                let encryptor = age::Encryptor::with_user_passphrase(master.clone());
+                let mut ciphertext = Vec::with_capacity(json.len());
+                let mut writer = encryptor.wrap_output(&mut ciphertext)?;
+                writer.write_all(&json)?;
+                writer.finish()?;
+                Ok(ciphertext)
+            }
+            VaultKey::Machine => encode_machine_envelope(&json),
+        }
+    }
+
+    /// 原子落盘成功后更新内存 schema 版本与升级备份完成标记（供多文件快照事务 Phase C 提交后使用）。
+    pub fn mark_schema_current(&self) {
+        self.loaded_schema_version
+            .store(VAULT_SCHEMA_VERSION, Ordering::Release);
+        self.upgrade_backup_done.store(true, Ordering::Release);
+    }
+
     /// 以完整文档快照覆盖内存集合、绑定与 `host_owned` 标记（保存失败的回滚入口；不落盘）。
     ///
     /// 允许惰性记录（凭证不存在）与 missing 标记（只有标记无绑定）；
@@ -1860,5 +2030,96 @@ mod backup_abort_tests {
             .collect();
         assert!(leftover.is_empty(), "partial backup must be cleaned up: {leftover:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_owned_unconfirmed_add_and_replace_enforce_legacy_and_owner_uniqueness() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "tktermial-ho-unconfirmed-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = CredentialStore::create(&path, "test-master-passphrase").expect("create");
+        let owner1 = uuid::Uuid::new_v4();
+        let owner2 = uuid::Uuid::new_v4();
+        let cred1_id = uuid::Uuid::new_v4();
+        let cred2_id = uuid::Uuid::new_v4();
+
+        let cred1 = Credential {
+            id: cred1_id,
+            name: String::from("h1"),
+            kind: CredentialKind::Password {
+                secret: Zeroizing::new(b"pw1".to_vec()),
+            },
+            totp: None,
+        };
+        assert_eq!(
+            store.add_host_owned_unconfirmed(cred1.clone(), owner1).expect("add ok"),
+            cred1_id
+        );
+        let b = store.binding_of(cred1_id).expect("binding present");
+        assert_eq!(b.owner_bookmark_id, owner1);
+        assert_eq!(b.state, HostBindingState::LegacyUnconfirmed);
+        assert_eq!(b.target, None);
+        assert_eq!(b.confirmed_at_unix_ms, None);
+        assert!(store.is_host_owned(cred1_id));
+
+        // 重复 id / 重复 owner 均拒绝。
+        assert!(store.add_host_owned_unconfirmed(cred1.clone(), owner2).is_err());
+        let cred2 = Credential {
+            id: cred2_id,
+            name: String::from("h2"),
+            kind: CredentialKind::Password {
+                secret: Zeroizing::new(b"pw2".to_vec()),
+            },
+            totp: None,
+        };
+        assert!(store.add_host_owned_unconfirmed(cred2.clone(), owner1).is_err());
+
+        // replace 绑定至不同 owner 或抢占其他凭证 owner 均拒绝。
+        assert!(store.replace_host_owned_unconfirmed(cred1.clone(), owner2).is_err());
+        assert!(store.replace_host_owned_unconfirmed(cred2, owner1).is_err());
+
+        // replace 同 owner 更新内容且保持 LegacyUnconfirmed + host_owned。
+        let cred1_updated = Credential {
+            id: cred1_id,
+            name: String::from("h1-new"),
+            kind: CredentialKind::Password {
+                secret: Zeroizing::new(b"pw1-new".to_vec()),
+            },
+            totp: None,
+        };
+        store
+            .replace_host_owned_unconfirmed(cred1_updated, owner1)
+            .expect("replace ok");
+        let b2 = store.binding_of(cred1_id).expect("binding kept");
+        assert_eq!(b2.state, HostBindingState::LegacyUnconfirmed);
+        assert_eq!(b2.target, None);
+        assert!(store.is_host_owned(cred1_id));
+
+        // 非法 TOTP 拒收且不改动内存。
+        let bad_totp = Credential {
+            id: uuid::Uuid::new_v4(),
+            name: String::from("bad"),
+            kind: CredentialKind::Password {
+                secret: Zeroizing::new(b"pw".to_vec()),
+            },
+            totp: Some(TotpConfig {
+                secret: Zeroizing::new(vec![1u8; 4]),
+                issuer: None,
+                account: None,
+                algorithm: crate::totp::TotpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+            }),
+        };
+        assert!(store.add_host_owned_unconfirmed(bad_totp.clone(), owner2).is_err());
+        assert!(store.secret(bad_totp.id).is_err());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

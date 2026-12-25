@@ -10,6 +10,15 @@ use super::{
 };
 use crate::model::{Bookmark, Group};
 
+/// 多文件快照事务 Phase A 预处理结果（不改内存、不写盘）。
+pub struct PreparedSnapshotDoc {
+    pub prev_bookmarks: Vec<Bookmark>,
+    pub prev_groups: Vec<Group>,
+    pub next_bookmarks: Vec<Bookmark>,
+    pub next_groups: Vec<Group>,
+    pub encoded_bytes: Vec<u8>,
+}
+
 /// 书签存储：与同路径的其他 store 共享同一份内存文档，变更后立即原子落盘。
 ///
 /// 所有方法只要求 `&self`（共享文档以 `Mutex` 串行化访问），整体 `Send + Sync`。
@@ -233,6 +242,67 @@ impl BookmarkStore {
     pub fn save(&self) -> Result<(), StoreError> {
         let mut state = self.doc.lock().expect("store lock poisoned");
         write_doc_atomic(&self.path, &mut state)
+    }
+
+    /// 多文件快照事务 Phase A：返回当前 `(bookmarks, groups)` 快照及按规划修改后序列化好的 v2 JSON 字节（不写盘）。
+    ///
+    /// 若共享文档处于 `UnsupportedVersion` 只读保护态，返回 [`StoreError::ReadOnlyUnsupportedVersion`]。
+    pub fn prepare_snapshot_doc<F>(&self, apply_fn: F) -> Result<PreparedSnapshotDoc, StoreError>
+    where
+        F: FnOnce(&mut Vec<Bookmark>, &mut Vec<Group>),
+    {
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        if state.read_only {
+            return Err(StoreError::ReadOnlyUnsupportedVersion);
+        }
+        let prev_bookmarks = state.doc.bookmarks.list();
+        let prev_groups = state.doc.groups.list();
+
+        let mut next_bookmarks_vec = prev_bookmarks.clone();
+        let mut next_groups_vec = prev_groups.clone();
+        apply_fn(&mut next_bookmarks_vec, &mut next_groups_vec);
+
+        let prev_col_bm = std::mem::replace(
+            &mut state.doc.bookmarks,
+            super::Collection::new(next_bookmarks_vec.clone()),
+        );
+        let prev_col_grp = std::mem::replace(
+            &mut state.doc.groups,
+            super::Collection::new(next_groups_vec.clone()),
+        );
+        let prev_version = state.doc.schema_version;
+        state.doc.schema_version = super::STORE_SCHEMA_VERSION;
+        let encoded = serde_json::to_vec_pretty(&state.doc);
+        // Phase A 不改内存也不改盘：立即还原！
+        state.doc.schema_version = prev_version;
+        state.doc.bookmarks = prev_col_bm;
+        state.doc.groups = prev_col_grp;
+
+        let encoded_bytes = encoded?;
+        Ok(PreparedSnapshotDoc {
+            prev_bookmarks,
+            prev_groups,
+            next_bookmarks: next_bookmarks_vec,
+            next_groups: next_groups_vec,
+            encoded_bytes,
+        })
+    }
+
+    /// 多文件快照事务 Phase C 提交或回滚：替换共享文档内存中的 `(bookmarks, groups)` 并同步版本状态（不写盘）。
+    pub fn replace_collections_in_memory(
+        &self,
+        bookmarks: Vec<Bookmark>,
+        groups: Vec<Group>,
+        mark_current_schema: bool,
+    ) {
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        state.doc.bookmarks = super::Collection::new(bookmarks);
+        state.doc.groups = super::Collection::new(groups);
+        if mark_current_schema {
+            state.doc.schema_version = super::STORE_SCHEMA_VERSION;
+            state.loaded_schema_version = Some(super::STORE_SCHEMA_VERSION);
+            state.upgrade_backup_done = true;
+        }
     }
 }
 

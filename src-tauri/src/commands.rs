@@ -650,15 +650,17 @@ pub struct AppState {
     pub groups: Arc<GroupStore>,
     /// 快捷命令库（独立文档 `quick_commands.json` 与独立写锁）。
     pub quick_commands: Arc<QuickCommandStore>,
-    /// 凭证库槽位（Mutex 串行化 unlock/create 竞态）。
-    pub vault: Mutex<VaultSlot>,
+    /// 凭证库槽位（Mutex 串行化 unlock/create 竞态；`Arc` 允许 `spawn_blocking` 全程持锁无窗口）。
+    pub vault: Arc<Mutex<VaultSlot>>,
+    /// 凭证库会话世代号（每次解锁/锁库单调递增，消除 `Arc::as_ptr` 堆地址复用 ABA）。
+    pub vault_session_gen: Arc<AtomicU64>,
     /// 修改主口令的连续失败限速状态（成功/重新解锁后清零）。
     master_rotation: Mutex<MasterRotationThrottle>,
     /// 凭证引用完整性的域级读写锁（R1 C1）：凭证删除/清理取写锁贯穿
     /// “清引用→删凭证”，书签 upsert 取读锁并校验 `credential_id` 存在。
     /// 由此删除成功返回后不存在“并发 upsert 写回旧 id”的窗口；书签写入
     /// 也读取凭证索引时统一按 gate → vault → bookmarks 文档锁的顺序。
-    credential_reference_gate: Arc<RwLock<()>>,
+    pub(crate) credential_reference_gate: Arc<RwLock<()>>,
     /// 会话服务：凭证库就绪后装配；`session_open` 前置条件。
     /// `Arc` 使传输服务钩子能读取同一槽位（解锁后自动可见）。
     service: Arc<RwLock<Option<Arc<SessionService>>>>,
@@ -681,6 +683,15 @@ pub struct AppState {
     pub transfer_history_lock: Arc<tokio::sync::Mutex<()>>,
     /// Phase 1a 命令历史写串行锁（独立无嵌套）。
     pub command_history_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Phase 1b 同步引擎业务串行锁（锁序最外层：`sync_lock -> settings_lock -> ...`）。
+    pub sync_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Phase 1b 独立 Argon2id 单飞守卫（RAII Drop 复位，防并发双 512 MiB OOM）。
+    pub sync_kdf_in_flight: Arc<AtomicBool>,
+    /// Phase 1b 挂起的快照导入预览（独立叶子同步短锁，含 `Instant` TTL 与 `vault_session_token`）。
+    pub pending_snapshot_preview:
+        Arc<Mutex<Option<crate::sync_commands::PendingSnapshotPreview>>>,
+    /// Phase 1b 同步改密/轮换连续失败限速状态。
+    pub(crate) sync_rotate_throttle: Mutex<crate::sync_commands::SyncRotateThrottle>,
     /// 下载源指纹缓存（同步探针读取；命令层异步刷新）。
     download_fingerprints: DownloadFingerprints,
     /// 首连/变更指纹确认的待答复表（Round 10/S3/S4）：token → 答复通道与审计
@@ -810,7 +821,8 @@ impl AppState {
             bookmarks,
             groups,
             quick_commands,
-            vault: Mutex::new(vault),
+            vault: Arc::new(Mutex::new(vault)),
+            vault_session_gen: Arc::new(AtomicU64::new(0)),
             master_rotation: Mutex::new(MasterRotationThrottle::default()),
             credential_reference_gate: Arc::new(RwLock::new(())),
             service: Arc::new(RwLock::new(None)),
@@ -823,6 +835,10 @@ impl AppState {
             settings_lock: Arc::new(tokio::sync::Mutex::new(())),
             transfer_history_lock: Arc::new(tokio::sync::Mutex::new(())),
             command_history_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sync_kdf_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_snapshot_preview: Arc::new(Mutex::new(None)),
+            sync_rotate_throttle: Mutex::new(crate::sync_commands::SyncRotateThrottle::default()),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
             two_factor_pending: Arc::new(Mutex::new(HashMap::new())),
@@ -915,8 +931,61 @@ impl AppState {
         });
     }
 
+    /// 推进并返回新的凭证库会话世代号（每次解锁/锁库调用）。
+    pub(crate) fn bump_vault_session_gen(&self) -> u64 {
+        self.vault_session_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// 清零挂起的 `.tksnap` 快照预览秘密（锁屏 / 锁库 / 取消提示 / Phase D 统一调用）。
+    pub(crate) fn clear_pending_snapshot_preview(&self) {
+        let mut slot = self
+            .pending_snapshot_preview
+            .lock()
+            .expect("pending snapshot preview poisoned");
+        *slot = None;
+    }
+
+    /// 在已持有 `vault` 槽位锁的情况下锁回 `VaultSlot::Locked`、推进世代号、
+    /// 清空 `service` 并清零 `pending_snapshot_preview`（锁序：`vault -> service`
+    /// 与独立叶子锁 `pending_snapshot_preview`，严禁反向嵌套）。
+    fn lock_vault_slot_locked(&self, slot: &mut VaultSlot) {
+        *slot = VaultSlot::Locked;
+        self.bump_vault_session_gen();
+        *self.service.write().expect("service lock poisoned") = None;
+        self.clear_pending_snapshot_preview();
+    }
+
+    /// 在已持有 `vault` 槽位锁的情况下切换到 `VaultSlot::Unlocked`、推进世代号并清零旧预览。
+    fn set_vault_unlocked_locked(
+        &self,
+        slot: &mut VaultSlot,
+        store: Arc<CredentialStore>,
+        index: Vec<Credential>,
+    ) {
+        *slot = VaultSlot::Unlocked { store, index };
+        self.bump_vault_session_gen();
+        self.clear_pending_snapshot_preview();
+    }
+
+    /// 同步回滚 Phase D 失败时 fail-closed 锁回凭证库、清空 `service` 并清零快照预览。
+    pub(crate) fn force_lock_vault_sync(&self) {
+        {
+            let mut slot = self.vault.lock().expect("vault slot poisoned");
+            if matches!(&*slot, VaultSlot::Unlocked { .. }) {
+                self.lock_vault_slot_locked(&mut slot);
+                return;
+            }
+        }
+        {
+            let mut service = self.service.write().expect("service lock poisoned");
+            *service = None;
+        }
+        self.clear_pending_snapshot_preview();
+    }
+
     /// 取消并清空全部挂起的 HostKey 与 2FA 交互提示（锁屏/破坏性重置使用）。
     pub(crate) fn cancel_pending_prompts(&self) {
+        self.clear_pending_snapshot_preview();
         {
             let mut map = self.hostkey_pending.lock().expect("hostkey pending poisoned");
             map.clear();
@@ -936,6 +1005,7 @@ impl AppState {
     /// 关闭全部会话、暂停活跃传输、停止全部隧道、锁回凭证库并清空 `service`。
     /// 严禁在持有 `app_lock`、`emit_gate`、`vault` 或 `service` 锁期间 `await`。
     pub(crate) async fn lock_vault_and_teardown(&self) {
+        self.clear_pending_snapshot_preview();
         self.monitor.clear_all();
         self.session_log.stop_all().await;
         if let Some(tunnels) = self.tunnels() {
@@ -961,7 +1031,7 @@ impl AppState {
         }
         let mut slot = self.vault.lock().expect("vault slot poisoned");
         if matches!(&*slot, VaultSlot::Unlocked { .. }) {
-            *slot = VaultSlot::Locked;
+            self.lock_vault_slot_locked(&mut slot);
         }
     }
 
@@ -1210,7 +1280,7 @@ impl AppState {
             .write()
             .expect("service lock poisoned") = Some(self.assemble_service(Arc::clone(&store)));
         let credential_count = index.len();
-        *slot = VaultSlot::Unlocked { store, index };
+        self.set_vault_unlocked_locked(&mut slot, store, index);
         self.master_rotation
             .lock()
             .expect("master rotation lock poisoned")
@@ -1242,10 +1312,7 @@ impl AppState {
             .service
             .write()
             .expect("service lock poisoned") = Some(self.assemble_service(Arc::clone(&store)));
-        *slot = VaultSlot::Unlocked {
-            store,
-            index: Vec::new(),
-        };
+        self.set_vault_unlocked_locked(&mut slot, store, Vec::new());
         self.master_rotation
             .lock()
             .expect("master rotation lock poisoned")
@@ -1280,10 +1347,7 @@ impl AppState {
             .service
             .write()
             .expect("service lock poisoned") = Some(self.assemble_service(Arc::clone(&store)));
-        *slot = VaultSlot::Unlocked {
-            store,
-            index: Vec::new(),
-        };
+        self.set_vault_unlocked_locked(&mut slot, store, Vec::new());
         log::info!("vault_create_machine status=ok");
         Ok(())
     }
@@ -1368,7 +1432,7 @@ impl AppState {
             .service
             .write()
             .expect("service lock poisoned") = Some(self.assemble_service(Arc::clone(&store)));
-        *slot = VaultSlot::Unlocked { store, index };
+        self.set_vault_unlocked_locked(&mut slot, store, index);
         self.master_rotation
             .lock()
             .expect("master rotation lock poisoned")
@@ -1520,7 +1584,7 @@ impl AppState {
             .write()
             .expect("service lock poisoned") = Some(self.assemble_service(Arc::clone(&store)));
         let credential_count = index.len();
-        *slot = VaultSlot::Unlocked { store, index };
+        self.set_vault_unlocked_locked(&mut slot, store, index);
         log::info!("vault_unlock_machine status=ok credentials={credential_count}");
         Ok(())
     }
@@ -1836,10 +1900,7 @@ impl AppState {
             .service
             .write()
             .expect("service lock poisoned") = Some(self.assemble_service(Arc::clone(&store)));
-        *slot = VaultSlot::Unlocked {
-            store,
-            index: Vec::new(),
-        };
+        self.set_vault_unlocked_locked(&mut slot, store, Vec::new());
         // 限速仅在口令格式的重建中重置（成功重建意味着口令面已重置；机器格式
         // 未触碰任何口令验证，不改变限速状态）。
         if !create_machine {
@@ -1937,6 +1998,19 @@ impl AppState {
             return Err(VaultError::new(
                 VaultErrorCode::Io,
                 "schema upgrade backup cannot be deleted",
+            ));
+        }
+        if starts_with_ignore_ascii_case(
+            name,
+            crate::sync_commands::BOOKMARKS_SNAPSHOT_BACKUP_PREFIX,
+        ) || starts_with_ignore_ascii_case(
+            name,
+            crate::sync_commands::VAULT_SNAPSHOT_BACKUP_PREFIX,
+        ) {
+            log::warn!("vault_delete_backup status=io reason=snapshot_backup_protected");
+            return Err(VaultError::new(
+                VaultErrorCode::Io,
+                "snapshot backup cannot be deleted",
             ));
         }
         if !backup_name_is_valid(name) {
@@ -2055,8 +2129,7 @@ impl AppState {
             log::error!(
                 "credential_add_rollback_failed save_error={save_err:?} restore_error={restore_err:?}"
             );
-            *slot = VaultSlot::Locked;
-            *self.service.write().expect("service lock poisoned") = None;
+            self.lock_vault_slot_locked(&mut slot);
             return Err(AppError::Store(format!(
                 "credential add failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
             )));
@@ -2153,11 +2226,7 @@ impl AppState {
                 "credential_update_rollback_failed id={id} save_error={save_err:?} \
                  restore_error={restore_err:?}"
             );
-            *slot = VaultSlot::Locked;
-            *self
-                .service
-                .write()
-                .expect("service lock poisoned") = None;
+            self.lock_vault_slot_locked(&mut slot);
             return Err(AppError::Store(format!(
                 "credential update failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
             )));
@@ -2213,8 +2282,7 @@ impl AppState {
                 log::error!(
                     "credential_delete_rollback_failed id={id} save_error={save_err:?} restore_error={restore_err:?}"
                 );
-                *slot = VaultSlot::Locked;
-                *self.service.write().expect("service lock poisoned") = None;
+                self.lock_vault_slot_locked(&mut slot);
                 Err(AppError::Store(format!(
                     "credential delete failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
                 )))
@@ -2696,8 +2764,7 @@ impl AppState {
             Ok(())
         })();
         if force_lock {
-            *slot = VaultSlot::Locked;
-            *self.service.write().expect("service lock poisoned") = None;
+            self.lock_vault_slot_locked(&mut slot);
         }
         outcome_res
     }
@@ -2813,8 +2880,7 @@ impl AppState {
                 log::error!(
                     "credential_delete_cleanup_rollback_failed id={id} save_error={save_err:?} restore_error={restore_err:?}"
                 );
-                *slot = VaultSlot::Locked;
-                *self.service.write().expect("service lock poisoned") = None;
+                self.lock_vault_slot_locked(&mut slot);
                 Err(AppError::Store(format!(
                     "credential delete failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
                 )))
@@ -3007,8 +3073,7 @@ impl AppState {
                 save_err,
                 restore_err,
             }) => {
-                *slot = VaultSlot::Locked;
-                *self.service.write().expect("service lock poisoned") = None;
+                self.lock_vault_slot_locked(&mut slot);
                 Err(AppError::Store(format!(
                     "orphan cleanup failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
                 )))
@@ -3279,8 +3344,7 @@ impl AppState {
             log::error!(
                 "credential_convert_rollback_failed id={id} save_error={save_err:?} restore_error={restore_err:?}"
             );
-            *slot = VaultSlot::Locked;
-            *self.service.write().expect("service lock poisoned") = None;
+            self.lock_vault_slot_locked(&mut slot);
             return Err(AppError::Store(format!(
                 "credential convert failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
             )));
@@ -3353,8 +3417,7 @@ impl AppState {
             log::error!(
                 "owned_delete_rollback_failed bookmark_id={bookmark_id} save_error={save_err:?} restore_error={restore_err:?}"
             );
-            *slot = VaultSlot::Locked;
-            *self.service.write().expect("service lock poisoned") = None;
+            self.lock_vault_slot_locked(&mut slot);
             return Err(AppError::Store(format!(
                 "owned credential delete failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
             )));
@@ -3513,8 +3576,7 @@ impl AppState {
             log::error!(
                 "vault_cleanup_inert_rollback_failed save_error={save_err:?} restore_error={restore_err:?}"
             );
-            *slot = VaultSlot::Locked;
-            *self.service.write().expect("service lock poisoned") = None;
+            self.lock_vault_slot_locked(&mut slot);
             return Err(AppError::Store(format!(
                 "inert binding cleanup failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
             )));
@@ -3625,8 +3687,7 @@ impl AppState {
                 log::error!(
                     "vault_delete_missing_owned_rollback_failed id={id} save_error={save_err:?} restore_error={restore_err:?}"
                 );
-                *slot = VaultSlot::Locked;
-                *self.service.write().expect("service lock poisoned") = None;
+                self.lock_vault_slot_locked(&mut slot);
                 Err(AppError::Store(format!(
                     "missing owned credential delete failed and rollback failed; re-unlock the vault ({save_err}; {restore_err})"
                 )))
@@ -4302,9 +4363,16 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
         && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-/// 备份文件类别判定：仅接受两个固定前缀且后缀非空，并显式排除 `.bak-schema-*`（大小写不敏感）。
+/// 备份文件类别判定：仅接受两个固定前缀且后缀非空，并显式排除 `.bak-schema-*`
+/// 与 `.bak-snapshot-*`（大小写不敏感）。
 fn backup_kind_for(name: &str) -> Option<VaultBackupKind> {
-    if starts_with_ignore_ascii_case(name, BOOKMARKS_SCHEMA_BACKUP_PREFIX) {
+    if starts_with_ignore_ascii_case(name, BOOKMARKS_SCHEMA_BACKUP_PREFIX)
+        || starts_with_ignore_ascii_case(
+            name,
+            crate::sync_commands::BOOKMARKS_SNAPSHOT_BACKUP_PREFIX,
+        )
+        || starts_with_ignore_ascii_case(name, crate::sync_commands::VAULT_SNAPSHOT_BACKUP_PREFIX)
+    {
         return None;
     }
     if starts_with_ignore_ascii_case(name, VAULT_BACKUP_PREFIX)
@@ -13525,11 +13593,51 @@ mod unlock_tests {
             "vault.json",
             "vault.json.bak-",
             "bookmarks.json.bak-",
+            "bookmarks.json.bak-snapshot-1790000000000",
+            "BOOKMARKS.JSON.BAK-SNAPSHOT-1790000000000",
+            "vault.json.bak-snapshot-1790000000000",
+            "VAULT.JSON.BAK-SNAPSHOT-1790000000000",
+            "local_sync_index.json.bak-leave-1790000000000",
         ] {
             let err = state
                 .vault_delete_backup(bad)
                 .expect_err("illegal backup name rejected");
             assert_vault_code(&err, VaultErrorCode::Io);
+        }
+
+        // Phase 1b：backup_kind_for 大小写不敏感豁免 `.bak-snapshot-*` 及 `local_sync_index.json.bak-*`。
+        for exempt in [
+            "bookmarks.json.bak-snapshot-1790000000000",
+            "BOOKMARKS.JSON.BAK-SNAPSHOT-1790000000000",
+            "Bookmarks.Json.Bak-Snapshot-1790000000000-1",
+            "vault.json.bak-snapshot-1790000000000",
+            "VAULT.JSON.BAK-SNAPSHOT-1790000000000",
+            "Vault.Json.Bak-Snapshot-1790000000000-2",
+            "local_sync_index.json.bak-leave-1790000000000",
+            "local_sync_index.json.bak-corrupt-1790000000000",
+            "local_sync_index.json.bak-rotate-1790000000000",
+        ] {
+            assert!(
+                backup_kind_for(exempt).is_none(),
+                "expected backup_kind_for({exempt}) == None"
+            );
+        }
+        // 真实落盘的 `.bak-snapshot-*` 文件被列表排除且拒绝删除。
+        for protected_name in [
+            "bookmarks.json.bak-snapshot-1790000000000",
+            "vault.json.bak-snapshot-1790000000000",
+        ] {
+            let p = dir.join(protected_name);
+            std::fs::write(&p, b"keep-snapshot-bak").expect("seed snapshot backup");
+            assert!(
+                !state
+                    .vault_list_backups()
+                    .expect("list backups")
+                    .iter()
+                    .any(|b| b.name.eq_ignore_ascii_case(protected_name))
+            );
+            assert!(state.vault_delete_backup(protected_name).is_err());
+            assert!(p.exists(), "protected snapshot backup must remain on disk");
         }
 
         let absolute = dir.join("vault.json.bak-absolute");
@@ -19353,6 +19461,7 @@ mod m3_b4_app_lock_integration_tests {
         let session_log_rs = include_str!("session_log.rs").replace("\r\n", "\n");
         let session_restore_rs = include_str!("session_restore.rs").replace("\r\n", "\n");
         let data_consolidation_rs = include_str!("data_consolidation.rs").replace("\r\n", "\n");
+        let sync_commands_rs = include_str!("sync_commands.rs").replace("\r\n", "\n");
 
         // 1. 7 个裸返回命令已升为 Result<..., AppError>
         for (src, sig) in [
@@ -19367,7 +19476,7 @@ mod m3_b4_app_lock_integration_tests {
             assert!(src.contains(sig), "missing upgraded signature: {sig}");
         }
 
-        // 2. 全部 125 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
+        // 2. 全部 141 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
         let all_cmds = [
             commands_rs.as_str(),
             store_rs.as_str(),
@@ -19376,9 +19485,10 @@ mod m3_b4_app_lock_integration_tests {
             session_log_rs.as_str(),
             session_restore_rs.as_str(),
             data_consolidation_rs.as_str(),
+            sync_commands_rs.as_str(),
         ]
         .join("\n");
-        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 125);
+        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 141);
         for cmd in crate::app_lock::APP_LOCK_GATED_COMMANDS {
             let sync_marker = format!("#[tauri::command]\npub fn {cmd}(");
             let async_marker = format!("#[tauri::command]\npub async fn {cmd}(");
@@ -19635,6 +19745,54 @@ mod m3_b4_app_lock_integration_tests {
             let marker = format!("#[tauri::command]\npub async fn {cmd}(");
             let body = strip_comments_and_strings(&extract_fn_body_by_braces(
                 &data_consolidation_rs,
+                &marker,
+            ));
+            let count = body.matches("ensure_unlocked()").count();
+            assert!(
+                count >= 2,
+                "{cmd} full body must call ensure_unlocked() at least 2 times (got {count})"
+            );
+        }
+
+        // 11. Phase 1b 全部 16 个新 IPC 剥离注释/字符串完整函数体级双 ensure_unlocked() 断言
+        //     以及 cancel_pending_prompts / lock_vault_and_teardown 清零预览钩子校验。
+        let cp_idx = commands_rs
+            .find("pub(crate) fn cancel_pending_prompts(")
+            .expect("cancel_pending_prompts exists");
+        let cp_body: String = commands_rs[cp_idx..].chars().take(400).collect();
+        assert!(
+            cp_body.contains("self.clear_pending_snapshot_preview();"),
+            "cancel_pending_prompts must clear pending_snapshot_preview"
+        );
+        let lv2_idx = commands_rs
+            .find("pub(crate) async fn lock_vault_and_teardown(")
+            .expect("lock_vault_and_teardown exists");
+        let lv2_body: String = commands_rs[lv2_idx..].chars().take(400).collect();
+        assert!(
+            lv2_body.contains("self.clear_pending_snapshot_preview();"),
+            "lock_vault_and_teardown must clear pending_snapshot_preview"
+        );
+        for cmd in [
+            "sync_status",
+            "sync_create_space",
+            "sync_join_space",
+            "sync_set_credential_sync",
+            "sync_rotate_passphrase_or_key",
+            "sync_leave_local_space",
+            "sync_reset_corrupt_index",
+            "sync_pick_manifest_path",
+            "sync_export_manifest",
+            "sync_pick_snapshot_export_path",
+            "sync_pick_snapshot_import_path",
+            "sync_snapshot_export",
+            "sync_snapshot_preview",
+            "sync_snapshot_apply",
+            "sync_conflicts_list",
+            "sync_conflict_resolve",
+        ] {
+            let marker = format!("#[tauri::command]\npub async fn {cmd}(");
+            let body = strip_comments_and_strings(&extract_fn_body_by_braces(
+                &sync_commands_rs,
                 &marker,
             ));
             let count = body.matches("ensure_unlocked()").count();

@@ -14,6 +14,7 @@ pub mod session;
 pub mod session_log;
 pub mod session_restore;
 pub mod store_commands;
+pub mod sync_commands;
 pub mod transfers;
 pub mod tray;
 pub mod tunnels;
@@ -251,6 +252,23 @@ pub fn run() {
       data_consolidation::command_history_clear,
       data_consolidation::command_history_reset_corrupt,
       data_consolidation::data_store_reveal_target,
+      // Phase 1b 同步空间 / .tkman / .tksnap 快照 / 冲突中心（16 命令，全门禁）
+      sync_commands::sync_status,
+      sync_commands::sync_create_space,
+      sync_commands::sync_join_space,
+      sync_commands::sync_set_credential_sync,
+      sync_commands::sync_rotate_passphrase_or_key,
+      sync_commands::sync_leave_local_space,
+      sync_commands::sync_reset_corrupt_index,
+      sync_commands::sync_pick_manifest_path,
+      sync_commands::sync_export_manifest,
+      sync_commands::sync_pick_snapshot_export_path,
+      sync_commands::sync_pick_snapshot_import_path,
+      sync_commands::sync_snapshot_export,
+      sync_commands::sync_snapshot_preview,
+      sync_commands::sync_snapshot_apply,
+      sync_commands::sync_conflicts_list,
+      sync_commands::sync_conflict_resolve,
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

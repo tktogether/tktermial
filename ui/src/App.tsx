@@ -151,6 +151,7 @@ import {
 } from './features/appLock/appLockStore'
 import { useSessionRestoreStore } from './features/sessionRestore/sessionRestoreStore'
 import { useDataConsolidationStore } from './features/dataConsolidation/settingsStore'
+import { useSyncStore } from './features/sync/syncStore'
 import { runDataConsolidationMigration } from './features/dataConsolidation/migrationCoordinator'
 import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
@@ -3220,6 +3221,7 @@ function AppShell() {
       useHighlightStore.getState().clearTransientOnLock()
       useSessionRestoreStore.getState().clearOnLock()
       useDataConsolidationStore.getState().clearTransientOnLock()
+      useSyncStore.getState().clearTransientOnLock()
       void useAppLockStore.getState().clearOwnedSensitiveClipboardIfNeeded()
       setOverlay(null)
       setOverviewOpen(false)

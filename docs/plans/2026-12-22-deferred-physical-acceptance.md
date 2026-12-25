@@ -77,6 +77,13 @@
 - **待补测步骤**：
   - [ ] 点击设置页「数据与存储」中「在资源管理器中显示」/「定位文件」（`data_store_reveal_target` 已返回 `ok: true`），人工目视确认 Windows Explorer 窗口弹出前台并高亮选中对应文件或回退目录。
 
+### 10. Phase 1b — 同步与加密快照物理桌面项
+- 关联报告：[2026-12-25-phase1b-sync-engine-snapshot-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-25-phase1b-sync-engine-snapshot-report.md)
+- 已通过部分：自动化隔离验收已闭环全部 `SN-W1..SN-W8`（8/8 PASS，含真实 Win32 `#32770` 保存/打开对话框驱动，零生产 Bug）。
+- **待补测步骤**：
+  - [ ] 人工物理鼠标操作 Win32 `GetSaveFileNameW` / `GetOpenFileNameW` 对话框导出/导入 `.tkman` 与 `.tksnap` 文件；
+  - [ ] 点击「同步与备份」中「打开数据目录」按钮，人工目视确认 Windows Explorer 窗口弹出前台。
+
 ---
 
 ## 二、外部真实 OpenSSH 主机 B 补测项

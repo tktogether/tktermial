@@ -98,6 +98,7 @@ import AppLockSettingsSection from '../appLock/AppLockSettingsSection'
 import TerminalEnhanceSection from './TerminalEnhanceSection'
 import CommandHistorySection from './CommandHistorySection'
 import DataStorageSection from './DataStorageSection'
+import SyncAndBackupSection from './SyncAndBackupSection'
 import {
   dataStoreErrorMessageKey,
   isBlockedLoadState,
@@ -1637,6 +1638,8 @@ function SettingsDialogPanel({
           <CommandHistorySection />
 
           <DataStorageSection />
+
+          <SyncAndBackupSection />
 
           {(onExportHosts !== undefined ||
             onImportHosts !== undefined ||

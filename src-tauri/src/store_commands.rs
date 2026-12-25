@@ -224,6 +224,7 @@ pub async fn bookmarks_upsert_confirmed_target(
 #[tauri::command]
 pub fn bookmarks_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
     state.ensure_unlocked()?;
+    let _gate = state.read_credential_reference_gate();
     state.bookmarks.delete(id).map_err(store_error)
 }
 
@@ -240,6 +241,7 @@ pub fn groups_list(state: State<'_, AppState>) -> Result<Vec<Group>, AppError> {
 #[tauri::command]
 pub fn groups_upsert(group: Group, state: State<'_, AppState>) -> Result<(), AppError> {
     state.ensure_unlocked()?;
+    let _gate = state.read_credential_reference_gate();
     state.groups.upsert(group).map_err(store_error)
 }
 
@@ -247,6 +249,7 @@ pub fn groups_upsert(group: Group, state: State<'_, AppState>) -> Result<(), App
 #[tauri::command]
 pub fn groups_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
     state.ensure_unlocked()?;
+    let _gate = state.read_credential_reference_gate();
     state.groups.delete(id).map_err(store_error)
 }
 
@@ -814,5 +817,43 @@ mod totp_input_tests {
         })
         .expect_err("invalid base32 must fail");
         assert!(!err.to_string().contains("SHORT!SECRET"));
+    }
+
+    #[test]
+    fn shared_bookmarks_json_writers_hold_credential_reference_gate() {
+        let store_rs = include_str!("store_commands.rs");
+        let commands_rs = include_str!("commands.rs");
+
+        // 1. store_commands.rs 中直接修改 bookmarks.json 的全部 3 条命令必须持有读锁。
+        for fn_name in ["bookmarks_delete", "groups_upsert", "groups_delete"] {
+            let marker = format!("pub fn {fn_name}(");
+            let idx = store_rs
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing {fn_name}"));
+            let body: String = store_rs[idx..].chars().take(300).collect();
+            let gate_pos = body
+                .find("state.read_credential_reference_gate()")
+                .unwrap_or_else(|| panic!("{fn_name} must acquire read_credential_reference_gate"));
+            let write_pos = body
+                .find("state.bookmarks.")
+                .or_else(|| body.find("state.groups."))
+                .unwrap_or_else(|| panic!("{fn_name} missing store write"));
+            assert!(
+                gate_pos < write_pos,
+                "{fn_name} must acquire gate BEFORE touching SHARED_DOCS"
+            );
+        }
+
+        // 2. bookmarks_upsert 委托至 upsert_bookmark_validated（已持 gate.read）。
+        let up_idx = store_rs
+            .find("pub fn bookmarks_upsert(")
+            .expect("bookmarks_upsert exists");
+        let up_body: String = store_rs[up_idx..].chars().take(250).collect();
+        assert!(up_body.contains("state.upsert_bookmark_validated(bookmark)"));
+        let val_idx = commands_rs
+            .find("pub fn upsert_bookmark_validated(")
+            .expect("upsert_bookmark_validated exists");
+        let val_body: String = commands_rs[val_idx..].chars().take(300).collect();
+        assert!(val_body.contains(".credential_reference_gate"));
     }
 }

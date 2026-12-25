@@ -40,6 +40,18 @@ pub const LOG_FILTER_SPEC: &str = "会话日志 (*.log;*.txt)\0*.log;*.txt\0\0";
 /// 会话日志默认扩展名。
 pub const LOG_DEFAULT_EXT: &str = "log";
 
+/// 双 null 结尾的 UTF-16 `.tkman` 同步空间清单筛选器。
+pub const TKMAN_FILTER_SPEC: &str = "TKtermial 空间配置 (*.tkman)\0*.tkman\0\0";
+
+/// 同步空间清单默认扩展名。
+pub const TKMAN_DEFAULT_EXT: &str = "tkman";
+
+/// 双 null 结尾的 UTF-16 `.tksnap` 加密快照筛选器。
+pub const TKSNAP_FILTER_SPEC: &str = "TKtermial 加密快照 (*.tksnap)\0*.tksnap\0\0";
+
+/// 加密快照默认扩展名。
+pub const TKSNAP_DEFAULT_EXT: &str = "tksnap";
+
 /// 打开文件对话框标题（固定中文，不含路径或秘密）。
 pub const OPEN_DIALOG_TITLE: &str = "导入主机配置";
 
@@ -48,6 +60,14 @@ pub const SAVE_DIALOG_TITLE: &str = "导出主机配置";
 
 /// 会话日志保存路径对话框标题（固定中文，不含路径或秘密）。
 pub const SAVE_LOG_DIALOG_TITLE: &str = "选择会话日志保存路径";
+
+/// 同步空间清单打开/保存对话框标题。
+pub const OPEN_TKMAN_DIALOG_TITLE: &str = "选择同步空间配置文件";
+pub const SAVE_TKMAN_DIALOG_TITLE: &str = "导出同步空间配置文件";
+
+/// 加密快照打开/保存对话框标题。
+pub const OPEN_TKSNAP_DIALOG_TITLE: &str = "选择加密快照文件";
+pub const SAVE_TKSNAP_DIALOG_TITLE: &str = "导出加密快照文件";
 
 /// 脱敏文件选择器错误（序列化为 `{ "code": "<snake_case>" }`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +124,17 @@ pub trait FilePicker: Send + Sync {
         &self,
         _owner: isize,
         _suggested_name: &str,
+    ) -> Result<Option<String>, FilePickerError> {
+        Err(FilePickerError::Unavailable)
+    }
+    fn pick_custom_file(
+        &self,
+        _owner: isize,
+        _suggested_name: Option<&str>,
+        _title: &'static str,
+        _filter_spec: &'static str,
+        _default_ext: &'static str,
+        _is_save: bool,
     ) -> Result<Option<String>, FilePickerError> {
         Err(FilePickerError::Unavailable)
     }
@@ -233,6 +264,38 @@ impl FilePickerService {
         }
     }
 
+    /// 异步选择自定义扩展名的打开/保存路径（复用同一单飞守卫与 Win32 后端）。
+    pub async fn pick_custom_file_async(
+        &self,
+        owner: isize,
+        suggested_name: Option<String>,
+        title: &'static str,
+        filter_spec: &'static str,
+        default_ext: &'static str,
+        is_save: bool,
+    ) -> Result<Option<String>, FilePickerError> {
+        let Some(guard) = self.try_acquire() else {
+            return Err(FilePickerError::Busy);
+        };
+        if owner == 0 {
+            return Err(FilePickerError::Unavailable);
+        }
+        let safe_name = suggested_name.map(|n| sanitize_suggested_ext_name(Some(&n), default_ext));
+        let backend = Arc::clone(&self.backend);
+        match tauri::async_runtime::spawn_blocking(move || {
+            let _guard = guard;
+            backend.pick_custom_file(owner, safe_name.as_deref(), title, filter_spec, default_ext, is_save)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                log::warn!("file_picker custom blocking task failed");
+                Err(FilePickerError::Failed)
+            }
+        }
+    }
+
     fn try_acquire(&self) -> Option<InFlightGuard> {
         self.in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -327,6 +390,66 @@ pub async fn pick_session_log_file_impl(
     shared_file_picker()
         .pick_session_log_file_async(owner, safe_name)
         .await
+}
+
+/// 供 `sync_commands` 复用的 `.tkman` / `.tksnap` 文件选择入口（复用同一 Win32 选择器与单飞守卫）。
+pub(crate) async fn pick_sync_file_impl(
+    app: &tauri::AppHandle,
+    suggested_name: Option<String>,
+    title: &'static str,
+    filter_spec: &'static str,
+    default_ext: &'static str,
+    is_save: bool,
+) -> Result<Option<String>, FilePickerError> {
+    let owner = main_window_hwnd(app);
+    let safe_name = if is_save {
+        Some(sanitize_suggested_ext_name(suggested_name.as_deref(), default_ext))
+    } else {
+        None
+    };
+    shared_file_picker()
+        .pick_custom_file_async(owner, safe_name, title, filter_spec, default_ext, is_save)
+        .await
+}
+
+/// 校验并返回指定扩展名的安全导出建议文件名（如 `tkman` / `tksnap`）。
+pub fn sanitize_suggested_ext_name(raw: Option<&str>, ext: &str) -> String {
+    let dot_ext = format!(".{ext}");
+    let fallback = || format!("tktermial-{}-{}{dot_ext}", ext, today_ymd_utc());
+    let Some(raw) = raw else {
+        return fallback();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_SUGGESTED_NAME_LEN {
+        return fallback();
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+        || trimmed.ends_with('.')
+        || trimmed.chars().any(is_forbidden_target_char)
+        || trimmed.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return fallback();
+    }
+    let has_ext = trimmed.len() >= dot_ext.len()
+        && trimmed.as_bytes()[trimmed.len() - dot_ext.len()..]
+            .eq_ignore_ascii_case(dot_ext.as_bytes());
+    let with_ext = if has_ext {
+        if trimmed.len() == dot_ext.len() {
+            return fallback();
+        }
+        trimmed.to_owned()
+    } else if trimmed.chars().count() + dot_ext.len() <= MAX_SUGGESTED_NAME_LEN {
+        format!("{trimmed}{dot_ext}")
+    } else {
+        return fallback();
+    };
+    if is_windows_reserved_stem(&with_ext) {
+        return fallback();
+    }
+    with_ext
 }
 
 // —— 纯辅助函数（跨平台可单测） ——
@@ -778,6 +901,32 @@ pub mod win32 {
                 LOG_DEFAULT_EXT,
                 SAVE_LOG_DIALOG_FLAGS,
                 true,
+            )
+        }
+
+        fn pick_custom_file(
+            &self,
+            owner: isize,
+            suggested_name: Option<&str>,
+            title: &'static str,
+            filter_spec: &'static str,
+            default_ext: &'static str,
+            is_save: bool,
+        ) -> Result<Option<String>, FilePickerError> {
+            let flags = if is_save {
+                SAVE_LOG_DIALOG_FLAGS
+            } else {
+                OPEN_DIALOG_FLAGS
+            };
+            let safe = suggested_name.map(|n| sanitize_suggested_ext_name(Some(n), default_ext));
+            run_dialog(
+                owner,
+                safe.as_deref(),
+                title,
+                filter_spec,
+                default_ext,
+                flags,
+                is_save,
             )
         }
     }

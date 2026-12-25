@@ -860,7 +860,7 @@ fn is_windows_reserved_name(segment: &str) -> bool {
     )
 }
 
-fn has_json_extension(path: &Path) -> bool {
+fn has_extension_ignore_ascii_case(path: &Path, expected_ext: &str) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -873,7 +873,7 @@ fn has_json_extension(path: &Path) -> bool {
     if dot_pos == 0 {
         return false;
     }
-    name[dot_pos + 1..].eq_ignore_ascii_case("json")
+    name[dot_pos + 1..].eq_ignore_ascii_case(expected_ext)
 }
 
 #[cfg(windows)]
@@ -902,13 +902,15 @@ fn reject_link_ancestors(_dir: &Path, _allow_missing_tail: bool) -> Result<(), I
     Ok(())
 }
 
-fn validate_export_path(
+/// 供 `sync_commands` 复用的通用导出路径校验（指定扩展名，拒 `<app_data_dir>` / ADS / 保留名 / symlink / 未确认覆写）。
+pub(crate) fn validate_export_path_with_ext(
     path: &str,
     data_dir: &Path,
     overwrite: bool,
+    expected_ext: &str,
 ) -> Result<PathBuf, ImportExportError> {
     let target = validate_path_syntax(path)?;
-    if !has_json_extension(&target) {
+    if !has_extension_ignore_ascii_case(&target, expected_ext) {
         return Err(ImportExportError::new("unsafe_path"));
     }
 
@@ -951,6 +953,14 @@ fn validate_export_path(
     Ok(target)
 }
 
+fn validate_export_path(
+    path: &str,
+    data_dir: &Path,
+    overwrite: bool,
+) -> Result<PathBuf, ImportExportError> {
+    validate_export_path_with_ext(path, data_dir, overwrite, "json")
+}
+
 fn normalized_comparable_components(path: &Path) -> Vec<String> {
     let raw = path.to_string_lossy();
     let stripped = if cfg!(windows) {
@@ -987,9 +997,14 @@ fn is_same_or_inside(candidate: &Path, base: &Path) -> bool {
     cand_parts[..base_parts.len()] == base_parts[..]
 }
 
-fn read_import_file_bounded(path: &str) -> Result<Vec<u8>, ImportExportError> {
+/// 供 `sync_commands` 复用的通用有界导入读取（指定扩展名与字节上限，拒链接/ADS/保留名）。
+pub(crate) fn read_import_file_bounded_with_ext(
+    path: &str,
+    expected_ext: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ImportExportError> {
     let target = validate_path_syntax(path)?;
-    if !has_json_extension(&target) {
+    if !has_extension_ignore_ascii_case(&target, expected_ext) {
         return Err(ImportExportError::new("unsafe_path"));
     }
 
@@ -1029,14 +1044,18 @@ fn read_import_file_bounded(path: &str) -> Result<Vec<u8>, ImportExportError> {
     }
 
     let mut bytes = Vec::new();
-    let limit = (MAX_IMPORT_FILE_BYTES + 1) as u64;
+    let limit = (max_bytes as u64).saturating_add(1);
     file.take(limit)
         .read_to_end(&mut bytes)
         .map_err(|_| ImportExportError::new("io"))?;
-    if bytes.len() > MAX_IMPORT_FILE_BYTES {
+    if bytes.len() > max_bytes {
         return Err(ImportExportError::new("file_too_large"));
     }
     Ok(bytes)
+}
+
+fn read_import_file_bounded(path: &str) -> Result<Vec<u8>, ImportExportError> {
+    read_import_file_bounded_with_ext(path, "json", MAX_IMPORT_FILE_BYTES)
 }
 
 // —— Atomic pre-import backup (§6.2) ——

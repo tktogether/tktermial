@@ -12,11 +12,15 @@ name = "tk_core"
 
 [dependencies]
 age = "0.11"
+# Phase 1b：端到端加密（Argon2id / HKDF-SHA256 / XChaCha20-Poly1305），均已由 Cargo.lock 锁定，零新增 [[package]]。
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 # F2 Task 2：机器信封 blob 的 base64 编解码（与 workspace 锁定的 0.23 对齐）。
 base64 = "0.23"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 # M3 B3 (M3a)：RFC 4648 Base32 编解码与 RFC 4226/6238 HMAC-SHA1/256/512。
 # 两者均已由 russh (features = ["ring", "rsa"]) 锁定在 Cargo.lock，零新下载、零新锁文件包。
 data-encoding = "2.11"
+hkdf = "0.13"
 log = "0.4"
 ring = "0.17"
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }

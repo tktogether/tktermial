@@ -14,5 +14,6 @@ pub mod session_restore;
 pub mod settings;
 pub mod ssh;
 pub mod store;
+pub mod sync;
 pub mod totp;
 pub mod transfer_history;

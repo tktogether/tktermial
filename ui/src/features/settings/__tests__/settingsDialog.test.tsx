@@ -354,6 +354,7 @@ describe('默认渲染与分区范围', () => {
       '终端增强',
       '命令历史',
       '数据与存储',
+      '同步与备份',
       '传输',
       '窗口',
       '下载',
@@ -441,10 +442,10 @@ describe('默认渲染与分区范围', () => {
     ).toBe('可修改')
   })
 
-  it('不出现同步、语言、快捷键等未实现项；关于分区已有更新控件', () => {
+  it('不出现语言、快捷键等未实现项；关于分区已有更新控件', () => {
     openDialog()
     const content = within(dialog())
-    for (const absent of ['同步', '语言', '快捷键']) {
+    for (const absent of ['语言', '快捷键']) {
       expect(content.queryByText(absent)).toBeNull()
     }
     const about = section('about')
