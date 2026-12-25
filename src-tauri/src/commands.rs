@@ -673,6 +673,8 @@ pub struct AppState {
     pub session_log: Arc<SessionLogService>,
     /// 高亮规则磁盘写串行锁（M3 B6：锁内重读判错 fail closed，防前端竞态覆写损坏文件）。
     pub highlight_write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 会话恢复磁盘读写删串行锁（M3 B7：串行化保存/淘汰/重置/删除，防并发撞名与脏读）。
+    pub session_restore_lock: Arc<tokio::sync::Mutex<()>>,
     /// 下载源指纹缓存（同步探针读取；命令层异步刷新）。
     download_fingerprints: DownloadFingerprints,
     /// 首连/变更指纹确认的待答复表（Round 10/S3/S4）：token → 答复通道与审计
@@ -793,6 +795,7 @@ impl AppState {
             monitor: Arc::new(MonitorService::new()),
             session_log,
             highlight_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            session_restore_lock: Arc::new(tokio::sync::Mutex::new(())),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
             two_factor_pending: Arc::new(Mutex::new(HashMap::new())),
@@ -19037,10 +19040,117 @@ mod m3_b4_app_lock_integration_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 静态门禁覆盖校验（I-5）：核验 7 个裸返回升阶、12 个 State 注入、
-    /// **全部 98 个** `APP_LOCK_GATED_COMMANDS` 的真实命令入口均含 `ensure_unlocked()` 或 `is_app_locked()`、
-    /// **全部 7 个**变异入口均获取共享单飞守卫、且 `transfer://`/`tunnel://status`/`session-log://status`
-    /// 发射点断言真实 `locked_flag.load(Ordering::Acquire)` 表达式（而非注释文本）。
+    /// 按花括号匹配提取 Rust 函数完整函数体（跳过字符串、字符与注释），用于完整双锁静态审计。
+    fn extract_fn_body_by_braces(src: &str, marker: &str) -> String {
+        let start = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing function marker: {marker}"));
+        let bytes = src.as_bytes();
+        let mut i = start + marker.len();
+        // 先跳到函数体开括号 `{`
+        while i < bytes.len() && bytes[i] != b'{' {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        assert!(i < bytes.len(), "missing opening brace for {marker}");
+        let body_start = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'r' {
+                let mut hashes = 0usize;
+                let mut j = i + 1;
+                while bytes.get(j) == Some(&b'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    i = j + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"'
+                            && (0..hashes).all(|k| bytes.get(i + 1 + k) == Some(&b'#'))
+                        {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            if b == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'\'' {
+                // 仅跳过字符字面量（避免误把生命周期 `'_'` 当成未闭合字符）。
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    if let Some(rel) = bytes[i + 2..].iter().take(6).position(|&c| c == b'\'') {
+                        i += 3 + rel;
+                        continue;
+                    }
+                } else if bytes.get(i + 2) == Some(&b'\'') {
+                    i += 3;
+                    continue;
+                }
+            }
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    return src[body_start..=i].to_owned();
+                }
+            }
+            i += 1;
+        }
+        panic!("unbalanced braces for {marker}");
+    }
+
+    /// 静态门禁覆盖校验（I-5 / I-7）：核验 7 个裸返回升阶、12 个 State 注入、
+    /// **全部 105 个** `APP_LOCK_GATED_COMMANDS` 的真实命令入口均含 `ensure_unlocked()` 或 `is_app_locked()`、
+    /// **全部 7 个**变异入口均获取共享单飞守卫、`transfer://`/`tunnel://status`/`session-log://status`
+    /// 发射点断言真实 `locked_flag.load(Ordering::Acquire)` 表达式，以及 7 个 `session_restore_*`
+    /// 完整函数体级双 `ensure_unlocked()` 断言（不依赖 600 字符截断）。
     #[test]
     fn static_source_audit_for_gates_upgrades_and_emit_suppression() {
         let commands_rs = include_str!("commands.rs").replace("\r\n", "\n");
@@ -19048,6 +19158,7 @@ mod m3_b4_app_lock_integration_tests {
         let ie_rs = include_str!("import_export_commands.rs").replace("\r\n", "\n");
         let picker_rs = include_str!("file_picker.rs").replace("\r\n", "\n");
         let session_log_rs = include_str!("session_log.rs").replace("\r\n", "\n");
+        let session_restore_rs = include_str!("session_restore.rs").replace("\r\n", "\n");
 
         // 1. 7 个裸返回命令已升为 Result<..., AppError>
         for (src, sig) in [
@@ -19062,16 +19173,17 @@ mod m3_b4_app_lock_integration_tests {
             assert!(src.contains(sig), "missing upgraded signature: {sig}");
         }
 
-        // 2. 全部 98 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
+        // 2. 全部 105 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
         let all_cmds = [
             commands_rs.as_str(),
             store_rs.as_str(),
             ie_rs.as_str(),
             picker_rs.as_str(),
             session_log_rs.as_str(),
+            session_restore_rs.as_str(),
         ]
         .join("\n");
-        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 98);
+        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 105);
         for cmd in crate::app_lock::APP_LOCK_GATED_COMMANDS {
             let sync_marker = format!("#[tauri::command]\npub fn {cmd}(");
             let async_marker = format!("#[tauri::command]\npub async fn {cmd}(");
@@ -19270,6 +19382,25 @@ mod m3_b4_app_lock_integration_tests {
             assert!(
                 count >= min_checks,
                 "{cmd} must check ensure_unlocked() at least {min_checks} times (got {count})"
+            );
+        }
+
+        // 9. M3 B7 全部 7 个 session_restore_* 完整函数体级双 ensure_unlocked() 静态断言（按花括号匹配，不截断 600 字符）
+        for cmd in [
+            "session_restore_get_config",
+            "session_restore_set_enabled",
+            "session_restore_reset_config",
+            "session_restore_save",
+            "session_restore_load",
+            "session_restore_delete",
+            "session_restore_clear_all",
+        ] {
+            let marker = format!("#[tauri::command]\npub async fn {cmd}(");
+            let body = extract_fn_body_by_braces(&session_restore_rs, &marker);
+            let count = body.matches("ensure_unlocked()").count();
+            assert!(
+                count >= 2,
+                "{cmd} full body must call ensure_unlocked() at least 2 times (got {count})"
             );
         }
     }

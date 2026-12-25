@@ -9,6 +9,7 @@ pub mod import_export;
 pub mod model;
 pub mod monitor;
 pub mod session_log;
+pub mod session_restore;
 pub mod ssh;
 pub mod store;
 pub mod totp;

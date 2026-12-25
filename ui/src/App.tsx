@@ -149,6 +149,7 @@ import {
   installAppLockActivityReporter,
   useAppLockStore,
 } from './features/appLock/appLockStore'
+import { useSessionRestoreStore } from './features/sessionRestore/sessionRestoreStore'
 import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
 import QuickCommandManager from './features/quick-commands/QuickCommandManager'
@@ -390,6 +391,31 @@ export function WindowCloseController() {
   // 模式订阅仅为触发托盘同步 effect；关闭回调读 getState() 保证最新值。
   const closeMode = useWindowCloseSettings((s) => s.mode)
   const setCloseMode = useWindowCloseSettings((s) => s.setMode)
+  // M3 B7：防止 exit/ask 关窗 flush 重入触发多次 destroyWindow；异常时必在 finally 复位。
+  const exitFlushingRef = useRef(false)
+  const runExitWithFlush = useCallback(async (shouldFlush: boolean): Promise<void> => {
+    if (exitFlushingRef.current) return
+    exitFlushingRef.current = true
+    try {
+      if (shouldFlush) {
+        try {
+          await useSessionRestoreStore.getState().flushActiveSnapshotsForExit(1500)
+        } catch {
+          // 尽力保存失败不阻塞退出。
+        }
+      }
+      try {
+        await setTrayEnabled(false)
+      } catch {
+        // 移除托盘失败仍继续销毁窗口。
+      }
+      await destroyWindow()
+    } catch {
+      // 销毁失败时释放锁位，允许后续重试关闭。
+    } finally {
+      exitFlushingRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     let unlisten: (() => void) | null = null
@@ -400,6 +426,14 @@ export function WindowCloseController() {
         const { getCurrentWindow } = await import('@tauri-apps/api/window')
         const win = getCurrentWindow()
         const un = await win.onCloseRequested((event) => {
+          const modeNow = useWindowCloseSettings.getState().mode
+          const restorePersist = useSessionRestoreStore.getState().persistEnabled
+          const lockedNow = useAppLockStore.getState().status?.locked === true
+          if (modeNow === 'exit' && restorePersist && !lockedNow) {
+            event.preventDefault()
+            void runExitWithFlush(true)
+            return
+          }
           applyWindowCloseRequest(event, {
             hide: () => hideWithTray(),
             onAsk: () => {
@@ -420,7 +454,7 @@ export function WindowCloseController() {
       disposed = true
       if (unlisten !== null) unlisten()
     }
-  }, [])
+  }, [runExitWithFlush])
 
   // 挂载（读档恢复）与模式变更同步托盘：仅 tray 模式常驻；重复调用幂等。
   useEffect(() => {
@@ -460,14 +494,12 @@ export function WindowCloseController() {
     (remember: boolean) => {
       if (remember) setCloseMode('exit')
       setCloseAskOpen(false)
-      // 先移除托盘再销毁窗口：不留幽灵托盘图标；destroy 不再触发关闭询问，
-      // Rust Destroyed → 应用退出（连带 popout）。
-      void (async () => {
-        await setTrayEnabled(false)
-        await destroyWindow()
-      })()
+      const shouldFlush =
+        useSessionRestoreStore.getState().persistEnabled &&
+        useAppLockStore.getState().status?.locked !== true
+      void runExitWithFlush(shouldFlush)
     },
-    [setCloseMode],
+    [setCloseMode, runExitWithFlush],
   )
   const handleCloseAskCancel = useCallback(() => setCloseAskOpen(false), [])
 
@@ -1799,6 +1831,7 @@ function AppShell() {
     if (tab !== undefined) {
       for (const pane of tab.panes) {
         openGenRef.current.delete(pane.id)
+        useSessionRestoreStore.getState().clearPane(pane.id)
         // Task 14：关闭页签清理该 pane 的自动重连定时器与主动断开标记。
         cancelAutoReconnect(pane.id)
         clearDeliberateDisconnect(pane.id)
@@ -1947,6 +1980,7 @@ function AppShell() {
             : t('tabs.untitled')
     const sessionId = useWorkspace.getState().closePane(tabId, paneId)
     openGenRef.current.delete(paneId)
+    useSessionRestoreStore.getState().clearPane(paneId)
     // Task 14：关闭 pane 清理自动重连定时器与主动断开标记。
     cancelAutoReconnect(paneId)
     clearDeliberateDisconnect(paneId)
@@ -3148,11 +3182,11 @@ function AppShell() {
     }
   }, [appLocked])
 
-  // M3 B6（F-1）：非锁屏就绪态首次挂载与每次解锁后，无条件加载高亮规则，
-  // 确保重启后无需打开设置页终端高亮即生效，且及时感知损坏/未来版本文件。
+  // M3 B6/B7（F-1）：非锁屏就绪态首次挂载与每次解锁后，无条件加载高亮规则与会话恢复配置缓存。
   useEffect(() => {
     if (appLocked) return
     void useHighlightStore.getState().loadRules()
+    void useSessionRestoreStore.getState().refreshConfigCache()
   }, [appLocked])
 
   // M3 B4：响应锁定 / 解锁状态转换（清理覆盖层与草稿、60s 自有剪贴板、解锁后对账 transfer_list 与 tunnel_list）。
@@ -3165,6 +3199,7 @@ function AppShell() {
       useCommandBlocksStore.getState().clearAll()
       useSessionLogStore.getState().clearTransientOnLock()
       useHighlightStore.getState().clearTransientOnLock()
+      useSessionRestoreStore.getState().clearOnLock()
       void useAppLockStore.getState().clearOwnedSensitiveClipboardIfNeeded()
       setOverlay(null)
       setOverviewOpen(false)

@@ -19,6 +19,7 @@ import {
   useWindowCloseSettings,
 } from '../closeSettings'
 import { useUpdateStore } from '../../update/updateStore'
+import { useSessionRestoreStore } from '../../sessionRestore/sessionRestoreStore'
 import type { PendingUpdate } from '../../update/updateClient'
 import '../../../i18n'
 
@@ -119,6 +120,7 @@ beforeEach(() => {
     return () => {}
   })
   window.localStorage.clear()
+  useSessionRestoreStore.getState().clearOnLock()
   useWindowCloseSettings.setState({ mode: 'ask' })
   useUpdateStore.setState({
     phase: 'idle',
@@ -446,5 +448,37 @@ describe('WindowCloseController 关闭拦截与托盘同步', () => {
     expect(registeredHandlers).toHaveLength(0)
     // 注：windowControls 已整体 mock（不含环境守卫），tray 开关的环境守卫
     // 在 windowControls.test.ts 以真实模块覆盖。
+  })
+
+  it('I-3: flush/setTrayEnabled/destroyWindow 抛错时不卡死，finally 复位允许后续关闭', async () => {
+    act(() => useWindowCloseSettings.getState().setMode('exit'))
+    useSessionRestoreStore.getState().setPersistCache(true, 'ok')
+    const flushSpy = vi
+      .spyOn(useSessionRestoreStore.getState(), 'flushActiveSnapshotsForExit')
+      .mockRejectedValueOnce(new Error('flush boom'))
+      .mockResolvedValueOnce(undefined)
+    setTrayEnabledMock.mockImplementation(async (enabled) => {
+      if (!enabled) throw new Error('tray boom')
+      return true
+    })
+    destroyWindowMock
+      .mockRejectedValueOnce(new Error('destroy boom'))
+      .mockResolvedValueOnce(undefined)
+
+    render(<WindowCloseController />)
+    await waitFor(() => expect(registeredHandlers).toHaveLength(1))
+
+    // 第一次关闭：flush、setTrayEnabled、destroyWindow 全抛错，仍完整执行到 destroy 并复位锁位
+    const first = await fireCloseRequest()
+    expect(first.preventDefault).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(destroyWindowMock).toHaveBeenCalledTimes(1))
+    expect(flushSpy).toHaveBeenCalledTimes(1)
+
+    // 第二次关闭：未被永久拦截，正常再次调用 flush 与 destroyWindow
+    const second = await fireCloseRequest()
+    expect(second.preventDefault).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(destroyWindowMock).toHaveBeenCalledTimes(2))
+    expect(flushSpy).toHaveBeenCalledTimes(2)
+    flushSpy.mockRestore()
   })
 })

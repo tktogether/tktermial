@@ -11,6 +11,7 @@ pub mod native_confirm;
 pub mod pty_job;
 pub mod session;
 pub mod session_log;
+pub mod session_restore;
 pub mod store_commands;
 pub mod transfers;
 pub mod tray;
@@ -220,6 +221,14 @@ pub fn run() {
       commands::highlight_rules_get,
       commands::highlight_rules_save,
       commands::highlight_rules_reset,
+      // 会话恢复（M3 B7 / M3b-4）：7 命令（全门禁）
+      session_restore::session_restore_get_config,
+      session_restore::session_restore_set_enabled,
+      session_restore::session_restore_reset_config,
+      session_restore::session_restore_save,
+      session_restore::session_restore_load,
+      session_restore::session_restore_delete,
+      session_restore::session_restore_clear_all,
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

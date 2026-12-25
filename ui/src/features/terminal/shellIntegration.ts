@@ -302,6 +302,7 @@ export class ShellIntegrationController {
   private promptEndLine: number | null = null
   private nextId = 1
   private disposed = false
+  private replaying = false
 
   constructor(term: TerminalLikeForShell, options: ShellIntegrationOptions = {}) {
     this.term = term
@@ -348,6 +349,11 @@ export class ShellIntegrationController {
         ? Math.max(0, idx - 1)
         : Math.min(this.blocks.length - 1, idx + 1)
     return this.blocks[target].id
+  }
+
+  /** 回放历史期间置 true，忽略全部 OSC 133，绝不产生假命令块。 */
+  setReplaying(flag: boolean): void {
+    this.replaying = flag
   }
 
   /** 清空全部命令块并释放所有 marker。 */
@@ -414,7 +420,7 @@ export class ShellIntegrationController {
   }
 
   private handleOsc133(data: string): boolean {
-    if (this.disposed) return true
+    if (this.disposed || this.replaying) return true
     if (data.length > MAX_OSC_PAYLOAD_CHARS) return true
     // C-5：alt buffer（vim/tmux/less 等）守卫，消费序列但不注册 marker 或记录块。
     if (this.term.buffer.active.type !== 'normal') return true

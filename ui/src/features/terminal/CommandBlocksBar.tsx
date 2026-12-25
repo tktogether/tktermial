@@ -23,6 +23,16 @@ import {
   type SessionLogStatusDto,
 } from '../sessionLog/api'
 
+export interface RestoredNoticeState {
+  readonly truncated: boolean
+  readonly source: 'reconnect' | 'snapshot'
+}
+
+export interface RestoreFeedbackState {
+  readonly kind: 'info' | 'error'
+  readonly messageKey: string
+}
+
 export interface CommandBlocksBarProps {
   readonly blocks: readonly CommandBlockSnapshot[]
   readonly selectedBlockId: number | null
@@ -30,6 +40,11 @@ export interface CommandBlocksBarProps {
   readonly logStatus: SessionLogStatusDto | null
   readonly logError: SessionLogErrorCode | null
   readonly logBusy: boolean
+  readonly restoredNotice?: RestoredNoticeState | null
+  readonly restoreFeedback?: RestoreFeedbackState | null
+  readonly onClearRestored?: () => void
+  readonly onDismissRestored?: () => void
+  readonly onDismissRestoreFeedback?: () => void
   readonly onTogglePopover: () => void
   readonly onClosePopover: (restoreFocus: boolean) => void
   readonly onStepBlock: (direction: 'prev' | 'next') => void
@@ -59,6 +74,11 @@ export default function CommandBlocksBar({
   logStatus,
   logError,
   logBusy,
+  restoredNotice = null,
+  restoreFeedback = null,
+  onClearRestored,
+  onDismissRestored,
+  onDismissRestoreFeedback,
   onTogglePopover,
   onClosePopover,
   onStepBlock,
@@ -80,7 +100,11 @@ export default function CommandBlocksBar({
         ? logStatus.error
         : null
   const showLogSection = logActive || logCapReached || effectiveLogError !== null
-  const visible = blocks.length > 0 || showLogSection
+  const visible =
+    blocks.length > 0 ||
+    showLogSection ||
+    restoredNotice !== null ||
+    restoreFeedback !== null
 
   // 弹出层打开期间：Esc / 系统事件 / 外部点击关闭；Ctrl+Shift+ArrowUp/Down 仍跳块并回焦终端。
   useEffect(() => {
@@ -195,6 +219,64 @@ export default function CommandBlocksBar({
       </div>
 
       <div className="terminal-enhance-right">
+        {restoreFeedback !== null && (
+          <div
+            className="enhance-restore-notice"
+            role={restoreFeedback.kind === 'error' ? 'alert' : 'status'}
+            data-testid="session-restore-feedback"
+          >
+            <span
+              className={
+                restoreFeedback.kind === 'error'
+                  ? 'enhance-log-error-text'
+                  : 'enhance-restore-text'
+              }
+            >
+              {t(restoreFeedback.messageKey)}
+            </span>
+            {onDismissRestoreFeedback !== undefined && (
+              <button
+                type="button"
+                className="enhance-icon-btn"
+                aria-label={t('sessionRestore.dismissFeedback')}
+                data-testid="session-restore-feedback-dismiss"
+                onClick={onDismissRestoreFeedback}
+              >
+                <X size={13} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
+        {restoredNotice !== null && (
+          <div className="enhance-restore-notice" data-testid="session-restore-notice">
+            <span className="enhance-restore-text">
+              {restoredNotice.truncated
+                ? t('sessionRestore.noticeRestoredTruncated')
+                : t('sessionRestore.noticeRestored')}
+            </span>
+            {onClearRestored !== undefined && (
+              <button
+                type="button"
+                className="enhance-pill-btn"
+                data-testid="session-restore-notice-clear"
+                onClick={onClearRestored}
+              >
+                {t('sessionRestore.noticeClear')}
+              </button>
+            )}
+            {onDismissRestored !== undefined && (
+              <button
+                type="button"
+                className="enhance-icon-btn"
+                aria-label={t('sessionRestore.noticeDismiss')}
+                data-testid="session-restore-notice-dismiss"
+                onClick={onDismissRestored}
+              >
+                <X size={13} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
         {logActive && logStatus !== null && (
           <div className="enhance-log-active" data-testid="session-log-active-indicator">
             <span className="enhance-log-dot" aria-hidden="true" />

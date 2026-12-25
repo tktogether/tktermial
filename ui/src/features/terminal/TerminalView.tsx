@@ -56,7 +56,24 @@ import { isUpdatePromptOpen } from '../update/updateStore'
 import { ALERT_DIALOG_OPEN_EVENT } from '../../components/alertDialogStack'
 import { UPDATE_PROMPT_OPEN_EVENT } from '../../components/updatePromptGuard'
 import { QUICK_COMMAND_PALETTE_OPEN_EVENT } from '../../components/quickCommandPaletteGuard'
-import { APP_LOCK_UI_CLOSE_EVENT } from '../appLock/api'
+import { APP_LOCK_UI_CLOSE_EVENT, isAppLockedError } from '../appLock/api'
+import { useAppLockStore } from '../appLock/appLockStore'
+import {
+  RESTORE_SEPARATOR_LINE,
+  RESTORE_TRUNCATED_SUFFIX,
+  sanitizeRestoreAnsi,
+  serializeNormalBuffer,
+  type TerminalLikeForSerialize,
+} from './terminalSerializer'
+import {
+  getSessionRestoreConfig,
+  loadSessionRestoreSnapshot,
+  parseSessionRestoreErrorCode,
+  saveSessionRestoreSnapshot,
+  sessionRestoreErrorMessageKey,
+  type SessionRestoreSnapshotDto,
+} from '../sessionRestore/api'
+import { useSessionRestoreStore } from '../sessionRestore/sessionRestoreStore'
 import {
   pasteToSession,
   readClipboardText,
@@ -82,7 +99,10 @@ import {
 } from './shellIntegration'
 import { HighlightRenderer } from './highlightRenderer'
 import { useHighlightStore } from './highlightStore'
-import CommandBlocksBar from './CommandBlocksBar'
+import CommandBlocksBar, {
+  type RestoreFeedbackState,
+  type RestoredNoticeState,
+} from './CommandBlocksBar'
 import { useSessionLogStore } from '../sessionLog/sessionLogStore'
 import { parseSessionId } from '../tunnels/types'
 
@@ -108,6 +128,10 @@ const EMPTY_BLOCKS: readonly CommandBlockSnapshot[] = []
 export interface TerminalViewProps {
   /** 会话 id（session_open 返回 u64 的十进制字符串）。 */
   sessionId: string
+  /** 分屏 pane 标识（M3 B7）：纯内存恢复快照键控，兼容重连卸载与 StrictMode 双挂载。 */
+  paneId?: string
+  /** 关联主机书签 id（M3 B7）：本地会话为 null。 */
+  bookmarkId?: string | null
   /** 会话来源（session_open 的 kind）。提供后断线横幅带"重连"，以相同
    * 参数重开；缺省（如 T9 本地冒烟挂载）只展示横幅。 */
   kind?: SessionKind
@@ -134,6 +158,8 @@ export interface TerminalViewProps {
 
 export default function TerminalView({
   sessionId,
+  paneId,
+  bookmarkId = null,
   kind,
   onClose,
   onSessionReplaced,
@@ -165,6 +191,24 @@ export default function TerminalView({
   useEffect(() => {
     onCloseRef.current = onClose
   }, [onClose])
+  const paneIdRef = useRef<string | undefined>(paneId)
+  const bookmarkIdRef = useRef<string | null>(bookmarkId)
+  const kindRef = useRef<SessionKind | undefined>(kind)
+  const closeLabelRef = useRef<string | undefined>(closeLabel)
+  useEffect(() => {
+    paneIdRef.current = paneId
+    bookmarkIdRef.current = bookmarkId
+    kindRef.current = kind
+    closeLabelRef.current = closeLabel
+  }, [paneId, bookmarkId, kind, closeLabel])
+  const clearedByUserRef = useRef(false)
+  const manualReplayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const manualReplayInProgressRef = useRef(false)
+  const appLocked = useAppLockStore((s) => s.status?.locked === true)
+  const persistEnabled = useSessionRestoreStore((s) => s.persistEnabled)
+  const manualRestoreRequest = useSessionRestoreStore((s) => s.manualRestoreRequest)
+  const [restoredNotice, setRestoredNotice] = useState<RestoredNoticeState | null>(null)
+  const [restoreFeedback, setRestoreFeedback] = useState<RestoreFeedbackState | null>(null)
 
   // 会话状态：当前生效会话 id（重连成功后切换）与断线信息（null=存活）。
   const [activeId, setActiveId] = useState(sessionId)
@@ -681,39 +725,34 @@ export default function TerminalView({
     let disposed = false
     let binding: TerminalSessionBinding | null = null
     let resizeObserver: ResizeObserver | null = null
-    // 窗口恢复重绘（Round 6）：最小化→还原首帧滞留防御——立即 fit 重算 +
-    // term.refresh 整屏重绘（恢复时尺寸已稳定，不走 debounce；尺寸为 0 时
-    // 控制器自然跳过）；卸载注销。
-    const unregisterRepaint = registerTerminalRepaint(() => {
-      fitController.fitNow()
-      try {
-        term.refresh(0, term.rows - 1)
-      } catch {
-        // 落点 xterm 桩/未就绪环境：refresh 不可用时仅保留 fit。
-      }
-      // F-4：窗口最小化还原后重新调度高亮渲染，防可见区装饰滞留。
-      highlightRendererRef.current?.scheduleRender()
-    })
+    let replayDone = false
+    let replayTimer: ReturnType<typeof setTimeout> | null = null
+    let boundReady: TerminalSessionBinding | null = null
+    let attached = false
 
-    void bindSession(activeId, {
-      onOutput: (data) => {
-        term.write(data)
-      },
-      onClosed: (failure) => {
-        // 断线横幅（以收到 closed 事件为准）+ 上层回调（页签状态源）。
-        useCommandBlocksStore.getState().clearSession(activeId)
-        setBlocksPopoverOpen(false)
-        setSelectedBlockId(null)
-        setDisconnect({ failure, origin: 'closed' })
-        onCloseRef.current(failure)
-      },
-    }).then((bound) => {
-      if (disposed) {
-        // 绑定完成前组件已卸载：立即解除监听，不落地任何通路。
-        bound.dispose()
-        return
-      }
-      binding = bound
+    const activePaneId = paneIdRef.current
+    const pendingRestore =
+      activePaneId !== undefined && useAppLockStore.getState().status?.locked !== true
+        ? useSessionRestoreStore.getState().peekPending(activePaneId)
+        : null
+    let replayInProgress = pendingRestore !== null
+    let replayFinished = pendingRestore === null
+
+    const captureCurrentBuffer = (): void => {
+      const pid = paneIdRef.current
+      if (pid === undefined) return
+      if (useAppLockStore.getState().status?.locked === true) return
+      if (clearedByUserRef.current) return
+      if (replayInProgress || manualReplayInProgressRef.current) return
+      const snap = serializeNormalBuffer(term as unknown as TerminalLikeForSerialize)
+      if (snap === null) return
+      useSessionRestoreStore.getState().savePending(pid, snap)
+    }
+
+    const maybeAttach = (): void => {
+      if (disposed || attached || !replayFinished || boundReady === null) return
+      attached = true
+      const bound = boundReady
       // 输入通路：键击与 DSR 应答 → session_write 回传。
       bound.attachInput(term)
       // 写入通路暴露给键盘路由/右键粘贴（Round 4）。
@@ -740,10 +779,98 @@ export default function TerminalView({
       // session_open 返回后数毫秒即到达，attach 前由后端缓冲、此刻按序冲刷；
       // StrictMode 双挂载下由最终存活的绑定放行（详见 session.ts）。
       void bound.attach().catch(() => {})
+    }
+
+    if (pendingRestore !== null && activePaneId !== undefined) {
+      const finishReplay = (): void => {
+        if (replayDone) return
+        replayDone = true
+        if (replayTimer !== null) {
+          clearTimeout(replayTimer)
+          replayTimer = null
+        }
+        if (disposed) return
+        replayInProgress = false
+        // M-3：锁屏态直接返回，绝不消费/滚动/回显恢复提示。
+        if (useAppLockStore.getState().status?.locked === true) return
+        useSessionRestoreStore.getState().consumePending(activePaneId)
+        const normal = (term as { buffer?: { normal?: { baseY?: number } } }).buffer?.normal
+        const scrollToLine = (term as { scrollToLine?: (line: number) => void }).scrollToLine
+        if (normal !== undefined && typeof scrollToLine === 'function') {
+          const targetLine = Math.max(
+            0,
+            (normal.baseY ?? 0) - pendingRestore.scrollOffsetFromBottom,
+          )
+          scrollToLine.call(term, targetLine)
+        }
+        shellCtrl?.setReplaying(false)
+        setRestoredNotice({ truncated: pendingRestore.truncated, source: 'reconnect' })
+        replayFinished = true
+        maybeAttach()
+      }
+      shellCtrl?.setReplaying(true)
+      const truncatedSuffix = pendingRestore.truncated ? RESTORE_TRUNCATED_SUFFIX : ''
+      const replayPayload = `${sanitizeRestoreAnsi(pendingRestore.contentAnsi)}\r\n${RESTORE_SEPARATOR_LINE}${truncatedSuffix}\r\n`
+      replayTimer = setTimeout(finishReplay, 2000)
+      try {
+        term.write(replayPayload, finishReplay)
+      } catch {
+        finishReplay()
+      }
+    }
+
+    // 窗口恢复重绘（Round 6）：最小化→还原首帧滞留防御——立即 fit 重算 +
+    // term.refresh 整屏重绘（恢复时尺寸已稳定，不走 debounce；尺寸为 0 时
+    // 控制器自然跳过）；卸载注销。
+    const unregisterRepaint = registerTerminalRepaint(() => {
+      fitController.fitNow()
+      try {
+        term.refresh(0, term.rows - 1)
+      } catch {
+        // 落点 xterm 桩/未就绪环境：refresh 不可用时仅保留 fit。
+      }
+      // F-4：窗口最小化还原后重新调度高亮渲染，防可见区装饰滞留。
+      highlightRendererRef.current?.scheduleRender()
+    })
+
+    void bindSession(activeId, {
+      onOutput: (data) => {
+        term.write(data)
+      },
+      onClosed: (failure) => {
+        // M3 B7：先捕获当前 normal buffer 快照（内部强守卫 !locked && !clearedByUserRef && !replayInProgress）。
+        captureCurrentBuffer()
+        // 断线横幅（以收到 closed 事件为准）+ 上层回调（页签状态源）。
+        useCommandBlocksStore.getState().clearSession(activeId)
+        setBlocksPopoverOpen(false)
+        setSelectedBlockId(null)
+        setDisconnect({ failure, origin: 'closed' })
+        onCloseRef.current(failure)
+      },
+    }).then((bound) => {
+      if (disposed) {
+        // 绑定完成前组件已卸载：立即解除监听，不落地任何通路。
+        bound.dispose()
+        return
+      }
+      binding = bound
+      boundReady = bound
+      maybeAttach()
     })
 
     return () => {
       disposed = true
+      if (replayTimer !== null) {
+        clearTimeout(replayTimer)
+        replayTimer = null
+      }
+      if (manualReplayTimerRef.current !== null) {
+        clearTimeout(manualReplayTimerRef.current)
+        manualReplayTimerRef.current = null
+      }
+      manualReplayInProgressRef.current = false
+      // M3 B7：卸载前在 term.dispose() 之前尽力捕获（StrictMode 回放中/锁屏/用户已清空一律跳过）。
+      captureCurrentBuffer()
       // 卸载清定时器：debounce 中的 fit 不得在 xterm dispose 之后触发。
       fitController.dispose()
       // 设置/repaint 入口先失效，再释放实例（卸载后不得触碰已 dispose 的 xterm）。
@@ -813,14 +940,120 @@ export default function TerminalView({
     highlightRendererRef.current?.setRules(highlightRules)
   }, [highlightRules])
 
-  // M3 B6：锁屏 UI 关闭事件收起命令块弹出层与选中态。
+  // M3 B6/B7：锁屏 UI 关闭事件收起命令块弹出层、选中态、恢复提示与反馈。
   useEffect(() => {
     const onLockClose = (): void => {
       setBlocksPopoverOpen(false)
       setSelectedBlockId(null)
+      setRestoredNotice(null)
+      setRestoreFeedback(null)
+      manualReplayInProgressRef.current = false
     }
     window.addEventListener(APP_LOCK_UI_CLOSE_EVENT, onLockClose)
     return () => window.removeEventListener(APP_LOCK_UI_CLOSE_EVENT, onLockClose)
+  }, [])
+
+  // M3 B7：注册活跃 pane 的关窗尽力 flush getter；锁屏时自动注销并在解锁后重挂。
+  useEffect(() => {
+    if (!paneId || appLocked) return
+    return useSessionRestoreStore.getState().registerFlushGetter(paneId, () => {
+      if (useAppLockStore.getState().status?.locked === true) return null
+      if (clearedByUserRef.current) return null
+      const term = termRef.current
+      if (term === null) return null
+      const snap = serializeNormalBuffer(term as unknown as TerminalLikeForSerialize)
+      if (snap === null) return null
+      const k = kindRef.current
+      const isSsh = k !== undefined && 'Ssh' in k
+      return {
+        kind: isSsh ? 'ssh' : 'local',
+        bookmarkId: isSsh ? (bookmarkIdRef.current ?? null) : null,
+        label:
+          closeLabelRef.current ?? (isSsh ? 'SSH' : t('sessionRestore.kindLocal')),
+        cols: Math.max(1, Math.min(1000, snap.cols)),
+        rows: Math.max(1, Math.min(1000, snap.rows)),
+        scrollOffsetFromBottom: snap.scrollOffsetFromBottom,
+        contentAnsi: snap.contentAnsi,
+      }
+    })
+  }, [paneId, appLocked, t])
+
+  const replayManualSnapshot = useCallback((snapshot: SessionRestoreSnapshotDto): void => {
+    const term = termRef.current
+    if (term === null) return
+    if (useAppLockStore.getState().status?.locked === true) return
+    if (manualReplayTimerRef.current !== null) {
+      clearTimeout(manualReplayTimerRef.current)
+      manualReplayTimerRef.current = null
+    }
+    let done = false
+    manualReplayInProgressRef.current = true
+    const finish = (): void => {
+      if (done) return
+      done = true
+      try {
+        if (manualReplayTimerRef.current !== null) {
+          clearTimeout(manualReplayTimerRef.current)
+          manualReplayTimerRef.current = null
+        }
+        if (termRef.current !== term) return
+        if (useAppLockStore.getState().status?.locked === true) return
+        const normal = (term as { buffer?: { normal?: { baseY?: number } } }).buffer?.normal
+        const scrollToLine = (term as { scrollToLine?: (line: number) => void }).scrollToLine
+        if (normal !== undefined && typeof scrollToLine === 'function') {
+          const target = Math.max(
+            0,
+            (normal.baseY ?? 0) - snapshot.scrollOffsetFromBottom,
+          )
+          scrollToLine.call(term, target)
+        }
+        shellCtrlRef.current?.setReplaying(false)
+        setRestoredNotice({ truncated: snapshot.truncated, source: 'snapshot' })
+      } finally {
+        manualReplayInProgressRef.current = false
+      }
+    }
+    shellCtrlRef.current?.setReplaying(true)
+    const sanitized = sanitizeRestoreAnsi(snapshot.contentAnsi)
+    const suffix = snapshot.truncated ? RESTORE_TRUNCATED_SUFFIX : ''
+    const payload = `${sanitized}\r\n${RESTORE_SEPARATOR_LINE}${suffix}\r\n`
+    manualReplayTimerRef.current = setTimeout(finish, 2000)
+    try {
+      term.write(payload, finish)
+    } catch {
+      finish()
+    }
+  }, [])
+
+  // M3 B7（I-1）：仅目标 paneId 与当前组件严格匹配且原子核对 seq 后才消费并回放，杜绝分屏双回放。
+  useEffect(() => {
+    if (!active || appLocked || !paneId || manualRestoreRequest === null) return
+    if (manualRestoreRequest.targetPaneId !== paneId) return
+    const req = manualRestoreRequest
+    void Promise.resolve().then(() => {
+      if (useAppLockStore.getState().status?.locked === true) return
+      const current = useSessionRestoreStore.getState().manualRestoreRequest
+      if (current === null || current.seq !== req.seq || current.targetPaneId !== paneId) return
+      useSessionRestoreStore.getState().clearManualRestoreRequest(req.seq)
+      replayManualSnapshot(req.snapshot)
+    })
+  }, [active, appLocked, paneId, manualRestoreRequest, replayManualSnapshot])
+
+  const handleClearOutput = useCallback((): void => {
+    clearedByUserRef.current = true
+    termRef.current?.clear()
+    if (paneIdRef.current !== undefined) {
+      useSessionRestoreStore.getState().clearPane(paneIdRef.current)
+    }
+    setRestoredNotice(null)
+  }, [])
+
+  const handleDismissRestored = useCallback((): void => {
+    setRestoredNotice(null)
+  }, [])
+
+  const handleDismissRestoreFeedback = useCallback((): void => {
+    setRestoreFeedback(null)
   }, [])
 
   const jumpToLine = useCallback(
@@ -903,6 +1136,20 @@ export default function TerminalView({
    *（旧会话不重复 close）。 */
   const handleReconnect = () => {
     if (!kind || reconnecting) return
+    // M3 B7：重连前尽力捕获当前 normal buffer（用户已清空或锁屏则跳过）。
+    const pid = paneIdRef.current
+    const term = termRef.current
+    if (
+      pid !== undefined &&
+      term !== null &&
+      !clearedByUserRef.current &&
+      useAppLockStore.getState().status?.locked !== true
+    ) {
+      const snap = serializeNormalBuffer(term as unknown as TerminalLikeForSerialize)
+      if (snap !== null) {
+        useSessionRestoreStore.getState().savePending(pid, snap)
+      }
+    }
     if (onReconnect !== undefined) {
       onReconnect()
       return
@@ -910,6 +1157,7 @@ export default function TerminalView({
     setReconnecting(true)
     void openSession(kind)
       .then((id) => {
+        clearedByUserRef.current = false
         setDisconnect(null)
         setActiveId(id)
         // 上层回写 pane.sessionId：文件栏等外围视图随新会话重挂载；
@@ -966,6 +1214,20 @@ export default function TerminalView({
     closeCtxMenu(true)
   }
   const ctxDisconnect = (): void => {
+    // M3 B7：用户主动断开前先尽力捕获 normal buffer（用户已清空或锁屏则跳过）。
+    const pid = paneIdRef.current
+    const term = termRef.current
+    if (
+      pid !== undefined &&
+      term !== null &&
+      !clearedByUserRef.current &&
+      useAppLockStore.getState().status?.locked !== true
+    ) {
+      const snap = serializeNormalBuffer(term as unknown as TerminalLikeForSerialize)
+      if (snap !== null) {
+        useSessionRestoreStore.getState().savePending(pid, snap)
+      }
+    }
     // Task 14：先标记用户主动断开（上层不得自动重连该会话），再关会话；
     // close 幂等（对不存在/已关闭会话为无操作）；断开语义 = 关会话保 pane。
     onUserDisconnect?.(activeId)
@@ -974,6 +1236,100 @@ export default function TerminalView({
       onCloseFailed?.(activeId, closeLabel ?? activeId)
     })
     closeCtxMenu(true)
+  }
+  const ctxSaveSnapshot = (): void => {
+    closeCtxMenu(true)
+    if (!persistEnabled || useAppLockStore.getState().status?.locked === true) return
+    const term = termRef.current
+    if (term === null) return
+    const snap = serializeNormalBuffer(term as unknown as TerminalLikeForSerialize)
+    if (snap === null) {
+      setRestoreFeedback({ kind: 'info', messageKey: 'sessionRestore.ctxSaveEmpty' })
+      return
+    }
+    const k = kindRef.current
+    const isSsh = k !== undefined && 'Ssh' in k
+    const epoch = useSessionRestoreStore.getState().lockEpoch
+    void saveSessionRestoreSnapshot({
+      kind: isSsh ? 'ssh' : 'local',
+      bookmarkId: isSsh ? (bookmarkIdRef.current ?? null) : null,
+      label:
+        closeLabelRef.current ?? (isSsh ? 'SSH' : t('sessionRestore.kindLocal')),
+      cols: Math.max(1, Math.min(1000, snap.cols)),
+      rows: Math.max(1, Math.min(1000, snap.rows)),
+      scrollOffsetFromBottom: snap.scrollOffsetFromBottom,
+      contentAnsi: snap.contentAnsi,
+    })
+      .then(() => {
+        if (
+          useAppLockStore.getState().status?.locked === true ||
+          useSessionRestoreStore.getState().lockEpoch !== epoch
+        ) {
+          return
+        }
+        setRestoreFeedback({ kind: 'info', messageKey: 'sessionRestore.ctxSaveSuccess' })
+      })
+      .catch((error: unknown) => {
+        if (
+          isAppLockedError(error) ||
+          useAppLockStore.getState().status?.locked === true ||
+          useSessionRestoreStore.getState().lockEpoch !== epoch
+        ) {
+          return
+        }
+        const code = parseSessionRestoreErrorCode(error)
+        setRestoreFeedback({
+          kind: 'error',
+          messageKey: sessionRestoreErrorMessageKey(code),
+        })
+      })
+  }
+  const ctxRestoreLastSnapshot = (): void => {
+    closeCtxMenu(true)
+    if (!persistEnabled || useAppLockStore.getState().status?.locked === true) return
+    const epoch = useSessionRestoreStore.getState().lockEpoch
+    void (async () => {
+      try {
+        const cfg = await getSessionRestoreConfig()
+        if (
+          useAppLockStore.getState().status?.locked === true ||
+          useSessionRestoreStore.getState().lockEpoch !== epoch
+        ) {
+          return
+        }
+        if (cfg.snapshots.length === 0) {
+          setRestoreFeedback({ kind: 'info', messageKey: 'sessionRestore.ctxNoSnapshot' })
+          return
+        }
+        const bmId = bookmarkIdRef.current
+        const target =
+          bmId !== null
+            ? (cfg.snapshots.find((s) => s.bookmarkId === bmId) ?? cfg.snapshots[0])
+            : cfg.snapshots[0]
+        const snap = await loadSessionRestoreSnapshot(target.id)
+        if (
+          useAppLockStore.getState().status?.locked === true ||
+          useSessionRestoreStore.getState().lockEpoch !== epoch
+        ) {
+          return
+        }
+        setRestoreFeedback(null)
+        replayManualSnapshot(snap)
+      } catch (error: unknown) {
+        if (
+          isAppLockedError(error) ||
+          useAppLockStore.getState().status?.locked === true ||
+          useSessionRestoreStore.getState().lockEpoch !== epoch
+        ) {
+          return
+        }
+        const code = parseSessionRestoreErrorCode(error)
+        setRestoreFeedback({
+          kind: 'error',
+          messageKey: sessionRestoreErrorMessageKey(code),
+        })
+      }
+    })()
   }
   const ctxReconnect = (): void => {
     closeCtxMenu(true)
@@ -1112,6 +1468,26 @@ export default function TerminalView({
           <button type="button" role="menuitem" className="ctx-item" onClick={ctxClear}>
             {t('terminal.ctxClear')}
           </button>
+          {persistEnabled && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={ctxSaveSnapshot}
+              >
+                {t('sessionRestore.ctxSaveSnapshot')}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={ctxRestoreLastSnapshot}
+              >
+                {t('sessionRestore.ctxRestoreLastSnapshot')}
+              </button>
+            </>
+          )}
           {disconnect === null && numericSessionId !== null && (
             logStatus?.state === 'active' ? (
               <button
@@ -1181,6 +1557,11 @@ export default function TerminalView({
         logStatus={logStatus}
         logError={logError}
         logBusy={logBusy}
+        restoredNotice={restoredNotice}
+        restoreFeedback={restoreFeedback}
+        onClearRestored={handleClearOutput}
+        onDismissRestored={handleDismissRestored}
+        onDismissRestoreFeedback={handleDismissRestoreFeedback}
         onTogglePopover={() => setBlocksPopoverOpen((open) => !open)}
         onClosePopover={handleCloseBlocksPopover}
         onStepBlock={handleStepBlock}
@@ -1210,6 +1591,14 @@ export default function TerminalView({
               {t('terminal.reconnect')}
             </button>
           )}
+          <button
+            type="button"
+            className="btn disconnect-clear-output"
+            data-testid="disconnect-clear-output"
+            onClick={handleClearOutput}
+          >
+            {t('sessionRestore.clearOutput')}
+          </button>
         </div>
       )}
       {/* 终端容器（fix wave B2）：顶部 8px 留白防首行字形被上缘裁切；

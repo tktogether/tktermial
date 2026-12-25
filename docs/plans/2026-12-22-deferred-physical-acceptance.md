@@ -106,6 +106,14 @@
   - [ ] 实测受限 shell（禁用 exec）与低 `MaxSessions`（如 `MaxSessions 2` 同时开 PTY + SFTP + 监控）下的降级表现与通道释放；
   - [ ] 实测高延迟/丢包链路下的 `5s` 超时通道关闭与 PTY 零阻塞体验。
 
+### 5. M3 B7（M3b-4）— 会话恢复物理 / 外部边界补测项
+- 关联报告：[2026-12-25-m3-b7-session-restore-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-25-m3-b7-session-restore-report.md)
+- **待补测步骤**：
+  - [ ] 物理 Windows Explorer 窗口前台视觉聚焦与 `session-restore/` 定位（`local_reveal_path` 已返回 `ok: true`）；
+  - [ ] 真实 `exit_from_tray`、任务管理器强杀、系统关机与崩溃路径验证（UI 与设计已诚实声明不自动保存）；
+  - [ ] 真实 NSIS 安装包卸载后 `<app_data_dir>/session-restore/` 保留确认（以及卸载前点击「清除全部恢复快照」彻底擦除确认）；
+  - [ ] 真实外部 Linux `vim`/`less`/`tmux` 会话切换 alt buffer 断线重连交互，及 512 KiB / 2000 行满额滚动体感压测。
+
 ---
 
 ## 三、跨阶段已知观察项（非 Phase 0 阻塞）

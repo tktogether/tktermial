@@ -12,6 +12,7 @@ import { appDataDir } from '@tauri-apps/api/path'
 import { Copy, FolderOpen, Plus, RotateCcw, Trash2 } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import { APP_LOCK_UI_CLOSE_EVENT, isAppLockedError } from '../appLock/api'
+import { useAppLockStore } from '../appLock/appLockStore'
 import { useTheme } from '../../theme/theme-utils'
 import { writeClipboardText } from '../terminal/clipboard'
 import {
@@ -47,6 +48,22 @@ import {
   sessionLogErrorMessageKey,
 } from '../sessionLog/api'
 import { useSessionLogStore } from '../sessionLog/sessionLogStore'
+import {
+  clearAllSessionRestoreSnapshots,
+  deleteSessionRestoreSnapshot,
+  getSessionRestoreConfig,
+  isSessionRestoreBlockedConfigState,
+  loadSessionRestoreSnapshot,
+  parseSessionRestoreErrorCode,
+  resetSessionRestoreConfig,
+  sessionRestoreErrorMessageKey,
+  setSessionRestoreEnabled,
+  type SessionRestoreConfigLoadState,
+  type SessionRestoreErrorCode,
+  type SessionRestoreMetaDto,
+} from '../sessionRestore/api'
+import { useSessionRestoreStore } from '../sessionRestore/sessionRestoreStore'
+import { useWorkspace } from '../../stores/workspace'
 
 function validationMessageKey(issue: RuleValidationIssue): string {
   switch (issue) {
@@ -87,6 +104,15 @@ function presetLabelKey(preset: HighlightPreset): string {
 function fileNameOf(fullPath: string): string {
   const parts = fullPath.split(/[\\/]/)
   return parts[parts.length - 1] || fullPath
+}
+
+function formatRestoreTimestamp(unixMs: number): string {
+  if (!Number.isFinite(unixMs) || unixMs <= 0) return '—'
+  try {
+    return new Date(unixMs).toLocaleString('zh-CN', { hour12: false })
+  } catch {
+    return String(unixMs)
+  }
 }
 
 function parentDirOf(fullPath: string): string | null {
@@ -153,7 +179,68 @@ export default function TerminalEnhanceSection() {
   const [configRevealError, setConfigRevealError] = useState(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
+  // —— 4. 会话恢复 ——
+  const [restorePersistEnabled, setRestorePersistEnabled] = useState(false)
+  const [restoreConfigState, setRestoreConfigState] =
+    useState<SessionRestoreConfigLoadState>('missing')
+  const [restoreSnapshots, setRestoreSnapshots] = useState<SessionRestoreMetaDto[]>([])
+  const [restoreSkippedCorrupt, setRestoreSkippedCorrupt] = useState(0)
+  const [restoreDirPath, setRestoreDirPath] = useState<string | null>(null)
+  const [restoreLoading, setRestoreLoading] = useState(false)
+  const [restoreBusy, setRestoreBusy] = useState(false)
+  const [restoreErrorCode, setRestoreErrorCode] =
+    useState<SessionRestoreErrorCode | null>(null)
+  const [restoreRevealError, setRestoreRevealError] = useState(false)
+  const [restoreBackupPath, setRestoreBackupPath] = useState<string | null>(null)
+  const [restoreNoticeKey, setRestoreNoticeKey] = useState<string | null>(null)
+  const [confirmRestoreResetOpen, setConfirmRestoreResetOpen] = useState(false)
+  const [confirmRestoreClearAllOpen, setConfirmRestoreClearAllOpen] = useState(false)
+  const [pendingDeleteSnapshot, setPendingDeleteSnapshot] =
+    useState<SessionRestoreMetaDto | null>(null)
+  const restoreBlocked = isSessionRestoreBlockedConfigState(restoreConfigState)
+
   const highlightBlocked = isHighlightBlockedState(highlightLoadState)
+
+  const loadRestoreConfig = async (): Promise<void> => {
+    if (useAppLockStore.getState().status?.locked === true) return
+    const epoch = useSessionRestoreStore.getState().lockEpoch
+    setRestoreLoading(true)
+    setRestoreErrorCode(null)
+    try {
+      const dto = await getSessionRestoreConfig()
+      if (
+        useAppLockStore.getState().status?.locked === true ||
+        useSessionRestoreStore.getState().lockEpoch !== epoch
+      ) {
+        return
+      }
+      if (!dto || typeof dto !== 'object') {
+        setRestoreLoading(false)
+        return
+      }
+      setRestorePersistEnabled(dto.persistEnabled === true)
+      setRestoreConfigState(dto.configState)
+      setRestoreSnapshots(Array.isArray(dto.snapshots) ? dto.snapshots : [])
+      setRestoreSkippedCorrupt(
+        typeof dto.skippedCorruptCount === 'number' ? dto.skippedCorruptCount : 0,
+      )
+      setRestoreDirPath(typeof dto.dirPath === 'string' ? dto.dirPath : null)
+      useSessionRestoreStore
+        .getState()
+        .setPersistCache(dto.persistEnabled === true, dto.configState)
+      setRestoreLoading(false)
+    } catch (error) {
+      if (
+        useAppLockStore.getState().status?.locked === true ||
+        useSessionRestoreStore.getState().lockEpoch !== epoch
+      ) {
+        return
+      }
+      setRestoreLoading(false)
+      if (isAppLockedError(error)) return
+      setRestoreErrorCode(parseSessionRestoreErrorCode(error))
+    }
+  }
 
   // 异步初始加载（使用 microtask 规避 react/set-state-in-effect 告警）。
   useEffect(() => {
@@ -162,6 +249,7 @@ export default function TerminalEnhanceSection() {
       if (!active) return
       void loadLogFiles()
       void loadHighlightRules()
+      void loadRestoreConfig()
     })
     return () => {
       active = false
@@ -180,6 +268,18 @@ export default function TerminalEnhanceSection() {
       setConfirmResetOpen(false)
       setBackupRevealError(false)
       setConfigRevealError(false)
+      setRestorePersistEnabled(false)
+      setRestoreConfigState('missing')
+      setRestoreDirPath(null)
+      setRestoreSnapshots([])
+      setRestoreSkippedCorrupt(0)
+      setRestoreBackupPath(null)
+      setRestoreErrorCode(null)
+      setRestoreRevealError(false)
+      setRestoreNoticeKey(null)
+      setConfirmRestoreResetOpen(false)
+      setConfirmRestoreClearAllOpen(false)
+      setPendingDeleteSnapshot(null)
     }
     window.addEventListener(APP_LOCK_UI_CLOSE_EVENT, onLockClose)
     return () => {
@@ -324,6 +424,211 @@ export default function TerminalEnhanceSection() {
       if (!isAppLockedError(error)) {
         setConfigRevealError(true)
       }
+    }
+  }
+
+  const handleToggleRestorePersist = async (next: boolean): Promise<void> => {
+    if (restoreBlocked || restoreBusy) return
+    if (useAppLockStore.getState().status?.locked === true) return
+    const epoch = useSessionRestoreStore.getState().lockEpoch
+    setRestoreBusy(true)
+    setRestoreErrorCode(null)
+    setRestoreNoticeKey(null)
+    try {
+      const dto = await setSessionRestoreEnabled(next)
+      if (
+        useAppLockStore.getState().status?.locked === true ||
+        useSessionRestoreStore.getState().lockEpoch !== epoch
+      ) {
+        return
+      }
+      setRestorePersistEnabled(dto.persistEnabled === true)
+      setRestoreConfigState(dto.configState)
+      setRestoreSnapshots(Array.isArray(dto.snapshots) ? dto.snapshots : [])
+      setRestoreSkippedCorrupt(dto.skippedCorruptCount ?? 0)
+      setRestoreDirPath(dto.dirPath)
+      useSessionRestoreStore
+        .getState()
+        .setPersistCache(dto.persistEnabled === true, dto.configState)
+    } catch (error) {
+      if (
+        useAppLockStore.getState().status?.locked === true ||
+        useSessionRestoreStore.getState().lockEpoch !== epoch
+      ) {
+        return
+      }
+      if (!isAppLockedError(error)) {
+        const code = parseSessionRestoreErrorCode(error)
+        setRestoreErrorCode(code)
+        if (code === 'config_corrupt') {
+          setRestoreConfigState('corrupt')
+        }
+      }
+    } finally {
+      if (useSessionRestoreStore.getState().lockEpoch === epoch) {
+        setRestoreBusy(false)
+      }
+    }
+  }
+
+  const handleResetRestoreConfig = async (): Promise<void> => {
+    if (restoreBusy) return
+    if (useAppLockStore.getState().status?.locked === true) return
+    const epoch = useSessionRestoreStore.getState().lockEpoch
+    setRestoreBusy(true)
+    setRestoreErrorCode(null)
+    setRestoreNoticeKey(null)
+    try {
+      const res = await resetSessionRestoreConfig()
+      if (
+        useAppLockStore.getState().status?.locked === true ||
+        useSessionRestoreStore.getState().lockEpoch !== epoch
+      ) {
+        return
+      }
+      setRestoreBackupPath(res.backupPath ?? null)
+      setRestorePersistEnabled(res.config.persistEnabled === true)
+      setRestoreConfigState(res.config.configState)
+      setRestoreSnapshots(Array.isArray(res.config.snapshots) ? res.config.snapshots : [])
+      setRestoreSkippedCorrupt(res.config.skippedCorruptCount ?? 0)
+      setRestoreDirPath(res.config.dirPath)
+      useSessionRestoreStore
+        .getState()
+        .setPersistCache(res.config.persistEnabled === true, res.config.configState)
+    } catch (error) {
+      if (
+        useAppLockStore.getState().status?.locked === true ||
+        useSessionRestoreStore.getState().lockEpoch !== epoch
+      ) {
+        return
+      }
+      if (!isAppLockedError(error)) {
+        setRestoreErrorCode(parseSessionRestoreErrorCode(error))
+      }
+    } finally {
+      if (useSessionRestoreStore.getState().lockEpoch === epoch) {
+        setRestoreBusy(false)
+      }
+    }
+  }
+
+  const handleRevealRestoreDir = async (): Promise<void> => {
+    if (useAppLockStore.getState().status?.locked === true) return
+    const epoch = useSessionRestoreStore.getState().lockEpoch
+    setRestoreRevealError(false)
+    let targetDir = restoreDirPath
+    if (targetDir === null) {
+      try {
+        const dto = await getSessionRestoreConfig()
+        if (
+          useAppLockStore.getState().status?.locked === true ||
+          useSessionRestoreStore.getState().lockEpoch !== epoch
+        ) {
+          return
+        }
+        targetDir = dto.dirPath
+        setRestoreDirPath(dto.dirPath)
+      } catch (error) {
+        if (
+          useAppLockStore.getState().status?.locked === true ||
+          useSessionRestoreStore.getState().lockEpoch !== epoch
+        ) {
+          return
+        }
+        if (!isAppLockedError(error)) {
+          setRestoreErrorCode(parseSessionRestoreErrorCode(error))
+        }
+        return
+      }
+    }
+    try {
+      await revealLocalPath(targetDir)
+    } catch (error) {
+      if (
+        useAppLockStore.getState().status?.locked === true ||
+        useSessionRestoreStore.getState().lockEpoch !== epoch
+      ) {
+        return
+      }
+      if (!isAppLockedError(error)) {
+        setRestoreRevealError(true)
+      }
+    }
+  }
+
+  const handleRestoreSnapshot = async (meta: SessionRestoreMetaDto): Promise<void> => {
+    if (restoreBusy) return
+    if (useAppLockStore.getState().status?.locked === true) return
+    const epoch = useSessionRestoreStore.getState().lockEpoch
+    setRestoreBusy(true)
+    setRestoreErrorCode(null)
+    setRestoreNoticeKey(null)
+    try {
+      const snap = await loadSessionRestoreSnapshot(meta.id)
+      if (
+        useAppLockStore.getState().status?.locked === true ||
+        useSessionRestoreStore.getState().lockEpoch !== epoch
+      ) {
+        return
+      }
+      const ws = useWorkspace.getState()
+      const activeTab = ws.tabs.find((tab) => tab.id === ws.activeTabId)
+      const activePane = activeTab?.panes.find(
+        (pane) => pane.id === activeTab.activePaneId && pane.sessionId !== null,
+      )
+      if (activePane === undefined) {
+        setRestoreNoticeKey('sessionRestore.restoreNoActiveTerminal')
+        return
+      }
+      useSessionRestoreStore.getState().requestManualRestore(snap, activePane.id)
+      setRestoreNoticeKey('sessionRestore.restoreQueued')
+    } catch (error) {
+      if (
+        useAppLockStore.getState().status?.locked === true ||
+        useSessionRestoreStore.getState().lockEpoch !== epoch
+      ) {
+        return
+      }
+      if (!isAppLockedError(error)) {
+        setRestoreErrorCode(parseSessionRestoreErrorCode(error))
+      }
+    } finally {
+      if (useSessionRestoreStore.getState().lockEpoch === epoch) {
+        setRestoreBusy(false)
+      }
+    }
+  }
+
+  const handleDeleteSnapshot = async (id: string): Promise<void> => {
+    if (restoreBusy) return
+    setRestoreBusy(true)
+    setRestoreErrorCode(null)
+    try {
+      await deleteSessionRestoreSnapshot(id)
+      await loadRestoreConfig()
+    } catch (error) {
+      if (!isAppLockedError(error)) {
+        setRestoreErrorCode(parseSessionRestoreErrorCode(error))
+      }
+    } finally {
+      setRestoreBusy(false)
+    }
+  }
+
+  const handleClearAllSnapshots = async (): Promise<void> => {
+    if (restoreBusy) return
+    setRestoreBusy(true)
+    setRestoreErrorCode(null)
+    setRestoreNoticeKey(null)
+    try {
+      await clearAllSessionRestoreSnapshots()
+      await loadRestoreConfig()
+    } catch (error) {
+      if (!isAppLockedError(error)) {
+        setRestoreErrorCode(parseSessionRestoreErrorCode(error))
+      }
+    } finally {
+      setRestoreBusy(false)
     }
   }
 
@@ -769,6 +1074,166 @@ export default function TerminalEnhanceSection() {
         )}
       </div>
 
+      {/* ④ 会话恢复 */}
+      <div className="enhance-settings-block" data-testid="enhance-session-restore">
+        <div className="enhance-settings-subhead">
+          <h4 className="enhance-settings-subtitle">{t('sessionRestore.settingsTitle')}</h4>
+          <button
+            type="button"
+            className="btn enhance-action-btn"
+            data-testid="session-restore-reveal-dir"
+            onClick={() => void handleRevealRestoreDir()}
+          >
+            <FolderOpen size={13} strokeWidth={1.75} aria-hidden="true" />
+            <span>{t('sessionRestore.revealDir')}</span>
+          </button>
+        </div>
+        <p className="settings-description">{t('sessionRestore.privacyNotice')}</p>
+        <p className="settings-description">{t('sessionRestore.recoveryGuide')}</p>
+
+        <label className="restore-toggle-row">
+          <input
+            type="checkbox"
+            checked={restorePersistEnabled}
+            disabled={restoreBlocked || restoreBusy}
+            data-testid="session-restore-toggle"
+            onChange={(e) => void handleToggleRestorePersist(e.target.checked)}
+          />
+          <span>{t('sessionRestore.enableToggle')}</span>
+        </label>
+
+        {restoreBlocked && (
+          <div
+            className="enhance-corrupt-banner"
+            role="alert"
+            data-testid="session-restore-corrupt-banner"
+          >
+            <div className="enhance-corrupt-body">
+              <p className="enhance-corrupt-text">
+                {restoreConfigState === 'unsupported_version'
+                  ? t('sessionRestore.bannerUnsupportedVersion')
+                  : restoreConfigState === 'io'
+                    ? t('sessionRestore.bannerIo')
+                    : t('sessionRestore.bannerCorrupt')}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary enhance-action-btn"
+              disabled={restoreBusy}
+              data-testid="session-restore-reset-btn"
+              onClick={() => setConfirmRestoreResetOpen(true)}
+            >
+              <RotateCcw size={12} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t('sessionRestore.backupAndReset')}</span>
+            </button>
+          </div>
+        )}
+
+        {restoreBackupPath !== null && (
+          <div className="enhance-backup-notice" data-testid="session-restore-backup-notice">
+            <span className="enhance-backup-text">
+              {t('sessionRestore.backupCreated', { file: fileNameOf(restoreBackupPath) })}
+            </span>
+          </div>
+        )}
+
+        {restoreSkippedCorrupt > 0 && (
+          <p className="restore-skipped-notice" data-testid="session-restore-skipped-notice">
+            {t('sessionRestore.skippedCorruptNotice', { count: restoreSkippedCorrupt })}
+          </p>
+        )}
+
+        {restoreErrorCode !== null && restoreErrorCode !== 'app_locked' && (
+          <p className="overlay-error" role="alert" data-testid="session-restore-error">
+            {t(sessionRestoreErrorMessageKey(restoreErrorCode))}
+          </p>
+        )}
+
+        {restoreRevealError && (
+          <p className="overlay-error" role="alert">
+            {t('sessionRestore.errRevealFailed')}
+          </p>
+        )}
+
+        {restoreNoticeKey !== null && (
+          <p className="restore-info-notice" data-testid="session-restore-action-notice">
+            {t(restoreNoticeKey)}
+          </p>
+        )}
+
+        {restoreLoading && restoreSnapshots.length === 0 ? (
+          <p className="settings-description">{t('sessionRestore.snapshotsLoading')}</p>
+        ) : restoreSnapshots.length === 0 ? (
+          <p className="settings-description" data-testid="session-restore-empty">
+            {t('sessionRestore.snapshotsEmpty')}
+          </p>
+        ) : (
+          <ul className="enhance-file-list" data-testid="session-restore-list">
+            {restoreSnapshots.map((snap) => (
+              <li key={snap.id} className="enhance-file-row">
+                <div className="restore-snapshot-meta">
+                  <span className="enhance-file-name" title={snap.label}>
+                    {snap.label}
+                  </span>
+                  <span className="restore-kind-badge">
+                    {snap.kind === 'ssh'
+                      ? t('sessionRestore.kindSsh')
+                      : t('sessionRestore.kindLocal')}
+                  </span>
+                  <span className="enhance-file-size">
+                    {t('sessionRestore.metaSummary', {
+                      lines: snap.lineCount,
+                      time: formatRestoreTimestamp(snap.savedAtUnixMs),
+                    })}
+                  </span>
+                  {snap.truncated && (
+                    <span className="restore-truncated-badge">
+                      {t('sessionRestore.metaTruncated')}
+                    </span>
+                  )}
+                </div>
+                <div className="enhance-rule-actions">
+                  <button
+                    type="button"
+                    className="btn enhance-action-btn"
+                    disabled={restoreBusy}
+                    data-testid={`session-restore-load-${snap.id}`}
+                    onClick={() => void handleRestoreSnapshot(snap)}
+                  >
+                    <span>{t('sessionRestore.restore')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn enhance-action-btn"
+                    disabled={restoreBusy}
+                    aria-label={t('sessionRestore.deleteAria', { label: snap.label })}
+                    data-testid={`session-restore-delete-${snap.id}`}
+                    onClick={() => setPendingDeleteSnapshot(snap)}
+                  >
+                    <Trash2 size={12} strokeWidth={1.75} aria-hidden="true" />
+                    <span>{t('sessionRestore.delete')}</span>
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <div className="restore-footer-row">
+          <button
+            type="button"
+            className="btn enhance-action-btn restore-danger-btn"
+            disabled={restoreBusy}
+            data-testid="session-restore-clear-all-btn"
+            onClick={() => setConfirmRestoreClearAllOpen(true)}
+          >
+            <Trash2 size={12} strokeWidth={1.75} aria-hidden="true" />
+            <span>{t('sessionRestore.clearAll')}</span>
+          </button>
+        </div>
+      </div>
+
       <ConfirmDialog
         open={pendingDeleteLog !== null}
         title={t('sessionLog.deleteConfirmTitle')}
@@ -794,6 +1259,47 @@ export default function TerminalEnhanceSection() {
           void resetHighlightRules()
         }}
         onCancel={() => setConfirmResetOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmRestoreResetOpen}
+        title={t('sessionRestore.resetConfirmTitle')}
+        message={t('sessionRestore.resetConfirmMessage')}
+        confirmLabel={t('sessionRestore.backupAndReset')}
+        onConfirm={() => {
+          setConfirmRestoreResetOpen(false)
+          void handleResetRestoreConfig()
+        }}
+        onCancel={() => setConfirmRestoreResetOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmRestoreClearAllOpen}
+        title={t('sessionRestore.clearAllConfirmTitle')}
+        message={t('sessionRestore.clearAllConfirmMessage')}
+        confirmLabel={t('sessionRestore.clearAll')}
+        onConfirm={() => {
+          setConfirmRestoreClearAllOpen(false)
+          void handleClearAllSnapshots()
+        }}
+        onCancel={() => setConfirmRestoreClearAllOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={pendingDeleteSnapshot !== null}
+        title={t('sessionRestore.deleteConfirmTitle')}
+        message={t('sessionRestore.deleteConfirmMessage', {
+          label: pendingDeleteSnapshot?.label ?? '',
+        })}
+        confirmLabel={t('sessionRestore.delete')}
+        onConfirm={() => {
+          const target = pendingDeleteSnapshot
+          setPendingDeleteSnapshot(null)
+          if (target !== null) {
+            void handleDeleteSnapshot(target.id)
+          }
+        }}
+        onCancel={() => setPendingDeleteSnapshot(null)}
       />
     </section>
   )

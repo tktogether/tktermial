@@ -149,6 +149,8 @@ export default function SplitPane({
                     <div className="pane-terminal" data-testid={`pane-terminal-${pane.id}`}>
                       <TerminalView
                         sessionId={pane.sessionId}
+                        paneId={pane.id}
+                        bookmarkId={pane.bookmarkId ?? null}
                         kind={pane.kind}
                         active={active}
                         onClose={(failure) => onSessionClosed(tab.id, pane.id, failure)}

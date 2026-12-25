@@ -159,4 +159,38 @@ describe('CommandBlocksBar', () => {
     window.dispatchEvent(new Event(APP_LOCK_UI_CLOSE_EVENT))
     expect(onClosePopover).toHaveBeenCalledWith(false)
   })
+
+  it('无命令块、无日志、仅 restoredNotice !== null 时正常渲染且清空/关闭按钮可用', () => {
+    const onClearRestored = vi.fn()
+    const onDismissRestored = vi.fn()
+    render(
+      <CommandBlocksBar
+        blocks={[]}
+        selectedBlockId={null}
+        popoverOpen={false}
+        logStatus={null}
+        logError={null}
+        logBusy={false}
+        restoredNotice={{ truncated: true, source: 'reconnect' }}
+        onClearRestored={onClearRestored}
+        onDismissRestored={onDismissRestored}
+        onTogglePopover={vi.fn()}
+        onClosePopover={vi.fn()}
+        onStepBlock={vi.fn()}
+        onJumpToBlock={vi.fn()}
+        onStopLog={vi.fn()}
+        onRevealLogDir={vi.fn()}
+        onDismissLogError={vi.fn()}
+      />,
+    )
+    const notice = screen.getByTestId('session-restore-notice')
+    expect(notice.textContent).toContain('已恢复上次滚动内容')
+    expect(notice.textContent).toContain('2000')
+
+    fireEvent.click(screen.getByTestId('session-restore-notice-clear'))
+    expect(onClearRestored).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByTestId('session-restore-notice-dismiss'))
+    expect(onDismissRestored).toHaveBeenCalledTimes(1)
+  })
 })
