@@ -33,6 +33,7 @@
 ### 1.3 静态与安全复核摘要
 - **零新增依赖与零改动 `tauri.conf.json`**：`git diff --stat -- core/Cargo.toml src-tauri/Cargo.toml Cargo.lock ui/package.json ui/package-lock.json src-tauri/tauri.conf.json` 输出为空。
 - **秘密扫描**：对 `D:\dev-env\tmp\tk-accept-b7-20261225\` 下全部 `*.json`、`*.log`、`*.py` 扫描私钥头、`sk-`/`ghp_`/`AKIA`/`xoxb-` 模式，`SECRET_HITS=0`。
+- **独立双门禁终审全量门禁（2026-12-25，`f13855e5-cd9e-44fe-9f3d-1028e14493f4`，提交 `2a0bc9e`）**：**`Code & Loopback Real-Window Approved / Overall M3 B7 pending deferred physical checks`**；`cargo test --workspace` **774/0/13**、`cargo clippy --workspace --all-targets -- -D warnings` **0**、Vitest **139 文件 / 2206 用例**、`npx tsc -b` **0**、`npm run lint` **0 error / 12 既有 warn**、`npm run build` **1.44s**、`git diff --check` **0**、零新依赖、`EVIDENCE_SECRET_HITS=0`、`CODE_SECRET_HITS=0`、14/14 代表性 PNG 独立目视通过、Data-Operation **PASS**。
 - **WebView Console / 异常**：`console_errors=[]`、`exceptions=[]`。
 
 ---
