@@ -3,6 +3,7 @@ use tauri::Manager;
 
 pub mod app_lock;
 pub mod commands;
+pub mod data_consolidation;
 pub mod file_picker;
 pub mod import_export_commands;
 pub mod local_fs;
@@ -229,6 +230,27 @@ pub fn run() {
       session_restore::session_restore_load,
       session_restore::session_restore_delete,
       session_restore::session_restore_clear_all,
+      // Phase 1a 数据收口与 Schema 状态（20 命令，全门禁）
+      store_commands::bookmarks_store_status,
+      data_consolidation::settings_get,
+      data_consolidation::settings_patch,
+      data_consolidation::settings_reset_corrupt,
+      data_consolidation::settings_migrate_from_legacy,
+      data_consolidation::transfer_history_get,
+      data_consolidation::transfer_history_record_done,
+      data_consolidation::transfer_history_remove,
+      data_consolidation::transfer_history_clear_scoped,
+      data_consolidation::transfer_history_clear_all,
+      data_consolidation::transfer_history_reset_corrupt,
+      data_consolidation::transfer_history_migrate_from_legacy,
+      data_consolidation::command_history_get_config,
+      data_consolidation::command_history_set_config,
+      data_consolidation::command_history_list,
+      data_consolidation::command_history_append,
+      data_consolidation::command_history_remove,
+      data_consolidation::command_history_clear,
+      data_consolidation::command_history_reset_corrupt,
+      data_consolidation::data_store_reveal_target,
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

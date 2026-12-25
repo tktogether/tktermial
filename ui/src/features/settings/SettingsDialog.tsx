@@ -96,6 +96,14 @@ import { useUpdateSettings } from '../update/updateSettings'
 import type { UpdateErrorCode } from '../update/updateClient'
 import AppLockSettingsSection from '../appLock/AppLockSettingsSection'
 import TerminalEnhanceSection from './TerminalEnhanceSection'
+import CommandHistorySection from './CommandHistorySection'
+import DataStorageSection from './DataStorageSection'
+import {
+  dataStoreErrorMessageKey,
+  isBlockedLoadState,
+  isMainWindowDataConsolidationAllowed,
+} from '../dataConsolidation/api'
+import { useDataConsolidationStore } from '../dataConsolidation/settingsStore'
 
 export interface SettingsDialogProps {
   /** 是否打开；关闭即卸载并丢弃草稿。 */
@@ -875,6 +883,8 @@ function SettingsDialogPanel({
     count?: string
   }>({})
   const [historySaved, setHistorySaved] = useState(false)
+  const settingsStoreError = useDataConsolidationStore((s) => s.settingsError)
+  const settingsStoreState = useDataConsolidationStore((s) => s.settingsState)
   const daysInputRef = useRef<HTMLInputElement>(null)
   const countInputRef = useRef<HTMLInputElement>(null)
   const daysInputId = `${idSeed}-history-days`
@@ -925,13 +935,40 @@ function SettingsDialogPanel({
       return
     }
     // 保存按钮保持 aria-disabled 可聚焦：不预先移出焦点，避免设置内容滚动。
-    useTransferHistoryStore.getState().setSettings({
+    if (isMainWindowDataConsolidationAllowed() && isBlockedLoadState(settingsStoreState)) {
+      setHistorySaved(false)
+      useDataConsolidationStore
+        .getState()
+        .setSettingsError(
+          settingsStoreState === 'corrupt' ||
+            settingsStoreState === 'unsupported_version' ||
+            settingsStoreState === 'payload_too_large' ||
+            settingsStoreState === 'reparse_point'
+            ? settingsStoreState
+            : 'io',
+        )
+      return
+    }
+    const persistencePromise = useTransferHistoryStore.getState().setSettings({
       retentionDays: days,
       retentionCount: count,
     })
-    setDaysDraft(String(days))
-    setCountDraft(String(count))
-    setHistorySaved(true)
+    if (!isMainWindowDataConsolidationAllowed()) {
+      setDaysDraft(String(days))
+      setCountDraft(String(count))
+      setHistorySaved(true)
+      return
+    }
+    void persistencePromise.then((ok) => {
+      if (!aliveRef.current) return
+      if (ok) {
+        setDaysDraft(String(days))
+        setCountDraft(String(count))
+        setHistorySaved(true)
+      } else {
+        setHistorySaved(false)
+      }
+    })
   }
 
   const handleDaysChange = (value: string): void => {
@@ -1597,6 +1634,10 @@ function SettingsDialogPanel({
 
           <TerminalEnhanceSection />
 
+          <CommandHistorySection />
+
+          <DataStorageSection />
+
           {(onExportHosts !== undefined ||
             onImportHosts !== undefined ||
             onRevealBackup !== undefined) && (
@@ -2154,6 +2195,15 @@ function SettingsDialogPanel({
                 >
                   {historySaved ? t('settings.saved') : ''}
                 </span>
+                {settingsStoreError !== null && (
+                  <span
+                    className="settings-field-error"
+                    role="alert"
+                    data-testid="settings-history-error"
+                  >
+                    {t(dataStoreErrorMessageKey(settingsStoreError))}
+                  </span>
+                )}
                 <button
                   type="submit"
                   className="btn btn-primary settings-action-primary"

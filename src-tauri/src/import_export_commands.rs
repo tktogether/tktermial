@@ -96,8 +96,15 @@ impl From<tk_core::import_export::ImportValidationError> for ImportExportError {
 }
 
 impl From<tk_core::store::StoreError> for ImportExportError {
-    fn from(_err: tk_core::store::StoreError) -> Self {
-        Self::new("io")
+    fn from(err: tk_core::store::StoreError) -> Self {
+        match err {
+            tk_core::store::StoreError::UnsupportedVersion => Self::new("unsupported_version"),
+            tk_core::store::StoreError::ReadOnlyUnsupportedVersion => {
+                Self::new("read_only_unsupported_version")
+            }
+            tk_core::store::StoreError::ReparsePoint => Self::new("reparse_point"),
+            _ => Self::new("io"),
+        }
     }
 }
 
@@ -440,9 +447,12 @@ pub(crate) fn import_bookmarks_commit_impl(
     let (vault_ctx, preview_snapshot) = build_vault_context(&slot);
 
     let mut commit_result: Option<ImportCommitResult> = None;
+    let mut backup_file_slot: Option<String> = None;
+    let data_dir = &state.data_dir;
     state
         .bookmarks
-        .transact_import::<ImportExportError, _>(|existing_groups, existing_bookmarks| {
+        .transact_import_with_backup::<ImportExportError, _, _>(
+            |existing_groups, existing_bookmarks| {
             // 1. TOCTOU re-validation under the single StoreDoc lock.
             let current_token =
                 compute_preview_token(&raw_bytes, existing_groups, existing_bookmarks, &preview_snapshot);
@@ -699,19 +709,11 @@ pub(crate) fn import_bookmarks_commit_impl(
                 return Err(ImportExportError::new("store_limit_exceeded"));
             }
 
-            // 3. Atomic pre-import backup only when effective changeset is non-empty.
-            let backup_file =
-                if groups_to_upsert.is_empty() && bookmarks_to_upsert.is_empty() {
-                    None
-                } else {
-                    create_import_backup(&state.data_dir)?
-                };
-
             let groups_created = group_plan.created_count;
             let groups_reused = group_plan.reused_count;
 
             commit_result = Some(ImportCommitResult {
-                backup_file,
+                backup_file: None,
                 groups_created,
                 groups_reused,
                 bookmarks_created,
@@ -725,10 +727,16 @@ pub(crate) fn import_bookmarks_commit_impl(
             });
 
             // 4. Return both sets for single atomic write + dual rollback on failure.
+            // Pre-import backup (.bak-import-*) runs AFTER .bak-schema-* via transact_import_with_backup.
             Ok((groups_to_upsert, bookmarks_to_upsert))
-        })?;
+        },
+        || {
+            backup_file_slot = create_import_backup(data_dir)?;
+            Ok(())
+        },
+        )?;
 
-    Ok(commit_result.unwrap_or(ImportCommitResult {
+    let mut result = commit_result.unwrap_or(ImportCommitResult {
         backup_file: None,
         groups_created: 0,
         groups_reused: 0,
@@ -740,7 +748,9 @@ pub(crate) fn import_bookmarks_commit_impl(
         credentials_matched: 0,
         credentials_unmatched: 0,
         credentials_host_owned_blocked: 0,
-    }))
+    });
+    result.backup_file = backup_file_slot;
+    Ok(result)
 }
 
 // —— Path guards (§4.1 & §4.2) ——
@@ -3406,5 +3416,92 @@ mod tests {
                 assert_eq!(err.code, "unsafe_path");
             }
         }
+    }
+
+    #[test]
+    fn phase1a_import_commit_creates_schema_backup_before_import_backup_on_v1_store() {
+        let root = std::env::temp_dir().join(format!(
+            "tk_ie_p1a_order_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // 预置 v1（无 schema_version）bookmarks.json。
+        let v1_bytes = serde_json::to_vec(&serde_json::json!({
+            "bookmarks": [],
+            "groups": [],
+            "future_extra": "keep"
+        }))
+        .unwrap();
+        std::fs::write(data_dir.join("bookmarks.json"), &v1_bytes).unwrap();
+
+        let state = AppState::init(&data_dir).expect("init v1 state");
+        let doc = sample_export_doc(
+            vec![],
+            vec![sample_export_bookmark(
+                Uuid::new_v4(),
+                "srv-1",
+                None,
+                "10.0.0.9",
+                22,
+                "ops",
+                None,
+            )],
+            vec![],
+        );
+        let imp_path = out_dir.join("imp.json");
+        std::fs::write(&imp_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let preview = import_bookmarks_preview_impl(&state, &imp_path.to_string_lossy())
+            .expect("preview ok");
+        let result = import_bookmarks_commit_impl(
+            &state,
+            ImportCommitRequest {
+                path: imp_path.to_string_lossy().into_owned(),
+                preview_token: preview.preview_token,
+                decisions: vec![],
+            },
+        )
+        .expect("commit ok");
+
+        assert!(result.backup_file.is_some(), "import backup must be created");
+        let entries: Vec<String> = std::fs::read_dir(&data_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let schema_bak = entries
+            .iter()
+            .find(|n| n.starts_with("bookmarks.json.bak-schema-"))
+            .expect("schema backup must exist");
+        let import_bak = result.backup_file.as_ref().unwrap();
+        assert_eq!(
+            std::fs::read(data_dir.join(schema_bak)).unwrap(),
+            v1_bytes,
+            "schema backup must capture exact pre-upgrade v1 bytes"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join(import_bak)).unwrap(),
+            v1_bytes,
+            "import backup captures pre-import bytes"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(data_dir.join("bookmarks.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted["schema_version"], 2);
+        assert_eq!(persisted["future_extra"], "keep");
+
+        // C4: schema backup must not be listed or deletable via vault backup APIs.
+        let listed = state.vault_list_backups().unwrap();
+        assert!(!listed.iter().any(|b| b.name == *schema_bak));
+        assert!(state.vault_delete_backup(schema_bak).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -634,9 +634,10 @@ function archiveDoneItems(items: TransferItemView[]): TransferItemView[] {
       : item,
   )
   const history = useTransferHistoryStore.getState()
+  const allowPersist = useTransferStore.getState().persistenceEnabled
   for (const item of next) {
     if (item.state !== 'done' || item.finishedAt === undefined) continue
-    history.recordDone(item, item.finishedAt)
+    history.recordDone(item, item.finishedAt, { allowPersist })
   }
   return next
 }
@@ -1072,7 +1073,9 @@ export const useTransferStore = create<TransferStoreState>()((set, get) => ({
     if (payload.ok) {
       const done = findItem(next, id)
       if (done !== undefined) {
-        useTransferHistoryStore.getState().recordDone(done, finishedAt)
+        useTransferHistoryStore
+          .getState()
+          .recordDone(done, finishedAt, { allowPersist: get().persistenceEnabled })
       }
     }
   },

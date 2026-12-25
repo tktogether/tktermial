@@ -1,20 +1,21 @@
-//! 鼠标晃动高亮设置（F4）。
+//! 鼠标晃动高亮设置（F4；Phase 1a 切换为 Rust `settings.json` 规范存储）。
 //!
-//! 开关键 `tk-cursor-highlight` ∈ `"on" | "off"`（design F4 固定，非 JSON
-//! 包装）；默认 `"on"`；读取失败/空值/非法值回退 `"on"`；写盘失败静默但
-//! 内存生效。不含秘密；无导出/迁移；卸载随 WebView 数据清除。
+//! - 开关键 `tk-cursor-highlight` ∈ `"on" | "off"`：仅用于首帧只读兜底与一次性
+//!   迁移；`setEnabled` 在主窗口通过 `settings_patch({ cursorHighlight })` 写入
+//!   Rust 规范存储，**不再**反写 `localStorage`（保留旧键供回滚）。
+//! - 首次提示标记键 `tk-cursor-hint-v1`：纯本机一次性 UI 标记，仍留 `localStorage`。
 //!
-//! 首次提示标记键 `tk-cursor-hint-v1`：键存在 = 轻提示已显示过（只显示
-//! 一次；值不承载语义，固定写 "1"）。读取失败按未显示处理——只影响提示
-//! 是否重现，不影响功能。
-//!
-//! 订阅：沿用仓库既有轻量 store 模式（zustand，参照 closeSettings.ts）——
-//! 设置页写 `setEnabled`，CursorBeacon 订阅 `enabled` 即时挂载/移除
-//! pointermove 监听（开关变化即时生效）。
-//!
-//! 纪律：本模块不 import 任何 Tauri API，保持可单测。
+//! 订阅：沿用仓库既有轻量 store 模式（zustand）——设置页写 `setEnabled`，
+//! CursorBeacon 订阅 `enabled` 即时挂载/移除 pointermove 监听。
 
 import { create } from 'zustand'
+import {
+  isAppLockedError,
+  isMainWindowDataConsolidationAllowed,
+  parseDataStoreErrorCode,
+  settingsPatch,
+} from '../dataConsolidation/api'
+import { useDataConsolidationStore } from '../dataConsolidation/settingsStore'
 
 /** 晃动高亮持久化键（design F4 固定）。 */
 export const CURSOR_HIGHLIGHT_STORAGE_KEY = 'tk-cursor-highlight'
@@ -76,7 +77,9 @@ export function markCursorHintSeen(): void {
 export interface CursorHighlightSettingsState {
   /** 当前是否启用晃动高亮（信标据此挂载/移除监听）。 */
   enabled: boolean
-  /** 设置开关：仅接受布尔值；相同值不重复写盘。 */
+  /** 仅更新内存值（供 Rust 规范存储水合使用，不触发写 IPC 或写 localStorage）。 */
+  hydrateEnabled(enabled: boolean): void
+  /** 设置开关：仅接受布尔值；相同值不重复写入；主窗经 `settings_patch` 写 Rust。 */
   setEnabled(enabled: boolean): void
 }
 
@@ -84,18 +87,33 @@ export const useCursorHighlightSettings = create<CursorHighlightSettingsState>()
   (set, get) => ({
     enabled: readCursorHighlightValue() === 'on',
 
-    setEnabled(enabled) {
+    hydrateEnabled(enabled) {
       if (typeof enabled !== 'boolean') return
       if (get().enabled === enabled) return
       set({ enabled })
-      try {
-        window.localStorage.setItem(
-          CURSOR_HIGHLIGHT_STORAGE_KEY,
-          enabled ? 'on' : 'off',
-        )
-      } catch {
-        // 持久化不可用不阻断设置生效（本会话内存值仍生效）。
-      }
+    },
+
+    setEnabled(enabled) {
+      if (typeof enabled !== 'boolean') return
+      if (get().enabled === enabled) return
+      useDataConsolidationStore.getState().bumpLocalSettingsDirty()
+      set({ enabled })
+      if (!isMainWindowDataConsolidationAllowed()) return
+      const epoch = useDataConsolidationStore.getState().lockEpoch
+      void Promise.resolve(settingsPatch({ cursorHighlight: enabled }))
+        .then((file) => {
+          if (!file || typeof file !== 'object') return
+          if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+          useDataConsolidationStore.getState().applySettingsFile(file, false)
+        })
+        .catch((error) => {
+          if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+          if (!isAppLockedError(error)) {
+            useDataConsolidationStore
+              .getState()
+              .setSettingsError(parseDataStoreErrorCode(error))
+          }
+        })
     },
   }),
 )

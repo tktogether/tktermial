@@ -115,6 +115,106 @@ pub fn ensure_no_reparse_ancestors(dir: &Path) -> Result<(), FsGuardError> {
     Ok(())
 }
 
+/// 校验备份标签必须在允许白名单内（防止路径穿越与非预期后缀）。
+fn validate_backup_tag(tag: &str, allowed_tags: &[&str]) -> Result<(), FsGuardError> {
+    if !allowed_tags.contains(&tag) {
+        return Err(FsGuardError::InvalidTag);
+    }
+    Ok(())
+}
+
+/// 将普通文件流式复制备份为 `{file_name}.bak-{tag}-{unix_ms}[-<n>]`（`create_new` + `sync_all`），
+/// **不删除原文件**。
+///
+/// - 目标文件不存在时返回 `Ok(None)`；
+/// - 目标或其祖先为 symlink / Windows reparse point 时返回 `Err(FsGuardError::ReparsePoint)`；
+/// - 备份写入失败时清理半截备份并保留原文件；
+/// - 成功返回 `Ok(Some(backup_path))`。
+pub fn ensure_upgrade_backup_copy(
+    path: &Path,
+    tag: &str,
+    allowed_tags: &[&str],
+) -> Result<Option<PathBuf>, FsGuardError> {
+    ensure_upgrade_backup_copy_with(path, tag, allowed_tags, |src, dst| {
+        io::copy(src, dst).and_then(|_| dst.sync_all())
+    })
+}
+
+/// 可注入流式复制步骤的升级复制备份实现（使用当前 Unix 毫秒时间戳）。
+pub fn ensure_upgrade_backup_copy_with<F>(
+    path: &Path,
+    tag: &str,
+    allowed_tags: &[&str],
+    write_fn: F,
+) -> Result<Option<PathBuf>, FsGuardError>
+where
+    F: FnOnce(&mut File, &mut File) -> io::Result<()>,
+{
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    ensure_upgrade_backup_copy_at_with(path, tag, allowed_tags, unix_ms, write_fn)
+}
+
+/// 可注入时间戳与流式复制步骤的升级复制备份实现（供测试确定性验证撞名与失败清理）。
+pub fn ensure_upgrade_backup_copy_at_with<F>(
+    path: &Path,
+    tag: &str,
+    allowed_tags: &[&str],
+    unix_ms: u128,
+    write_fn: F,
+) -> Result<Option<PathBuf>, FsGuardError>
+where
+    F: FnOnce(&mut File, &mut File) -> io::Result<()>,
+{
+    validate_backup_tag(tag, allowed_tags)?;
+    let file_name = path.file_name().ok_or(FsGuardError::InvalidPath)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match ensure_no_reparse_ancestors(parent) {
+            Ok(()) => {}
+            Err(FsGuardError::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    if ensure_not_reparse_file_meta(path)?.is_none() {
+        return Ok(None);
+    }
+    let mut src = File::open(path).map_err(|_| FsGuardError::Io)?;
+    let base_name = format!("{}.bak-{tag}-{unix_ms}", file_name.to_string_lossy());
+    let mut write_fn = Some(write_fn);
+    for attempt in 0..MAX_BACKUP_ATTEMPTS {
+        let candidate_name = if attempt == 0 {
+            base_name.clone()
+        } else {
+            format!("{base_name}-{attempt}")
+        };
+        let candidate_path = path.with_file_name(candidate_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate_path)
+        {
+            Ok(mut dst) => {
+                let write_res =
+                    write_fn.take().expect("write_fn invoked once")(&mut src, &mut dst);
+                drop(dst);
+                drop(src);
+                if write_res.is_err() {
+                    let _ = std::fs::remove_file(&candidate_path);
+                    return Err(FsGuardError::Io);
+                }
+                return Ok(Some(candidate_path));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(FsGuardError::Io),
+        }
+    }
+    Err(FsGuardError::Io)
+}
+
 /// 将普通文件流式备份为 `{file_name}.bak-{tag}-{unix_ms}[-<n>]`（`create_new` + `sync_all`），
 /// 仅在备份成功后移除原文件；备份失败清理半截备份并中止移除。
 pub fn backup_and_remove_file(
@@ -155,9 +255,7 @@ pub fn backup_and_remove_file_at_with<F>(
 where
     F: FnOnce(&mut File, &mut File) -> io::Result<()>,
 {
-    if !allowed_tags.contains(&tag) {
-        return Err(FsGuardError::InvalidTag);
-    }
+    validate_backup_tag(tag, allowed_tags)?;
     let file_name = path.file_name().ok_or(FsGuardError::InvalidPath)?;
     let meta = std::fs::symlink_metadata(path).map_err(|_| FsGuardError::Io)?;
     if is_reparse_point(&meta) {
@@ -482,6 +580,119 @@ mod tests {
         assert_eq!(std::fs::read(&bak).unwrap(), content);
         assert!(!path.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_backup_copy_preserves_original_collides_cleans_up_and_handles_missing() {
+        let dir = make_temp_dir("upgrade_copy");
+        let missing = dir.join("missing.json");
+        assert_eq!(
+            ensure_upgrade_backup_copy(&missing, "schema", &["schema"]),
+            Ok(None)
+        );
+
+        let path = dir.join("bookmarks.json");
+        let content = b"{\"bookmarks\":[]}";
+        std::fs::write(&path, content).unwrap();
+
+        // 非白名单标签拒绝且不修改原文件。
+        assert_eq!(
+            ensure_upgrade_backup_copy(&path, "../bad", &["schema"]),
+            Err(FsGuardError::InvalidTag)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+
+        // 注入失败：清理半截备份并保留原文件。
+        assert_eq!(
+            ensure_upgrade_backup_copy_with(&path, "schema", &["schema"], |src, dst| {
+                let mut buf = [0u8; 4];
+                src.read_exact(&mut buf)?;
+                dst.write_all(&buf)?;
+                Err(io::Error::other("disk full"))
+            }),
+            Err(FsGuardError::Io)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+        let bak_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".bak-")
+            })
+            .count();
+        assert_eq!(bak_count, 0);
+
+        // 确定性碰撞递增 `-1`，原文件保留不变。
+        const FIXED_MS: u128 = 1_700_000_123_456;
+        let clash = dir.join(format!("bookmarks.json.bak-schema-{FIXED_MS}"));
+        std::fs::write(&clash, b"old-schema-bak").unwrap();
+        let bak = ensure_upgrade_backup_copy_at_with(
+            &path,
+            "schema",
+            &["schema"],
+            FIXED_MS,
+            |s, d| io::copy(s, d).and_then(|_| d.sync_all()),
+        )
+        .expect("copy backup ok")
+        .expect("file exists so backup path returned");
+        assert_eq!(
+            bak.file_name().unwrap().to_string_lossy(),
+            format!("bookmarks.json.bak-schema-{FIXED_MS}-1")
+        );
+        assert_eq!(std::fs::read(&clash).unwrap(), b"old-schema-bak");
+        assert_eq!(std::fs::read(&bak).unwrap(), content);
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+
+        // 目录传入返回 NotFile。
+        let sub_dir = dir.join("subdir");
+        std::fs::create_dir(&sub_dir).unwrap();
+        assert_eq!(
+            ensure_upgrade_backup_copy(&sub_dir, "schema", &["schema"]),
+            Err(FsGuardError::NotFile)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_backup_copy_rejects_junction_ancestor() {
+        use std::process::Command;
+
+        let dir = make_temp_dir("upgrade_copy_junc");
+        let real_root = dir.join("real");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let real_file = real_root.join("bookmarks.json");
+        std::fs::write(&real_file, b"{}").unwrap();
+
+        let link = dir.join("junc");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &real_root.to_string_lossy(),
+            ])
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let through_junction = link.join("bookmarks.json");
+        assert_eq!(
+            ensure_upgrade_backup_copy(&through_junction, "schema", &["schema"]),
+            Err(FsGuardError::ReparsePoint)
+        );
+
+        let _ = Command::new("cmd")
+            .args(["/C", "rmdir", &link.to_string_lossy()])
+            .status();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -156,6 +156,42 @@ pub enum CredentialInputKind {
 
 // —— 书签 ——
 
+/// `bookmarks_store_status` 返回快照（`camelCase`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarksStoreStatusDto {
+    pub schema_version: u32,
+    pub read_only: bool,
+    pub unsupported_version: Option<String>,
+    pub upgrade_backup_file: Option<String>,
+}
+
+/// 供单测复用的 `bookmarks_store_status` 真实实现（含双门禁检查）。
+pub(crate) fn bookmarks_store_status_with_state(
+    state: &AppState,
+) -> Result<BookmarksStoreStatusDto, AppError> {
+    state.ensure_unlocked()?;
+    let snapshot = state.bookmarks.store_status_snapshot();
+    state.ensure_unlocked()?;
+    Ok(BookmarksStoreStatusDto {
+        schema_version: snapshot.schema_version,
+        read_only: snapshot.read_only,
+        unsupported_version: snapshot.unsupported_version,
+        upgrade_backup_file: snapshot.upgrade_backup_file,
+    })
+}
+
+/// 查询共享书签/分组存储状态（版本号、只读保护态、升级前备份文件名）。
+#[tauri::command]
+pub fn bookmarks_store_status(
+    state: State<'_, AppState>,
+) -> Result<BookmarksStoreStatusDto, AppError> {
+    state.ensure_unlocked()?;
+    let dto = bookmarks_store_status_with_state(&state)?;
+    state.ensure_unlocked()?;
+    Ok(dto)
+}
+
 /// 全部书签（插入顺序）。
 #[tauri::command]
 pub fn bookmarks_list(state: State<'_, AppState>) -> Result<Vec<Bookmark>, AppError> {

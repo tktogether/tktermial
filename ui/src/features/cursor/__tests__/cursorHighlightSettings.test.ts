@@ -139,21 +139,21 @@ describe('cursorHighlightSettings 开关键读写与回退', () => {
     expect(readCursorHighlightValue() === 'on').toBe(false)
   })
 
-  it('setEnabled：写 store + "on"/"off" 落盘；相同值/非法值不写盘', () => {
+  it('setEnabled：更新内存且不反写 tk-cursor-highlight（Phase 1a 规范存储切换）', () => {
     const { writes, restore } = installRecordingStorage()
     try {
       useCursorHighlightSettings.getState().setEnabled(false)
       expect(useCursorHighlightSettings.getState().enabled).toBe(false)
-      expect(writes).toEqual([{ key: CURSOR_HIGHLIGHT_STORAGE_KEY, value: 'off' }])
-      expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBe('off')
+      expect(writes).toEqual([])
+      expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBeNull()
       // 相同值无操作；非法值拒绝（类型层已约束，运行时再守一道）。
       useCursorHighlightSettings.getState().setEnabled(false)
       useCursorHighlightSettings.getState().setEnabled('bogus' as unknown as boolean)
       expect(useCursorHighlightSettings.getState().enabled).toBe(false)
-      expect(writes).toHaveLength(1)
+      expect(writes).toHaveLength(0)
       useCursorHighlightSettings.getState().setEnabled(true)
       expect(useCursorHighlightSettings.getState().enabled).toBe(true)
-      expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBe('on')
+      expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBeNull()
     } finally {
       restore()
     }

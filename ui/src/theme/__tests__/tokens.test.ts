@@ -417,22 +417,22 @@ describe('终端 ANSI 调色板（16 色 × 常规/亮色，对终端底色）',
 // ===== ThemeProvider =====
 
 describe('ThemeProvider', () => {
-  it('默认 data-theme="dark" 并持久化', () => {
+  it('默认 data-theme="dark" 且 applyTheme 不反写 localStorage', () => {
     render(React.createElement(ThemeProvider, null, React.createElement(ThemeProbe)))
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
     expect(screen.getByTestId('theme-toggle').textContent).toBe('dark')
-    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBeNull()
   })
 
-  it('切换即改 documentElement 的 data-theme 并持久化（§8 零动效即时生效）', () => {
+  it('切换即改 documentElement 的 data-theme 且不反写 localStorage（§8 零动效即时生效）', () => {
     render(React.createElement(ThemeProvider, null, React.createElement(ThemeProbe)))
     fireEvent.click(screen.getByTestId('theme-toggle'))
     expect(document.documentElement.getAttribute('data-theme')).toBe('light')
     expect(screen.getByTestId('theme-toggle').textContent).toBe('light')
-    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBeNull()
     fireEvent.click(screen.getByTestId('theme-toggle'))
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
-    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark')
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBeNull()
   })
 
   it('启动恢复持久化主题', () => {

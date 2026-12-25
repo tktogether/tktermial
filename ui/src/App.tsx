@@ -150,6 +150,8 @@ import {
   useAppLockStore,
 } from './features/appLock/appLockStore'
 import { useSessionRestoreStore } from './features/sessionRestore/sessionRestoreStore'
+import { useDataConsolidationStore } from './features/dataConsolidation/settingsStore'
+import { runDataConsolidationMigration } from './features/dataConsolidation/migrationCoordinator'
 import TransferOverview from './features/sftp/TransferOverview'
 import SettingsDialog from './features/settings/SettingsDialog'
 import QuickCommandManager from './features/quick-commands/QuickCommandManager'
@@ -531,6 +533,11 @@ function AppShell() {
   const appLockLoadError = useAppLockStore((s) => s.loadError)
   const appLocked = appLockStatus?.locked === true
   const appLockEnabled = appLockStatus?.enabled === true
+  const bookmarksStoreStatus = useDataConsolidationStore((s) => s.bookmarksStoreStatus)
+  const settingsHydratedRevision = useDataConsolidationStore(
+    (s) => s.settingsHydratedRevision,
+  )
+  const hydratedSettings = useDataConsolidationStore((s) => s.settings)
   // 密钥来源（F2）：machine 时解锁覆盖层走免口令自动解锁流；快照读取失败按
   // 口令库呈现（既有解锁流兜底）。
   const [vaultKeySource, setVaultKeySource] = useState<VaultKeySource>('passphrase')
@@ -1140,6 +1147,18 @@ function AppShell() {
       void refreshKnownHosts()
     }
   }, [vaultStatus, appLocked, refresh, refreshKnownHosts])
+
+  // Phase 1a（F2）：等待应用锁状态就绪且主窗未锁屏后再调度幂等一次性迁移与状态对账。
+  useEffect(() => {
+    if (!appLockHydrated || appLocked) return
+    void runDataConsolidationMigration()
+  }, [appLockHydrated, appLocked])
+
+  // Phase 1a（F3）：Rust 规范设置水合或损坏重置后，同步将权威 verifySha256 下发至后端传输引擎。
+  useEffect(() => {
+    if (appLocked || settingsHydratedRevision === 0 || hydratedSettings === null) return
+    void applyTransferSha256(hydratedSettings.transferVerifySha256).catch(() => {})
+  }, [appLocked, settingsHydratedRevision, hydratedSettings])
 
   // 指纹详情 / 记录列表 / 凭证库覆盖层的 Esc 关闭（S5/SEC-1）：确认对话框打开时
   // 不接管（Esc 归 ConfirmDialog 取消，避免同时关闭下层覆盖层）；系统级更新提示
@@ -3200,6 +3219,7 @@ function AppShell() {
       useSessionLogStore.getState().clearTransientOnLock()
       useHighlightStore.getState().clearTransientOnLock()
       useSessionRestoreStore.getState().clearOnLock()
+      useDataConsolidationStore.getState().clearTransientOnLock()
       void useAppLockStore.getState().clearOwnedSensitiveClipboardIfNeeded()
       setOverlay(null)
       setOverviewOpen(false)
@@ -3680,6 +3700,17 @@ function AppShell() {
         onDismiss={dismissRecoveryNotice}
         className="app-recovery-notice"
       />
+      {bookmarksStoreStatus?.readOnly === true && (
+        <div
+          className="data-store-app-banner"
+          role="alert"
+          data-testid="bookmarks-readonly-banner"
+        >
+          {t('dataStore.bookmarksReadOnlyWarning', {
+            version: bookmarksStoreStatus.unsupportedVersion ?? '—',
+          })}
+        </div>
+      )}
       <div className="app-main">
         {!sidebarCollapsed && (
         <>

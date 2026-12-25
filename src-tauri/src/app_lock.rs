@@ -57,7 +57,7 @@ pub const APP_LOCK_ALLOWLIST: &[&str] = &[
     "tray_set_enabled",
 ];
 
-/// 锁定态强制拒绝的 IPC 门禁清单（105 项 = 84 既有 + 4 应用锁配置写 + 1 监控采样 + 9 会话日志/高亮规则 + 7 会话恢复）。
+/// 锁定态强制拒绝的 IPC 门禁清单（125 项 = 105 既有 + 20 Phase 1a 数据收口与 Schema 状态）。
 pub const APP_LOCK_GATED_COMMANDS: &[&str] = &[
     // 会话与 2FA/HostKey (7)
     "session_open",
@@ -180,6 +180,27 @@ pub const APP_LOCK_GATED_COMMANDS: &[&str] = &[
     "session_restore_load",
     "session_restore_delete",
     "session_restore_clear_all",
+    // Phase 1a 数据收口与 Schema 状态 (20)
+    "bookmarks_store_status",
+    "settings_get",
+    "settings_patch",
+    "settings_reset_corrupt",
+    "settings_migrate_from_legacy",
+    "transfer_history_get",
+    "transfer_history_record_done",
+    "transfer_history_remove",
+    "transfer_history_clear_scoped",
+    "transfer_history_clear_all",
+    "transfer_history_reset_corrupt",
+    "transfer_history_migrate_from_legacy",
+    "command_history_get_config",
+    "command_history_set_config",
+    "command_history_list",
+    "command_history_append",
+    "command_history_remove",
+    "command_history_clear",
+    "command_history_reset_corrupt",
+    "data_store_reveal_target",
 ];
 
 /// 新增 `app_lock_*` 命令统一错误码（design §3.2）。
@@ -1071,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn static_handler_classification_covers_all_115_commands() {
+    fn static_handler_classification_covers_all_135_commands() {
         let registered = parse_registered_commands_from_lib_rs();
         let allow: BTreeSet<String> = APP_LOCK_ALLOWLIST.iter().map(|s| (*s).to_owned()).collect();
         let gated: BTreeSet<String> = APP_LOCK_GATED_COMMANDS
@@ -1082,13 +1103,13 @@ mod tests {
         assert_eq!(allow.len(), APP_LOCK_ALLOWLIST.len(), "allowlist duplicates");
         assert_eq!(gated.len(), APP_LOCK_GATED_COMMANDS.len(), "gated duplicates");
         assert_eq!(allow.len(), 10, "expected 10 allowlisted commands");
-        assert_eq!(gated.len(), 105, "expected 105 gated commands");
+        assert_eq!(gated.len(), 125, "expected 125 gated commands");
 
         let overlap: Vec<_> = allow.intersection(&gated).collect();
         assert!(overlap.is_empty(), "commands in both lists: {overlap:?}");
 
         let combined: BTreeSet<String> = allow.union(&gated).cloned().collect();
-        assert_eq!(registered.len(), 115, "expected 115 registered IPC commands");
+        assert_eq!(registered.len(), 135, "expected 135 registered IPC commands");
 
         let unclassified: Vec<_> = registered.difference(&combined).collect();
         let ghosts: Vec<_> = combined.difference(&registered).collect();

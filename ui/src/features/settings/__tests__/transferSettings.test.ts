@@ -274,7 +274,7 @@ describe('解析与损坏回退', () => {
 })
 
 describe('setConcurrency', () => {
-  it('合法值写入内存并持久化，且保留 bandwidthKBps 与 verifySha256', () => {
+  it('合法值写入内存并仅读-改-写本机 concurrency，不回写 verifySha256', () => {
     useTransferSettingsStore.getState().setBandwidthKBps(512)
     useTransferSettingsStore.getState().setVerifySha256(true)
     useTransferSettingsStore.getState().setConcurrency(4)
@@ -286,7 +286,6 @@ describe('setConcurrency', () => {
     expect(stored()).toEqual({
       concurrency: 4,
       bandwidthKBps: 512,
-      verifySha256: true,
     })
   })
 
@@ -348,9 +347,7 @@ describe('setBandwidthKBps', () => {
         verifySha256: true,
       })
       expect(stored()).toEqual({
-        concurrency: 5,
         bandwidthKBps,
-        verifySha256: true,
       })
     }
   })
@@ -385,7 +382,7 @@ describe('setBandwidthKBps', () => {
 })
 
 describe('setVerifySha256', () => {
-  it('默认关闭；开启后写入内存并持久化，保留并发与带宽', () => {
+  it('默认关闭；开启后更新内存且不反写 localStorage', () => {
     useTransferSettingsStore.setState({
       settings: { concurrency: 4, bandwidthKBps: 512, verifySha256: false },
     })
@@ -395,15 +392,10 @@ describe('setVerifySha256', () => {
       bandwidthKBps: 512,
       verifySha256: true,
     })
-    expect(stored()).toEqual({
-      concurrency: 4,
-      bandwidthKBps: 512,
-      verifySha256: true,
-    })
-    expect(readTransferSettings().verifySha256).toBe(true)
+    expect(stored()).toBeNull()
   })
 
-  it('关闭同样写盘（true → false）', () => {
+  it('关闭同样不写 localStorage（true → false）', () => {
     useTransferSettingsStore.setState({
       settings: { concurrency: 3, bandwidthKBps: 0, verifySha256: true },
     })
@@ -411,11 +403,7 @@ describe('setVerifySha256', () => {
     expect(useTransferSettingsStore.getState().settings.verifySha256).toBe(
       false,
     )
-    expect(stored()).toEqual({
-      concurrency: 3,
-      bandwidthKBps: 0,
-      verifySha256: false,
-    })
+    expect(stored()).toBeNull()
   })
 
   it('非布尔值无操作', () => {

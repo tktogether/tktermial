@@ -1052,10 +1052,8 @@ describe('传输队列：历史视图与保留设置', () => {
     expect(
       useTransferHistoryStore.getState().records.map((entry) => entry.historyKey),
     ).toEqual(['hk-keep'])
-    const stored: unknown = JSON.parse(
-      window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY) ?? '[]',
-    )
-    expect(Array.isArray(stored) ? stored.length : -1).toBe(1)
+    // Phase 1a：历史规范存储已切至 Rust IPC，不再反写 localStorage。
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBeNull()
   })
 
   it('清空已完成仅删除当前主机 done 历史；failed/paused/restore-pending 与 tk-transfers 不受影响', () => {
@@ -1254,13 +1252,9 @@ describe('传输队列：历史视图与保留设置', () => {
     expect(
       useTransferHistoryStore.getState().records.map((entry) => entry.historyKey),
     ).toEqual(['hk-new'])
-    expect(window.localStorage.getItem(TRANSFER_HISTORY_SETTINGS_KEY)).toBe(
-      JSON.stringify({ retentionDays: 1, retentionCount: 200 }),
-    )
-    const stored: unknown = JSON.parse(
-      window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY) ?? '[]',
-    )
-    expect(Array.isArray(stored) ? stored.length : -1).toBe(1)
+    // Phase 1a：保留设置与历史已切至 Rust IPC，不再反写 localStorage。
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_SETTINGS_KEY)).toBeNull()
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBeNull()
   })
 
   it('保存合法条数后立即按条数裁剪', () => {

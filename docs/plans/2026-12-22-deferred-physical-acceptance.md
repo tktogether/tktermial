@@ -71,6 +71,12 @@
   - [ ] 真实 `exit_from_tray`、任务管理器强杀、系统关机与崩溃路径验证（UI 与设计已诚实声明不自动保存）；
   - [ ] 真实 NSIS 安装包卸载后 `<app_data_dir>/session-restore/` 保留确认（以及卸载前点击「清除全部恢复快照」彻底擦除确认）。
 
+### 9. Phase 1a — 数据与存储物理桌面项
+- 关联报告：[2026-12-25-phase1a-data-consolidation-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-25-phase1a-data-consolidation-report.md)
+- 已通过部分：自动化隔离验收（Round 1 + Round 2 复验）已闭环全部 `DC-W1..DC-W8`（8/8 PASS）。
+- **待补测步骤**：
+  - [ ] 点击设置页「数据与存储」中「在资源管理器中显示」/「定位文件」（`data_store_reveal_target` 已返回 `ok: true`），人工目视确认 Windows Explorer 窗口弹出前台并高亮选中对应文件或回退目录。
+
 ---
 
 ## 二、外部真实 OpenSSH 主机 B 补测项
@@ -124,7 +130,7 @@
 
 ## 三、跨阶段已知观察项（非 Phase 0 阻塞）
 
-1. **`StoreDoc`（`bookmarks.json`）无顶层 `schema_version` / 未知字段保真**：降级回 `v0.1.0` 前旧版本并保存任何书签会静默丢弃 `tunnels`；计划在 **Phase 1（同步地基）** 随 schema 版本化统一解决。
+1. **`StoreDoc`（`bookmarks.json`）schema_version 与未知字段保真（已由 Phase 1a 闭环）**：现为 `schema_version: 2` + 顶层 `extra` 保真 + 升级前 `.bak-schema-*` 备份与大小写不敏感豁免误删 + 未来/非整数版本只读保护（注：降级回旧版写回会丢新字段，可由 `.bak-schema-*` 恢复）。
 2. **`release` 构建默认未注册 `tauri_plugin_log`**：SEC-1 `target_binding` 审计日志在 release 构建下无磁盘落地（可在后续发布加固中评估）。
 3. **M2d 延后项**：按 `2026-12-04-phase0-closeout.md` R-12 延后（延迟徽标、最近/常用、拖拽排序、多选批量开标签、screen/tmux 矩阵、字体子集化、code-split 等）。
 4. **M2b 非阻塞 Minor**：`results.json` 中 `PF-W7.evidence.local_tab_check` 建议合并 `local_tab_check.json`；`1024px` 既有底栏 `主机:端口`/`认证` 省略号截断（非隧道面板问题）。

@@ -227,9 +227,8 @@ describe('终态时间戳与历史归档（F2 Task 1）', () => {
       finishedAt: NOW,
     }
     expect(useTransferHistoryStore.getState().records).toEqual([expectedRecord])
-    expect(JSON.parse(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY) ?? 'null')).toEqual([
-      expectedRecord,
-    ])
+    // Phase 1a：历史规范存储已切至 Rust IPC，不再反写 localStorage['tk-transfer-history']。
+    expect(window.localStorage.getItem(TRANSFER_HISTORY_STORAGE_KEY)).toBeNull()
   })
 
   it('applyDone 失败：finishedAt 写入行并随 tk-transfers 持久化；不归档历史', () => {

@@ -675,6 +675,12 @@ pub struct AppState {
     pub highlight_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// 会话恢复磁盘读写删串行锁（M3 B7：串行化保存/淘汰/重置/删除，防并发撞名与脏读）。
     pub session_restore_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Phase 1a 规范设置写串行锁（无环锁序：`settings_lock` -> `transfer_history_lock`）。
+    pub settings_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Phase 1a 传输历史写串行锁（无环锁序：`settings_lock` -> `transfer_history_lock`）。
+    pub transfer_history_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Phase 1a 命令历史写串行锁（独立无嵌套）。
+    pub command_history_lock: Arc<tokio::sync::Mutex<()>>,
     /// 下载源指纹缓存（同步探针读取；命令层异步刷新）。
     download_fingerprints: DownloadFingerprints,
     /// 首连/变更指纹确认的待答复表（Round 10/S3/S4）：token → 答复通道与审计
@@ -704,9 +710,16 @@ pub(crate) fn cred_error(e: CredError) -> AppError {
     AppError::Store(e.to_string())
 }
 
-/// `StoreError` → 命令层存储错误。
+/// `StoreError` → 命令层存储错误（固定短语映射新增变体，零路径回显）。
 pub(crate) fn store_error(e: tk_core::store::StoreError) -> AppError {
-    AppError::Store(e.to_string())
+    match e {
+        StoreError::UnsupportedVersion => AppError::Store(String::from("unsupported_version")),
+        StoreError::ReadOnlyUnsupportedVersion => {
+            AppError::Store(String::from("read_only_unsupported_version"))
+        }
+        StoreError::ReparsePoint => AppError::Store(String::from("reparse_point")),
+        other => AppError::Store(other.to_string()),
+    }
 }
 
 /// 凭证库未就绪（未解锁）错误。
@@ -724,25 +737,36 @@ impl AppState {
     pub fn init(data_dir: &Path) -> Result<Self, AppError> {
         std::fs::create_dir_all(data_dir)?;
         let bookmarks_path = data_dir.join("bookmarks.json");
-        let (bookmarks, bookmarks_recovery) = match BookmarkStore::load(&bookmarks_path) {
-            Ok(store) => (Arc::new(store), None),
-            Err(StoreError::Corrupt(_)) => {
-                let backup_file = isolate_corrupt_bookmarks(data_dir, &bookmarks_path)?;
-                // 日志只记备份文件名，不记完整路径/内容。
-                log::warn!("bookmarks_recovery status=isolated backup={backup_file}");
-                let store = BookmarkStore::load(&bookmarks_path).map_err(store_error)?;
-                let backup_path = data_dir.join(&backup_file).to_string_lossy().into_owned();
-                (
-                    Arc::new(store),
-                    Some(BookmarksRecoveryNotice {
-                        backup_file,
-                        backup_path,
-                    }),
-                )
-            }
-            Err(e) => return Err(store_error(e)),
-        };
-        let groups = Arc::new(GroupStore::load(&bookmarks_path).map_err(store_error)?);
+        let (bookmarks, groups, bookmarks_recovery) =
+            match tk_core::store::load_shared_stores(&bookmarks_path) {
+                Ok((b, g)) => {
+                    let status = b.store_status_snapshot();
+                    if status.read_only {
+                        log::warn!(
+                            "bookmarks status=read_only unsupported_version={}",
+                            status.unsupported_version.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                    (Arc::new(b), Arc::new(g), None)
+                }
+                Err(StoreError::Corrupt(_)) => {
+                    let backup_file = isolate_corrupt_bookmarks(data_dir, &bookmarks_path)?;
+                    // 日志只记备份文件名，不记完整路径/内容。
+                    log::warn!("bookmarks_recovery status=isolated backup={backup_file}");
+                    let (b, g) =
+                        tk_core::store::load_shared_stores(&bookmarks_path).map_err(store_error)?;
+                    let backup_path = data_dir.join(&backup_file).to_string_lossy().into_owned();
+                    (
+                        Arc::new(b),
+                        Arc::new(g),
+                        Some(BookmarksRecoveryNotice {
+                            backup_file,
+                            backup_path,
+                        }),
+                    )
+                }
+                Err(e) => return Err(store_error(e)),
+            };
         // 快捷命令独立文件：损坏时由 store 原样隔离为 `.bak-<ms>` 并以空列表
         // 继续；隔离失败或未来版本以只读状态加载（写入返回结构化只读错误，
         // 不隔离不覆写）。启动不因损坏/隔离失败/未来版本阻塞。
@@ -796,6 +820,9 @@ impl AppState {
             session_log,
             highlight_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             session_restore_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settings_lock: Arc::new(tokio::sync::Mutex::new(())),
+            transfer_history_lock: Arc::new(tokio::sync::Mutex::new(())),
+            command_history_lock: Arc::new(tokio::sync::Mutex::new(())),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
             hostkey_pending: Arc::new(Mutex::new(HashMap::new())),
             two_factor_pending: Arc::new(Mutex::new(HashMap::new())),
@@ -1902,8 +1929,16 @@ impl AppState {
     }
 
     /// G2：删除指定备份文件（只允许数据目录下匹配 `vault.json.bak-*` /
-    /// `bookmarks.json.bak-*` 的普通文件；拒绝路径穿越/子目录/符号链接）。
+    /// `bookmarks.json.bak-*` 的普通文件；拒绝路径穿越/子目录/符号链接；
+    /// 显式豁免 `bookmarks.json.bak-schema-*` schema 升级备份防 NTFS 大小写绕过误删）。
     pub fn vault_delete_backup(&self, name: &str) -> Result<(), VaultError> {
+        if starts_with_ignore_ascii_case(name, BOOKMARKS_SCHEMA_BACKUP_PREFIX) {
+            log::warn!("vault_delete_backup status=io reason=schema_upgrade_backup_protected");
+            return Err(VaultError::new(
+                VaultErrorCode::Io,
+                "schema upgrade backup cannot be deleted",
+            ));
+        }
         if !backup_name_is_valid(name) {
             log::warn!("vault_delete_backup status=io reason=invalid_name");
             return Err(VaultError::new(
@@ -4096,6 +4131,7 @@ pub fn known_hosts_reset(state: State<'_, AppState>) -> Result<(), AppError> {
 /// 重建备份文件名前缀（后缀为 UNIX 毫秒，冲突时追加 `-<n>`）。
 const VAULT_BACKUP_PREFIX: &str = "vault.json.bak-";
 pub(crate) const BOOKMARKS_BACKUP_PREFIX: &str = "bookmarks.json.bak-";
+pub(crate) const BOOKMARKS_SCHEMA_BACKUP_PREFIX: &str = "bookmarks.json.bak-schema-";
 
 /// 书签文件校验镜像（与 core `StoreDoc` 同一磁盘契约：`bookmarks`/`groups`）。
 /// 重建前只确认文件可解析；引用清理仍由 `BookmarkStore` 在共享文档锁内完成。
@@ -4260,15 +4296,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// 备份文件类别判定：仅接受两个固定前缀且后缀非空。
+/// ASCII 大小写不敏感前缀匹配（防 Windows NTFS 大小写别名绕过）。
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// 备份文件类别判定：仅接受两个固定前缀且后缀非空，并显式排除 `.bak-schema-*`（大小写不敏感）。
 fn backup_kind_for(name: &str) -> Option<VaultBackupKind> {
-    if let Some(suffix) = name.strip_prefix(VAULT_BACKUP_PREFIX)
-        && !suffix.is_empty()
+    if starts_with_ignore_ascii_case(name, BOOKMARKS_SCHEMA_BACKUP_PREFIX) {
+        return None;
+    }
+    if starts_with_ignore_ascii_case(name, VAULT_BACKUP_PREFIX)
+        && name.len() > VAULT_BACKUP_PREFIX.len()
     {
         return Some(VaultBackupKind::Vault);
     }
-    if let Some(suffix) = name.strip_prefix(BOOKMARKS_BACKUP_PREFIX)
-        && !suffix.is_empty()
+    if starts_with_ignore_ascii_case(name, BOOKMARKS_BACKUP_PREFIX)
+        && name.len() > BOOKMARKS_BACKUP_PREFIX.len()
     {
         return Some(VaultBackupKind::Bookmarks);
     }
@@ -19146,11 +19191,159 @@ mod m3_b4_app_lock_integration_tests {
         panic!("unbalanced braces for {marker}");
     }
 
-    /// 静态门禁覆盖校验（I-5 / I-7）：核验 7 个裸返回升阶、12 个 State 注入、
-    /// **全部 105 个** `APP_LOCK_GATED_COMMANDS` 的真实命令入口均含 `ensure_unlocked()` 或 `is_app_locked()`、
+    /// 剥离 Rust 行/嵌套块注释与普通/原始/字节字符串及字符字面量，防止静态审计被注释或字面量误满足。
+    fn strip_comments_and_strings(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // 原始字符串 / 原始字节字符串: r"..." / r#"..."# / br"..." / br#"..."#
+            let raw_start = if b == b'b' && bytes.get(i + 1) == Some(&b'r') {
+                Some(i + 2)
+            } else if b == b'r' {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let mut hashes = 0usize;
+                while bytes.get(j) == Some(&b'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    i = j + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"'
+                            && (0..hashes).all(|k| bytes.get(i + 1 + k) == Some(&b'#'))
+                        {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            // 字节字符串 b"..." / 普通字符串 "..."
+            if (b == b'b' && bytes.get(i + 1) == Some(&b'"')) || b == b'"' {
+                i += if b == b'b' { 2 } else { 1 };
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            // 字节字符字面量 b'x' / b'\n' / b'\'' / b'\x22'
+            if b == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+                if bytes.get(i + 2) == Some(&b'\\') {
+                    if let Some(rel) = bytes[i + 3..].iter().take(6).position(|&c| c == b'\'') {
+                        i += 4 + rel;
+                        continue;
+                    }
+                } else if bytes.get(i + 3) == Some(&b'\'') {
+                    i += 4;
+                    continue;
+                }
+            }
+            // 字符字面量 'x' / '\n' / '\'' / '\x22' / '\u{1234}'（避免误吞生命周期 'a）
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    if let Some(rel) = bytes[i + 2..].iter().take(12).position(|&c| c == b'\'') {
+                        i += 3 + rel;
+                        continue;
+                    }
+                } else if let Some(rest) = src.get(i + 1..) {
+                    let mut chars = rest.chars();
+                    if let Some(ch) = chars.next()
+                        && chars.next() == Some('\'')
+                    {
+                        i += 1 + ch.len_utf8() + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push(b);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn strip_comments_and_strings_handles_nested_comments_and_char_literals() {
+        let nested = "fn f() { /* /* */ ensure_unlocked() */ }";
+        assert_eq!(
+            strip_comments_and_strings(nested)
+                .matches("ensure_unlocked()")
+                .count(),
+            0
+        );
+        let quote_char = r#"fn f() { let c = '"'; ensure_unlocked(); }"#;
+        assert_eq!(
+            strip_comments_and_strings(quote_char)
+                .matches("ensure_unlocked()")
+                .count(),
+            1
+        );
+        let byte_slash = r#"fn f() { let b = b'/'; ensure_unlocked(); }"#;
+        assert_eq!(
+            strip_comments_and_strings(byte_slash)
+                .matches("ensure_unlocked()")
+                .count(),
+            1
+        );
+        let escaped_and_unicode = r#"fn f() { let a = '\''; let u = '\u{0022}'; let b = b'"'; ensure_unlocked(); }"#;
+        assert_eq!(
+            strip_comments_and_strings(escaped_and_unicode)
+                .matches("ensure_unlocked()")
+                .count(),
+            1
+        );
+        let lifetime = "fn f<'a>(s: &'a str) { ensure_unlocked(); }";
+        assert_eq!(
+            strip_comments_and_strings(lifetime)
+                .matches("ensure_unlocked()")
+                .count(),
+            1
+        );
+    }
+
+    /// 静态门禁覆盖校验（I-5 / I-7 / Phase 1a）：核验 7 个裸返回升阶、
+    /// **全部 125 个** `APP_LOCK_GATED_COMMANDS` 的真实命令入口均含 `ensure_unlocked()` 或 `is_app_locked()`、
     /// **全部 7 个**变异入口均获取共享单飞守卫、`transfer://`/`tunnel://status`/`session-log://status`
     /// 发射点断言真实 `locked_flag.load(Ordering::Acquire)` 表达式，以及 7 个 `session_restore_*`
-    /// 完整函数体级双 `ensure_unlocked()` 断言（不依赖 600 字符截断）。
+    /// 与 20 个 Phase 1a 新命令的剥离注释/字符串完整函数体级双 `ensure_unlocked()` 断言。
     #[test]
     fn static_source_audit_for_gates_upgrades_and_emit_suppression() {
         let commands_rs = include_str!("commands.rs").replace("\r\n", "\n");
@@ -19159,6 +19352,7 @@ mod m3_b4_app_lock_integration_tests {
         let picker_rs = include_str!("file_picker.rs").replace("\r\n", "\n");
         let session_log_rs = include_str!("session_log.rs").replace("\r\n", "\n");
         let session_restore_rs = include_str!("session_restore.rs").replace("\r\n", "\n");
+        let data_consolidation_rs = include_str!("data_consolidation.rs").replace("\r\n", "\n");
 
         // 1. 7 个裸返回命令已升为 Result<..., AppError>
         for (src, sig) in [
@@ -19173,7 +19367,7 @@ mod m3_b4_app_lock_integration_tests {
             assert!(src.contains(sig), "missing upgraded signature: {sig}");
         }
 
-        // 2. 全部 105 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
+        // 2. 全部 125 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
         let all_cmds = [
             commands_rs.as_str(),
             store_rs.as_str(),
@@ -19181,9 +19375,10 @@ mod m3_b4_app_lock_integration_tests {
             picker_rs.as_str(),
             session_log_rs.as_str(),
             session_restore_rs.as_str(),
+            data_consolidation_rs.as_str(),
         ]
         .join("\n");
-        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 105);
+        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 125);
         for cmd in crate::app_lock::APP_LOCK_GATED_COMMANDS {
             let sync_marker = format!("#[tauri::command]\npub fn {cmd}(");
             let async_marker = format!("#[tauri::command]\npub async fn {cmd}(");
@@ -19385,7 +19580,7 @@ mod m3_b4_app_lock_integration_tests {
             );
         }
 
-        // 9. M3 B7 全部 7 个 session_restore_* 完整函数体级双 ensure_unlocked() 静态断言（按花括号匹配，不截断 600 字符）
+        // 9. M3 B7 全部 7 个 session_restore_* 完整函数体级双 ensure_unlocked() 静态断言（剥离注释与字符串）
         for cmd in [
             "session_restore_get_config",
             "session_restore_set_enabled",
@@ -19396,7 +19591,52 @@ mod m3_b4_app_lock_integration_tests {
             "session_restore_clear_all",
         ] {
             let marker = format!("#[tauri::command]\npub async fn {cmd}(");
-            let body = extract_fn_body_by_braces(&session_restore_rs, &marker);
+            let body = strip_comments_and_strings(&extract_fn_body_by_braces(
+                &session_restore_rs,
+                &marker,
+            ));
+            let count = body.matches("ensure_unlocked()").count();
+            assert!(
+                count >= 2,
+                "{cmd} full body must call ensure_unlocked() at least 2 times (got {count})"
+            );
+        }
+
+        // 10. Phase 1a 全部 20 个新 IPC 剥离注释/字符串完整函数体级双 ensure_unlocked() 断言
+        let bm_status_body = strip_comments_and_strings(&extract_fn_body_by_braces(
+            &store_rs,
+            "#[tauri::command]\npub fn bookmarks_store_status(",
+        ));
+        assert!(
+            bm_status_body.matches("ensure_unlocked()").count() >= 2,
+            "bookmarks_store_status must call ensure_unlocked() at least 2 times"
+        );
+        for cmd in [
+            "settings_get",
+            "settings_patch",
+            "settings_reset_corrupt",
+            "settings_migrate_from_legacy",
+            "transfer_history_get",
+            "transfer_history_record_done",
+            "transfer_history_remove",
+            "transfer_history_clear_scoped",
+            "transfer_history_clear_all",
+            "transfer_history_reset_corrupt",
+            "transfer_history_migrate_from_legacy",
+            "command_history_get_config",
+            "command_history_set_config",
+            "command_history_list",
+            "command_history_append",
+            "command_history_remove",
+            "command_history_clear",
+            "command_history_reset_corrupt",
+            "data_store_reveal_target",
+        ] {
+            let marker = format!("#[tauri::command]\npub async fn {cmd}(");
+            let body = strip_comments_and_strings(&extract_fn_body_by_braces(
+                &data_consolidation_rs,
+                &marker,
+            ));
             let count = body.matches("ensure_unlocked()").count();
             assert!(
                 count >= 2,
@@ -19634,6 +19874,109 @@ mod m3_b4_app_lock_integration_tests {
         assert!(state.two_factor_pending.lock().unwrap().is_empty());
         assert!(hk_rx.await.is_err(), "hostkey sender dropped");
         assert!(matches!(tf_rx.await, Ok(TwoFactorDecision::Cancel)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 1a C1/C2：`AppState::init` 面对 `schema_version = 99` / `"3"` / `3.0` / `true`
+    /// 启动成功、双 store 共享只读保护、写操作被拒、原文件字节零改动且不触发隔离改名。
+    #[test]
+    fn app_state_init_handles_unsupported_bookmarks_schema_read_only_without_isolation() {
+        for (idx, raw) in [
+            serde_json::json!({ "schema_version": 99, "bookmarks": [], "groups": [] }),
+            serde_json::json!({ "schema_version": "3", "bookmarks": [], "groups": [] }),
+            serde_json::json!({ "schema_version": 3.0, "bookmarks": [], "groups": [] }),
+            serde_json::json!({ "schema_version": true, "bookmarks": [], "groups": [] }),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dir = temp_dir(&format!("unsupported-bookmarks-{idx}"));
+            let path = dir.join("bookmarks.json");
+            let bytes = serde_json::to_vec(raw).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+
+            let state = AppState::init(&dir).expect("init must succeed in read-only mode");
+            assert!(state.bookmarks_recovery.is_none(), "must not isolate");
+            let bm_status = state.bookmarks.store_status_snapshot();
+            let grp_status = state.groups.store_status_snapshot();
+            assert!(bm_status.read_only);
+            assert!(grp_status.read_only);
+            assert_eq!(bm_status, grp_status);
+            assert!(bm_status.unsupported_version.is_some());
+
+            let upsert_err = state
+                .bookmarks
+                .upsert(Bookmark {
+                    id: uuid::Uuid::new_v4(),
+                    name: String::from("blocked"),
+                    group_id: None,
+                    host: String::from("127.0.0.1"),
+                    port: 22,
+                    username: String::from("root"),
+                    credential_id: None,
+                    color: None,
+                    favorite: false,
+                    last_connected_at: None,
+                    tunnels: Vec::new(),
+                })
+                .expect_err("write must be rejected");
+            assert_eq!(
+                store_error(upsert_err).to_string(),
+                "store error: read_only_unsupported_version"
+            );
+            assert_eq!(
+                store_error(StoreError::UnsupportedVersion).to_string(),
+                "store error: unsupported_version"
+            );
+            assert_eq!(
+                store_error(StoreError::ReparsePoint).to_string(),
+                "store error: reparse_point"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "original bytes untouched");
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["bookmarks.json"], "no quarantine/backup created");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Phase 1a C4 / I-1：`bookmarks.json.bak-schema-*`（含大小写别名）在 `vault_list_backups`
+    /// 中不出现，直调 `vault_delete_backup` 硬拒绝且原备份文件完整保留。
+    #[test]
+    fn schema_upgrade_backup_is_excluded_from_list_and_protected_from_delete() {
+        let dir = temp_dir("schema-backup-protect");
+        let schema_bak = dir.join("bookmarks.json.bak-schema-1700000000000");
+        let schema_bak_upper = dir.join("bookmarks.json.bak-SCHEMA-123");
+        let schema_bak_mixed = dir.join("bookmarks.json.bak-Schema-456");
+        let normal_bak = dir.join("bookmarks.json.bak-1700000000001");
+        std::fs::write(&schema_bak, b"schema-v1").unwrap();
+        std::fs::write(&schema_bak_upper, b"schema-upper").unwrap();
+        std::fs::write(&schema_bak_mixed, b"schema-mixed").unwrap();
+        std::fs::write(&normal_bak, b"corrupt-bak").unwrap();
+
+        let state = AppState::init(&dir).expect("init");
+        let listed = state.vault_list_backups().expect("list backups");
+        let names: Vec<&str> = listed.iter().map(|b| b.name.as_str()).collect();
+        for protected in [
+            "bookmarks.json.bak-schema-1700000000000",
+            "bookmarks.json.bak-SCHEMA-123",
+            "bookmarks.json.bak-Schema-456",
+        ] {
+            assert!(!names.contains(&protected), "must exclude {protected}");
+            let err = state
+                .vault_delete_backup(protected)
+                .expect_err("schema backup delete must be rejected");
+            assert_eq!(err.code, VaultErrorCode::Io);
+            assert!(err.message.contains("schema upgrade backup"));
+        }
+        assert!(names.contains(&"bookmarks.json.bak-1700000000001"));
+        assert_eq!(std::fs::read(&schema_bak).unwrap(), b"schema-v1");
+        assert_eq!(std::fs::read(&schema_bak_upper).unwrap(), b"schema-upper");
+        assert_eq!(std::fs::read(&schema_bak_mixed).unwrap(), b"schema-mixed");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

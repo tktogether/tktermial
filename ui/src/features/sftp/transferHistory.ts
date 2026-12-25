@@ -30,6 +30,21 @@
 import { create } from 'zustand'
 import type { TransferDirection } from './transferApi'
 import type { TransferItemView } from './transferStore'
+import {
+  isAppLockedError,
+  isBlockedLoadState,
+  isMainWindowDataConsolidationAllowed,
+  parseDataStoreErrorCode,
+  settingsPatch,
+  transferHistoryClearAll,
+  transferHistoryClearScoped,
+  transferHistoryRecordDone,
+  transferHistoryRemove,
+  type DataStoreErrorCode,
+  type DataStoreLoadState,
+  type TransferHistoryFileDto,
+} from '../dataConsolidation/api'
+import { useDataConsolidationStore } from '../dataConsolidation/settingsStore'
 
 /** 历史记录持久化键（brief 固定）。 */
 export const TRANSFER_HISTORY_STORAGE_KEY = 'tk-transfer-history'
@@ -221,9 +236,7 @@ function isSuppressed(
   if (clearedAt !== null && record.finishedAt <= clearedAt) return true
   return tombstones.some(
     (tombstone) =>
-      (tombstone.historyKey === record.historyKey || tombstone.id === record.id) &&
-      // 只抑制“不晚于被删记录”的同一完成；同 id 更晚的新完成仍正常归档
-      //（后端 id 重启后复用；进程 key 缓存清空时靠 id+时间识别同一旧记录）。
+      tombstone.historyKey === record.historyKey &&
       record.finishedAt <= tombstone.finishedAt,
   )
 }
@@ -291,81 +304,85 @@ function readClearedAt(): number | null {
   }
 }
 
-/** 写入历史记录（隐私模式等失败静默；popout 单写者时不写）。 */
-function persistRecords(records: TransferHistoryRecord[]): void {
-  if (!useTransferHistoryStore.getState().persistenceEnabled) return
-  try {
-    window.localStorage.setItem(TRANSFER_HISTORY_STORAGE_KEY, JSON.stringify(records))
-  } catch {
-    // 持久化不可用不阻断会话内历史。
+function recordFromDto(dto: TransferHistoryFileDto['records'][number]): TransferHistoryRecord {
+  return {
+    historyKey: dto.historyKey,
+    id: dto.id,
+    sessionId: dto.sessionId,
+    hostId: dto.hostId,
+    direction: dto.direction,
+    localPath: dto.localPath,
+    remotePath: dto.remotePath,
+    size: dto.size,
+    result: 'done',
+    finishedAt: dto.finishedAtUnixMs,
   }
 }
 
-/** 写入墓碑（失败静默；popout 单写者时不写）。 */
-function persistTombstones(tombstones: TransferHistoryTombstone[]): void {
-  if (!useTransferHistoryStore.getState().persistenceEnabled) return
-  try {
-    window.localStorage.setItem(TRANSFER_HISTORY_TOMBSTONES_KEY, JSON.stringify(tombstones))
-  } catch {
-    // 持久化不可用不阻断会话内抑制。
+function tombstoneFromDto(
+  dto: TransferHistoryFileDto['tombstones'][number],
+): TransferHistoryTombstone {
+  return {
+    historyKey: dto.historyKey,
+    id: dto.id,
+    finishedAt: dto.finishedAtUnixMs,
   }
 }
 
-/** 写入清空时间线（失败静默；popout 单写者时不写）。 */
-function persistClearedAt(clearedAt: number): void {
-  if (!useTransferHistoryStore.getState().persistenceEnabled) return
-  try {
-    window.localStorage.setItem(TRANSFER_HISTORY_CLEARED_AT_KEY, JSON.stringify(clearedAt))
-  } catch {
-    // 持久化不可用不阻断会话内抑制。
-  }
+function canWriteRustHistory(): boolean {
+  return (
+    useTransferHistoryStore.getState().persistenceEnabled &&
+    isMainWindowDataConsolidationAllowed()
+  )
 }
 
-/** 写入保留设置（失败静默；popout 单写者时不写）。 */
-function persistSettings(settings: TransferHistorySettings): void {
-  if (!useTransferHistoryStore.getState().persistenceEnabled) return
-  try {
-    window.localStorage.setItem(TRANSFER_HISTORY_SETTINGS_KEY, JSON.stringify(settings))
-  } catch {
-    // 持久化不可用不阻断会话内设置。
-  }
+function loadStateToErrorCode(state: DataStoreLoadState): DataStoreErrorCode {
+  if (state === 'corrupt') return 'corrupt'
+  if (state === 'unsupported_version') return 'unsupported_version'
+  if (state === 'payload_too_large') return 'payload_too_large'
+  if (state === 'reparse_point') return 'reparse_point'
+  return 'io'
 }
 
 export interface TransferHistoryStoreState {
   records: TransferHistoryRecord[]
   settings: TransferHistorySettings
-  /** 单条删除墓碑（进程内 + 持久化）：阻止已删除记录被 reconcile 复活。 */
+  /** 单条删除墓碑（进程内 + Rust 规范存储）：阻止已删除记录被 reconcile 复活。 */
   tombstones: TransferHistoryTombstone[]
   /** 清空时间线（Unix ms）：清空前完成的 done 不再归档。 */
   clearedAt: number | null
   /** 进程内后端 id → historyKey（不持久化；重启后清空，同 id 新任务生成
    * 新 key，与旧历史共存）。 */
   processKeys: Record<number, string>
-  /** localStorage 持久化开关（F1 Task 2 评审 I1 单写者）：默认 true（主
-   * 窗口）；弹出窗口挂载时置 false，历史只进内存，避免与主窗口争用
-   * `tk-transfer-history`。 */
+  /** 持久化开关（F1 Task 2 评审 I1 单写者）：默认 true（主窗口）；
+   * 弹出窗口挂载时置 false，严格禁止任何写 IPC 与 localStorage 写入。 */
   persistenceEnabled: boolean
   /** 切换本窗口的历史持久化开关（弹窗挂载时关闭；测试可显式复位）。 */
   setPersistenceEnabled(enabled: boolean): void
-  /** 启动加载历史/设置/墓碑/清空线并裁剪；迁移旧记录、清理坏数据后回写
-   * 一次历史键（持久化开关开启时）。 */
+  /** 启动只读兜底加载旧 `localStorage` 历史（不反写、不删原键）。 */
   load(): void
+  /** 用 Rust `transfer_history.json` 权威快照水合内存状态（不发写 IPC、不写 localStorage）。 */
+  hydrateFromRust(file: TransferHistoryFileDto): void
+  /** 用 Rust `settings.json` 保留策略水合内存状态（不发写 IPC、不写 localStorage）。 */
+  hydrateRetentionSettings(settings: TransferHistorySettings): void
   /** 归档一条 done 行（按稳定 historyKey upsert；墓碑/清空线覆盖时跳过）。 */
-  recordDone(item: TransferItemView, finishedAt: number): void
-  /** 按 historyKey 删除单条历史并写墓碑（只作用于历史键）。 */
+  recordDone(
+    item: TransferItemView,
+    finishedAt: number,
+    options?: { allowPersist?: boolean },
+  ): void
+  /** 按 historyKey 删除单条历史并写墓碑（主窗调 `transfer_history_remove`）。 */
   remove(historyKey: string): void
-  /** 按主机作用域清空已完成历史（F2 Task 2）：只删除 hostId 匹配、或
-   * hostId=null 且 sessionId 匹配的 done 记录，并为每条被删记录写墓碑
-   * （避免 reconcile 复活）；不写全局清空线。hostId 非字符串或空时
-   * no-op；全局清空保留给 `clear()`（F3 总览）。 */
+  /** 按主机作用域清空已完成历史（主窗调 `transfer_history_clear_scoped`）。 */
   clearScoped(
     hostId: string | null | undefined,
     sessionId: number | null | undefined,
   ): void
-  /** 清空全部历史并写清空线/清理墓碑（只作用于历史键）。 */
+  /** 清空全部历史并写清空线（主窗调 `transfer_history_clear_all`）。 */
   clear(): void
-  /** 合并保留设置；非法字段保留当前值，变更后立即裁剪并持久化。 */
-  setSettings(partial: Partial<TransferHistorySettings>): void
+  /** 合并保留设置；非法字段保留当前值，变更后立即裁剪并经 `settings_patch` 持久化。
+   * 返回是否持久化成功（非 Tauri / popout 模式返回 true；失败或阻塞态返回 false 并记录错误）。 */
+  setSettings(partial: Partial<TransferHistorySettings>): Promise<boolean>
 }
 
 export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set, get) => ({
@@ -381,8 +398,9 @@ export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set,
   },
 
   load() {
+    // Phase 1a：启动兜底仅只读解析旧 localStorage 键，不反写、不删原键。
     const settings = readSettings()
-    const { raw, records: parsed } = readRecords()
+    const { records: parsed } = readRecords()
     const records = pruneRecords(parsed, settings)
     set({
       settings,
@@ -390,17 +408,51 @@ export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set,
       tombstones: readTombstones(),
       clearedAt: readClearedAt(),
     })
-    // 旧记录迁移（historyKey）、裁剪、坏数据清理后回写一次，避免过期记录
-    // 长期留在 localStorage；内容未变时不写。
-    if (raw !== JSON.stringify(records)) persistRecords(records)
   },
 
-  recordDone(item, finishedAt) {
+  hydrateFromRust(file) {
+    const settings = get().settings
+    const records = pruneRecords(file.records.map(recordFromDto), settings)
+    const tombstones = file.tombstones.map(tombstoneFromDto)
+    set({
+      records,
+      tombstones,
+      clearedAt: file.clearedAtUnixMs,
+    })
+  },
+
+  hydrateRetentionSettings(settings) {
+    const current = get().settings
+    const next: TransferHistorySettings = {
+      retentionDays: isPositiveInteger(settings.retentionDays)
+        ? settings.retentionDays
+        : current.retentionDays,
+      retentionCount: isPositiveInteger(settings.retentionCount)
+        ? settings.retentionCount
+        : current.retentionCount,
+    }
+    const records = pruneRecords(get().records, next)
+    set({ settings: next, records })
+  },
+
+  recordDone(item, finishedAt, options) {
     // 只处理 done 行：failed/paused/restore-pending 由 tk-transfers 承载。
     if (item.state !== 'done') return
     if (!isPositiveInteger(item.id) || !isPositiveInteger(item.sessionId)) return
     const at = isNonNegativeInteger(finishedAt) ? finishedAt : Date.now()
+    const shouldPersist = options?.allowPersist !== false && canWriteRustHistory()
+    if (shouldPersist) {
+      const hState = useDataConsolidationStore.getState().transferHistoryState
+      if (isBlockedLoadState(hState)) {
+        useDataConsolidationStore
+          .getState()
+          .setTransferHistoryError(loadStateToErrorCode(hState))
+        return
+      }
+    }
     const state = get()
+    const prevRecords = state.records
+    const prevProcessKeys = state.processKeys
     let historyKey = state.processKeys[item.id]
     if (historyKey === undefined) {
       historyKey = createHistoryKey()
@@ -418,7 +470,7 @@ export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set,
       result: 'done',
       finishedAt: at,
     }
-    // 已删除/已清空的完成记录不再复活（墓碑与清空线跨重启持久化）。
+    // 已删除/已清空的完成记录不再复活（墓碑仅按 historyKey + 清空线）。
     if (isSuppressed(record, state.tombstones, state.clearedAt)) return
     const existing = state.records.find((entry) => entry.historyKey === historyKey)
     if (existing !== undefined && sameRecord(existing, record)) return
@@ -426,14 +478,66 @@ export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set,
       [record, ...state.records.filter((entry) => entry.historyKey !== historyKey)],
       state.settings,
     )
+    useDataConsolidationStore.getState().bumpLocalTransferHistoryDirty()
+    const myDirtyRev = useDataConsolidationStore.getState().localTransferHistoryDirtyRev
     set({ records })
-    persistRecords(records)
+    if (!shouldPersist) return
+    const epoch = useDataConsolidationStore.getState().lockEpoch
+    void Promise.resolve(
+      transferHistoryRecordDone({
+        historyKey: record.historyKey,
+        id: record.id,
+        sessionId: record.sessionId,
+        hostId: record.hostId,
+        direction: record.direction,
+        localPath: record.localPath,
+        remotePath: record.remotePath,
+        size: record.size,
+        result: record.result,
+        finishedAtUnixMs: record.finishedAt,
+      }),
+    )
+      .then((file) => {
+        if (!file || typeof file !== 'object' || !Array.isArray(file.records)) return
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+        useDataConsolidationStore.getState().applyTransferHistoryFile(file)
+        if (
+          useDataConsolidationStore.getState().localTransferHistoryDirtyRev === myDirtyRev
+        ) {
+          get().hydrateFromRust(file)
+        }
+      })
+      .catch((error) => {
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+        if (
+          useDataConsolidationStore.getState().localTransferHistoryDirtyRev === myDirtyRev
+        ) {
+          set({ records: prevRecords, processKeys: prevProcessKeys })
+        }
+        if (!isAppLockedError(error)) {
+          useDataConsolidationStore
+            .getState()
+            .setTransferHistoryError(parseDataStoreErrorCode(error))
+        }
+      })
   },
 
   remove(historyKey) {
+    const shouldPersist = canWriteRustHistory()
+    if (shouldPersist) {
+      const hState = useDataConsolidationStore.getState().transferHistoryState
+      if (isBlockedLoadState(hState)) {
+        useDataConsolidationStore
+          .getState()
+          .setTransferHistoryError(loadStateToErrorCode(hState))
+        return
+      }
+    }
     const state = get()
     const record = state.records.find((entry) => entry.historyKey === historyKey)
     if (record === undefined) return
+    const prevRecords = state.records
+    const prevTombstones = state.tombstones
     const records = state.records.filter((entry) => entry.historyKey !== historyKey)
     const tombstone: TransferHistoryTombstone = {
       historyKey,
@@ -451,14 +555,50 @@ export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set,
               ? tombstone
               : entry,
           )
+    useDataConsolidationStore.getState().bumpLocalTransferHistoryDirty()
+    const myDirtyRev = useDataConsolidationStore.getState().localTransferHistoryDirtyRev
     set({ records, tombstones })
-    persistRecords(records)
-    persistTombstones(tombstones)
+    if (!shouldPersist) return
+    const epoch = useDataConsolidationStore.getState().lockEpoch
+    void Promise.resolve(transferHistoryRemove(historyKey))
+      .then((file) => {
+        if (!file || typeof file !== 'object' || !Array.isArray(file.records)) return
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+        useDataConsolidationStore.getState().applyTransferHistoryFile(file)
+        if (
+          useDataConsolidationStore.getState().localTransferHistoryDirtyRev === myDirtyRev
+        ) {
+          get().hydrateFromRust(file)
+        }
+      })
+      .catch((error) => {
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+        if (
+          useDataConsolidationStore.getState().localTransferHistoryDirtyRev === myDirtyRev
+        ) {
+          set({ records: prevRecords, tombstones: prevTombstones })
+        }
+        if (!isAppLockedError(error)) {
+          useDataConsolidationStore
+            .getState()
+            .setTransferHistoryError(parseDataStoreErrorCode(error))
+        }
+      })
   },
 
   clearScoped(hostId, sessionId) {
     // 只有明确的当前主机才能做作用域清空；全局总览使用 clear()。
     if (hostId === undefined || hostId === null || hostId === '') return
+    const shouldPersist = canWriteRustHistory()
+    if (shouldPersist) {
+      const hState = useDataConsolidationStore.getState().transferHistoryState
+      if (isBlockedLoadState(hState)) {
+        useDataConsolidationStore
+          .getState()
+          .setTransferHistoryError(loadStateToErrorCode(hState))
+        return
+      }
+    }
     const state = get()
     const removed = state.records.filter(
       (record) =>
@@ -469,12 +609,12 @@ export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set,
           record.sessionId === sessionId),
     )
     if (removed.length === 0) return
+    const prevRecords = state.records
+    const prevTombstones = state.tombstones
     const removedKeys = new Set(removed.map((record) => record.historyKey))
     const records = state.records.filter(
       (record) => !removedKeys.has(record.historyKey),
     )
-    // 为每条被删记录写墓碑（同 key 保留较晚 finishedAt），避免 reconcile
-    // 再次看到同一完成时重新归档；不写全局 clearedAt（其他主机历史保留）。
     const byKey = new Map(
       state.tombstones.map((tombstone) => [tombstone.historyKey, tombstone]),
     )
@@ -490,23 +630,103 @@ export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set,
       }
     }
     const tombstones = [...byKey.values()]
+    useDataConsolidationStore.getState().bumpLocalTransferHistoryDirty()
+    const myDirtyRev = useDataConsolidationStore.getState().localTransferHistoryDirtyRev
     set({ records, tombstones })
-    persistRecords(records)
-    persistTombstones(tombstones)
+    if (!shouldPersist) return
+    const epoch = useDataConsolidationStore.getState().lockEpoch
+    void Promise.resolve(transferHistoryClearScoped(hostId, sessionId ?? 0))
+      .then((file) => {
+        if (!file || typeof file !== 'object' || !Array.isArray(file.records)) return
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+        useDataConsolidationStore.getState().applyTransferHistoryFile(file)
+        if (
+          useDataConsolidationStore.getState().localTransferHistoryDirtyRev === myDirtyRev
+        ) {
+          get().hydrateFromRust(file)
+        }
+      })
+      .catch((error) => {
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+        if (
+          useDataConsolidationStore.getState().localTransferHistoryDirtyRev === myDirtyRev
+        ) {
+          set({ records: prevRecords, tombstones: prevTombstones })
+        }
+        if (!isAppLockedError(error)) {
+          useDataConsolidationStore
+            .getState()
+            .setTransferHistoryError(parseDataStoreErrorCode(error))
+        }
+      })
   },
 
   clear() {
+    const shouldPersist = canWriteRustHistory()
+    if (shouldPersist) {
+      const hState = useDataConsolidationStore.getState().transferHistoryState
+      if (isBlockedLoadState(hState)) {
+        useDataConsolidationStore
+          .getState()
+          .setTransferHistoryError(loadStateToErrorCode(hState))
+        return
+      }
+    }
+    const state = get()
+    const prevRecords = state.records
+    const prevTombstones = state.tombstones
+    const prevClearedAt = state.clearedAt
     const clearedAt = Date.now()
     const records: TransferHistoryRecord[] = []
     const tombstones: TransferHistoryTombstone[] = []
+    useDataConsolidationStore.getState().bumpLocalTransferHistoryDirty()
+    const myDirtyRev = useDataConsolidationStore.getState().localTransferHistoryDirtyRev
     set({ records, tombstones, clearedAt })
-    persistRecords(records)
-    persistTombstones(tombstones)
-    persistClearedAt(clearedAt)
+    if (!shouldPersist) return
+    const epoch = useDataConsolidationStore.getState().lockEpoch
+    void Promise.resolve(transferHistoryClearAll())
+      .then((file) => {
+        if (!file || typeof file !== 'object' || !Array.isArray(file.records)) return
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+        useDataConsolidationStore.getState().applyTransferHistoryFile(file)
+        if (
+          useDataConsolidationStore.getState().localTransferHistoryDirtyRev === myDirtyRev
+        ) {
+          get().hydrateFromRust(file)
+        }
+      })
+      .catch((error) => {
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+        if (
+          useDataConsolidationStore.getState().localTransferHistoryDirtyRev === myDirtyRev
+        ) {
+          set({
+            records: prevRecords,
+            tombstones: prevTombstones,
+            clearedAt: prevClearedAt,
+          })
+        }
+        if (!isAppLockedError(error)) {
+          useDataConsolidationStore
+            .getState()
+            .setTransferHistoryError(parseDataStoreErrorCode(error))
+        }
+      })
   },
 
   setSettings(partial) {
+    const shouldPersist = canWriteRustHistory()
+    if (shouldPersist) {
+      const sState = useDataConsolidationStore.getState().settingsState
+      if (isBlockedLoadState(sState)) {
+        useDataConsolidationStore
+          .getState()
+          .setSettingsError(loadStateToErrorCode(sState))
+        return Promise.resolve(false)
+      }
+    }
     const current = get().settings
+    const prevRecords = get().records
     const settings: TransferHistorySettings = {
       retentionDays: isPositiveInteger(partial.retentionDays)
         ? partial.retentionDays
@@ -515,9 +735,35 @@ export const useTransferHistoryStore = create<TransferHistoryStoreState>()((set,
         ? partial.retentionCount
         : current.retentionCount,
     }
-    const records = pruneRecords(get().records, settings)
+    const records = pruneRecords(prevRecords, settings)
+    useDataConsolidationStore.getState().bumpLocalSettingsDirty()
+    const myDirtyRev = useDataConsolidationStore.getState().localSettingsDirtyRev
     set({ settings, records })
-    persistSettings(settings)
-    persistRecords(records)
+    if (!shouldPersist) return Promise.resolve(true)
+    const epoch = useDataConsolidationStore.getState().lockEpoch
+    return Promise.resolve(
+      settingsPatch({
+        transferHistoryRetentionDays: settings.retentionDays,
+        transferHistoryRetentionCount: settings.retentionCount,
+      }),
+    )
+      .then((file) => {
+        if (!file || typeof file !== 'object') return true
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return false
+        useDataConsolidationStore.getState().applySettingsFile(file, false)
+        return true
+      })
+      .catch((error) => {
+        if (useDataConsolidationStore.getState().lockEpoch !== epoch) return false
+        if (useDataConsolidationStore.getState().localSettingsDirtyRev === myDirtyRev) {
+          set({ settings: current, records: prevRecords })
+        }
+        if (!isAppLockedError(error)) {
+          useDataConsolidationStore
+            .getState()
+            .setSettingsError(parseDataStoreErrorCode(error))
+        }
+        return false
+      })
   },
 }))

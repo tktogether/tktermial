@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
-use super::{shared_doc, write_doc_atomic, SharedDoc, StoreError};
+use super::{
+    ensure_schema_upgrade_backup_locked, shared_doc, write_doc_atomic, SharedDoc, StoreError,
+    StoreStatusSnapshot,
+};
 use crate::model::{Bookmark, Group};
 
 /// 书签存储：与同路径的其他 store 共享同一份内存文档，变更后立即原子落盘。
@@ -12,10 +15,14 @@ use crate::model::{Bookmark, Group};
 /// 所有方法只要求 `&self`（共享文档以 `Mutex` 串行化访问），整体 `Send + Sync`。
 pub struct BookmarkStore {
     path: PathBuf,
-    doc: SharedDoc,
+    pub(super) doc: SharedDoc,
 }
 
 impl BookmarkStore {
+    pub(super) fn from_shared(path: PathBuf, doc: SharedDoc) -> Self {
+        Self { path, doc }
+    }
+
     /// 从 `path` 加载；文件缺失时得到空存储；同进程内同路径重复加载复用同一文档。
     pub fn load(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
@@ -24,9 +31,26 @@ impl BookmarkStore {
         })
     }
 
+    /// 返回当前共享存储状态快照（版本号、只读保护态、备份文件名）。
+    pub fn store_status_snapshot(&self) -> StoreStatusSnapshot {
+        self.doc.lock().expect("store lock poisoned").status_snapshot()
+    }
+
+    /// 显式执行一次 v1 → v2 升级前备份（若需要）；供导入提交在写 `.bak-import-*` 前调用。
+    pub fn ensure_schema_upgrade_backup(&self) -> Result<Option<String>, StoreError> {
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        ensure_schema_upgrade_backup_locked(&self.path, &mut state)?;
+        Ok(state.upgrade_backup_file.clone())
+    }
+
     /// 全部书签，保持插入顺序。
     pub fn list(&self) -> Vec<Bookmark> {
-        self.doc.lock().expect("store lock poisoned").bookmarks.list()
+        self.doc
+            .lock()
+            .expect("store lock poisoned")
+            .doc
+            .bookmarks
+            .list()
     }
 
     /// 新增或按 id 覆盖书签，并立即原子落盘。
@@ -34,11 +58,14 @@ impl BookmarkStore {
     /// 写盘失败时恢复调用前的内存集合：返回 `Err` 即“磁盘与内存均未应用该
     /// 变更”，调用方不得把错误当成“可能已保存”（防幽灵书签）。
     pub fn upsert(&self, b: Bookmark) -> Result<(), StoreError> {
-        let mut doc = self.doc.lock().expect("store lock poisoned");
-        let previous = doc.bookmarks.clone();
-        doc.bookmarks.upsert(b);
-        if let Err(e) = write_doc_atomic(&self.path, &doc) {
-            doc.bookmarks = previous;
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        if state.read_only {
+            return Err(StoreError::ReadOnlyUnsupportedVersion);
+        }
+        let previous = state.doc.bookmarks.clone();
+        state.doc.bookmarks.upsert(b);
+        if let Err(e) = write_doc_atomic(&self.path, &mut state) {
+            state.doc.bookmarks = previous;
             return Err(e);
         }
         Ok(())
@@ -47,11 +74,14 @@ impl BookmarkStore {
     /// 按 id 删除书签并立即原子落盘；id 不存在时为无操作，返回 `Ok`。
     /// 写盘失败时恢复删除前的内存集合（错误语义同 `upsert`）。
     pub fn delete(&self, id: Uuid) -> Result<(), StoreError> {
-        let mut doc = self.doc.lock().expect("store lock poisoned");
-        let previous = doc.bookmarks.clone();
-        doc.bookmarks.delete(id);
-        if let Err(e) = write_doc_atomic(&self.path, &doc) {
-            doc.bookmarks = previous;
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        if state.read_only {
+            return Err(StoreError::ReadOnlyUnsupportedVersion);
+        }
+        let previous = state.doc.bookmarks.clone();
+        state.doc.bookmarks.delete(id);
+        if let Err(e) = write_doc_atomic(&self.path, &mut state) {
+            state.doc.bookmarks = previous;
             return Err(e);
         }
         Ok(())
@@ -64,19 +94,22 @@ impl BookmarkStore {
     /// 语义同 `upsert`：写盘失败时恢复调用前的内存集合并返回 `Err`——
     /// 错误即“引用未被解除”，调用方不得继续删除凭证。无引用时不写盘。
     pub fn clear_credential(&self, credential_id: Uuid) -> Result<usize, StoreError> {
-        let mut doc = self.doc.lock().expect("store lock poisoned");
-        let previous = doc.bookmarks.clone();
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        if state.read_only {
+            return Err(StoreError::ReadOnlyUnsupportedVersion);
+        }
+        let previous = state.doc.bookmarks.clone();
         let mut cleared = 0;
-        for bookmark in doc.bookmarks.items_mut() {
+        for bookmark in state.doc.bookmarks.items_mut() {
             if bookmark.credential_id == Some(credential_id) {
                 bookmark.credential_id = None;
                 cleared += 1;
             }
         }
         if cleared > 0
-            && let Err(e) = write_doc_atomic(&self.path, &doc)
+            && let Err(e) = write_doc_atomic(&self.path, &mut state)
         {
-            doc.bookmarks = previous;
+            state.doc.bookmarks = previous;
             return Err(e);
         }
         Ok(cleared)
@@ -90,19 +123,22 @@ impl BookmarkStore {
     /// 前的内存集合并返回 `Err`——错误即“引用未被解除”，调用方不得继续
     /// 视为清理成功。
     pub fn clear_all_credential_references(&self) -> Result<usize, StoreError> {
-        let mut doc = self.doc.lock().expect("store lock poisoned");
-        let previous = doc.bookmarks.clone();
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        if state.read_only {
+            return Err(StoreError::ReadOnlyUnsupportedVersion);
+        }
+        let previous = state.doc.bookmarks.clone();
         let mut cleared = 0;
-        for bookmark in doc.bookmarks.items_mut() {
+        for bookmark in state.doc.bookmarks.items_mut() {
             if bookmark.credential_id.is_some() {
                 bookmark.credential_id = None;
                 cleared += 1;
             }
         }
         if cleared > 0
-            && let Err(e) = write_doc_atomic(&self.path, &doc)
+            && let Err(e) = write_doc_atomic(&self.path, &mut state)
         {
-            doc.bookmarks = previous;
+            state.doc.bookmarks = previous;
             return Err(e);
         }
         Ok(cleared)
@@ -114,14 +150,23 @@ impl BookmarkStore {
     /// 不会把别处已解除的 `credential_id`（或已变更的分组/名称）写回。
     /// 写盘失败时恢复调用前内存并返回 `Err`。
     pub fn touch_last_connected(&self, id: Uuid, at: u64) -> Result<bool, StoreError> {
-        let mut doc = self.doc.lock().expect("store lock poisoned");
-        let Some(position) = doc.bookmarks.items_mut().iter().position(|b| b.id == id) else {
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        if state.read_only {
+            return Err(StoreError::ReadOnlyUnsupportedVersion);
+        }
+        let Some(position) = state
+            .doc
+            .bookmarks
+            .items_mut()
+            .iter()
+            .position(|b| b.id == id)
+        else {
             return Ok(false);
         };
-        let previous = doc.bookmarks.clone();
-        doc.bookmarks.items_mut()[position].last_connected_at = Some(at);
-        if let Err(e) = write_doc_atomic(&self.path, &doc) {
-            doc.bookmarks = previous;
+        let previous = state.doc.bookmarks.clone();
+        state.doc.bookmarks.items_mut()[position].last_connected_at = Some(at);
+        if let Err(e) = write_doc_atomic(&self.path, &mut state) {
+            state.doc.bookmarks = previous;
             return Err(e);
         }
         Ok(true)
@@ -138,22 +183,47 @@ impl BookmarkStore {
         F: FnOnce(&[Group], &[Bookmark]) -> Result<(Vec<Group>, Vec<Bookmark>), E>,
         E: From<StoreError>,
     {
-        let mut doc = self.doc.lock().expect("store lock poisoned");
-        let (groups_to_upsert, bookmarks_to_upsert) = plan(&doc.groups.vec, &doc.bookmarks.vec)?;
+        self.transact_import_with_backup(plan, || Ok(()))
+    }
+
+    /// 与 [`Self::transact_import`] 相同，但在非空导入确认后严格按顺序执行：
+    /// 1. `ensure_schema_upgrade_backup_locked`（`.bak-schema-*`）；
+    /// 2. `before_write_import_backup`（`.bak-import-*`）；
+    /// 3. 应用双集合变更并 `write_doc_atomic`。
+    ///
+    /// 任一步失败均中止写入且保持内存与磁盘一致。
+    pub fn transact_import_with_backup<E, P, B>(
+        &self,
+        plan: P,
+        before_write_import_backup: B,
+    ) -> Result<(), E>
+    where
+        P: FnOnce(&[Group], &[Bookmark]) -> Result<(Vec<Group>, Vec<Bookmark>), E>,
+        B: FnOnce() -> Result<(), E>,
+        E: From<StoreError>,
+    {
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        if state.read_only {
+            return Err(StoreError::ReadOnlyUnsupportedVersion.into());
+        }
+        let (groups_to_upsert, bookmarks_to_upsert) =
+            plan(&state.doc.groups.vec, &state.doc.bookmarks.vec)?;
         if groups_to_upsert.is_empty() && bookmarks_to_upsert.is_empty() {
             return Ok(());
         }
-        let previous_groups = doc.groups.clone();
-        let previous_bookmarks = doc.bookmarks.clone();
+        ensure_schema_upgrade_backup_locked(&self.path, &mut state)?;
+        before_write_import_backup()?;
+        let previous_groups = state.doc.groups.clone();
+        let previous_bookmarks = state.doc.bookmarks.clone();
         for group in groups_to_upsert {
-            doc.groups.upsert(group);
+            state.doc.groups.upsert(group);
         }
         for bookmark in bookmarks_to_upsert {
-            doc.bookmarks.upsert(bookmark);
+            state.doc.bookmarks.upsert(bookmark);
         }
-        if let Err(e) = write_doc_atomic(&self.path, &doc) {
-            doc.groups = previous_groups;
-            doc.bookmarks = previous_bookmarks;
+        if let Err(e) = write_doc_atomic(&self.path, &mut state) {
+            state.doc.groups = previous_groups;
+            state.doc.bookmarks = previous_bookmarks;
             return Err(e.into());
         }
         Ok(())
@@ -161,8 +231,8 @@ impl BookmarkStore {
 
     /// 将当前共享内存文档整体原子落盘。
     pub fn save(&self) -> Result<(), StoreError> {
-        let doc = self.doc.lock().expect("store lock poisoned");
-        write_doc_atomic(&self.path, &doc)
+        let mut state = self.doc.lock().expect("store lock poisoned");
+        write_doc_atomic(&self.path, &mut state)
     }
 }
 

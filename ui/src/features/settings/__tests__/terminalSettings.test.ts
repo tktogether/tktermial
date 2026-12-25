@@ -126,22 +126,22 @@ describe('损坏与非法持久化值逐字段回退', () => {
 })
 
 describe('setter 持久化与非法值拒绝', () => {
-  it('setFontSize 更新内存并写盘', () => {
+  it('setFontSize 更新内存并仅读-改-写本机 fontSize', () => {
     useTerminalSettingsStore.getState().setFontSize(15)
     expect(useTerminalSettingsStore.getState().settings).toEqual({
       fontSize: 15,
       cursorBlink: true,
     })
-    expect(stored()).toEqual({ fontSize: 15, cursorBlink: true })
+    expect(stored()).toEqual({ fontSize: 15 })
   })
 
   it('setFontSize 接受边界 12 / 18', () => {
     useTerminalSettingsStore.getState().setFontSize(12)
     expect(useTerminalSettingsStore.getState().settings.fontSize).toBe(12)
-    expect(stored()).toEqual({ fontSize: 12, cursorBlink: true })
+    expect(stored()).toEqual({ fontSize: 12 })
     useTerminalSettingsStore.getState().setFontSize(18)
     expect(useTerminalSettingsStore.getState().settings.fontSize).toBe(18)
-    expect(stored()).toEqual({ fontSize: 18, cursorBlink: true })
+    expect(stored()).toEqual({ fontSize: 18 })
   })
 
   it('setFontSize 拒绝非整数/越界/非有限值：内存与写盘均不变', () => {
@@ -151,16 +151,16 @@ describe('setter 持久化与非法值拒绝', () => {
       useTerminalSettingsStore.getState().setFontSize(invalid)
       expect(useTerminalSettingsStore.getState().settings).toBe(before)
     }
-    expect(stored()).toEqual({ fontSize: 16, cursorBlink: true })
+    expect(stored()).toEqual({ fontSize: 16 })
   })
 
-  it('setCursorBlink(false) 更新内存并写盘；非布尔忽略', () => {
+  it('setCursorBlink(false) 更新内存且不反写 localStorage；非布尔忽略', () => {
     useTerminalSettingsStore.getState().setCursorBlink(false)
     expect(useTerminalSettingsStore.getState().settings).toEqual({
       fontSize: 13,
       cursorBlink: false,
     })
-    expect(stored()).toEqual({ fontSize: 13, cursorBlink: false })
+    expect(stored()).toBeNull()
 
     const before = useTerminalSettingsStore.getState().settings
     for (const invalid of ['false', 0, null, undefined]) {
@@ -169,7 +169,7 @@ describe('setter 持久化与非法值拒绝', () => {
         .setCursorBlink(invalid as unknown as boolean)
       expect(useTerminalSettingsStore.getState().settings).toBe(before)
     }
-    expect(stored()).toEqual({ fontSize: 13, cursorBlink: false })
+    expect(stored()).toBeNull()
   })
 
   it('相同值重复设置不产生新对象、不重复写盘', () => {

@@ -64,6 +64,7 @@ import {
   useCursorHighlightSettings,
 } from '../../cursor/cursorHighlightSettings'
 import { useUpdateStore } from '../../update/updateStore'
+import { useDataConsolidationStore } from '../../dataConsolidation/settingsStore'
 import type { UpdateStoreState } from '../../update/updateStore'
 import UpdateDialog from '../../update/UpdateDialog'
 import {
@@ -315,6 +316,7 @@ beforeEach(() => {
       persistenceEnabled: true,
     })
     useWorkspace.setState({ tabs: [], activeTabId: null })
+    useDataConsolidationStore.getState().resetForTest()
     useUpdateStore.setState(useUpdateStore.getInitialState(), true)
     useUpdateSettings.setState({ autoCheck: true, skippedVersion: null })
   })
@@ -346,7 +348,20 @@ describe('默认渲染与分区范围', () => {
     const headings = content
       .getAllByRole('heading', { level: 3 })
       .map((heading) => heading.textContent)
-    expect(headings).toEqual(['外观', '终端', '终端增强', '传输', '窗口', '下载', '历史', '安全', '应用锁', '关于'])
+    expect(headings).toEqual([
+      '外观',
+      '终端',
+      '终端增强',
+      '命令历史',
+      '数据与存储',
+      '传输',
+      '窗口',
+      '下载',
+      '历史',
+      '安全',
+      '应用锁',
+      '关于',
+    ])
     expect(dialog().getAttribute('role')).toBe('dialog')
     expect(dialog().getAttribute('aria-modal')).toBe('true')
     expect(dialog().getAttribute('aria-labelledby')).toBeTruthy()
@@ -512,14 +527,14 @@ describe('外观分区', () => {
     light.focus()
     fireEvent.click(light)
     expect(document.documentElement.getAttribute('data-theme')).toBe('light')
-    expect(window.localStorage.getItem('tk-theme')).toBe('light')
+    expect(window.localStorage.getItem('tk-theme')).toBeNull()
     expect(light.checked).toBe(true)
     expect(document.activeElement).toBe(light)
 
     dark.focus()
     fireEvent.click(dark)
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
-    expect(window.localStorage.getItem('tk-theme')).toBe('dark')
+    expect(window.localStorage.getItem('tk-theme')).toBeNull()
     expect(dark.checked).toBe(true)
     expect(document.activeElement).toBe(dark)
   })
@@ -579,14 +594,14 @@ describe('外观分区：晃动鼠标高亮指针（F4）', () => {
     expect(off.checked).toBe(true)
     expect(on.checked).toBe(false)
     expect(useCursorHighlightSettings.getState().enabled).toBe(false)
-    expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBe('off')
+    expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBeNull()
     expect(document.activeElement).toBe(off)
     expect(off.tabIndex).toBe(0)
     expect(on.tabIndex).toBe(-1)
 
-    // 点击切回开：持久化恢复 on，store 即时生效。
+    // 点击切回开：store 即时生效，不反写 localStorage。
     fireEvent.click(on)
-    expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBe('on')
+    expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBeNull()
     expect(useCursorHighlightSettings.getState().enabled).toBe(true)
     expect(on.checked).toBe(true)
     expect(off.checked).toBe(false)
@@ -602,7 +617,6 @@ describe('终端分区', () => {
     expect(useTerminalSettingsStore.getState().settings.fontSize).toBe(14)
     expect(storedJson('tk-terminal-settings')).toEqual({
       fontSize: 14,
-      cursorBlink: true,
     })
 
     fireEvent.click(screen.getByRole('button', { name: '减小字号' }))
@@ -647,10 +661,7 @@ describe('终端分区', () => {
     const off = terminal.getByRole('radio', { name: '关' }) as HTMLInputElement
     fireEvent.click(off)
     expect(useTerminalSettingsStore.getState().settings.cursorBlink).toBe(false)
-    expect(storedJson('tk-terminal-settings')).toEqual({
-      fontSize: 13,
-      cursorBlink: false,
-    })
+    expect(storedJson('tk-terminal-settings')).toBeNull()
     expect(off.checked).toBe(true)
 
     fireEvent.click(terminal.getByRole('radio', { name: '开' }))
@@ -770,8 +781,6 @@ describe('传输分区', () => {
     expect(useTransferSettingsStore.getState().settings.concurrency).toBe(4)
     expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
       concurrency: 4,
-      bandwidthKBps: 0,
-      verifySha256: false,
     })
   })
 
@@ -942,9 +951,7 @@ describe('带宽限制', () => {
       verifySha256: false,
     })
     expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
-      concurrency: 3,
       bandwidthKBps: 512,
-      verifySha256: false,
     })
     expect(bandwidthInput().value).toBe('512')
     expect(applyButton().disabled).toBe(false)
@@ -1052,7 +1059,6 @@ describe('带宽限制', () => {
     expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
       concurrency: 4,
       bandwidthKBps: 512,
-      verifySha256: false,
     })
   })
 
@@ -1158,11 +1164,7 @@ describe('完成校验', () => {
       bandwidthKBps: 512,
       verifySha256: true,
     })
-    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toEqual({
-      concurrency: 4,
-      bandwidthKBps: 512,
-      verifySha256: true,
-    })
+    expect(storedJson(TRANSFER_SETTINGS_STORAGE_KEY)).toBeNull()
     expect(verifyOn().checked).toBe(true)
     expect(document.activeElement).toBe(verifyOn())
     expect(verifyOn().tabIndex).toBe(0)
@@ -1742,10 +1744,7 @@ describe('历史分区', () => {
       retentionDays: 10,
       retentionCount: 50,
     })
-    expect(storedJson(TRANSFER_HISTORY_SETTINGS_KEY)).toEqual({
-      retentionDays: 10,
-      retentionCount: 50,
-    })
+    expect(storedJson(TRANSFER_HISTORY_SETTINGS_KEY)).toBeNull()
     expect(
       useTransferHistoryStore.getState().records.map((record) => record.historyKey),
     ).toEqual(['recent'])
@@ -1777,6 +1776,32 @@ describe('历史分区', () => {
     expect(history.querySelector('.settings-section-effect')?.textContent).toBe(
       '未保存',
     )
+  })
+
+  it('F1：主窗 Tauri 下 settings_patch 失败时不显示「已保存」并展示告警错误', async () => {
+    ;(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'settings_patch') {
+        throw { code: 'corrupt', message: 'data store file is corrupt' }
+      }
+      return undefined
+    })
+    try {
+      openDialog()
+      const history = section('history')
+      fireEvent.change(within(history).getByLabelText('保留天数'), {
+        target: { value: '15' },
+      })
+      fireEvent.click(within(history).getByTestId('settings-history-save'))
+      const alert = await within(history).findByTestId('settings-history-error')
+      expect(alert.getAttribute('role')).toBe('alert')
+      expect(
+        within(history).getByTestId('settings-history-saved').textContent,
+      ).toBe('')
+      expect(useTransferHistoryStore.getState().settings.retentionDays).toBe(30)
+    } finally {
+      delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+    }
   })
 
   it('恢复默认值只把草稿设为 30/200，不提交；当前值已默认时 aria-disabled', () => {

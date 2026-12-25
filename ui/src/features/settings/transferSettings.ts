@@ -1,23 +1,27 @@
-//! 传输设置 store（F5 Task 5-2 / 5-3a / 5-3b）。
+//! 传输设置 store（F5 Task 5-2 / 5-3a / 5-3b；Phase 1a 字段拆分收口）。
 //!
-//! 键 `tk-transfer-settings`，值 `{concurrency: number, bandwidthKBps: number,
-//! verifySha256: boolean}`；并发默认 3，仅接受 1–5 的整数；带宽默认 0
-//! （不限），仅接受 0 或 64–1_048_576 的整数 KB/s；完成校验默认关闭，
-//! 仅接受布尔值。损坏/越界逐字段回退默认；写盘失败静默但内存生效。
+//! - `concurrency`（1–5 整数）与 `bandwidthKBps`（0 或 64–1_048_576 整数 KB/s）：
+//!   本机专属（设备网络/流量差异），继续存 `localStorage['tk-transfer-settings']`；
+//!   写入采用**读-改-写**，保留原键内其他未知或旧字段，**不再**把内存 `verifySha256` 作为权威源回写。
+//! - `verifySha256`（布尔）：可同步白名单字段，权威源为 Rust `settings.json`；
+//!   主窗口经 `settings_patch({ transferVerifySha256 })` 写入，不再反写 `localStorage`。
 //!
 //! 纪律：
-//! - 并发只调整准入、带宽只调整每块等待、完成校验只影响之后开始/重试的
-//!   尝试：设置页每次变更经 [`applyTransferConcurrency`] /
-//!   [`applyTransferBandwidth`] / [`applyTransferSha256`] 调后端，成功后才
-//!   写入 store；后端拒绝时保持旧值；
-//! - 写盘始终保留全部字段（任一 setter 不丢弃其他字段）；
-//! - 调用用模块级 promise chain（[`invokeChain`]）串行化：App 启动时读取的
-//!   旧值即使晚到，也不会覆盖用户刚改的新值（顺序即用户操作顺序，最终值
-//!   为最后一次成功调用的值）；
+//! - 并发只调整准入、带宽只调整每块等待、完成校验只影响之后开始/重试的尝试：
+//!   设置页每次变更经 [`applyTransferConcurrency`] / [`applyTransferBandwidth`] /
+//!   [`applyTransferSha256`] 调后端，成功后才写入 store；
+//! - 调用用模块级 promise chain（[`invokeChain`]）串行化；
 //! - 不新建 `tk-settings` 大对象。
 
 import { create } from 'zustand'
 import { invoke } from '@tauri-apps/api/core'
+import {
+  isAppLockedError,
+  isMainWindowDataConsolidationAllowed,
+  parseDataStoreErrorCode,
+  settingsPatch,
+} from '../dataConsolidation/api'
+import { useDataConsolidationStore } from '../dataConsolidation/settingsStore'
 
 /** 传输设置持久化键（brief 固定）。 */
 export const TRANSFER_SETTINGS_STORAGE_KEY = 'tk-transfer-settings'
@@ -108,13 +112,20 @@ export function readTransferSettings(): TransferSettings {
   }
 }
 
-/** 写入设置（失败静默：持久化不可用不阻断本会话生效）。 */
-function persistTransferSettings(settings: TransferSettings): void {
+/** 拆分读-改-写本机字段 `concurrency` / `bandwidthKBps`（不覆盖/不回写 `verifySha256`）。 */
+function persistLocalTransferFields(
+  partial: Partial<Pick<TransferSettings, 'concurrency' | 'bandwidthKBps'>>,
+): void {
   try {
-    window.localStorage.setItem(
-      TRANSFER_SETTINGS_STORAGE_KEY,
-      JSON.stringify(settings),
-    )
+    let base: Record<string, unknown> = {}
+    const raw = window.localStorage.getItem(TRANSFER_SETTINGS_STORAGE_KEY)
+    if (raw !== null && raw.trim() !== '') {
+      const parsed: unknown = JSON.parse(raw)
+      if (isRecord(parsed)) base = { ...parsed }
+    }
+    if (partial.concurrency !== undefined) base.concurrency = partial.concurrency
+    if (partial.bandwidthKBps !== undefined) base.bandwidthKBps = partial.bandwidthKBps
+    window.localStorage.setItem(TRANSFER_SETTINGS_STORAGE_KEY, JSON.stringify(base))
   } catch {
     // 持久化不可用不阻断设置生效。
   }
@@ -124,19 +135,21 @@ export interface TransferSettingsStoreState {
   settings: TransferSettings
   /** 重新读取持久化值（测试与外部写入同步用）。 */
   load(): void
+  /** 仅水合 `verifySha256` 内存值（供 Rust 规范存储水合使用，不写盘、不发 IPC）。 */
+  hydrateVerifySha256(verifySha256: boolean): void
   /**
-   * 写入并发值：仅接受 1–5 的整数；非法值无操作，相同值不重复写盘。
-   * 是否允许写入由调用方决定（设置页成功调用后端后才写）。
+   * 写入并发值：仅接受 1–5 的整数；非法值无操作，相同值不重复写盘；
+   * 仅读-改-写本机字段。
    */
   setConcurrency(concurrency: number): void
   /**
    * 写入带宽值：仅接受 0 或 64–1_048_576 的整数 KB/s；非法值无操作，
-   * 相同值不重复写盘。是否允许写入由调用方决定（设置页成功调用后端后才写）。
+   * 相同值不重复写盘；仅读-改-写本机字段。
    */
   setBandwidthKBps(bandwidthKBps: number): void
   /**
-   * 写入完成校验开关：仅接受布尔值；非法值/相同值无操作。是否允许写入由
-   * 调用方决定（设置页成功调用后端后才写）。
+   * 写入完成校验开关：仅接受布尔值；非法值/相同值无操作；
+   * 主窗经 `settings_patch` 写 Rust，不写 localStorage。
    */
   setVerifySha256(verifySha256: boolean): void
 }
@@ -149,31 +162,50 @@ export const useTransferSettingsStore = create<TransferSettingsStoreState>()(
       set({ settings: readTransferSettings() })
     },
 
+    hydrateVerifySha256(verifySha256) {
+      if (typeof verifySha256 !== 'boolean') return
+      if (get().settings.verifySha256 === verifySha256) return
+      set({ settings: { ...get().settings, verifySha256 } })
+    },
+
     setConcurrency(concurrency) {
       if (!isTransferConcurrency(concurrency)) return
       if (get().settings.concurrency === concurrency) return
-      // 保留全部字段：只覆盖并发，不丢弃带宽。
       const settings: TransferSettings = { ...get().settings, concurrency }
       set({ settings })
-      persistTransferSettings(settings)
+      persistLocalTransferFields({ concurrency })
     },
 
     setBandwidthKBps(bandwidthKBps) {
       if (!isTransferBandwidth(bandwidthKBps)) return
       if (get().settings.bandwidthKBps === bandwidthKBps) return
-      // 保留全部字段：只覆盖带宽，不丢弃并发与完成校验。
       const settings: TransferSettings = { ...get().settings, bandwidthKBps }
       set({ settings })
-      persistTransferSettings(settings)
+      persistLocalTransferFields({ bandwidthKBps })
     },
 
     setVerifySha256(verifySha256) {
       if (typeof verifySha256 !== 'boolean') return
       if (get().settings.verifySha256 === verifySha256) return
-      // 保留全部字段：只覆盖完成校验，不丢弃并发与带宽。
+      useDataConsolidationStore.getState().bumpLocalSettingsDirty()
       const settings: TransferSettings = { ...get().settings, verifySha256 }
       set({ settings })
-      persistTransferSettings(settings)
+      if (!isMainWindowDataConsolidationAllowed()) return
+      const epoch = useDataConsolidationStore.getState().lockEpoch
+      void Promise.resolve(settingsPatch({ transferVerifySha256: verifySha256 }))
+        .then((file) => {
+          if (!file || typeof file !== 'object') return
+          if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+          useDataConsolidationStore.getState().applySettingsFile(file, false)
+        })
+        .catch((error) => {
+          if (useDataConsolidationStore.getState().lockEpoch !== epoch) return
+          if (!isAppLockedError(error)) {
+            useDataConsolidationStore
+              .getState()
+              .setSettingsError(parseDataStoreErrorCode(error))
+          }
+        })
     },
   }),
 )

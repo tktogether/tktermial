@@ -1,8 +1,12 @@
-//! 主题系统助手（非组件模块）：Context/hook、持久化读写、documentElement
-//! 应用、xterm 终端主题解析。与 ThemeProvider.tsx（组件文件）分离——
+//! 主题系统助手（非组件模块）：Context/hook、旧版 `localStorage` 只读回退读取、
+//! documentElement 应用、xterm 终端主题解析。与 ThemeProvider.tsx（组件文件）分离——
 //! react-refresh only-export-components 要求组件文件只导出组件
 //! （评审 Important 2；oxlint 对 use* hook 导出同样报警，故 useTheme 亦在
 //! 本模块，评审"留在组件文件"的表述按其"回到基线 1 条"的验证目标修正）。
+//!
+//! Phase 1a 规范存储切换：权威源为 Rust `settings.json`（经 `settings_patch` 写入）。
+//! `applyTheme` 仅更新 `<html data-theme>`，**不再**向 `localStorage['tk-theme']` 反写
+//! （保留原旧键值供回滚与一次性幂等迁移）。
 //!
 //! xterm 适配说明：xterm 的 theme 项不支持 `var()`（xterm 自绘 canvas/DOM，
 //! 直接消费色值），故运行时经 getComputedStyle 读取 CSS 变量；样式未就绪
@@ -44,15 +48,10 @@ export function readStoredTheme(storage: Storage | null): Theme {
   }
 }
 
-/** 应用主题：data-theme 写 documentElement + 持久化（幂等）。
- * localStorage 不可用（隐私模式等）时本会话内仍然生效。 */
+/** 应用主题：仅更新 documentElement 的 data-theme（幂等，不再反写 localStorage）。
+ * 持久化由 ThemeProvider 在主窗通过 Rust `settings_patch({ theme })` 完成。 */
 export function applyTheme(theme: Theme): void {
   document.documentElement.setAttribute('data-theme', theme)
-  try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme)
-  } catch {
-    // 持久化失败不阻断主题生效。
-  }
 }
 
 /** xterm ITheme 的 ANSI 16 色位键名（常规 8 色 + 亮色 8 色）。 */

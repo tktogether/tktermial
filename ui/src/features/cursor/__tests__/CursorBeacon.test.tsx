@@ -583,7 +583,8 @@ describe('CursorBeacon 开关', () => {
     act(() => {
       useCursorHighlightSettings.getState().setEnabled(false)
     })
-    expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBe('off')
+    // Phase 1a：不再反写 localStorage['tk-cursor-highlight']（由 Rust settings.json 承载）。
+    expect(window.localStorage.getItem(CURSOR_HIGHLIGHT_STORAGE_KEY)).toBeNull()
     shakeGesture()
     expect(screen.getByTestId('cursor-beacon-ring').classList.contains('is-active')).toBe(false)
     act(() => {

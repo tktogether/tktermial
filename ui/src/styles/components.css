@@ -6174,3 +6174,152 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .restore-danger-btn:hover:not(:disabled) {
   background: var(--hover-step);
 }
+
+/* —— Phase 1a：命令历史 & 数据与存储分区（仅复用 tokens.css 变量） —— */
+.data-store-notice {
+  margin: 0 0 8px;
+}
+.data-store-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--warn);
+  background: var(--panel);
+  color: var(--warn);
+  font: 12px/1.4 var(--font-ui);
+}
+.data-store-banner-text {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+}
+.data-store-app-banner {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--warn);
+  background: var(--panel);
+  color: var(--warn);
+  font: 12px/1.4 var(--font-ui);
+}
+.data-store-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.data-store-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.data-store-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.data-store-filename {
+  display: block;
+  font: 11px/1.3 var(--font-mono);
+  color: var(--dim-strong);
+  margin-top: 2px;
+}
+.data-store-badge {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font: 11px/1.3 var(--font-ui);
+  white-space: nowrap;
+}
+.data-store-badge.is-ok {
+  border-color: var(--green-text);
+  color: var(--green-text);
+}
+.data-store-badge.is-alert {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.data-store-danger-btn {
+  border-color: var(--danger-text);
+  color: var(--danger-text);
+}
+.data-store-danger-btn:hover:not(:disabled) {
+  background: var(--hover-step);
+}
+.data-store-inline-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.data-store-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font: 12px/1.3 var(--font-ui);
+  color: var(--dim-strong);
+}
+.data-store-number-input {
+  width: 96px;
+}
+.data-store-filter-input {
+  min-width: 160px;
+}
+.data-store-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.data-store-list-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.data-store-entry-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.data-store-entry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.data-store-entry-row:last-child {
+  border-bottom: none;
+}
+.data-store-entry-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.data-store-entry-command {
+  font: 12px/1.4 var(--font-mono);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.data-store-entry-meta {
+  font: 11px/1.3 var(--font-ui);
+  color: var(--dim-strong);
+}
