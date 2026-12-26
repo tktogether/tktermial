@@ -97,6 +97,12 @@
 - **待补测步骤**：
   - [ ] 与 WebDAV 共用的物理桌面项：`sync_replicas.json` 损坏重置后「打开数据目录」人工目视 Explorer 前台聚焦。
 
+### 13. Phase 2c — GitHub 私密 Gist 云端同步与三后端组合物理桌面项
+- 关联报告：[2026-12-26-phase2c-gist-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-26-phase2c-gist-report.md)
+- 已通过部分：隔离真实 WebView2 + **Gist/WebDAV/S3 三后端同场** loopback 验收已闭环全部 **`GI-W1..GI-W8`（8/8 PASS，零产品 Bug，21 张 PNG 独立目视通过）**。
+- **待补测步骤**：
+  - [ ] 与 WebDAV/S3 共用的物理桌面项：`sync_replicas.json` 损坏重置后「打开数据目录」人工目视 Explorer 前台聚焦。
+
 ---
 
 ## 二、外部真实 OpenSSH 主机 B 补测项
@@ -163,6 +169,15 @@
   - [ ] 真实 HTTPS `virtual-hosted-style` / `path-style` SigV4 签名握手、`ListObjectsV2` 分页、`If-None-Match: *` / `If-Match` 非对称支持度验证（含含 `.` bucket 的 TLS 通配证书提示核验）；
   - [ ] 真实 STS 临时 `session_token` 使用/轮换/过期提示与跨区域 `301`/`307` 重定向拒绝提示；
   - [ ] 两台独立物理机通过同一真实 S3 桶双向推拉收敛、零明文抽检与 WebDAV + S3 双副本共存验收。
+
+### 8. Phase 2c — `GI-EXT`（外部真实 HTTPS GitHub Gist API + PAT & 双独立物理机）
+- 关联报告：[2026-12-26-phase2c-gist-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-26-phase2c-gist-report.md)
+- 前置条件：至少一个测试用 GitHub Secret Gist 与最小 `gist` scope Fine-grained/Classic PAT（以及可选 GHES 实例）与两台独立物理机。
+- **当前状态**：`BLOCKED`（无外部真实 GitHub Gist API 账号/PAT 与第二物理机，绝不伪造 PASS）。
+- **待补测步骤**：
+  - [ ] 真实 GitHub REST API `GET`/`PATCH /gists/<id>`、`public: true` 拒绝、`truncated: true` 保护、`If-None-Match`/`304`、`403` rate-limit 与 `422` 映射验证；
+  - [ ] 真实 >1 MiB 多分片包写入与缩包尾片 `null` 清理（确认不影响非 `tk_*` 用户文件）；
+  - [ ] 两台独立物理机通过同一 Secret Gist 完成连续多轮增量推拉收敛、零明文抽检与 WebDAV/S3/Gist 三后端组合矩阵复核。
 
 ---
 

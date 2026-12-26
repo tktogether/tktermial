@@ -103,6 +103,10 @@ pub enum SyncAdapterError {
     ClockSkew,
     #[error("sync adapter: unsupported operation or policy")]
     Unsupported,
+    #[error("sync adapter: public gist rejected")]
+    PublicGistRejected,
+    #[error("sync adapter: payload too large")]
+    PayloadTooLarge,
 }
 
 impl SyncAdapterError {
@@ -119,6 +123,8 @@ impl SyncAdapterError {
             Self::Tls => "tls",
             Self::ClockSkew => "clock_skew",
             Self::Unsupported => "unsupported",
+            Self::PublicGistRejected => "public_gist_rejected",
+            Self::PayloadTooLarge => "payload_too_large",
         }
     }
 }
@@ -422,6 +428,8 @@ mod tests {
             SyncAdapterError::Tls,
             SyncAdapterError::ClockSkew,
             SyncAdapterError::Unsupported,
+            SyncAdapterError::PublicGistRejected,
+            SyncAdapterError::PayloadTooLarge,
         ];
         for err in all_errs {
             assert!(!err.as_code().is_empty());

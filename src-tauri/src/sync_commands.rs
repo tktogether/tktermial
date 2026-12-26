@@ -44,6 +44,7 @@ use tk_core::sync::engine::{
     self, PendingPushItem, PulledRecord, PushedRecordInfo, RemoteSpaceManifestIssue,
     ReplicaOverlapStatus, SyncEngineError, SyncRoundInput, SyncRoundOutput, SyncRunOutcomeStatus,
 };
+use tk_core::sync::gist::{GistAdapter, GistAdapterConfig, run_gist_sync_round};
 use tk_core::sync::merge::{
     CredentialPayload, CredentialPayloadKind, MergeError, MergeInputRecord, MergeOutcome,
     TotpPayload, allowed_resolutions_for, apply_imported_host_owned_credential, merge_record,
@@ -58,9 +59,11 @@ use tk_core::sync::model::{
     decode_manifest_header, encode_base64_standard, encode_manifest_envelope,
 };
 use tk_core::sync::replicas::{
-    ReplicaAuthMode, ReplicaBackendConfig, ReplicaCredentials, ReplicaEntry, ReplicaStoreError,
-    S3ReplicaConfig, SYNC_REPLICAS_FILE_NAME, SyncReplicasLoadState, SyncReplicasStore,
-    WebDavReplicaConfig, default_replica_credential_protector, validate_s3_credential_field,
+    DEFAULT_GITHUB_GIST_API_BASE_URL, GistReplicaConfig, ReplicaAuthMode, ReplicaBackendConfig,
+    ReplicaCredentials, ReplicaEntry, ReplicaStoreError, S3ReplicaConfig, SYNC_REPLICAS_FILE_NAME,
+    SyncReplicasLoadState, SyncReplicasStore, WebDavReplicaConfig,
+    default_replica_credential_protector, validate_gist_id, validate_gist_token,
+    validate_s3_credential_field,
 };
 use tk_core::sync::s3::{
     S3Adapter, S3AdapterConfig, bucket_contains_dot, validate_s3_bucket, validate_s3_region,
@@ -163,6 +166,7 @@ pub enum SyncIpcErrorCode {
     ReplicaNotFound,
     ReplicaKindUnsupported,
     MissingCredentials,
+    PublicGistRejected,
     Aborted,
     Io,
     Internal,
@@ -217,6 +221,7 @@ impl SyncIpcErrorCode {
             Self::ReplicaNotFound => "sync replica not found",
             Self::ReplicaKindUnsupported => "replica kind is not supported in this release",
             Self::MissingCredentials => "credentials are required for the selected auth mode",
+            Self::PublicGistRejected => "public gist is rejected for privacy; use a secret gist",
             Self::Aborted => "sync aborted",
             Self::Io => "sync io error",
             Self::Internal => "sync internal error",
@@ -309,6 +314,8 @@ impl From<SyncAdapterError> for SyncIpcError {
             SyncAdapterError::Tls => SyncIpcErrorCode::Tls,
             SyncAdapterError::ClockSkew => SyncIpcErrorCode::ClockSkew,
             SyncAdapterError::Unsupported => SyncIpcErrorCode::Unsupported,
+            SyncAdapterError::PublicGistRejected => SyncIpcErrorCode::PublicGistRejected,
+            SyncAdapterError::PayloadTooLarge => SyncIpcErrorCode::PayloadTooLarge,
         };
         Self::new(code)
     }
@@ -750,6 +757,8 @@ pub struct SyncReplicaDto {
     pub has_session_token: bool,
     #[serde(default)]
     pub bucket_contains_dot: bool,
+    #[serde(default)]
+    pub gist_id: Option<String>,
     pub fingerprint: String,
     pub last_sync_at_unix_ms: Option<i64>,
     pub last_error_code: Option<String>,
@@ -814,6 +823,10 @@ pub struct SyncReplicaUpsertRequestDto {
     pub session_token: Option<String>,
     #[serde(default)]
     pub clear_session_token: bool,
+    #[serde(default)]
+    pub gist_id: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
 }
 
 impl fmt::Debug for SyncReplicaUpsertRequestDto {
@@ -834,6 +847,8 @@ impl fmt::Debug for SyncReplicaUpsertRequestDto {
             .field("has_secret_access_key", &self.secret_access_key.as_deref().is_some_and(|s| !s.is_empty()))
             .field("has_session_token", &self.session_token.as_deref().is_some_and(|s| !s.is_empty()))
             .field("clear_session_token", &self.clear_session_token)
+            .field("has_gist_id", &self.gist_id.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .field("has_access_token", &self.access_token.as_deref().is_some_and(|s| !s.is_empty()))
             .finish()
     }
 }
@@ -854,6 +869,9 @@ impl Drop for SyncReplicaUpsertRequestDto {
             sk.zeroize();
         }
         if let Some(tok) = &mut self.session_token {
+            tok.zeroize();
+        }
+        if let Some(tok) = &mut self.access_token {
             tok.zeroize();
         }
     }
@@ -892,6 +910,10 @@ pub struct SyncReplicaTestRequestDto {
     pub session_token: Option<String>,
     #[serde(default)]
     pub clear_session_token: bool,
+    #[serde(default)]
+    pub gist_id: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
 }
 
 impl fmt::Debug for SyncReplicaTestRequestDto {
@@ -911,6 +933,8 @@ impl fmt::Debug for SyncReplicaTestRequestDto {
             .field("has_secret_access_key", &self.secret_access_key.as_deref().is_some_and(|s| !s.is_empty()))
             .field("has_session_token", &self.session_token.as_deref().is_some_and(|s| !s.is_empty()))
             .field("clear_session_token", &self.clear_session_token)
+            .field("has_gist_id", &self.gist_id.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .field("has_access_token", &self.access_token.as_deref().is_some_and(|s| !s.is_empty()))
             .finish()
     }
 }
@@ -931,6 +955,9 @@ impl Drop for SyncReplicaTestRequestDto {
             sk.zeroize();
         }
         if let Some(tok) = &mut self.session_token {
+            tok.zeroize();
+        }
+        if let Some(tok) = &mut self.access_token {
             tok.zeroize();
         }
     }
@@ -1029,6 +1056,7 @@ fn replica_entry_to_dto(entry: &ReplicaEntry) -> SyncReplicaDto {
         path_style,
         has_session_token,
         bucket_contains_dot_flag,
+        gist_id,
     ) = match &entry.config {
         ReplicaBackendConfig::WebDav(cfg) => (
             cfg.endpoint_url.clone(),
@@ -1040,6 +1068,7 @@ fn replica_entry_to_dto(entry: &ReplicaEntry) -> SyncReplicaDto {
             false,
             false,
             false,
+            None,
         ),
         ReplicaBackendConfig::S3(cfg) => (
             cfg.endpoint_url.clone(),
@@ -1051,17 +1080,22 @@ fn replica_entry_to_dto(entry: &ReplicaEntry) -> SyncReplicaDto {
             cfg.path_style,
             entry.has_credentials() && cfg.has_session_token,
             bucket_contains_dot(&cfg.bucket),
+            None,
         ),
         ReplicaBackendConfig::Gist(cfg) => (
-            cfg.api_base_url.clone().unwrap_or_default(),
+            cfg.api_base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| String::from(DEFAULT_GITHUB_GIST_API_BASE_URL)),
             String::new(),
             ReplicaAuthMode::None,
-            false,
+            cfg.allow_insecure_http_loopback,
             None,
             None,
             false,
             false,
             false,
+            cfg.gist_id.clone(),
         ),
     };
     SyncReplicaDto {
@@ -1079,6 +1113,7 @@ fn replica_entry_to_dto(entry: &ReplicaEntry) -> SyncReplicaDto {
         path_style,
         has_session_token,
         bucket_contains_dot: bucket_contains_dot_flag,
+        gist_id,
         fingerprint: entry.fingerprint(),
         last_sync_at_unix_ms: entry.last_sync_at_unix_ms,
         last_error_code: entry.last_error_code.clone(),
@@ -1913,6 +1948,7 @@ pub(crate) async fn sync_create_space_impl(
             device_manifest_hashes: BTreeMap::new(),
             known_active_devices: BTreeSet::new(),
             remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
             monotone_revoked_devices: BTreeSet::new(),
             space_etag: None,
             self_manifest_etag: None,
@@ -2048,6 +2084,7 @@ pub(crate) async fn sync_join_space_impl(
             device_manifest_hashes: BTreeMap::new(),
             known_active_devices: BTreeSet::new(),
             remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
             monotone_revoked_devices: BTreeSet::new(),
             space_etag: None,
             self_manifest_etag: None,
@@ -4339,6 +4376,15 @@ fn sanitize_replica_display_name(raw: &str) -> Result<String, SyncIpcError> {
     Ok(trimmed.chars().take(64).collect())
 }
 
+fn normalize_gist_api_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        String::from(DEFAULT_GITHUB_GIST_API_BASE_URL)
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn same_normalized_origin(a: &str, allow_lo_a: bool, b: &str, allow_lo_b: bool) -> bool {
     let Ok((ua, ha, _)) = validate_endpoint_url(a, allow_lo_a) else {
         return false;
@@ -4400,18 +4446,25 @@ pub(crate) async fn sync_replica_upsert_impl(
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
     ensure_sync_not_running(state)?;
-    if !matches!(request.kind, ReplicaKind::WebDav | ReplicaKind::S3) {
+    if !matches!(
+        request.kind,
+        ReplicaKind::WebDav | ReplicaKind::S3 | ReplicaKind::Gist
+    ) {
         return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
     }
     let kind = request.kind;
     let display_name = sanitize_replica_display_name(&request.display_name)?;
     let endpoint_url = request.endpoint_url.trim().to_string();
-    let path_prefix = normalize_path_prefix(&request.path_prefix)?;
+    let path_prefix = if kind == ReplicaKind::Gist {
+        String::new()
+    } else {
+        normalize_path_prefix(&request.path_prefix)?
+    };
     let allow_insecure_http_loopback = request.allow_insecure_http_loopback;
     let enabled = request.enabled;
     let req_id = request.id.clone().filter(|s| !s.trim().is_empty());
 
-    // 严格按 request.kind 分支校验与提取凭据（严禁 S3 走 auth_mode == None 分支！）。
+    // 严格按 request.kind 分支校验与提取凭据（严禁 S3 / Gist 走 auth_mode == None 分支！）。
     enum PreparedUpsertBackend {
         WebDav {
             auth_mode: ReplicaAuthMode,
@@ -4422,6 +4475,11 @@ pub(crate) async fn sync_replica_upsert_impl(
             bucket: String,
             path_style: bool,
             extracted: ExtractedS3Credentials,
+        },
+        Gist {
+            api_base_url: String,
+            gist_id: String,
+            provided_token: Option<Zeroizing<String>>,
         },
     }
 
@@ -4475,7 +4533,25 @@ pub(crate) async fn sync_replica_upsert_impl(
                 extracted,
             }
         }
-        ReplicaKind::Gist | ReplicaKind::Lan => {
+        ReplicaKind::Gist => {
+            let api_base_url = normalize_gist_api_base_url(&endpoint_url);
+            let _ = validate_endpoint_url(&api_base_url, allow_insecure_http_loopback)?;
+            let raw_gist_id = request.gist_id.as_deref().unwrap_or("");
+            let gist_id = validate_gist_id(raw_gist_id)?;
+            let provided_token = match request.access_token.as_deref() {
+                Some(raw) if !raw.is_empty() => {
+                    validate_gist_token(raw)?;
+                    Some(Zeroizing::new(raw.to_string()))
+                }
+                _ => None,
+            };
+            PreparedUpsertBackend::Gist {
+                api_base_url,
+                gist_id,
+                provided_token,
+            }
+        }
+        ReplicaKind::Lan => {
             return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
         }
     };
@@ -4668,6 +4744,64 @@ pub(crate) async fn sync_replica_upsert_impl(
                             reset_replica_state_id = Some(entry.id.clone());
                         }
                     }
+                    PreparedUpsertBackend::Gist {
+                        api_base_url,
+                        gist_id,
+                        provided_token,
+                    } => {
+                        let (old_api_base, old_gist_id, old_allow_lo) = match &entry.config {
+                            ReplicaBackendConfig::Gist(g) => (
+                                g.api_base_url
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(DEFAULT_GITHUB_GIST_API_BASE_URL),
+                                g.gist_id.as_deref().unwrap_or(""),
+                                g.allow_insecure_http_loopback,
+                            ),
+                            _ => (DEFAULT_GITHUB_GIST_API_BASE_URL, "", false),
+                        };
+                        let origin_changed = !same_normalized_origin(
+                            old_api_base,
+                            old_allow_lo,
+                            &api_base_url,
+                            allow_insecure_http_loopback,
+                        );
+                        let gist_id_changed = !old_gist_id.eq_ignore_ascii_case(&gist_id);
+                        let allow_lo_changed = old_allow_lo != allow_insecure_http_loopback;
+                        let cred_scope_changed =
+                            origin_changed || gist_id_changed || allow_lo_changed;
+                        let target_changed = cred_scope_changed
+                            || old_api_base.trim_end_matches('/')
+                                != api_base_url.trim_end_matches('/');
+
+                        // F-4: 换 origin / 换 gist_id / 换 allow_insecure_http_loopback 任一变更
+                        // 且未提供新 PAT，严禁解封/外发/保留旧 DPAPI PAT！
+                        if cred_scope_changed && provided_token.is_none() {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        }
+
+                        let replacement_creds =
+                            provided_token.map(|tok| ReplicaCredentials::Gist { access_token: tok });
+
+                        entry.display_name = display_name;
+                        entry.enabled = enabled;
+                        entry.config = ReplicaBackendConfig::Gist(GistReplicaConfig {
+                            gist_id: Some(gist_id),
+                            api_base_url: Some(api_base_url),
+                            allow_insecure_http_loopback,
+                        });
+                        entry.apply_credentials_update(
+                            replacement_creds.as_ref(),
+                            protector.as_ref(),
+                        )?;
+                        drop(replacement_creds);
+                        if !entry.has_credentials() {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        }
+                        if target_changed {
+                            reset_replica_state_id = Some(entry.id.clone());
+                        }
+                    }
                 }
                 entry.updated_at_unix_ms = now;
                 replica_entry_to_dto(entry)
@@ -4733,6 +4867,35 @@ pub(crate) async fn sync_replica_upsert_impl(
                         };
                         e.apply_credentials_update(Some(&full_creds), protector.as_ref())?;
                         drop(full_creds);
+                        e
+                    }
+                    PreparedUpsertBackend::Gist {
+                        api_base_url,
+                        gist_id,
+                        provided_token,
+                    } => {
+                        let Some(tok) = provided_token else {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        };
+                        let creds = ReplicaCredentials::Gist { access_token: tok };
+                        let mut e = ReplicaEntry {
+                            id: SyncReplicasStore::new_replica_id(),
+                            display_name,
+                            enabled,
+                            config: ReplicaBackendConfig::Gist(GistReplicaConfig {
+                                gist_id: Some(gist_id),
+                                api_base_url: Some(api_base_url),
+                                allow_insecure_http_loopback,
+                            }),
+                            sealed_credentials_b64: None,
+                            last_sync_at_unix_ms: None,
+                            last_error_code: None,
+                            last_capabilities: None,
+                            created_at_unix_ms: now,
+                            updated_at_unix_ms: now,
+                        };
+                        e.apply_credentials_update(Some(&creds), protector.as_ref())?;
+                        drop(creds);
                         e
                     }
                 };
@@ -4894,6 +5057,15 @@ pub(crate) async fn sync_replica_test_connection_impl(
         .as_deref()
         .map(|s| Zeroizing::new(s.to_string()));
     let inline_clear_tok = request.clear_session_token;
+    let inline_gist_id = request
+        .gist_id
+        .clone()
+        .filter(|s| !s.trim().is_empty());
+    let inline_access_token = request
+        .access_token
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| Zeroizing::new(s.to_string()));
     drop(request);
 
     // 仅短持 sync_lock 读取并解封配置，网络探测完全在锁外执行！
@@ -4914,7 +5086,7 @@ pub(crate) async fn sync_replica_test_connection_impl(
             let saved_entry = if let Some(ref rid) = req_replica_id {
                 let store = SyncReplicasStore::load_or_default_strict(&rep_path)?;
                 let found = store.replicas.into_iter().find(|r| r.id == *rid);
-                if found.is_none() && inline_endpoint.is_none() {
+                if found.is_none() && inline_endpoint.is_none() && inline_gist_id.is_none() {
                     return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaNotFound));
                 }
                 found
@@ -5171,7 +5343,83 @@ pub(crate) async fn sync_replica_test_connection_impl(
                         }))
                     }
                 }
-                ReplicaKind::Gist | ReplicaKind::Lan => {
+                ReplicaKind::Gist => {
+                    if let Some(ref tok) = inline_access_token {
+                        validate_gist_token(tok)?;
+                    }
+                    let saved_gist = saved_entry.as_ref().and_then(|e| match &e.config {
+                        ReplicaBackendConfig::Gist(g) => Some(g),
+                        _ => None,
+                    });
+                    // F-4: 无论 request.endpoint_url 是否为 None，先归一化有效 api_base_url、
+                    // 有效 gist_id（ignore ASCII case）与有效 allow_insecure_http_loopback，
+                    // 与已存配置全量比对；任一变更且未提供新 access_token 一律返 MissingCredentials
+                    //（零解封 / 零外发）！
+                    let eff_api_base = inline_endpoint
+                        .as_deref()
+                        .map(normalize_gist_api_base_url)
+                        .or_else(|| {
+                            saved_gist
+                                .and_then(|g| g.api_base_url.as_deref())
+                                .map(normalize_gist_api_base_url)
+                        })
+                        .unwrap_or_else(|| String::from(DEFAULT_GITHUB_GIST_API_BASE_URL));
+                    let eff_allow_lo = inline_allow_loopback
+                        .or_else(|| saved_gist.map(|g| g.allow_insecure_http_loopback))
+                        .unwrap_or(false);
+                    let raw_eff_gist_id = inline_gist_id
+                        .as_deref()
+                        .or_else(|| saved_gist.and_then(|g| g.gist_id.as_deref()))
+                        .unwrap_or("");
+                    let eff_gist_id = validate_gist_id(raw_eff_gist_id)?;
+
+                    let access_token = if let Some(tok) = inline_access_token {
+                        tok
+                    } else if let Some(ref entry) = saved_entry {
+                        let ReplicaBackendConfig::Gist(ref saved) = entry.config else {
+                            return Err(SyncIpcError::new(
+                                SyncIpcErrorCode::ReplicaKindUnsupported,
+                            ));
+                        };
+                        let old_api_base = saved
+                            .api_base_url
+                            .as_deref()
+                            .map(normalize_gist_api_base_url)
+                            .unwrap_or_else(|| String::from(DEFAULT_GITHUB_GIST_API_BASE_URL));
+                        let old_gist_id = saved.gist_id.as_deref().unwrap_or("");
+                        let old_allow_lo = saved.allow_insecure_http_loopback;
+                        let same_origin = same_normalized_origin(
+                            &old_api_base,
+                            old_allow_lo,
+                            &eff_api_base,
+                            eff_allow_lo,
+                        );
+                        let same_gist_id = old_gist_id.eq_ignore_ascii_case(&eff_gist_id);
+                        let same_allow_lo = old_allow_lo == eff_allow_lo;
+                        if !same_origin || !same_gist_id || !same_allow_lo {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        }
+                        let Some(ReplicaCredentials::Gist { access_token }) =
+                            entry.unseal_credentials(protector.as_ref())?
+                        else {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        };
+                        access_token
+                    } else {
+                        return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                    };
+
+                    Ok(PreparedReplicaAdapterConfig::Gist(GistAdapterConfig {
+                        replica_id: req_replica_id.unwrap_or_else(|| String::from("probe")),
+                        gist_id: eff_gist_id,
+                        api_base_url: Some(eff_api_base),
+                        space_id,
+                        access_token,
+                        allow_insecure_http_loopback: eff_allow_lo,
+                        request_timeout: Some(Duration::from_secs(15)),
+                    }))
+                }
+                ReplicaKind::Lan => {
                     Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported))
                 }
             }
@@ -5184,25 +5432,48 @@ pub(crate) async fn sync_replica_test_connection_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
-    let adapter: Box<dyn SyncReplicaAdapter> = match build_replica_adapter(adapter_cfg).await {
-        Ok(a) => a,
-        Err(err) => {
+    let probe = match adapter_cfg {
+        PreparedReplicaAdapterConfig::Gist(gist_cfg) => {
+            let adapter = match GistAdapter::new(gist_cfg).await {
+                Ok(a) => a,
+                Err(err) => {
+                    state
+                        .ensure_unlocked()
+                        .map_err(|_| SyncIpcError::app_locked())?;
+                    return Ok(SyncReplicaProbeDto {
+                        reachable: false,
+                        has_space_manifest: false,
+                        capabilities: None,
+                        error_code: Some(err.as_code().to_string()),
+                    });
+                }
+            };
             state
                 .ensure_unlocked()
                 .map_err(|_| SyncIpcError::app_locked())?;
-            return Ok(SyncReplicaProbeDto {
-                reachable: false,
-                has_space_manifest: false,
-                capabilities: None,
-                error_code: Some(err.as_code().to_string()),
-            });
+            adapter.test_connection().await
+        }
+        other => {
+            let adapter: Box<dyn SyncReplicaAdapter> = match build_replica_adapter(other).await {
+                Ok(a) => a,
+                Err(err) => {
+                    state
+                        .ensure_unlocked()
+                        .map_err(|_| SyncIpcError::app_locked())?;
+                    return Ok(SyncReplicaProbeDto {
+                        reachable: false,
+                        has_space_manifest: false,
+                        capabilities: None,
+                        error_code: Some(err.as_code().to_string()),
+                    });
+                }
+            };
+            state
+                .ensure_unlocked()
+                .map_err(|_| SyncIpcError::app_locked())?;
+            adapter.test_connection().await
         }
     };
-    state
-        .ensure_unlocked()
-        .map_err(|_| SyncIpcError::app_locked())?;
-
-    let probe = adapter.test_connection().await;
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
@@ -5315,6 +5586,7 @@ pub(crate) async fn sync_replicas_reset_corrupt_impl(
 pub(crate) enum PreparedReplicaAdapterConfig {
     WebDav(WebDavAdapterConfig),
     S3(S3AdapterConfig),
+    Gist(GistAdapterConfig),
 }
 
 impl PreparedReplicaAdapterConfig {
@@ -5323,6 +5595,7 @@ impl PreparedReplicaAdapterConfig {
         match self {
             Self::WebDav(cfg) => &cfg.replica_id,
             Self::S3(cfg) => &cfg.replica_id,
+            Self::Gist(cfg) => &cfg.replica_id,
         }
     }
 }
@@ -5339,6 +5612,8 @@ async fn build_replica_adapter(
             let adapter = S3Adapter::new(s3).await?;
             Ok(Box::new(adapter) as Box<dyn SyncReplicaAdapter>)
         }
+        // Gist 为包级分片适配器，通过 GistAdapter::new + run_gist_sync_round 直调。
+        PreparedReplicaAdapterConfig::Gist(_) => Err(SyncAdapterError::Unsupported),
     }
 }
 
@@ -5410,6 +5685,9 @@ struct PhaseASnapshot {
     local_fingerprints: DeviceReplicaFingerprints,
     existing_records: BTreeMap<RecordId, LocalRecordMeta>,
     pending_pushes: Vec<PendingPushItem>,
+    /// 仅当本轮包含启用的 Gist 副本时携带（经 `should_hold_back_setting` `I-1` 过滤）；WebDAV/S3 传 `None`。
+    full_live_fallback: Option<Vec<engine::LocalLiveRecord>>,
+    has_indexed_live_credentials: bool,
     vault_locked: bool,
     targets: Vec<PreparedReplicaTarget>,
     paused: bool,
@@ -5520,13 +5798,19 @@ where
             }
             false
         };
+        let held_back_setting_ids: BTreeSet<RecordId> = live_snap
+            .records
+            .iter()
+            .filter(|rec| should_hold_back_setting(rec))
+            .map(|rec| rec.id.clone())
+            .collect();
         let mut next_counter = idx.lamport_clock;
         let now_ms = now_unix_ms_i64();
         let mut pending_pushes = Vec::with_capacity(
             diff_plan.to_upsert.len() + diff_plan.to_tombstone.len(),
         );
         for rec in diff_plan.to_upsert {
-            if should_hold_back_setting(&rec) {
+            if held_back_setting_ids.contains(&rec.id) {
                 continue;
             }
             next_counter = next_counter.saturating_add(1);
@@ -5629,9 +5913,63 @@ where
                         }),
                     });
                 }
-                ReplicaBackendConfig::Gist(_) => {}
+                ReplicaBackendConfig::Gist(gist) => {
+                    all_enabled_replica_ids.insert(entry.id.clone());
+                    if let Some(ref wanted) = filter_id
+                        && entry.id != *wanted
+                    {
+                        continue;
+                    }
+                    let gist_id = gist
+                        .gist_id
+                        .as_deref()
+                        .map(validate_gist_id)
+                        .transpose()?
+                        .ok_or_else(|| SyncIpcError::new(SyncIpcErrorCode::InvalidInput))?;
+                    let Some(ReplicaCredentials::Gist { access_token }) =
+                        entry.unseal_credentials(protector.as_ref())?
+                    else {
+                        return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                    };
+                    let api_base_url = gist
+                        .api_base_url
+                        .as_deref()
+                        .map(normalize_gist_api_base_url)
+                        .unwrap_or_else(|| String::from(DEFAULT_GITHUB_GIST_API_BASE_URL));
+                    targets.push(PreparedReplicaTarget {
+                        entry_id: entry.id.clone(),
+                        kind: entry.kind(),
+                        config: PreparedReplicaAdapterConfig::Gist(GistAdapterConfig {
+                            replica_id: entry.id.clone(),
+                            gist_id,
+                            api_base_url: Some(api_base_url),
+                            space_id: idx.space_id,
+                            access_token,
+                            allow_insecure_http_loopback: gist.allow_insecure_http_loopback,
+                            request_timeout: None,
+                        }),
+                    });
+                }
             }
         }
+
+        let has_gist_target = targets.iter().any(|t| t.kind == ReplicaKind::Gist);
+        let full_live_fallback = if has_gist_target {
+            Some(
+                live_snap
+                    .records
+                    .into_iter()
+                    .filter(|rec| !held_back_setting_ids.contains(&rec.id))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        let has_indexed_live_credentials = idx
+            .records
+            .values()
+            .any(|meta| meta.kind == RecordKind::Credential && !meta.deleted);
 
         let root_key = unseal_root_key_for_epoch(&idx, idx.key_epoch)?;
         let mut previous_root_keys = BTreeMap::new();
@@ -5671,6 +6009,8 @@ where
             local_fingerprints: store.local_fingerprints(),
             existing_records: idx.records,
             pending_pushes,
+            full_live_fallback,
+            has_indexed_live_credentials,
             vault_locked,
             targets,
             paused: store.paused,
@@ -5747,33 +6087,6 @@ where
                 SyncIpcErrorCode::Aborted
             }));
         }
-        let adapter = match build_adapter(target.config).await {
-            Ok(a) => a,
-            Err(err) => {
-                let code = err.as_code();
-                let summary = format!(
-                    "sync_run replica_kind={} status=failed pushed=0 pulled=0 failed=1 error_code={code} elapsed_ms=0",
-                    target.kind.as_str()
-                );
-                replica_results.push(SyncReplicaRunSummaryDto {
-                    replica_id: target.entry_id.clone(),
-                    kind: target.kind,
-                    status: SyncRunOutcomeStatus::Failed,
-                    pushed_count: 0,
-                    pulled_count: 0,
-                    failed_count: 1,
-                    missing_or_corrupt_count: 0,
-                    missing_device_count: 0,
-                    uncommitted_uploaded_count: 0,
-                    manifest_uploaded: false,
-                    error_code: Some(code.to_string()),
-                    remote_space_issue: RemoteSpaceManifestIssue::None,
-                    redacted_summary: summary,
-                });
-                continue;
-            }
-        };
-
         let rep_state = phase_a
             .replica_states
             .get(&target.entry_id)
@@ -5794,31 +6107,172 @@ where
                 }
             });
 
-        let input = SyncRoundInput {
-            space_id: phase_a.epoch.space_id,
-            device_id: phase_a.epoch.device_id,
-            device_display_name: phase_a.device_display_name.clone(),
-            key_epoch: phase_a.epoch.key_epoch,
-            root_key: *phase_a.root_key,
-            previous_root_keys: prev_root_raw.clone(),
-            device_keypair: &phase_a.device_keypair,
-            manifest: cur_manifest.clone(),
-            self_manifest_seq: rep_state.self_manifest_seq,
-            device_manifest_seqs: rep_state.device_manifest_seqs,
-            device_manifest_hashes: rep_state.device_manifest_hashes,
-            known_active_devices: rep_state.known_active_devices,
-            monotone_revoked_devices: cur_monotone_revoked.clone(),
-            space_etag: rep_state.space_etag,
-            self_manifest_etag: rep_state.self_manifest_etag,
-            local_fingerprints: phase_a.local_fingerprints.clone(),
-            existing_records: phase_a.existing_records.clone(),
-            pending_pushes: phase_a.pending_pushes.clone(),
-            vault_locked: phase_a.vault_locked,
-            explicit_local_credential_sync: None,
-            now_unix_ms: now_unix_ms_i64(),
+        let out = match target.config {
+            PreparedReplicaAdapterConfig::Gist(gist_cfg) => {
+                if phase_a.vault_locked
+                    && phase_a.epoch.credential_sync_enabled
+                    && phase_a.has_indexed_live_credentials
+                    && rep_state.self_manifest_seq == 0
+                {
+                    // [I-1] 方案 A fail-closed：已有已索引历史凭证且 Gist 尚未建立本地已知首包时，
+                    // 锁库态拒调 run_gist_sync_round（0 PATCH），防建立缺凭证首包或误覆写远端包；
+                    // 解锁重同步后 full_live_fallback 将携带全部未删除凭证建包。
+                    let summary = String::from(
+                        "sync_run replica_kind=gist status=vault_locked pushed=0 pulled=0 failed=0 error_code=vault_locked elapsed_ms=0",
+                    );
+                    replica_results.push(SyncReplicaRunSummaryDto {
+                        replica_id: target.entry_id.clone(),
+                        kind: target.kind,
+                        status: SyncRunOutcomeStatus::VaultLocked,
+                        pushed_count: 0,
+                        pulled_count: 0,
+                        failed_count: 0,
+                        missing_or_corrupt_count: 0,
+                        missing_device_count: 0,
+                        uncommitted_uploaded_count: 0,
+                        manifest_uploaded: false,
+                        error_code: Some(String::from("vault_locked")),
+                        remote_space_issue: RemoteSpaceManifestIssue::None,
+                        redacted_summary: summary.clone(),
+                    });
+                    round_outputs.push((
+                        target.entry_id,
+                        target.kind,
+                        SyncRoundOutput {
+                            status: SyncRunOutcomeStatus::VaultLocked,
+                            error_code: Some("vault_locked"),
+                            remote_space_issue: RemoteSpaceManifestIssue::None,
+                            manifest: cur_manifest.clone(),
+                            space_etag: rep_state.space_etag,
+                            self_manifest_seq: rep_state.self_manifest_seq,
+                            self_manifest_etag: rep_state.self_manifest_etag,
+                            manifest_uploaded: false,
+                            uncommitted_uploaded_count: 0,
+                            device_manifest_seqs: rep_state.device_manifest_seqs,
+                            device_manifest_hashes: rep_state.device_manifest_hashes,
+                            known_active_devices: rep_state.known_active_devices,
+                            monotone_revoked_devices: cur_monotone_revoked.clone(),
+                            remote_device_fingerprints: BTreeMap::new(),
+                            remote_device_fingerprints_updated_at: BTreeMap::new(),
+                            pushed: Vec::new(),
+                            pulled: Vec::new(),
+                            missing_or_corrupt_count: 0,
+                            missing_device_count: 0,
+                            failed_count: 0,
+                            vault_locked_skipped_credentials: true,
+                            credential_sync_remote_override: false,
+                            overlap_status: ReplicaOverlapStatus::Ok,
+                            redacted_summary: summary,
+                        },
+                    ));
+                    continue;
+                }
+                let gist_adapter = match GistAdapter::new(gist_cfg).await {
+                    Ok(a) => a,
+                    Err(err) => {
+                        let code = err.as_code();
+                        let summary = format!(
+                            "sync_run replica_kind={} status=failed pushed=0 pulled=0 failed=1 error_code={code} elapsed_ms=0",
+                            target.kind.as_str()
+                        );
+                        replica_results.push(SyncReplicaRunSummaryDto {
+                            replica_id: target.entry_id.clone(),
+                            kind: target.kind,
+                            status: SyncRunOutcomeStatus::Failed,
+                            pushed_count: 0,
+                            pulled_count: 0,
+                            failed_count: 1,
+                            missing_or_corrupt_count: 0,
+                            missing_device_count: 0,
+                            uncommitted_uploaded_count: 0,
+                            manifest_uploaded: false,
+                            error_code: Some(code.to_string()),
+                            remote_space_issue: RemoteSpaceManifestIssue::None,
+                            redacted_summary: summary,
+                        });
+                        continue;
+                    }
+                };
+                let input = SyncRoundInput {
+                    space_id: phase_a.epoch.space_id,
+                    device_id: phase_a.epoch.device_id,
+                    device_display_name: phase_a.device_display_name.clone(),
+                    key_epoch: phase_a.epoch.key_epoch,
+                    root_key: *phase_a.root_key,
+                    previous_root_keys: prev_root_raw.clone(),
+                    device_keypair: &phase_a.device_keypair,
+                    manifest: cur_manifest.clone(),
+                    self_manifest_seq: rep_state.self_manifest_seq,
+                    device_manifest_seqs: rep_state.device_manifest_seqs,
+                    device_manifest_hashes: rep_state.device_manifest_hashes,
+                    known_active_devices: rep_state.known_active_devices,
+                    monotone_revoked_devices: cur_monotone_revoked.clone(),
+                    space_etag: rep_state.space_etag,
+                    self_manifest_etag: rep_state.self_manifest_etag,
+                    local_fingerprints: phase_a.local_fingerprints.clone(),
+                    existing_records: phase_a.existing_records.clone(),
+                    pending_pushes: phase_a.pending_pushes.clone(),
+                    full_live_fallback: phase_a.full_live_fallback.as_deref(),
+                    vault_locked: phase_a.vault_locked,
+                    explicit_local_credential_sync: None,
+                    now_unix_ms: now_unix_ms_i64(),
+                };
+                run_gist_sync_round(&gist_adapter, input, is_aborted).await
+            }
+            other => {
+                let adapter = match build_adapter(other).await {
+                    Ok(a) => a,
+                    Err(err) => {
+                        let code = err.as_code();
+                        let summary = format!(
+                            "sync_run replica_kind={} status=failed pushed=0 pulled=0 failed=1 error_code={code} elapsed_ms=0",
+                            target.kind.as_str()
+                        );
+                        replica_results.push(SyncReplicaRunSummaryDto {
+                            replica_id: target.entry_id.clone(),
+                            kind: target.kind,
+                            status: SyncRunOutcomeStatus::Failed,
+                            pushed_count: 0,
+                            pulled_count: 0,
+                            failed_count: 1,
+                            missing_or_corrupt_count: 0,
+                            missing_device_count: 0,
+                            uncommitted_uploaded_count: 0,
+                            manifest_uploaded: false,
+                            error_code: Some(code.to_string()),
+                            remote_space_issue: RemoteSpaceManifestIssue::None,
+                            redacted_summary: summary,
+                        });
+                        continue;
+                    }
+                };
+                let input = SyncRoundInput {
+                    space_id: phase_a.epoch.space_id,
+                    device_id: phase_a.epoch.device_id,
+                    device_display_name: phase_a.device_display_name.clone(),
+                    key_epoch: phase_a.epoch.key_epoch,
+                    root_key: *phase_a.root_key,
+                    previous_root_keys: prev_root_raw.clone(),
+                    device_keypair: &phase_a.device_keypair,
+                    manifest: cur_manifest.clone(),
+                    self_manifest_seq: rep_state.self_manifest_seq,
+                    device_manifest_seqs: rep_state.device_manifest_seqs,
+                    device_manifest_hashes: rep_state.device_manifest_hashes,
+                    known_active_devices: rep_state.known_active_devices,
+                    monotone_revoked_devices: cur_monotone_revoked.clone(),
+                    space_etag: rep_state.space_etag,
+                    self_manifest_etag: rep_state.self_manifest_etag,
+                    local_fingerprints: phase_a.local_fingerprints.clone(),
+                    existing_records: phase_a.existing_records.clone(),
+                    pending_pushes: phase_a.pending_pushes.clone(),
+                    full_live_fallback: None,
+                    vault_locked: phase_a.vault_locked,
+                    explicit_local_credential_sync: None,
+                    now_unix_ms: now_unix_ms_i64(),
+                };
+                engine::run_replica_sync_round(adapter.as_ref(), input, is_aborted).await
+            }
         };
-
-        let out = engine::run_replica_sync_round(adapter.as_ref(), input, is_aborted).await;
         cur_monotone_revoked.extend(out.monotone_revoked_devices.iter().copied());
         if out.status != SyncRunOutcomeStatus::Failed
             && out.status != SyncRunOutcomeStatus::Aborted
@@ -5946,7 +6400,6 @@ where
             let mut credential_sync_remote_override = false;
             let mut remote_space_issue = RemoteSpaceManifestIssue::None;
             let mut last_error_code: Option<String> = None;
-            let mut overlap_status = ReplicaOverlapStatus::Ok;
             let mut any_success = false;
             let mut any_partial = false;
             let mut any_aborted = false;
@@ -5973,7 +6426,6 @@ where
                 missing_device_total =
                     missing_device_total.saturating_add(out.missing_device_count);
                 failed_total = failed_total.saturating_add(out.failed_count);
-                overlap_status = out.overlap_status;
 
                 match out.status {
                     SyncRunOutcomeStatus::Success => any_success = true,
@@ -6001,8 +6453,19 @@ where
                 }
                 idx.known_active_devices
                     .extend(out.known_active_devices.iter().copied());
+                // F-5: 严格按 updated_at_unix_ms > cur_ts 更新远端指纹（304 空映射与同时间戳绝不震荡覆盖！）。
                 for (d, fps) in out.remote_device_fingerprints {
-                    idx.remote_device_fingerprints.insert(d, fps);
+                    let incoming_ts = out
+                        .remote_device_fingerprints_updated_at
+                        .get(&d)
+                        .copied()
+                        .unwrap_or(0);
+                    let cur_ts = idx.remote_device_fingerprints_updated_at.get(&d).copied();
+                    if cur_ts.is_none_or(|prev| incoming_ts > prev) {
+                        idx.remote_device_fingerprints.insert(d, fps);
+                        idx.remote_device_fingerprints_updated_at
+                            .insert(d, incoming_ts);
+                    }
                 }
                 if out.status != SyncRunOutcomeStatus::Failed
                     && out.status != SyncRunOutcomeStatus::Aborted
@@ -6931,7 +7394,7 @@ where
                 }
             }
 
-            // C-1 + I-1：仅当本轮及全部启用的 WebDAV 副本均已通过 manifest_uploaded=true 确认提交
+            // C-1 + I-1：仅当本轮及全部启用的副本（WebDAV/S3/Gist）均已通过 manifest_uploaded=true 确认提交
             // 且仍匹配当前 live `(content_hash, deleted)` 时，才从全局 dirty_queue 移除并推进 idx.records；
             // 按记录 ID 去重计数，杜绝双副本虚报。
             let mut committed_pushed_ids: BTreeSet<RecordId> = BTreeSet::new();
@@ -7000,6 +7463,8 @@ where
                 SyncSchedulerStatusDto::Idle
             };
 
+            // F-5: 统一在 Phase C 收口后计算 overlap_status，与 sync_replicas_list 100% 一致！
+            let overlap_status = compute_overlap_from_store_and_index(&store, Some(&idx));
             idx.last_sync_error = last_error_code.clone();
             idx.save_atomic(&idx_path)?;
             // I-5：显式上报 sync_replicas.json 持久化错误，严禁静默吞错。
@@ -8169,6 +8634,7 @@ mod tests {
             device_manifest_hashes: BTreeMap::new(),
             known_active_devices: BTreeSet::new(),
             remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
             monotone_revoked_devices: BTreeSet::new(),
             space_etag: None,
             self_manifest_etag: None,
@@ -8465,6 +8931,7 @@ mod tests {
             device_manifest_hashes: BTreeMap::new(),
             known_active_devices: BTreeSet::new(),
             remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
             monotone_revoked_devices: BTreeSet::new(),
             space_etag: None,
             self_manifest_etag: None,
@@ -8946,6 +9413,7 @@ mod tests {
             device_manifest_hashes: BTreeMap::new(),
             known_active_devices: BTreeSet::new(),
             remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
             monotone_revoked_devices: BTreeSet::new(),
             space_etag: None,
             self_manifest_etag: None,
@@ -9053,6 +9521,8 @@ mod tests {
                     secret_access_key: None,
                     session_token: None,
                     clear_session_token: false,
+                    gist_id: None,
+                    access_token: None,
                 },
             )
             .await
@@ -9087,6 +9557,8 @@ mod tests {
                     secret_access_key: None,
                     session_token: None,
                     clear_session_token: false,
+                    gist_id: None,
+                    access_token: None,
                 },
             )
             .await
@@ -9107,8 +9579,8 @@ mod tests {
         let dir = temp_dir("p2a-crud");
         let state = AppState::init(&dir).unwrap();
 
-        // Non-WebDAV/non-S3 (Gist & Lan) rejected.
-        for unsupported_kind in [ReplicaKind::Gist, ReplicaKind::Lan] {
+        // Only Lan is unsupported.
+        for unsupported_kind in [ReplicaKind::Lan] {
             let err_kind = sync_replica_upsert_impl(
                 &state,
                 SyncReplicaUpsertRequestDto {
@@ -9129,6 +9601,8 @@ mod tests {
                     secret_access_key: None,
                     session_token: None,
                     clear_session_token: false,
+                    gist_id: None,
+                    access_token: None,
                 },
             )
             .await
@@ -9157,6 +9631,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -9185,6 +9661,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -9217,6 +9695,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -9245,6 +9725,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -9365,6 +9847,8 @@ mod tests {
                     secret_access_key: None,
                     session_token: None,
                     clear_session_token: false,
+                    gist_id: None,
+                    access_token: None,
                 },
             )
             .await
@@ -9449,6 +9933,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -9488,6 +9974,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -9784,6 +10272,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -9843,6 +10333,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -9867,6 +10359,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10005,6 +10499,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10176,6 +10672,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10271,6 +10769,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10295,6 +10795,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10320,6 +10822,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10405,6 +10909,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10485,6 +10991,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10528,6 +11036,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10566,6 +11076,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10604,6 +11116,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -10716,6 +11230,7 @@ mod tests {
                 device_manifest_hashes: BTreeMap::new(),
                 known_active_devices: BTreeSet::new(),
                 remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
                 monotone_revoked_devices: BTreeSet::new(),
                 space_etag: None,
                 self_manifest_etag: None,
@@ -10749,6 +11264,7 @@ mod tests {
                 device_manifest_hashes: BTreeMap::new(),
                 known_active_devices: BTreeSet::new(),
                 remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
                 monotone_revoked_devices: BTreeSet::new(),
                 space_etag: None,
                 self_manifest_etag: None,
@@ -10947,6 +11463,7 @@ mod tests {
             device_manifest_hashes: BTreeMap::new(),
             known_active_devices: BTreeSet::new(),
             remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
             monotone_revoked_devices: BTreeSet::new(),
             space_etag: None,
             self_manifest_etag: None,
@@ -10979,6 +11496,7 @@ mod tests {
             device_manifest_hashes: BTreeMap::new(),
             known_active_devices: BTreeSet::new(),
             remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
             monotone_revoked_devices: BTreeSet::new(),
             space_etag: None,
             self_manifest_etag: None,
@@ -11026,8 +11544,8 @@ mod tests {
         let dir = temp_dir("p2b-s3-crud");
         let state = AppState::init(&dir).unwrap();
 
-        // 2) Gist / Lan rejected in upsert & test_connection.
-        for unsupported in [ReplicaKind::Gist, ReplicaKind::Lan] {
+        // 2) Only Lan rejected in upsert & test_connection.
+        for unsupported in [ReplicaKind::Lan] {
             let err_u = sync_replica_upsert_impl(
                 &state,
                 SyncReplicaUpsertRequestDto {
@@ -11048,6 +11566,8 @@ mod tests {
                     secret_access_key: None,
                     session_token: None,
                     clear_session_token: false,
+                    gist_id: None,
+                    access_token: None,
                 },
             )
             .await
@@ -11071,6 +11591,8 @@ mod tests {
                     secret_access_key: None,
                     session_token: None,
                     clear_session_token: false,
+                    gist_id: None,
+                    access_token: None,
                 },
             )
             .await
@@ -11100,6 +11622,8 @@ mod tests {
             secret_access_key: Some(String::from(secret_sk)),
             session_token: Some(String::from(secret_tok)),
             clear_session_token: false,
+            gist_id: None,
+            access_token: None,
         };
         let dbg_str = format!("{req_dbg:?}");
         assert!(!dbg_str.contains(secret_ak));
@@ -11125,6 +11649,8 @@ mod tests {
             secret_access_key: Some(String::from(secret_sk)),
             session_token: Some(String::from(secret_tok)),
             clear_session_token: false,
+            gist_id: None,
+            access_token: None,
         };
         let tdbg = format!("{test_dbg:?}");
         assert!(!tdbg.contains(secret_ak));
@@ -11153,6 +11679,8 @@ mod tests {
                 secret_access_key: sk.map(String::from),
                 session_token: tok.map(String::from),
                 clear_session_token: clr,
+                gist_id: None,
+                access_token: None,
             }
         };
         assert_eq!(
@@ -11346,6 +11874,8 @@ mod tests {
                 secret_access_key: Some(String::from("SECRETOLD1")),
                 session_token: Some(String::from("TOKOLD1")),
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -11394,6 +11924,8 @@ mod tests {
                     secret_access_key: None,
                     session_token: None,
                     clear_session_token: false,
+                    gist_id: None,
+                    access_token: None,
                 },
             )
             .await
@@ -11418,6 +11950,8 @@ mod tests {
                     secret_access_key: None,
                     session_token: None,
                     clear_session_token: false,
+                    gist_id: None,
+                    access_token: None,
                 },
             )
             .await
@@ -11449,6 +11983,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -11477,6 +12013,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -11505,6 +12043,8 @@ mod tests {
                 secret_access_key: Some(String::from("SECRETNEW2")),
                 session_token: None,
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -11577,6 +12117,8 @@ mod tests {
                 secret_access_key: Some(String::from("SECRETTEST")),
                 session_token: Some(String::from("sts-probe-tok")),
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -12034,6 +12576,8 @@ mod tests {
                 secret_access_key: Some(String::from("SECRETTEST")),
                 session_token: Some(String::from("OLD_STS_TOK")),
                 clear_session_token: false,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -12058,6 +12602,8 @@ mod tests {
                 secret_access_key: None,
                 session_token: None,
                 clear_session_token: true,
+                gist_id: None,
+                access_token: None,
             },
         )
         .await
@@ -12075,5 +12621,1595 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2c_gist_crud_dto_redaction_validation_and_error_codes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) Error code mappings & fixed messages.
+        let pub_err = SyncIpcError::from(SyncAdapterError::PublicGistRejected);
+        assert_eq!(pub_err.code, SyncIpcErrorCode::PublicGistRejected);
+        assert_eq!(
+            serde_json::to_value(pub_err.code).unwrap(),
+            serde_json::json!("public_gist_rejected")
+        );
+        assert!(!pub_err.message.is_empty());
+
+        let too_large = SyncIpcError::from(SyncAdapterError::PayloadTooLarge);
+        assert_eq!(too_large.code, SyncIpcErrorCode::PayloadTooLarge);
+
+        // 2) Legacy GistReplicaConfig JSON without allow_insecure_http_loopback deserializes cleanly.
+        let legacy_cfg: GistReplicaConfig =
+            serde_json::from_str(r#"{"gist_id":"abc123","api_base_url":"https://api.github.com"}"#)
+                .unwrap();
+        assert!(!legacy_cfg.allow_insecure_http_loopback);
+
+        // 3) Debug redaction on request DTOs.
+        let pat = "ghp_SUPER_SECRET_CANARY_TOKEN_987654";
+        let upsert_dbg = format!(
+            "{:?}",
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("GistDbg"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: String::new(),
+                path_prefix: String::from("ignored/prefix"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("AbCd1234")),
+                access_token: Some(String::from(pat)),
+            }
+        );
+        assert!(!upsert_dbg.contains(pat));
+        assert!(upsert_dbg.contains("has_access_token: true"));
+
+        let test_dbg = format!(
+            "{:?}",
+            SyncReplicaTestRequestDto {
+                replica_id: None,
+                kind: Some(ReplicaKind::Gist),
+                endpoint_url: None,
+                path_prefix: None,
+                auth_mode: None,
+                allow_insecure_http_loopback: None,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("AbCd1234")),
+                access_token: Some(String::from(pat)),
+            }
+        );
+        assert!(!test_dbg.contains(pat));
+        assert!(test_dbg.contains("has_access_token: true"));
+
+        let dir = temp_dir("p2c-gist-crud");
+        let state = AppState::init(&dir).unwrap();
+
+        let make_req = |ep: &str, gid: Option<&str>, tok: Option<&str>, lo: bool| {
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("MyGist"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: ep.to_string(),
+                path_prefix: String::from("should/be/ignored"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: lo,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: gid.map(String::from),
+                access_token: tok.map(String::from),
+            }
+        };
+
+        // 4) Validation failures: bad gist_id, control char / oversized / whitespace PAT, missing PAT, non-loopback HTTP.
+        for bad_gid in [None, Some(""), Some("bad/id"), Some("../evil"), Some("a b")] {
+            assert_eq!(
+                sync_replica_upsert_impl(&state, make_req("", bad_gid, Some(pat), false))
+                    .await
+                    .unwrap_err()
+                    .code,
+                SyncIpcErrorCode::InvalidInput
+            );
+        }
+        let too_long_pat = "a".repeat(4097);
+        for bad_tok in [Some("   "), Some("ghp_bad\ntok"), Some(too_long_pat.as_str())] {
+            assert_eq!(
+                sync_replica_upsert_impl(&state, make_req("", Some("abc123"), bad_tok, false))
+                    .await
+                    .unwrap_err()
+                    .code,
+                SyncIpcErrorCode::InvalidInput
+            );
+        }
+        assert_eq!(
+            sync_replica_upsert_impl(&state, make_req("", Some("abc123"), None, false))
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::MissingCredentials
+        );
+        assert_eq!(
+            sync_replica_upsert_impl(
+                &state,
+                make_req("http://example.com", Some("abc123"), Some(pat), true)
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::Tls
+        );
+
+        // 5) Valid create with blank endpoint defaults to https://api.github.com and clears path_prefix.
+        let created = sync_replica_upsert_impl(
+            &state,
+            make_req("", Some("AbCd1234EF"), Some(pat), false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.kind, ReplicaKind::Gist);
+        assert_eq!(created.endpoint_url, "https://api.github.com");
+        assert_eq!(created.path_prefix, "");
+        assert_eq!(created.gist_id.as_deref(), Some("abcd1234ef"));
+        assert!(created.has_credentials);
+        assert!(!created.allow_insecure_http_loopback);
+        assert_eq!(
+            created.fingerprint,
+            tk_core::sync::replicas::canonical_gist_fingerprint(
+                Some("https://api.github.com"),
+                Some("abcd1234ef")
+            )
+        );
+        let dto_json = serde_json::to_string(&created).unwrap();
+        assert!(!dto_json.contains(pat));
+        let disk_json = std::fs::read_to_string(sync_replicas_path(&dir)).unwrap();
+        assert!(!disk_json.contains(pat));
+
+        // 6) Cross-kind edit (Gist -> WebDav) rejected.
+        let cross_kind = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(created.id.clone()),
+                display_name: String::from("Switched"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://dav.example.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: None,
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cross_kind.code, SyncIpcErrorCode::ReplicaKindUnsupported);
+
+        // 7) Loopback test_connection: public:true -> public_gist_rejected, public:false -> reachable.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let is_public = Arc::new(AtomicBool::new(true));
+        let is_public_srv = Arc::clone(&is_public);
+        let patch_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let patch_hits_srv = Arc::clone(&patch_hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("PATCH ") {
+                    patch_hits_srv.fetch_add(1, Ordering::AcqRel);
+                }
+                let body = if is_public_srv.load(Ordering::Acquire) {
+                    r#"{"public":true,"files":{}}"#
+                } else {
+                    r#"{"public":false,"files":{}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let probe_pub = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: None,
+                kind: Some(ReplicaKind::Gist),
+                endpoint_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+                path_prefix: None,
+                auth_mode: None,
+                allow_insecure_http_loopback: Some(true),
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("abcd1234")),
+                access_token: Some(String::from(pat)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!probe_pub.reachable);
+        assert_eq!(probe_pub.error_code.as_deref(), Some("public_gist_rejected"));
+
+        is_public.store(false, Ordering::Release);
+        let probe_ok = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: None,
+                kind: Some(ReplicaKind::Gist),
+                endpoint_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+                path_prefix: None,
+                auth_mode: None,
+                allow_insecure_http_loopback: Some(true),
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("abcd1234")),
+                access_token: Some(String::from(pat)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(probe_ok.reachable);
+        assert!(!probe_ok.has_space_manifest);
+        let caps = probe_ok.capabilities.unwrap();
+        assert!(!caps.binary_safe);
+        assert!(caps.supports_rate_limit_hint);
+        assert_eq!(caps.auth_schemes, vec![String::from("bearer")]);
+        assert_eq!(patch_hits.load(Ordering::Acquire), 0);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2c_gist_cross_scope_edit_and_test_reject_pat_reuse_zero_network() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit_count_srv = Arc::clone(&hit_count);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hit_count_srv.fetch_add(1, Ordering::AcqRel);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"public":false,"files":{}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = temp_dir("p2c-gist-f4");
+        let state = AppState::init(&dir).unwrap();
+        let (_dev_a, _dev_b) = seed_pair_spaces(&dir, &temp_dir("p2c-gist-f4-unused"), false);
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let saved = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("GistF4"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: base_url.clone(),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("abcd1234")),
+                access_token: Some(String::from("ghp_ORIGINAL_TOKEN")),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Seed replica_states[saved.id] so we can verify T2-M2 reset ordering on gist_id change.
+        {
+            let idx_path = sync_index_path(&dir);
+            let mut idx = LocalSyncIndex::load_strict(&idx_path).unwrap().unwrap();
+            idx.replica_states.insert(
+                saved.id.clone(),
+                PerReplicaSyncState {
+                    self_manifest_seq: 7,
+                    ..PerReplicaSyncState::default()
+                },
+            );
+            idx.save_atomic(&idx_path).unwrap();
+        }
+
+        // F-4 #1: endpoint_url: None + changed gist_id + blank PAT -> MissingCredentials, ZERO network!
+        let err_gid = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: Some(saved.id.clone()),
+                kind: Some(ReplicaKind::Gist),
+                endpoint_url: None,
+                path_prefix: None,
+                auth_mode: None,
+                allow_insecure_http_loopback: None,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("othergist9999")),
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_gid.code, SyncIpcErrorCode::MissingCredentials);
+
+        // F-4 #2: endpoint_url: None + changed allow_insecure_http_loopback + blank PAT -> MissingCredentials!
+        let err_lo = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: Some(saved.id.clone()),
+                kind: Some(ReplicaKind::Gist),
+                endpoint_url: None,
+                path_prefix: None,
+                auth_mode: None,
+                allow_insecure_http_loopback: Some(false),
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: None,
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_lo.code, SyncIpcErrorCode::MissingCredentials);
+
+        // F-4 #3: changed origin + blank PAT -> MissingCredentials!
+        let err_orig = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: Some(saved.id.clone()),
+                kind: Some(ReplicaKind::Gist),
+                endpoint_url: Some(String::from("https://api.github.com")),
+                path_prefix: None,
+                auth_mode: None,
+                allow_insecure_http_loopback: Some(true),
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: None,
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_orig.code, SyncIpcErrorCode::MissingCredentials);
+        assert_eq!(hit_count.load(Ordering::Acquire), 0);
+
+        // Same scope with uppercase gist_id & endpoint_url: None reuses saved PAT safely (1 GET).
+        let ok_same = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: Some(saved.id.clone()),
+                kind: Some(ReplicaKind::Gist),
+                endpoint_url: None,
+                path_prefix: None,
+                auth_mode: None,
+                allow_insecure_http_loopback: None,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("ABCD1234")),
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ok_same.reachable);
+        assert_eq!(hit_count.load(Ordering::Acquire), 1);
+
+        // Upsert cross-scope edits without new PAT all rejected, preserving replica_states.
+        for (ep, gid, lo, expected_code) in [
+            (
+                base_url.as_str(),
+                "othergist9999",
+                true,
+                SyncIpcErrorCode::MissingCredentials,
+            ),
+            (
+                "https://api.github.com",
+                "abcd1234",
+                true,
+                SyncIpcErrorCode::MissingCredentials,
+            ),
+            (base_url.as_str(), "abcd1234", false, SyncIpcErrorCode::Tls),
+        ] {
+            let err_u = sync_replica_upsert_impl(
+                &state,
+                SyncReplicaUpsertRequestDto {
+                    id: Some(saved.id.clone()),
+                    display_name: String::from("GistF4"),
+                    kind: ReplicaKind::Gist,
+                    enabled: true,
+                    endpoint_url: ep.to_string(),
+                    path_prefix: String::new(),
+                    auth_mode: ReplicaAuthMode::None,
+                    allow_insecure_http_loopback: lo,
+                    username: None,
+                    password: None,
+                    region: None,
+                    bucket: None,
+                    path_style: None,
+                    access_key_id: None,
+                    secret_access_key: None,
+                    session_token: None,
+                    clear_session_token: false,
+                    gist_id: Some(gid.to_string()),
+                    access_token: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_u.code, expected_code);
+        }
+        // Also verify toggling allow_insecure_http_loopback on an HTTPS Gist replica triggers MissingCredentials.
+        let https_saved = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("GistHttps"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: String::from("https://api.github.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("httpsgist01")),
+                access_token: Some(String::from("ghp_HTTPS_ORIG_TOKEN")),
+            },
+        )
+        .await
+        .unwrap();
+        let err_https_lo = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(https_saved.id.clone()),
+                display_name: String::from("GistHttps"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: String::from("https://api.github.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("httpsgist01")),
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_https_lo.code, SyncIpcErrorCode::MissingCredentials);
+        let err_https_test_lo = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: Some(https_saved.id.clone()),
+                kind: Some(ReplicaKind::Gist),
+                endpoint_url: None,
+                path_prefix: None,
+                auth_mode: None,
+                allow_insecure_http_loopback: Some(true),
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: None,
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_https_test_lo.code, SyncIpcErrorCode::MissingCredentials);
+        assert_eq!(
+            LocalSyncIndex::load_strict(&sync_index_path(&dir))
+                .unwrap()
+                .unwrap()
+                .replica_states
+                .get(&saved.id)
+                .unwrap()
+                .self_manifest_seq,
+            7
+        );
+
+        // Rename on same scope keeps PAT and replica_states.
+        let renamed = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(saved.id.clone()),
+                display_name: String::from("GistRenamed"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: base_url.clone(),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("ABCD1234")),
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(renamed.display_name, "GistRenamed");
+        assert!(renamed.has_credentials);
+        assert_eq!(
+            LocalSyncIndex::load_strict(&sync_index_path(&dir))
+                .unwrap()
+                .unwrap()
+                .replica_states
+                .get(&saved.id)
+                .unwrap()
+                .self_manifest_seq,
+            7
+        );
+
+        // Changing gist_id WITH new PAT succeeds and clears replica_states (T2-M2).
+        let changed = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(saved.id.clone()),
+                display_name: String::from("GistRotated"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: base_url,
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("newgist5678")),
+                access_token: Some(String::from("ghp_NEW_ROTATED_TOKEN")),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed.gist_id.as_deref(), Some("newgist5678"));
+        assert_ne!(changed.fingerprint, saved.fingerprint);
+        assert!(
+            !LocalSyncIndex::load_strict(&sync_index_path(&dir))
+                .unwrap()
+                .unwrap()
+                .replica_states
+                .contains_key(&saved.id)
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2c_multi_backend_overlap_304_guard_and_dirty_queue_on_gist_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let return_403_rl = Arc::new(AtomicBool::new(true));
+        let return_403_srv = Arc::clone(&return_403_rl);
+        let return_304 = Arc::new(AtomicBool::new(false));
+        let return_304_srv = Arc::clone(&return_304);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let resp = if return_403_srv.load(Ordering::Acquire) {
+                    String::from(
+                        "HTTP/1.1 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1\r\nContent-Length: 0\r\n\r\n",
+                    )
+                } else if return_304_srv.load(Ordering::Acquire) {
+                    String::from("HTTP/1.1 304 Not Modified\r\nETag: \"g-etag-1\"\r\nContent-Length: 0\r\n\r\n")
+                } else {
+                    let body = r#"{"public":false,"files":{}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"g-etag-1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir_a = temp_dir("p2c-matrix-a");
+        let dir_b = temp_dir("p2c-matrix-b");
+        let state_a = AppState::init(&dir_a).unwrap();
+        let (_dev_a, dev_b) = seed_pair_spaces(&dir_a, &dir_b, false);
+
+        // Add WebDAV + Gist replicas on A.
+        let wd_rep = sync_replica_upsert_impl(
+            &state_a,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("WD"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://dav.example.com"),
+                path_prefix: String::from("tk"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: None,
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap();
+        let gist_rep = sync_replica_upsert_impl(
+            &state_a,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("Gist"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: format!("http://127.0.0.1:{}", addr.port()),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("deadbeef1234")),
+                access_token: Some(String::from("ghp_MATRIX_TOKEN")),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Trigger a dirty setting push on A and seed remote dev_b fingerprint sharing only Gist.
+        settings::patch(
+            &dir_a.join(SETTINGS_FILE_NAME),
+            &settings::SettingsPatch {
+                transfer_history_retention_days: Some(45),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+        {
+            let idx_path = sync_index_path(&dir_a);
+            let mut idx = LocalSyncIndex::load_strict(&idx_path).unwrap().unwrap();
+            let mut dev_b_fps = DeviceReplicaFingerprints::default();
+            dev_b_fps.delayed.insert(gist_rep.fingerprint.clone());
+            idx.remote_device_fingerprints.insert(dev_b, dev_b_fps);
+            idx.remote_device_fingerprints_updated_at
+                .insert(dev_b, 5_000);
+            idx.dirty_queue.insert(String::from("setting:transfer_history_retention_days"));
+            idx.save_atomic(&idx_path).unwrap();
+        }
+
+        // Case 1: WebDAV succeeds, Gist returns 403 rate_limited -> record NOT committed / dirty_queue preserved!
+        let wd_mock = Arc::new(MockSyncAdapter::new(&wd_rep.id));
+        let run1 = sync_run_now_with_factory(&state_a, None, |_| {
+            let m = Arc::clone(&wd_mock);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(run1.status, SyncSchedulerStatusDto::PartialSuccess);
+        assert_eq!(run1.pushed_count, 0);
+        assert_eq!(run1.overlap_status, ReplicaOverlapStatus::GistDelayedOnly);
+        let list1 = sync_replicas_list_impl(&state_a).await.unwrap();
+        assert_eq!(list1.overlap_status, run1.overlap_status);
+        let idx_after_1 = LocalSyncIndex::load_strict(&sync_index_path(&dir_a))
+            .unwrap()
+            .unwrap();
+        assert!(
+            idx_after_1
+                .dirty_queue
+                .contains("setting:transfer_history_retention_days"),
+            "dirty_queue must stay populated when Gist fails with 403 rate_limited"
+        );
+        assert!(
+            !idx_after_1
+                .records
+                .contains_key("setting:transfer_history_retention_days")
+        );
+        let gist_res = run1
+            .replica_results
+            .iter()
+            .find(|r| r.replica_id == gist_rep.id)
+            .unwrap();
+        assert_eq!(gist_res.error_code.as_deref(), Some("rate_limited"));
+
+        // Case 2: Gist returns 304 Not Modified (empty remote_device_fingerprints) -> MUST NOT wipe dev_b fingerprints!
+        return_403_rl.store(false, Ordering::Release);
+        return_304.store(true, Ordering::Release);
+        {
+            let idx_path = sync_index_path(&dir_a);
+            let mut idx = LocalSyncIndex::load_strict(&idx_path).unwrap().unwrap();
+            let gs = idx.replica_states.entry(gist_rep.id.clone()).or_default();
+            gs.space_etag = Some(String::from("\"g-etag-1\""));
+            idx.save_atomic(&idx_path).unwrap();
+        }
+        // Only run Gist alone so no pending_pushes triggers conditional GET 304.
+        let run_304 = sync_run_now_with_factory(&state_a, Some(gist_rep.id.clone()), |_| async {
+            Err(SyncAdapterError::Unsupported)
+        })
+        .await
+        .unwrap();
+        assert_eq!(run_304.overlap_status, ReplicaOverlapStatus::GistDelayedOnly);
+        let idx_after_304 = LocalSyncIndex::load_strict(&sync_index_path(&dir_a))
+            .unwrap()
+            .unwrap();
+        assert!(
+            idx_after_304.remote_device_fingerprints.contains_key(&dev_b),
+            "304 empty fingerprints must not overwrite existing remote_device_fingerprints"
+        );
+        assert_eq!(
+            idx_after_304
+                .remote_device_fingerprints_updated_at
+                .get(&dev_b)
+                .copied(),
+            Some(5_000)
+        );
+
+        // Case 3: NoCommonAutoReplica matches sync_replicas_list 100%.
+        {
+            let idx_path = sync_index_path(&dir_a);
+            let mut idx = LocalSyncIndex::load_strict(&idx_path).unwrap().unwrap();
+            let mut only_other = DeviceReplicaFingerprints::default();
+            only_other.auto.insert(String::from("deadbeef00000000"));
+            idx.remote_device_fingerprints.insert(dev_b, only_other);
+            idx.save_atomic(&idx_path).unwrap();
+        }
+        let run_no_common =
+            sync_run_now_with_factory(&state_a, Some(wd_rep.id.clone()), |_| {
+                let m = Arc::clone(&wd_mock);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+        let list_no_common = sync_replicas_list_impl(&state_a).await.unwrap();
+        assert_eq!(
+            run_no_common.overlap_status,
+            ReplicaOverlapStatus::NoCommonAutoReplica
+        );
+        assert_eq!(list_no_common.overlap_status, run_no_common.overlap_status);
+
+        // Case 4: Ok matches sync_replicas_list 100%.
+        {
+            let idx_path = sync_index_path(&dir_a);
+            let mut idx = LocalSyncIndex::load_strict(&idx_path).unwrap().unwrap();
+            let mut shared_auto = DeviceReplicaFingerprints::default();
+            shared_auto.auto.insert(wd_rep.fingerprint.clone());
+            idx.remote_device_fingerprints.insert(dev_b, shared_auto);
+            idx.save_atomic(&idx_path).unwrap();
+        }
+        let run_ok = sync_run_now_with_factory(&state_a, Some(wd_rep.id.clone()), |_| {
+            let m = Arc::clone(&wd_mock);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        let list_ok = sync_replicas_list_impl(&state_a).await.unwrap();
+        assert_eq!(run_ok.overlap_status, ReplicaOverlapStatus::Ok);
+        assert_eq!(list_ok.overlap_status, run_ok.overlap_status);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn phase2c_gist_full_live_fallback_uploads_encrypted_bundle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_patch = Arc::new(std::sync::Mutex::new(None::<String>));
+        let captured_srv = Arc::clone(&captured_patch);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: usize = 0;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                if req.starts_with("PATCH ")
+                    && let Some(he) = header_end
+                {
+                    *captured_srv.lock().unwrap() =
+                        Some(String::from_utf8_lossy(&buf[he..]).to_string());
+                }
+                let body = r#"{"public":false,"files":{}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"etag-fb\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir_a = temp_dir("p2c-gist-fb-a");
+        let dir_b = temp_dir("p2c-gist-fb-b");
+        let state_a = AppState::init(&dir_a).unwrap();
+        let (dev_a, _dev_b) = seed_pair_spaces(&dir_a, &dir_b, false);
+        let canary_label = "TOP_SECRET_GIST_BOOKMARK_CANARY";
+        let mut bm = sample_bookmark(canary_label);
+        bm.host = String::from("canary.internal.example");
+        state_a.bookmarks.upsert(bm).unwrap();
+
+        let _gist_rep = sync_replica_upsert_impl(
+            &state_a,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("GistFB"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: format!("http://127.0.0.1:{}", addr.port()),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("faceb00c1234")),
+                access_token: Some(String::from("ghp_FALLBACK_PAT")),
+            },
+        )
+        .await
+        .unwrap();
+
+        let run = sync_run_now_with_factory(&state_a, None, |_| async {
+            Err(SyncAdapterError::Unsupported)
+        })
+        .await
+        .unwrap();
+        assert_eq!(run.status, SyncSchedulerStatusDto::Idle);
+        assert_eq!(run.pushed_count, 1);
+
+        let patch_body = captured_patch
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("expected PATCH body");
+        let idx_name = tk_core::sync::gist::gist_device_idx_file_name(dev_a);
+        let p0_name = tk_core::sync::gist::gist_device_chunk_file_name(dev_a, 0);
+        assert!(patch_body.contains("tk_space.b64"));
+        assert!(patch_body.contains(&idx_name));
+        assert!(patch_body.contains(&p0_name));
+        assert!(!patch_body.contains(canary_label));
+        assert!(!patch_body.contains("canary.internal.example"));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn phase2c_i1_gist_first_bundle_blocked_while_vault_locked_then_includes_c1_after_unlock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let patch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let patch_count_srv = Arc::clone(&patch_count);
+        let captured_patch = Arc::new(std::sync::Mutex::new(None::<String>));
+        let captured_srv = Arc::clone(&captured_patch);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: usize = 0;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                if req.starts_with("PATCH ")
+                    && let Some(he) = header_end
+                {
+                    patch_count_srv.fetch_add(1, Ordering::AcqRel);
+                    *captured_srv.lock().unwrap() =
+                        Some(String::from_utf8_lossy(&buf[he..]).to_string());
+                }
+                let body = r#"{"public":false,"files":{}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"etag-i1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = temp_dir("p2c-i1-vault-lock");
+        let state = AppState::init(&dir).unwrap();
+        let store = unlock_vault(&state, "vault-master-p2c-i1");
+        let (idx_seed, root_key, kp) = seed_test_space(&dir);
+        let cred_secret = "SUPER_SECRET_CRED_C1_CANARY_987";
+        let cred_id = Uuid::new_v4();
+        let cred_key = format!("credential:{cred_id}");
+        store
+            .add(Credential {
+                id: cred_id,
+                name: String::from("c1-history"),
+                kind: CredentialKind::Password {
+                    secret: Zeroizing::new(cred_secret.as_bytes().to_vec()),
+                },
+                totp: None,
+            })
+            .unwrap();
+        store.save().unwrap();
+
+        // 1) WebDAV commits C1 first while vault is unlocked.
+        let wd_rep = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("WD"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://dav.example.com"),
+                path_prefix: String::from("tk"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: None,
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap();
+        let wd_mock = Arc::new(MockSyncAdapter::new(&wd_rep.id));
+        let wd_run = sync_run_now_with_factory(&state, Some(wd_rep.id.clone()), |_| {
+            let m = Arc::clone(&wd_mock);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(wd_run.status, SyncSchedulerStatusDto::Idle);
+        let idx_after_wd = LocalSyncIndex::load_strict(&sync_index_path(&dir))
+            .unwrap()
+            .unwrap();
+        assert!(
+            idx_after_wd
+                .records
+                .get(&cred_key)
+                .is_some_and(|m| m.kind == RecordKind::Credential && !m.deleted),
+            "C1 must be indexed and live after WebDAV sync"
+        );
+
+        // 2) Add Gist replica AFTER C1 is already indexed, then LOCK the vault.
+        let gist_rep = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("GistI1"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: format!("http://127.0.0.1:{}", addr.port()),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("deadbeef5678")),
+                access_token: Some(String::from("ghp_I1_VAULT_TEST")),
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let mut slot = state.vault.lock().expect("vault slot poisoned");
+            *slot = VaultSlot::Locked;
+        }
+        state.bump_vault_session_gen();
+
+        // 3) First Gist sync while vault is locked MUST fail-closed with 0 PATCH and VaultLocked!
+        let run_locked = sync_run_now_with_factory(&state, Some(gist_rep.id.clone()), |_| async {
+            Err(SyncAdapterError::Unsupported)
+        })
+        .await
+        .unwrap();
+        assert_eq!(patch_count.load(Ordering::Acquire), 0);
+        assert_eq!(run_locked.status, SyncSchedulerStatusDto::VaultLocked);
+        assert!(run_locked.vault_locked_skipped_credentials);
+        assert_eq!(run_locked.replica_results.len(), 1);
+        assert_eq!(
+            run_locked.replica_results[0].status,
+            SyncRunOutcomeStatus::VaultLocked
+        );
+        assert_eq!(
+            run_locked.replica_results[0].error_code.as_deref(),
+            Some("vault_locked")
+        );
+        let idx_locked = LocalSyncIndex::load_strict(&sync_index_path(&dir))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            idx_locked
+                .replica_states
+                .get(&gist_rep.id)
+                .map(|s| s.self_manifest_seq)
+                .unwrap_or(0),
+            0
+        );
+
+        // 4) Unlock vault and re-run Gist sync -> C1 MUST now be uploaded inside the Gist bundle!
+        {
+            let mut slot = state.vault.lock().expect("vault slot poisoned");
+            *slot = VaultSlot::Unlocked {
+                store: Arc::clone(&store),
+                index: store.all(),
+            };
+        }
+        state.bump_vault_session_gen();
+
+        let run_unlocked =
+            sync_run_now_with_factory(&state, Some(gist_rep.id.clone()), |_| async {
+                Err(SyncAdapterError::Unsupported)
+            })
+            .await
+            .unwrap();
+        assert_eq!(run_unlocked.status, SyncSchedulerStatusDto::Idle);
+        assert_eq!(patch_count.load(Ordering::Acquire), 1);
+        let idx_unlocked = LocalSyncIndex::load_strict(&sync_index_path(&dir))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            idx_unlocked
+                .replica_states
+                .get(&gist_rep.id)
+                .map(|s| s.self_manifest_seq),
+            Some(1)
+        );
+
+        let patch_body = captured_patch
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("expected PATCH body after unlock");
+        assert!(
+            !patch_body.contains(cred_secret),
+            "credential secret must never appear in plaintext inside PATCH body"
+        );
+        let patch_json: serde_json::Value = serde_json::from_str(&patch_body).unwrap();
+        let idx_name = tk_core::sync::gist::gist_device_idx_file_name(idx_seed.device_id);
+        let p0_name = tk_core::sync::gist::gist_device_chunk_file_name(idx_seed.device_id, 0);
+        let idx_b64 = patch_json["files"][&idx_name]["content"].as_str().unwrap();
+        let p0_b64 = patch_json["files"][&p0_name]["content"].as_str().unwrap();
+        let idx_bytes = decode_base64_standard(idx_b64).unwrap();
+        let p0_bytes = decode_base64_standard(p0_b64).unwrap();
+        let header = tk_core::sync::gist::parse_gist_bundle_header(&idx_bytes).unwrap();
+        let decoded = tk_core::sync::gist::open_gist_bundle(
+            &header,
+            compute_content_hash(&idx_bytes),
+            &p0_bytes,
+            &kp.public_key(),
+            &BTreeSet::new(),
+            |ep| (ep == 1).then_some(root_key),
+            true,
+        )
+        .unwrap();
+        assert!(
+            decoded.sealed_creds.contains_key(&cred_key),
+            "historical credential C1 must be present in Gist initial bundle after unlock"
+        );
+        let opened_payload: CredentialPayload =
+            serde_json::from_slice(&decoded.opened_creds[&cred_key].1).unwrap();
+        let CredentialPayloadKind::Password { ref secret_b64 } = opened_payload.kind else {
+            panic!("expected password credential payload");
+        };
+        let opened_secret = decode_base64_standard(secret_b64).unwrap();
+        assert_eq!(opened_secret.as_slice(), cred_secret.as_bytes());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2c_i2_same_timestamp_remote_fingerprints_do_not_oscillate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir_a = temp_dir("p2c-i2-a");
+        let dir_b = temp_dir("p2c-i2-b");
+        let state_a = AppState::init(&dir_a).unwrap();
+        let (_dev_a, dev_b) = seed_pair_spaces(&dir_a, &dir_b, false);
+        let mut idx_a = LocalSyncIndex::load_strict(&sync_index_path(&dir_a))
+            .unwrap()
+            .unwrap();
+        let idx_b = LocalSyncIndex::load_strict(&sync_index_path(&dir_b))
+            .unwrap()
+            .unwrap();
+        let root_key = *unseal_root_key_for_epoch(&idx_a, idx_a.key_epoch).unwrap();
+        let kp_b = unseal_device_keypair(&idx_b).unwrap();
+        // Merge dev_b into idx_a.manifest.device_registry so both WebDAV & Gist accept dev_b's signed manifests.
+        if !idx_a
+            .manifest
+            .device_registry
+            .iter()
+            .any(|d| d.device_id == dev_b)
+        {
+            if let Some(entry_b) = idx_b
+                .manifest
+                .device_registry
+                .iter()
+                .find(|d| d.device_id == dev_b)
+                .cloned()
+            {
+                idx_a.manifest.device_registry.push(entry_b);
+            }
+            idx_a.save_atomic(&sync_index_path(&dir_a)).unwrap();
+        }
+
+        let wd_rep = sync_replica_upsert_impl(
+            &state_a,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("WD"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://dav.example.com"),
+                path_prefix: String::from("tk"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: None,
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Start loopback Gist server with mutable JSON snapshot.
+        let gist_snapshot_json = Arc::new(std::sync::Mutex::new(String::from(
+            r#"{"public":false,"files":{}}"#,
+        )));
+        let gist_snap_srv = Arc::clone(&gist_snapshot_json);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: usize = 0;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let body = gist_snap_srv.lock().unwrap().clone();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let gist_rep = sync_replica_upsert_impl(
+            &state_a,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("GistI2"),
+                kind: ReplicaKind::Gist,
+                enabled: true,
+                endpoint_url: format!("http://127.0.0.1:{}", addr.port()),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+                gist_id: Some(String::from("cafe00001234")),
+                access_token: Some(String::from("ghp_I2_TIEBREAK_PAT")),
+            },
+        )
+        .await
+        .unwrap();
+
+        let space_env = encode_manifest_envelope(&idx_a.manifest, &root_key).unwrap();
+        let space_b64 = encode_base64_standard(&space_env);
+
+        // WebDAV reports dev_b sharing wd_rep (auto -> Ok) at ts = 10_000.
+        let wd_mock = Arc::new(MockSyncAdapter::new(&wd_rep.id));
+        *wd_mock.space_blob.lock().unwrap() = Some(tk_core::sync::scheduler::RemoteBlob {
+            bytes: space_env.clone(),
+            etag: Some(String::from("\"sp-wd\"")),
+        });
+        let wd_body_b = engine::DeviceManifestBody {
+            updated_at_unix_ms: 10_000,
+            device_display_name: String::from("DevB"),
+            auto_replica_fingerprints: vec![wd_rep.fingerprint.clone()],
+            delayed_replica_fingerprints: Vec::new(),
+            records: Vec::new(),
+        };
+        let wd_man_b = engine::encode_device_manifest(
+            &root_key,
+            &kp_b,
+            idx_a.space_id,
+            dev_b,
+            idx_a.key_epoch,
+            1,
+            &wd_body_b,
+        )
+        .unwrap();
+        wd_mock.dev_manifests.lock().unwrap().insert(
+            dev_b,
+            tk_core::sync::scheduler::RemoteBlob {
+                bytes: wd_man_b,
+                etag: Some(String::from("\"dm-b-1\"")),
+            },
+        );
+
+        let build_gist_snap = |ts: i64, seq: u64| {
+            let mut fps = DeviceReplicaFingerprints::default();
+            fps.delayed.insert(gist_rep.fingerprint.clone());
+            let bundle = tk_core::sync::gist::encode_gist_bundle(
+                &root_key,
+                &kp_b,
+                idx_a.space_id,
+                dev_b,
+                idx_a.key_epoch,
+                seq,
+                "DevB",
+                &fps,
+                ts,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let idx_name = tk_core::sync::gist::gist_device_idx_file_name(dev_b);
+            let p0_name = tk_core::sync::gist::gist_device_chunk_file_name(dev_b, 0);
+            serde_json::json!({
+                "public": false,
+                "files": {
+                    "tk_space.b64": { "truncated": false, "content": space_b64 },
+                    idx_name: { "truncated": false, "content": encode_base64_standard(&bundle.idx_bytes) },
+                    p0_name: { "truncated": false, "content": encode_base64_standard(&bundle.chunks[0]) },
+                }
+            })
+            .to_string()
+        };
+
+        // 1) WebDAV sets dev_b fingerprints at ts = 10_000 -> Ok.
+        let r_wd_1 = sync_run_now_with_factory(&state_a, Some(wd_rep.id.clone()), |_| {
+            let m = Arc::clone(&wd_mock);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(r_wd_1.overlap_status, ReplicaOverlapStatus::Ok);
+        let idx1 = LocalSyncIndex::load_strict(&sync_index_path(&dir_a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            idx1.remote_device_fingerprints_updated_at
+                .get(&dev_b)
+                .copied(),
+            Some(10_000)
+        );
+        assert!(
+            idx1.remote_device_fingerprints[&dev_b]
+                .auto
+                .contains(&wd_rep.fingerprint)
+        );
+
+        // 2) Gist reports SAME ts = 10_000 with delayed-only fingerprints -> MUST NOT overwrite or oscillate!
+        *gist_snapshot_json.lock().unwrap() = build_gist_snap(10_000, 1);
+        let r_gist_tie = sync_run_now_with_factory(&state_a, Some(gist_rep.id.clone()), |_| async {
+            Err(SyncAdapterError::Unsupported)
+        })
+        .await
+        .unwrap();
+        assert_eq!(r_gist_tie.overlap_status, ReplicaOverlapStatus::Ok);
+        let idx2 = LocalSyncIndex::load_strict(&sync_index_path(&dir_a))
+            .unwrap()
+            .unwrap();
+        assert!(
+            idx2.remote_device_fingerprints[&dev_b]
+                .auto
+                .contains(&wd_rep.fingerprint),
+            "equal updated_at_unix_ms must keep existing fingerprints without oscillating"
+        );
+        assert!(
+            idx2.remote_device_fingerprints[&dev_b].delayed.is_empty(),
+            "equal updated_at_unix_ms must not overwrite with delayed-only set"
+        );
+
+        // 3) Gist reports strictly NEWER ts = 10_001 -> MUST update to GistDelayedOnly!
+        *gist_snapshot_json.lock().unwrap() = build_gist_snap(10_001, 2);
+        let r_gist_newer =
+            sync_run_now_with_factory(&state_a, Some(gist_rep.id.clone()), |_| async {
+                Err(SyncAdapterError::Unsupported)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            r_gist_newer.overlap_status,
+            ReplicaOverlapStatus::GistDelayedOnly
+        );
+        let idx3 = LocalSyncIndex::load_strict(&sync_index_path(&dir_a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            idx3.remote_device_fingerprints_updated_at
+                .get(&dev_b)
+                .copied(),
+            Some(10_001)
+        );
+        assert!(
+            idx3.remote_device_fingerprints[&dev_b]
+                .delayed
+                .contains(&gist_rep.fingerprint)
+        );
+
+        // 4) Re-running WebDAV still at ts = 10_000 MUST NOT revert!
+        let r_wd_2 = sync_run_now_with_factory(&state_a, Some(wd_rep.id.clone()), |_| {
+            let m = Arc::clone(&wd_mock);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(r_wd_2.overlap_status, ReplicaOverlapStatus::GistDelayedOnly);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

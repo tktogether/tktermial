@@ -37,6 +37,38 @@ pub const MAX_SYNC_REPLICAS_BYTES: u64 = 1024 * 1024;
 pub const SYNC_REPLICA_DPAPI_ENTROPY: &[u8] = b"TKtermial/sync/replica-credentials/v1";
 /// S3 凭据单字段（Access Key / Secret Key / Session Token）硬上限（4096 字节）。
 pub const MAX_S3_CREDENTIAL_FIELD_BYTES: usize = 4096;
+/// GitHub REST API 默认 Gist 基础地址。
+pub const DEFAULT_GITHUB_GIST_API_BASE_URL: &str = "https://api.github.com";
+/// GitHub Gist PAT 最大 UTF-8 字节数（4096 字节）。
+pub const MAX_GIST_TOKEN_BYTES: usize = 4096;
+/// GitHub Gist ID 最大字符数。
+pub const MAX_GIST_ID_LEN: usize = 64;
+
+/// 校验并归一化 GitHub Gist ID（兼容 GitHub 32 位 hex、旧版纯数字、GHES 与测试 ID：`[a-zA-Z0-9]{1,64}`）。
+pub fn validate_gist_id(raw: &str) -> Result<String, ReplicaStoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_GIST_ID_LEN {
+        return Err(ReplicaStoreError::InvalidConfig);
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(ReplicaStoreError::InvalidConfig);
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// 校验 GitHub Gist PAT（拒绝空/全空白、ASCII 控制字符及 `> 4096` 字节）。
+pub fn validate_gist_token(raw: &str) -> Result<(), ReplicaStoreError> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err(ReplicaStoreError::InvalidConfig);
+    }
+    if raw.len() > MAX_GIST_TOKEN_BYTES {
+        return Err(ReplicaStoreError::InvalidConfig);
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(ReplicaStoreError::InvalidConfig);
+    }
+    Ok(())
+}
 
 /// 校验 S3 凭据字段（拒绝空必需项、ASCII 控制字符及 `> 4096` 字节）。
 pub fn validate_s3_credential_field(raw: &str, allow_empty: bool) -> Result<(), ReplicaStoreError> {
@@ -357,7 +389,7 @@ pub struct S3ReplicaConfig {
     pub has_session_token: bool,
 }
 
-/// Gist 副本非敏感配置（Phase 2c 预留）。
+/// Gist 副本非敏感配置（Phase 2c）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GistReplicaConfig {
@@ -365,6 +397,8 @@ pub struct GistReplicaConfig {
     pub gist_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http_loopback: bool,
 }
 
 /// 各后端配置联合体。
@@ -485,6 +519,19 @@ pub fn canonical_s3_fingerprint(
     compute_replica_fingerprint(ReplicaKind::S3, &canonical)
 }
 
+/// 构造归一化 Gist 副本指纹（含归一化 `api_base_url` 与小写 `gist_id`，防止跨 GHES / loopback 碰撞）。
+pub fn canonical_gist_fingerprint(api_base_url: Option<&str>, gist_id: Option<&str>) -> String {
+    let base = api_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GITHUB_GIST_API_BASE_URL);
+    let id = gist_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let canonical = format!("{}/{id}", normalize_endpoint_for_fingerprint(base));
+    compute_replica_fingerprint(ReplicaKind::Gist, &canonical)
+}
+
 impl ReplicaEntry {
     pub fn kind(&self) -> ReplicaKind {
         self.config.kind()
@@ -513,8 +560,7 @@ impl ReplicaEntry {
                 cfg.path_style,
             ),
             ReplicaBackendConfig::Gist(cfg) => {
-                let canonical = cfg.gist_id.clone().unwrap_or_default();
-                compute_replica_fingerprint(self.kind(), &canonical)
+                canonical_gist_fingerprint(cfg.api_base_url.as_deref(), cfg.gist_id.as_deref())
             }
         }
     }
@@ -547,6 +593,8 @@ impl ReplicaEntry {
                 if let Some(tok) = session_token {
                     validate_s3_credential_field(tok, true)?;
                 }
+            } else if let ReplicaCredentials::Gist { access_token } = creds {
+                validate_gist_token(access_token)?;
             }
             self.sealed_credentials_b64 = Some(creds.seal_b64(protector)?);
             if let ReplicaBackendConfig::S3(ref mut cfg) = self.config {
@@ -1208,6 +1256,99 @@ mod tests {
             cfg.path_style = true;
         }
         assert_ne!(path_style_variant.fingerprint(), fp_vhost);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gist_legacy_v1_compat_validation_and_fingerprint_normalization() {
+        let prot = FakeProtector { tag: 0x44 };
+
+        // 1. 旧 v1 Gist JSON（不含 allow_insecure_http_loopback）100% 向后兼容。
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "paused": false,
+            "replica_config_epoch": 2,
+            "replicas": [
+                {
+                    "id": "22222222-2222-4222-8222-222222222222",
+                    "display_name": "Legacy Gist",
+                    "enabled": true,
+                    "config": {
+                        "backend": "gist",
+                        "gist_id": "0123456789ABCDEF0123456789abcdef"
+                    },
+                    "created_at_unix_ms": 1000,
+                    "updated_at_unix_ms": 1000
+                }
+            ]
+        });
+        let dir = temp_dir("gist_legacy");
+        let path = dir.join(SYNC_REPLICAS_FILE_NAME);
+        std::fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let loaded = SyncReplicasStore::load(&path);
+        assert_eq!(loaded.state, SyncReplicasLoadState::Ok);
+        let mut entry = loaded.store.unwrap().replicas.pop().unwrap();
+        match &entry.config {
+            ReplicaBackendConfig::Gist(cfg) => {
+                assert!(!cfg.allow_insecure_http_loopback);
+                assert_eq!(cfg.api_base_url, None);
+            }
+            _ => panic!("expected gist"),
+        }
+
+        // 2. validate_gist_id（兼容 32-hex / 数字 / GHES / 测试 ID，拒非法字符与超长）。
+        assert_eq!(
+            validate_gist_id("  0123456789ABCDEF0123456789abcdef  ").unwrap(),
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(validate_gist_id("123456").unwrap(), "123456");
+        assert_eq!(validate_gist_id("TestGist01").unwrap(), "testgist01");
+        for bad in ["", "   ", "../abc", "a/b", "a\\b", "a%20b", "a?x=1", "a#frag", "a b", "a\0b"] {
+            assert_eq!(validate_gist_id(bad), Err(ReplicaStoreError::InvalidConfig), "bad={bad:?}");
+        }
+        assert_eq!(
+            validate_gist_id(&"a".repeat(MAX_GIST_ID_LEN + 1)),
+            Err(ReplicaStoreError::InvalidConfig)
+        );
+        assert!(validate_gist_id(&"a".repeat(MAX_GIST_ID_LEN)).is_ok());
+
+        // 3. validate_gist_token 与 apply_credentials_update 校验 + Debug 脱敏。
+        assert!(validate_gist_token("ghp_validToken123").is_ok());
+        for bad in ["", "   ", "ghp_bad\r\n", "ghp_bad\0", "ghp_bad\x7f"] {
+            assert_eq!(validate_gist_token(bad), Err(ReplicaStoreError::InvalidConfig));
+        }
+        assert_eq!(
+            validate_gist_token(&"t".repeat(MAX_GIST_TOKEN_BYTES + 1)),
+            Err(ReplicaStoreError::InvalidConfig)
+        );
+        let creds = ReplicaCredentials::Gist {
+            access_token: Zeroizing::new(String::from("ghp_secret_canary_value")),
+        };
+        assert!(!format!("{creds:?}").contains("ghp_secret_canary_value"));
+        entry.apply_credentials_update(Some(&creds), &prot).expect("seal gist token");
+        assert!(entry.sealed_credentials_b64.is_some());
+
+        let bad_creds = ReplicaCredentials::Gist {
+            access_token: Zeroizing::new(String::from("ghp_bad\nline")),
+        };
+        assert_eq!(
+            entry.apply_credentials_update(Some(&bad_creds), &prot),
+            Err(ReplicaStoreError::InvalidConfig)
+        );
+
+        // 4. 指纹包含归一化 api_base_url + 小写 gist_id（防跨 GHES / loopback 同 gist_id 碰撞）。
+        let fp_default = entry.fingerprint();
+        let fp_explicit = canonical_gist_fingerprint(
+            Some("HTTPS://API.GITHUB.COM.:443/"),
+            Some("0123456789abcdef0123456789abcdef"),
+        );
+        assert_eq!(fp_default, fp_explicit);
+        let fp_ghes = canonical_gist_fingerprint(
+            Some("https://ghe.example.test/api/v3"),
+            Some("0123456789abcdef0123456789abcdef"),
+        );
+        assert_ne!(fp_default, fp_ghes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

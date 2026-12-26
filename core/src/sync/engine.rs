@@ -665,6 +665,8 @@ pub struct SyncRoundInput<'a> {
     pub local_fingerprints: DeviceReplicaFingerprints,
     pub existing_records: BTreeMap<RecordId, LocalRecordMeta>,
     pub pending_pushes: Vec<PendingPushItem>,
+    /// 远端旧本机包缺失（`Ok(None)`）时供包级适配器（Gist）重建首包的本地 live 快照（WebDAV/S3 忽略）。
+    pub full_live_fallback: Option<&'a [LocalLiveRecord]>,
     pub vault_locked: bool,
     pub explicit_local_credential_sync: Option<bool>,
     pub now_unix_ms: i64,
@@ -751,6 +753,8 @@ pub struct SyncRoundOutput {
     pub known_active_devices: BTreeSet<DeviceId>,
     pub monotone_revoked_devices: BTreeSet<DeviceId>,
     pub remote_device_fingerprints: BTreeMap<DeviceId, DeviceReplicaFingerprints>,
+    /// 各远端设备声明副本指纹对应的清单时间戳（`updated_at_unix_ms`，供多副本合并防旧快照回退）。
+    pub remote_device_fingerprints_updated_at: BTreeMap<DeviceId, i64>,
     pub pushed: Vec<PushedRecordInfo>,
     pub pulled: Vec<PulledRecord>,
     pub missing_or_corrupt_count: usize,
@@ -762,7 +766,7 @@ pub struct SyncRoundOutput {
     pub redacted_summary: String,
 }
 
-fn format_redacted_summary(
+pub(crate) fn format_redacted_summary(
     kind_str: &str,
     status: SyncRunOutcomeStatus,
     pushed: usize,
@@ -778,7 +782,7 @@ fn format_redacted_summary(
     )
 }
 
-fn decode_pubkey_32(b64: &str) -> Result<[u8; 32], SyncEngineError> {
+pub(crate) fn decode_pubkey_32(b64: &str) -> Result<[u8; 32], SyncEngineError> {
     let raw = decode_base64_standard(b64)?;
     raw.try_into().map_err(|_| SyncEngineError::Corrupt)
 }
@@ -804,6 +808,8 @@ where
     let mut monotone_revoked_devices = input.monotone_revoked_devices;
     let mut remote_device_fingerprints: BTreeMap<DeviceId, DeviceReplicaFingerprints> =
         BTreeMap::new();
+    let remote_device_fingerprints_updated_at: std::sync::Mutex<BTreeMap<DeviceId, i64>> =
+        std::sync::Mutex::new(BTreeMap::new());
     let mut pushed = Vec::new();
     let mut pulled = Vec::new();
     let manifest_uploaded = std::sync::atomic::AtomicBool::new(false);
@@ -872,6 +878,10 @@ where
             known_active_devices,
             monotone_revoked_devices,
             remote_device_fingerprints,
+            remote_device_fingerprints_updated_at: remote_device_fingerprints_updated_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             pushed,
             pulled,
             missing_or_corrupt_count,
@@ -1828,6 +1838,10 @@ where
                     .collect(),
             },
         );
+        remote_device_fingerprints_updated_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dev_id, decoded.body.updated_at_unix_ms);
 
         for entry in decoded.body.records {
             if is_aborted() {

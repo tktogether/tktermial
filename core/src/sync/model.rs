@@ -732,6 +732,9 @@ pub struct LocalSyncIndex {
     /// 各远端设备公开声明的副本指纹（用于共同自动副本检测）。
     #[serde(default)]
     pub remote_device_fingerprints: BTreeMap<DeviceId, DeviceReplicaFingerprints>,
+    /// 各远端设备公开声明副本指纹对应的最新清单时间戳（`updated_at_unix_ms`，多副本合并防旧快照回退覆盖）。
+    #[serde(default)]
+    pub remote_device_fingerprints_updated_at: BTreeMap<DeviceId, i64>,
     /// 本地只增不减的已吊销设备集合（抵御旧 `space.enc` 回放）。
     #[serde(default)]
     pub monotone_revoked_devices: BTreeSet<DeviceId>,
@@ -768,6 +771,10 @@ impl fmt::Debug for LocalSyncIndex {
             .field("self_manifest_seq", &self.self_manifest_seq)
             .field("device_manifest_hash_count", &self.device_manifest_hashes.len())
             .field("known_active_device_count", &self.known_active_devices.len())
+            .field(
+                "remote_device_fingerprints_updated_at_count",
+                &self.remote_device_fingerprints_updated_at.len(),
+            )
             .field("monotone_revoked_count", &self.monotone_revoked_devices.len())
             .field("replica_config_epoch", &self.replica_config_epoch)
             .field("replica_state_count", &self.replica_states.len())
@@ -1244,6 +1251,7 @@ mod tests {
             device_manifest_hashes: BTreeMap::new(),
             known_active_devices: BTreeSet::new(),
             remote_device_fingerprints: BTreeMap::new(),
+            remote_device_fingerprints_updated_at: BTreeMap::new(),
             monotone_revoked_devices: BTreeSet::new(),
             space_etag: None,
             self_manifest_etag: None,
@@ -1370,6 +1378,7 @@ mod tests {
         assert!(idx.device_manifest_hashes.is_empty());
         assert!(idx.known_active_devices.is_empty());
         assert!(idx.remote_device_fingerprints.is_empty());
+        assert!(idx.remote_device_fingerprints_updated_at.is_empty());
         assert!(idx.monotone_revoked_devices.is_empty());
         assert_eq!(idx.space_etag, None);
         assert_eq!(idx.self_manifest_etag, None);

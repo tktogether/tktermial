@@ -6650,6 +6650,10 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   font: 12px/1.4 var(--font-ui);
   color: var(--text);
 }
+.sync-summary-bar .sync-mono {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
 .sync-probe-result {
   display: flex;
   flex-direction: column;

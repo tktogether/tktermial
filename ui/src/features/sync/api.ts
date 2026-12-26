@@ -1,4 +1,4 @@
-//! Phase 1b / 2a / 2b 同步空间、`.tkman` 清单、`.tksnap` 加密快照、冲突中心与云端同步副本（WebDAV / S3）IPC 封装（24 个命令）。
+//! Phase 1b / 2a / 2b / 2c 同步空间、`.tkman` 清单、`.tksnap` 加密快照、冲突中心与云端同步副本（WebDAV / S3 / Gist）IPC 封装（24 个命令）。
 //!
 //! 约束：
 //! - 与 `src-tauri/src/sync_commands.rs`（`camelCase` DTO）和
@@ -127,6 +127,7 @@ export type SyncIpcErrorCode =
   | 'replica_not_found'
   | 'replica_kind_unsupported'
   | 'missing_credentials'
+  | 'public_gist_rejected'
   | 'aborted'
   | 'io'
   | 'internal'
@@ -178,6 +179,7 @@ const SYNC_IPC_ERROR_CODES: ReadonlySet<string> = new Set<SyncIpcErrorCode>([
   'replica_not_found',
   'replica_kind_unsupported',
   'missing_credentials',
+  'public_gist_rejected',
   'aborted',
   'io',
   'internal',
@@ -304,7 +306,7 @@ export interface SyncConflictDto {
   detectedAtUnixMs: number
 }
 
-// —— Phase 2a / 2b 云端同步副本（WebDAV / S3）与手动同步 DTO ——
+// —— Phase 2a / 2b / 2c 云端同步副本（WebDAV / S3 / Gist）与手动同步 DTO ——
 
 /** 对应 `core/src/sync/scheduler.rs` 的 `ReplicaCapabilities`（`snake_case`）。 */
 export interface ReplicaCapabilitiesDto {
@@ -332,6 +334,7 @@ export interface SyncReplicaDto {
   pathStyle: boolean
   hasSessionToken: boolean
   bucketContainsDot: boolean
+  gistId?: string | null
   fingerprint: string
   lastSyncAtUnixMs: number | null
   lastErrorCode: string | null
@@ -379,6 +382,8 @@ export interface SyncReplicaUpsertRequestDto {
   secretAccessKey?: string | null
   sessionToken?: string | null
   clearSessionToken?: boolean
+  gistId?: string | null
+  accessToken?: string | null
 }
 
 export interface SyncReplicaTestRequestDto {
@@ -397,6 +402,8 @@ export interface SyncReplicaTestRequestDto {
   secretAccessKey?: string | null
   sessionToken?: string | null
   clearSessionToken?: boolean
+  gistId?: string | null
+  accessToken?: string | null
 }
 
 export interface SyncReplicaProbeDto {
@@ -627,6 +634,8 @@ export function syncErrorMessageKey(code: SyncIpcErrorCode): string {
       return 'syncBackup.errReplicaKindUnsupported'
     case 'missing_credentials':
       return 'syncBackup.errMissingCredentials'
+    case 'public_gist_rejected':
+      return 'syncBackup.errPublicGistRejected'
     case 'aborted':
       return 'syncBackup.errAborted'
     case 'io':
@@ -653,6 +662,10 @@ export function syncAdapterErrorMessageKey(code: string): string {
       return 'syncBackup.errReplicaRemoteNotFound'
     case 'corrupt':
       return 'syncBackup.errCorrupt'
+    case 'payload_too_large':
+      return 'syncBackup.errPayloadTooLarge'
+    case 'public_gist_rejected':
+      return 'syncBackup.errPublicGistRejected'
     case 'tls':
       return 'syncBackup.errTls'
     case 'unsupported':
@@ -821,7 +834,7 @@ export function syncConflictResolve(
   return invoke<SyncStatusDto>('sync_conflict_resolve', { recordId, resolution })
 }
 
-// —— Phase 2a / 2b：8 条云端同步副本（WebDAV / S3）与手动推拉 IPC 封装 ——
+// —— Phase 2a / 2b / 2c：8 条云端同步副本（WebDAV / S3 / Gist）与手动推拉 IPC 封装 ——
 
 export function syncReplicasList(): Promise<SyncReplicasListDto> {
   return invoke<SyncReplicasListDto>('sync_replicas_list')

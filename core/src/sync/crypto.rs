@@ -89,6 +89,7 @@ const HKDF_INFO_PASSPHRASE_WRAP: &[u8] = b"tktermial/v1/passphrase-wrap\0";
 const HKDF_INFO_RECOVERY_WRAP: &[u8] = b"tktermial/v1/recovery-wrap\0";
 const HKDF_INFO_SNAPSHOT: &[u8] = b"tktermial/v1/snapshot-v1\0";
 const HKDF_INFO_DEVICE_MANIFEST: &[u8] = b"tktermial/v1/device-manifest\0";
+const HKDF_INFO_GIST_BUNDLE: &[u8] = b"tktermial/v1/gist-bundle\0";
 const RECOVERY_CHECKSUM_PREFIX: &[u8] = b"tktermial/v1/recovery-checksum\0";
 
 /// `TKDEV1\0` 设备清单密文信封魔数（7 字节）。
@@ -409,6 +410,33 @@ pub fn derive_device_manifest_key(
     hk.expand_multi_info(
         &[
             HKDF_INFO_DEVICE_MANIFEST,
+            space_id.as_bytes().as_slice(),
+            &epoch_be,
+            device_id.as_bytes().as_slice(),
+        ],
+        &mut *out,
+    )
+    .map_err(|_| SyncCryptoError::Internal)?;
+    Ok(out)
+}
+
+/// 冻结 HKDF-SHA256 #7：派生 GitHub Gist 外层包级密文信封（`TKGST1\0`）密钥。
+///
+/// 生成顺序：**先**用 CSPRNG 生成随机 `nonce(24B)`，**再**以 `salt = nonce(24B)` 派生密钥：
+/// `info = b"tktermial/v1/gist-bundle\0" || space_id(16B) || key_epoch(u64 BE) || device_id(16B)`。
+pub fn derive_gist_bundle_key(
+    root_key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    space_id: Uuid,
+    key_epoch: u64,
+    device_id: Uuid,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, SyncCryptoError> {
+    let hk = Hkdf::<Sha256>::new(Some(nonce.as_slice()), root_key);
+    let epoch_be = key_epoch.to_be_bytes();
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand_multi_info(
+        &[
+            HKDF_INFO_GIST_BUNDLE,
             space_id.as_bytes().as_slice(),
             &epoch_be,
             device_id.as_bytes().as_slice(),
@@ -1114,8 +1142,9 @@ mod tests {
         let snap = derive_snapshot_key(&root, &salt16).unwrap();
         let dev_id = Uuid::from_bytes([0x55u8; 16]);
         let dev_man = derive_device_manifest_key(&root, &nonce24, space_id, 1, dev_id).unwrap();
+        let gist_bundle = derive_gist_bundle_key(&root, &nonce24, space_id, 1, dev_id).unwrap();
 
-        let all = [*r1, *m, *p, *rec, *snap, *dev_man];
+        let all = [*r1, *m, *p, *rec, *snap, *dev_man, *gist_bundle];
         for i in 0..all.len() {
             for j in (i + 1)..all.len() {
                 assert_ne!(all[i], all[j], "hkdf domain collision between {i} and {j}");
@@ -1140,6 +1169,24 @@ mod tests {
         assert_ne!(
             *dev_man,
             *derive_device_manifest_key(&root, &nonce24, space_id, 1, Uuid::from_bytes([0x56; 16])).unwrap()
+        );
+
+        // HKDF #7 对 nonce / space_id / key_epoch / device_id 均域分离。
+        assert_ne!(
+            *gist_bundle,
+            *derive_gist_bundle_key(&root, &nonce2, space_id, 1, dev_id).unwrap()
+        );
+        assert_ne!(
+            *gist_bundle,
+            *derive_gist_bundle_key(&root, &nonce24, Uuid::from_bytes([0x45; 16]), 1, dev_id).unwrap()
+        );
+        assert_ne!(
+            *gist_bundle,
+            *derive_gist_bundle_key(&root, &nonce24, space_id, 2, dev_id).unwrap()
+        );
+        assert_ne!(
+            *gist_bundle,
+            *derive_gist_bundle_key(&root, &nonce24, space_id, 1, Uuid::from_bytes([0x56; 16])).unwrap()
         );
     }
 
