@@ -11,6 +11,7 @@ import type {
   SnapshotPreviewDto,
   SyncConflictDto,
   SyncIpcError,
+  SyncReplicasListDto,
   SyncStatusDto,
 } from './api'
 
@@ -19,6 +20,8 @@ export type RecoveryCodeSource = 'create' | 'rotate'
 export interface SyncStoreState {
   lockEpoch: number
   status: SyncStatusDto | null
+  replicasSnapshot: SyncReplicasListDto | null
+  syncRunning: boolean
   conflicts: SyncConflictDto[]
   preview: SnapshotPreviewDto | null
   pendingRecoveryCode: string | null
@@ -28,6 +31,8 @@ export interface SyncStoreState {
   notice: string | null
 
   setStatus(status: SyncStatusDto | null): void
+  setReplicasSnapshot(snapshot: SyncReplicasListDto | null): void
+  setSyncRunning(running: boolean): void
   setConflicts(conflicts: SyncConflictDto[]): void
   setPreview(preview: SnapshotPreviewDto | null): void
   setPendingRecoveryCode(code: string, source: RecoveryCodeSource): void
@@ -35,7 +40,7 @@ export interface SyncStoreState {
   setBusy(busy: boolean): void
   setError(error: SyncIpcError | null): void
   setNotice(notice: string | null): void
-  /** 锁屏瞬态清理：立即清空恢复码、预览、冲突列表、错误/提示并递增 `lockEpoch`。 */
+  /** 锁屏瞬态清理：立即清空恢复码、预览、冲突列表、副本快照、错误/提示并递增 `lockEpoch`。 */
   clearTransientOnLock(): void
   resetForTest(): void
 }
@@ -44,6 +49,8 @@ function initialSnapshot() {
   return {
     lockEpoch: 0,
     status: null as SyncStatusDto | null,
+    replicasSnapshot: null as SyncReplicasListDto | null,
+    syncRunning: false,
     conflicts: [] as SyncConflictDto[],
     preview: null as SnapshotPreviewDto | null,
     pendingRecoveryCode: null as string | null,
@@ -59,6 +66,14 @@ export const useSyncStore = create<SyncStoreState>()((set) => ({
 
   setStatus(status) {
     set({ status })
+  },
+
+  setReplicasSnapshot(replicasSnapshot) {
+    set({ replicasSnapshot })
+  },
+
+  setSyncRunning(syncRunning) {
+    set({ syncRunning })
   },
 
   setConflicts(conflicts) {
@@ -93,6 +108,8 @@ export const useSyncStore = create<SyncStoreState>()((set) => ({
     set((prev) => ({
       lockEpoch: prev.lockEpoch + 1,
       status: null,
+      replicasSnapshot: null,
+      syncRunning: false,
       conflicts: [],
       preview: null,
       pendingRecoveryCode: null,

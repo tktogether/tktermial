@@ -11,13 +11,13 @@
 //! - 持久化冲突中心（仅已初始化空间可见，严格单条裁决；`connection_event` 提示暂不支持自动应用）；
 //! - 锁屏即时清零全部敏感草稿/恢复码/预览，全部异步回调与 `finally` 校验 `!appLocked && lockEpoch`。
 
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Copy, FolderOpen, KeyRound, Lock, RefreshCw, ShieldAlert } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
-import { useAlertDialogFocusTrap } from '../../components/useAlertDialogFocusTrap'
-import { isUpdatePromptOpen } from '../../components/updatePromptGuard'
 import { APP_LOCK_UI_CLOSE_EVENT, isAppLockedError } from '../appLock/api'
+import { SyncTypedConfirmDialog } from './SyncTypedConfirmDialog'
+import WebDavReplicasPanel from './WebDavReplicasPanel'
 import { useAppLockStore } from '../appLock/appLockStore'
 import {
   dataStoreErrorMessageKey,
@@ -96,130 +96,6 @@ function recordKindLabelKey(kind: RecordKind): string {
     case 'transfer_event':
       return 'syncBackup.kindTransferEvent'
   }
-}
-
-interface TypedConfirmDialogProps {
-  open: boolean
-  title: string
-  message: string
-  warning?: string
-  placeholder: string
-  confirmLabel: string
-  isValid: (input: string) => boolean
-  busy: boolean
-  onConfirm: (value: string) => void
-  onCancel: () => void
-  inputTestId: string
-  confirmTestId: string
-}
-
-/** 带确认词门禁的应用内对话框（复用 `alertdialog` 栈与焦点陷阱，零原生弹窗）。 */
-function TypedConfirmDialog({
-  open,
-  title,
-  message,
-  warning,
-  placeholder,
-  confirmLabel,
-  isValid,
-  busy,
-  onConfirm,
-  onCancel,
-  inputTestId,
-  confirmTestId,
-}: TypedConfirmDialogProps) {
-  const { t } = useTranslation()
-  const panelRef = useRef<HTMLFormElement>(null)
-  const inputRef = useRef<HTMLInputElement>(null)
-  const { isTop, zIndex } = useAlertDialogFocusTrap({ open, panelRef })
-  const [text, setText] = useState('')
-  const inputId = useId()
-  const cancelRef = useRef(onCancel)
-  useEffect(() => {
-    cancelRef.current = onCancel
-  })
-
-  useEffect(() => {
-    if (!open || !isTop) return
-    if (!isUpdatePromptOpen()) inputRef.current?.focus()
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.isComposing) return
-      if (isUpdatePromptOpen()) return
-      cancelRef.current()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, isTop])
-
-  if (!open) return null
-  const canConfirm = isValid(text) && !busy
-
-  return (
-    <div
-      className="overlay-backdrop"
-      style={{ zIndex }}
-      onMouseDown={(e) => e.preventDefault()}
-    >
-      <form
-        ref={panelRef}
-        role="alertdialog"
-        aria-modal="true"
-        aria-label={title}
-        className="overlay-panel confirm-dialog"
-        noValidate
-        tabIndex={-1}
-        onSubmit={(e) => {
-          e.preventDefault()
-          if (!canConfirm) return
-          onConfirm(text)
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.ctrlKey || e.metaKey || e.altKey) {
-            e.stopPropagation()
-          }
-        }}
-      >
-        <h2 className="overlay-title">{title}</h2>
-        <p className="overlay-hint">{message}</p>
-        {warning !== undefined && (
-          <p className="sync-warning-text">{warning}</p>
-        )}
-        <div className="field">
-          <label className="field-label" htmlFor={inputId}>
-            {placeholder}
-          </label>
-          <input
-            ref={inputRef}
-            id={inputId}
-            className="input"
-            type="text"
-            value={text}
-            data-testid={inputTestId}
-            autoComplete="off"
-            onChange={(e) => setText(e.target.value)}
-          />
-        </div>
-        <div className="overlay-actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={onCancel}
-          >
-            {t('confirm.cancel')}
-          </button>
-          <button
-            type="submit"
-            className="btn btn-danger"
-            data-testid={confirmTestId}
-            disabled={!canConfirm}
-          >
-            {confirmLabel}
-          </button>
-        </div>
-      </form>
-    </div>
-  )
 }
 
 export default function SyncAndBackupSection() {
@@ -1541,6 +1417,13 @@ export default function SyncAndBackupSection() {
         )}
       </div>
 
+      {/* —— A2. 云端同步副本（WebDAV） —— */}
+      <WebDavReplicasPanel
+        onAfterSyncRun={() => {
+          void refreshSyncState()
+        }}
+      />
+
       {/* —— B. 加密快照（.tksnap） —— */}
       <div className="sync-card" data-testid="sync-snapshot-card">
         <span className="settings-row-label">{t('syncBackup.snapshotTitle')}</span>
@@ -1896,6 +1779,7 @@ export default function SyncAndBackupSection() {
                   conflict.kind,
                   conflict.isHostOwned,
                   conflict.allowedResolutions,
+                  conflict.remoteDeleted || conflict.localDeleted,
                 )
                 return (
                   <li
@@ -1915,6 +1799,22 @@ export default function SyncAndBackupSection() {
                       )}
                       {conflict.hasTotp && (
                         <span className="sync-badge">{t('syncBackup.badgeTotp')}</span>
+                      )}
+                      {conflict.remoteDeleted && (
+                        <span
+                          className="sync-badge is-danger"
+                          data-testid={`sync-conflict-remote-deleted-${conflict.recordId}`}
+                        >
+                          {t('syncBackup.badgeRemoteDeleted')}
+                        </span>
+                      )}
+                      {conflict.localDeleted && (
+                        <span
+                          className="sync-badge is-danger"
+                          data-testid={`sync-conflict-local-deleted-${conflict.recordId}`}
+                        >
+                          {t('syncBackup.badgeLocalDeleted')}
+                        </span>
                       )}
                     </div>
                     {conflict.remoteTargetHint !== null && (
@@ -2003,7 +1903,7 @@ export default function SyncAndBackupSection() {
 
       {/* 退出本地空间（动态显示待推送/冲突数 + 确认词门禁） */}
       {leaveDialogOpen && (
-        <TypedConfirmDialog
+        <SyncTypedConfirmDialog
           open
           title={t('syncBackup.leaveDialogTitle')}
           message={t('syncBackup.leaveDialogMessage', {
@@ -2026,7 +1926,7 @@ export default function SyncAndBackupSection() {
 
       {/* 损坏索引备份并重置（确认词门禁） */}
       {resetDialogOpen && (
-        <TypedConfirmDialog
+        <SyncTypedConfirmDialog
           open
           title={t('syncBackup.resetDialogTitle')}
           message={t('syncBackup.resetDialogMessage')}

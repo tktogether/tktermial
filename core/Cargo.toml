@@ -22,7 +22,14 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 data-encoding = "2.11"
 hkdf = "0.13"
 log = "0.4"
+# Phase 2a：仅用于 RFC 7616 HTTP Digest Auth MD5/MD5-sess 兼容；严禁进入 content_hash/签名/完整性路径。
+md5 = "0.8"
+percent-encoding = "2.3"
+quick-xml = { version = "0.42", default-features = false }
+# Phase 2a：严格关闭默认特性，避免拉入 aws-lc-rs / encoding_rs / h2 等未锁定包（零新增 [[package]]）。
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "system-proxy"] }
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "3.0"
 # TCP keepalive 设置：socket2 单版本由 tokio 传递依赖引入（非 russh 依赖），

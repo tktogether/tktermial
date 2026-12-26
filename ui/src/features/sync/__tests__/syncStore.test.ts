@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSyncStore } from '../syncStore'
-import type { SnapshotPreviewDto, SyncConflictDto, SyncStatusDto } from '../api'
+import type {
+  SnapshotPreviewDto,
+  SyncConflictDto,
+  SyncReplicasListDto,
+  SyncStatusDto,
+} from '../api'
 
 function sampleStatus(overrides: Partial<SyncStatusDto> = {}): SyncStatusDto {
   return {
@@ -43,9 +48,34 @@ function sampleConflict(): SyncConflictDto {
     hasTotp: true,
     remoteTargetHint: 'root@10.0.0.1:22',
     invalidReason: null,
+    remoteDeleted: false,
+    localDeleted: false,
     localRevisionCounter: 2,
     remoteRevisionCounter: 3,
     detectedAtUnixMs: 1_790_000_000_000,
+  }
+}
+
+function sampleReplicasSnapshot(): SyncReplicasListDto {
+  return {
+    loadState: 'ok',
+    unsupportedVersion: null,
+    paused: false,
+    syncRunning: true,
+    schedulerStatus: 'syncing',
+    replicaConfigEpoch: 2,
+    overlapStatus: 'ok',
+    remoteSpaceIssue: 'none',
+    lastRunAtUnixMs: 1_790_000_000_000,
+    lastErrorCode: null,
+    lastRedactedSummary: null,
+    lastPushedCount: 1,
+    lastPulledCount: 0,
+    lastFailedCount: 0,
+    lastUncommittedUploadedCount: 0,
+    vaultLockedSkippedCredentials: false,
+    credentialSyncRemoteOverride: false,
+    replicas: [],
   }
 }
 
@@ -81,6 +111,8 @@ describe('useSyncStore', () => {
     const initialEpoch = useSyncStore.getState().lockEpoch
     const store = useSyncStore.getState()
     store.setStatus(sampleStatus())
+    store.setReplicasSnapshot(sampleReplicasSnapshot())
+    store.setSyncRunning(true)
     store.setPendingRecoveryCode('ABCDE-FGHIJ-KLMNO', 'rotate')
     store.setPreview(samplePreview())
     store.setConflicts([sampleConflict()])
@@ -88,11 +120,16 @@ describe('useSyncStore', () => {
     store.setNotice('temp notice')
     store.setBusy(true)
 
+    expect(useSyncStore.getState().replicasSnapshot?.replicaConfigEpoch).toBe(2)
+    expect(useSyncStore.getState().syncRunning).toBe(true)
+
     useSyncStore.getState().clearTransientOnLock()
 
     const next = useSyncStore.getState()
     expect(next.lockEpoch).toBe(initialEpoch + 1)
     expect(next.status).toBeNull()
+    expect(next.replicasSnapshot).toBeNull()
+    expect(next.syncRunning).toBe(false)
     expect(next.pendingRecoveryCode).toBeNull()
     expect(next.pendingRecoverySource).toBeNull()
     expect(next.preview).toBeNull()

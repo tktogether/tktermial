@@ -88,7 +88,19 @@ const HKDF_INFO_MANIFEST: &[u8] = b"tktermial/v1/space-manifest\0";
 const HKDF_INFO_PASSPHRASE_WRAP: &[u8] = b"tktermial/v1/passphrase-wrap\0";
 const HKDF_INFO_RECOVERY_WRAP: &[u8] = b"tktermial/v1/recovery-wrap\0";
 const HKDF_INFO_SNAPSHOT: &[u8] = b"tktermial/v1/snapshot-v1\0";
+const HKDF_INFO_DEVICE_MANIFEST: &[u8] = b"tktermial/v1/device-manifest\0";
 const RECOVERY_CHECKSUM_PREFIX: &[u8] = b"tktermial/v1/recovery-checksum\0";
+
+/// `TKDEV1\0` 设备清单密文信封魔数（7 字节）。
+pub const DEV_MAN_MAGIC: &[u8; 7] = b"TKDEV1\0";
+/// `TKDEV1\0` 设备清单信封版本。
+pub const DEV_MAN_VERSION: u16 = 1;
+/// `TKDEV1\0` 固定头字节长度：`7 + 2 + 16 + 16 + 8 + 8 + 4 = 61`。
+pub const DEV_MAN_HEADER_LEN: usize = 7 + 2 + 16 + 16 + 8 + 8 + 4;
+/// `TKDEV1\0` Ed25519 签名长度。
+pub const DEV_MAN_SIG_LEN: usize = 64;
+/// `TKDEV1\0` 整个设备清单信封硬上限（8 MiB）。
+pub const MAX_DEV_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 
 /// 加密底座错误（全编译期固定短语，零秘密/零密文/零路径回显）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -117,6 +129,8 @@ pub enum SyncCryptoError {
     RngFailed,
     #[error("sync crypto: signature invalid")]
     SignatureInvalid,
+    #[error("sync crypto: unsupported version")]
+    UnsupportedVersion,
     #[error("sync crypto: internal error")]
     Internal,
 }
@@ -376,6 +390,178 @@ pub fn derive_snapshot_key(
     hk.expand_multi_info(&[HKDF_INFO_SNAPSHOT, file_id.as_slice()], &mut *out)
         .map_err(|_| SyncCryptoError::Internal)?;
     Ok(out)
+}
+
+/// 冻结 HKDF-SHA256 #6：派生设备清单信封（`TKDEV1\0`）密钥。
+///
+/// 生成顺序：**先**用 CSPRNG 生成随机 `nonce(24B)`，**再**以 `salt = nonce(24B)` 派生密钥：
+/// `info = b"tktermial/v1/device-manifest\0" || space_id(16B) || key_epoch(u64 BE) || device_id(16B)`。
+pub fn derive_device_manifest_key(
+    root_key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    space_id: Uuid,
+    key_epoch: u64,
+    device_id: Uuid,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, SyncCryptoError> {
+    let hk = Hkdf::<Sha256>::new(Some(nonce.as_slice()), root_key);
+    let epoch_be = key_epoch.to_be_bytes();
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand_multi_info(
+        &[
+            HKDF_INFO_DEVICE_MANIFEST,
+            space_id.as_bytes().as_slice(),
+            &epoch_be,
+            device_id.as_bytes().as_slice(),
+        ],
+        &mut *out,
+    )
+    .map_err(|_| SyncCryptoError::Internal)?;
+    Ok(out)
+}
+
+/// 已解析的 `TKDEV1\0` 固定头部（61 字节）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedDeviceManifestHeader {
+    pub version: u16,
+    pub space_id: Uuid,
+    pub device_id: Uuid,
+    pub key_epoch: u64,
+    pub manifest_seq: u64,
+    pub ct_len: usize,
+}
+
+/// 构建 `TKDEV1\0` 偏移 `0..61` 的精确 AEAD AAD 字节数组。
+pub fn build_device_manifest_aad(
+    space_id: Uuid,
+    device_id: Uuid,
+    key_epoch: u64,
+    manifest_seq: u64,
+    ct_len: u32,
+) -> [u8; DEV_MAN_HEADER_LEN] {
+    let mut aad = [0u8; DEV_MAN_HEADER_LEN];
+    aad[0..7].copy_from_slice(DEV_MAN_MAGIC);
+    aad[7..9].copy_from_slice(&DEV_MAN_VERSION.to_be_bytes());
+    aad[9..25].copy_from_slice(space_id.as_bytes());
+    aad[25..41].copy_from_slice(device_id.as_bytes());
+    aad[41..49].copy_from_slice(&key_epoch.to_be_bytes());
+    aad[49..57].copy_from_slice(&manifest_seq.to_be_bytes());
+    aad[57..61].copy_from_slice(&ct_len.to_be_bytes());
+    aad
+}
+
+/// 解析并校验 `TKDEV1\0` 头部与精确总长度（`61 + ct_len + 64`，拒截断、尾随字节与超限）。
+pub fn parse_device_manifest_header(
+    bytes: &[u8],
+) -> Result<ParsedDeviceManifestHeader, SyncCryptoError> {
+    if bytes.len() > MAX_DEV_MANIFEST_BYTES {
+        return Err(SyncCryptoError::InvalidWrappedKey);
+    }
+    if bytes.len() < DEV_MAN_HEADER_LEN + MIN_RECORD_CT_LEN + DEV_MAN_SIG_LEN {
+        return Err(SyncCryptoError::AeadFailed);
+    }
+    if &bytes[0..7] != DEV_MAN_MAGIC {
+        return Err(SyncCryptoError::AeadFailed);
+    }
+    let version = u16::from_be_bytes([bytes[7], bytes[8]]);
+    if version != DEV_MAN_VERSION {
+        return Err(SyncCryptoError::UnsupportedVersion);
+    }
+    let space_id = Uuid::from_slice(&bytes[9..25]).map_err(|_| SyncCryptoError::AeadFailed)?;
+    let device_id = Uuid::from_slice(&bytes[25..41]).map_err(|_| SyncCryptoError::AeadFailed)?;
+    let key_epoch = u64::from_be_bytes(bytes[41..49].try_into().map_err(|_| SyncCryptoError::AeadFailed)?);
+    let manifest_seq =
+        u64::from_be_bytes(bytes[49..57].try_into().map_err(|_| SyncCryptoError::AeadFailed)?);
+    let ct_len = u32::from_be_bytes(bytes[57..61].try_into().map_err(|_| SyncCryptoError::AeadFailed)?)
+        as usize;
+    if ct_len < MIN_RECORD_CT_LEN {
+        return Err(SyncCryptoError::AeadFailed);
+    }
+    let expected_total = DEV_MAN_HEADER_LEN
+        .checked_add(ct_len)
+        .and_then(|n| n.checked_add(DEV_MAN_SIG_LEN))
+        .ok_or(SyncCryptoError::AeadFailed)?;
+    if expected_total > MAX_DEV_MANIFEST_BYTES || bytes.len() != expected_total {
+        return Err(SyncCryptoError::AeadFailed);
+    }
+    Ok(ParsedDeviceManifestHeader {
+        version,
+        space_id,
+        device_id,
+        key_epoch,
+        manifest_seq,
+        ct_len,
+    })
+}
+
+/// 封装并签名 `TKDEV1\0` 设备清单信封（先随机 24B nonce → HKDF #6 → AEAD → 对 `0..(61+ct_len)` 签名）。
+pub fn seal_device_manifest_envelope(
+    root_key: &[u8; KEY_LEN],
+    keypair: &DeviceKeypair,
+    space_id: Uuid,
+    device_id: Uuid,
+    key_epoch: u64,
+    manifest_seq: u64,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, SyncCryptoError> {
+    let ct_len_usize = plaintext
+        .len()
+        .checked_add(MIN_RECORD_CT_LEN)
+        .ok_or(SyncCryptoError::Internal)?;
+    let total_len = DEV_MAN_HEADER_LEN
+        .checked_add(ct_len_usize)
+        .and_then(|n| n.checked_add(DEV_MAN_SIG_LEN))
+        .ok_or(SyncCryptoError::Internal)?;
+    if total_len > MAX_DEV_MANIFEST_BYTES {
+        return Err(SyncCryptoError::InvalidWrappedKey);
+    }
+    let ct_len_u32 = u32::try_from(ct_len_usize).map_err(|_| SyncCryptoError::Internal)?;
+    let nonce = random_bytes::<NONCE_LEN>()?;
+    let subkey = derive_device_manifest_key(root_key, &nonce, space_id, key_epoch, device_id)?;
+    let aad = build_device_manifest_aad(space_id, device_id, key_epoch, manifest_seq, ct_len_u32);
+    let ct_and_tag = aead_encrypt_with_nonce(&subkey, &nonce, &aad, plaintext)?;
+    debug_assert_eq!(NONCE_LEN + ct_and_tag.len(), ct_len_usize);
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&aad);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct_and_tag);
+    let sig = keypair.sign(&out)?;
+    out.extend_from_slice(&sig);
+    debug_assert_eq!(out.len(), total_len);
+    Ok(out)
+}
+
+/// 验签 `TKDEV1\0`（严格在解密之前执行，覆盖偏移 `0..(61 + ct_len)`）。
+pub fn verify_device_manifest_signature(
+    bytes: &[u8],
+    pubkey: &[u8; 32],
+) -> Result<ParsedDeviceManifestHeader, SyncCryptoError> {
+    let header = parse_device_manifest_header(bytes)?;
+    let signed_end = DEV_MAN_HEADER_LEN + header.ct_len;
+    verify_signature(pubkey, &bytes[..signed_end], &bytes[signed_end..])?;
+    Ok(header)
+}
+
+/// 在调用方已完成头部校验、吊销检查、验签与 `manifest_seq` 防回放后解密 `TKDEV1\0` 私有体。
+pub fn decrypt_device_manifest_body(
+    root_key: &[u8; KEY_LEN],
+    bytes: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, SyncCryptoError> {
+    let header = parse_device_manifest_header(bytes)?;
+    let sealed_start = DEV_MAN_HEADER_LEN;
+    let sealed_end = DEV_MAN_HEADER_LEN + header.ct_len;
+    let sealed = &bytes[sealed_start..sealed_end];
+    let nonce: &[u8; NONCE_LEN] = sealed[..NONCE_LEN]
+        .try_into()
+        .map_err(|_| SyncCryptoError::InvalidNonce)?;
+    let subkey = derive_device_manifest_key(
+        root_key,
+        nonce,
+        header.space_id,
+        header.key_epoch,
+        header.device_id,
+    )?;
+    aead_decrypt_with_nonce(&subkey, nonce, &bytes[..DEV_MAN_HEADER_LEN], &sealed[NONCE_LEN..])
 }
 
 /// 规范化记录二进制 AAD（含 `key_epoch(u64 BE)` 封堵跨纪元重放）。
@@ -926,13 +1112,98 @@ mod tests {
         let p = derive_passphrase_wrap_key(&root, &salt16, space_id, 1).unwrap();
         let rec = derive_recovery_wrap_key(&root, &salt16, space_id, 1).unwrap();
         let snap = derive_snapshot_key(&root, &salt16).unwrap();
+        let dev_id = Uuid::from_bytes([0x55u8; 16]);
+        let dev_man = derive_device_manifest_key(&root, &nonce24, space_id, 1, dev_id).unwrap();
 
-        let all = [*r1, *m, *p, *rec, *snap];
+        let all = [*r1, *m, *p, *rec, *snap, *dev_man];
         for i in 0..all.len() {
             for j in (i + 1)..all.len() {
                 assert_ne!(all[i], all[j], "hkdf domain collision between {i} and {j}");
             }
         }
+
+        // HKDF #6 对 nonce / space_id / key_epoch / device_id 均域分离。
+        let mut nonce2 = nonce24;
+        nonce2[0] ^= 1;
+        assert_ne!(
+            *dev_man,
+            *derive_device_manifest_key(&root, &nonce2, space_id, 1, dev_id).unwrap()
+        );
+        assert_ne!(
+            *dev_man,
+            *derive_device_manifest_key(&root, &nonce24, Uuid::from_bytes([0x45; 16]), 1, dev_id).unwrap()
+        );
+        assert_ne!(
+            *dev_man,
+            *derive_device_manifest_key(&root, &nonce24, space_id, 2, dev_id).unwrap()
+        );
+        assert_ne!(
+            *dev_man,
+            *derive_device_manifest_key(&root, &nonce24, space_id, 1, Uuid::from_bytes([0x56; 16])).unwrap()
+        );
+    }
+
+    #[test]
+    fn tkdev1_envelope_roundtrip_aad_tamper_and_signature_rejection() {
+        let root = [0x99u8; KEY_LEN];
+        let kp = DeviceKeypair::generate().expect("kp");
+        let other_kp = DeviceKeypair::generate().expect("other kp");
+        let space_id = Uuid::from_bytes([0x12; 16]);
+        let device_id = Uuid::from_bytes([0x34; 16]);
+        let plain = br#"{"updated_at_unix_ms":1,"records":[]}"#;
+
+        let env = seal_device_manifest_envelope(&root, &kp, space_id, device_id, 3, 7, plain)
+            .expect("seal ok");
+        assert!(env.starts_with(DEV_MAN_MAGIC));
+        assert_eq!(
+            env.len(),
+            DEV_MAN_HEADER_LEN + MIN_RECORD_CT_LEN + plain.len() + DEV_MAN_SIG_LEN
+        );
+
+        let hdr = verify_device_manifest_signature(&env, &kp.public_key()).expect("verify ok");
+        assert_eq!(hdr.space_id, space_id);
+        assert_eq!(hdr.device_id, device_id);
+        assert_eq!(hdr.key_epoch, 3);
+        assert_eq!(hdr.manifest_seq, 7);
+
+        let opened = decrypt_device_manifest_body(&root, &env).expect("decrypt ok");
+        assert_eq!(&*opened, plain);
+
+        // 错误公钥拒绝验签。
+        assert_eq!(
+            verify_device_manifest_signature(&env, &other_kp.public_key()),
+            Err(SyncCryptoError::SignatureInvalid)
+        );
+
+        // 篡改头部任一字节（space_id/device_id/key_epoch/manifest_seq/ct_len）必须同时触发验签失败与 AEAD 失败。
+        for idx in [10, 26, 48, 56, 60] {
+            let mut tampered = env.clone();
+            tampered[idx] ^= 0x01;
+            assert!(verify_device_manifest_signature(&tampered, &kp.public_key()).is_err());
+            assert!(decrypt_device_manifest_body(&root, &tampered).is_err());
+        }
+
+        // 篡改密文或签名必须失败。
+        let mut tampered_ct = env.clone();
+        tampered_ct[DEV_MAN_HEADER_LEN + NONCE_LEN] ^= 0x01;
+        assert_eq!(
+            verify_device_manifest_signature(&tampered_ct, &kp.public_key()),
+            Err(SyncCryptoError::SignatureInvalid)
+        );
+        assert!(decrypt_device_manifest_body(&root, &tampered_ct).is_err());
+
+        let mut tampered_sig = env.clone();
+        let last = tampered_sig.len() - 1;
+        tampered_sig[last] ^= 0x01;
+        assert_eq!(
+            verify_device_manifest_signature(&tampered_sig, &kp.public_key()),
+            Err(SyncCryptoError::SignatureInvalid)
+        );
+
+        // 尾随字节拒绝。
+        let mut trailing = env.clone();
+        trailing.push(0);
+        assert!(parse_device_manifest_header(&trailing).is_err());
     }
 
     #[test]

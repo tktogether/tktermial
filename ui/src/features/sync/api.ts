@@ -1,10 +1,11 @@
-//! Phase 1b 同步空间、`.tkman` 清单、`.tksnap` 加密快照与冲突中心 IPC 封装（16 个命令）。
+//! Phase 1b / 2a 同步空间、`.tkman` 清单、`.tksnap` 加密快照、冲突中心与云端同步副本（WebDAV）IPC 封装（24 个命令）。
 //!
 //! 约束：
 //! - 与 `src-tauri/src/sync_commands.rs`（`camelCase` DTO）和
-//!   `core/src/sync/snapshot.rs`（`SnapshotPreview`/`SnapshotConflict`/`SnapshotDecision` 为 `snake_case`）逐字段一致；
-//! - 零 `localStorage` / `sessionStorage` 写入，零口令/恢复码/密钥日志或错误回显；
-//! - 透传 `isAppLockedError` 与全部 35 个固定错误码（含可选 `backupSuffix`）。
+//!   `core/src/sync/snapshot.rs`（`SnapshotPreview`/`SnapshotConflict`/`SnapshotDecision` 为 `snake_case`）
+//!   以及 `core/src/sync/scheduler.rs`（`ReplicaCapabilities` 为 `snake_case`、`ReplicaKind` 为 `web_dav` 等）逐字段一致；
+//! - 零 `localStorage` / `sessionStorage` 写入，零口令/密码/恢复码/密钥日志或错误回显；
+//! - 透传 `isAppLockedError` 与全部固定错误码（含可选 `backupSuffix`）。
 
 import { invoke } from '@tauri-apps/api/core'
 import { isAppLockedError } from '../appLock/api'
@@ -37,6 +38,47 @@ export type ConflictResolution = 'keep_local' | 'keep_remote' | 'keep_both'
 export type SnapshotScope = 'config' | 'credentials' | 'history'
 
 export type SyncAuthMode = 'passphrase' | 'recovery_code'
+
+export type ReplicaKind = 'web_dav' | 's3' | 'gist' | 'lan'
+
+export type ReplicaAuthMode = 'auto' | 'basic' | 'digest' | 'none'
+
+export type SyncReplicasLoadState =
+  | 'ok'
+  | 'missing'
+  | 'corrupt'
+  | 'unsupported_version'
+  | 'payload_too_large'
+  | 'reparse_point'
+  | 'io'
+
+export type SyncSchedulerStatus =
+  | 'idle'
+  | 'syncing'
+  | 'partial_success'
+  | 'failed'
+  | 'waiting_network'
+  | 'vault_locked'
+  | 'paused'
+
+export type ReplicaOverlapStatus =
+  | 'ok'
+  | 'gist_delayed_only'
+  | 'no_common_auto_replica'
+
+export type RemoteSpaceManifestIssue =
+  | 'none'
+  | 'corrupt_or_wrong_key'
+  | 'unsupported_version'
+  | 'epoch_rollback'
+  | 'key_epoch_upgrade_required'
+
+export type SyncRunOutcomeStatus =
+  | 'success'
+  | 'partial_success'
+  | 'vault_locked'
+  | 'aborted'
+  | 'failed'
 
 export type SyncIpcErrorCode =
   | 'app_locked'
@@ -72,6 +114,19 @@ export type SyncIpcErrorCode =
   | 'key_protector_failed'
   | 'backup_failed'
   | 'rollback_incomplete'
+  | 'network'
+  | 'auth'
+  | 'permission'
+  | 'rate_limited'
+  | 'tls'
+  | 'unsupported'
+  | 'key_epoch_upgrade_required'
+  | 'epoch_rollback'
+  | 'device_revoked'
+  | 'replica_not_found'
+  | 'replica_kind_unsupported'
+  | 'missing_credentials'
+  | 'aborted'
   | 'io'
   | 'internal'
 
@@ -109,6 +164,19 @@ const SYNC_IPC_ERROR_CODES: ReadonlySet<string> = new Set<SyncIpcErrorCode>([
   'key_protector_failed',
   'backup_failed',
   'rollback_incomplete',
+  'network',
+  'auth',
+  'permission',
+  'rate_limited',
+  'tls',
+  'unsupported',
+  'key_epoch_upgrade_required',
+  'epoch_rollback',
+  'device_revoked',
+  'replica_not_found',
+  'replica_kind_unsupported',
+  'missing_credentials',
+  'aborted',
   'io',
   'internal',
 ])
@@ -227,9 +295,127 @@ export interface SyncConflictDto {
   hasTotp: boolean
   remoteTargetHint: string | null
   invalidReason: string | null
+  remoteDeleted: boolean
+  localDeleted: boolean
   localRevisionCounter: number
   remoteRevisionCounter: number
   detectedAtUnixMs: number
+}
+
+// —— Phase 2a 云端同步副本（WebDAV）与手动同步 DTO ——
+
+/** 对应 `core/src/sync/scheduler.rs` 的 `ReplicaCapabilities`（`snake_case`）。 */
+export interface ReplicaCapabilitiesDto {
+  supports_conditional_write: boolean
+  supports_etag: boolean
+  supports_pagination: boolean
+  supports_rate_limit_hint: boolean
+  supports_directory_listing: boolean
+  binary_safe: boolean
+  auth_schemes: string[]
+}
+
+export interface SyncReplicaDto {
+  id: string
+  displayName: string
+  kind: ReplicaKind
+  enabled: boolean
+  endpointUrl: string
+  pathPrefix: string
+  authMode: ReplicaAuthMode
+  allowInsecureHttpLoopback: boolean
+  hasCredentials: boolean
+  fingerprint: string
+  lastSyncAtUnixMs: number | null
+  lastErrorCode: string | null
+  lastCapabilities: ReplicaCapabilitiesDto | null
+  createdAtUnixMs: number
+  updatedAtUnixMs: number
+}
+
+export interface SyncReplicasListDto {
+  loadState: SyncReplicasLoadState
+  unsupportedVersion: string | null
+  paused: boolean
+  syncRunning: boolean
+  schedulerStatus: SyncSchedulerStatus
+  replicaConfigEpoch: number
+  overlapStatus: ReplicaOverlapStatus
+  remoteSpaceIssue: RemoteSpaceManifestIssue
+  lastRunAtUnixMs: number | null
+  lastErrorCode: string | null
+  lastRedactedSummary: string | null
+  lastPushedCount: number
+  lastPulledCount: number
+  lastFailedCount: number
+  lastUncommittedUploadedCount: number
+  vaultLockedSkippedCredentials: boolean
+  credentialSyncRemoteOverride: boolean
+  replicas: SyncReplicaDto[]
+}
+
+export interface SyncReplicaUpsertRequestDto {
+  id?: string | null
+  displayName: string
+  kind: ReplicaKind
+  enabled: boolean
+  endpointUrl: string
+  pathPrefix: string
+  authMode: ReplicaAuthMode
+  allowInsecureHttpLoopback: boolean
+  username?: string | null
+  password?: string | null
+}
+
+export interface SyncReplicaTestRequestDto {
+  replicaId?: string | null
+  endpointUrl?: string | null
+  pathPrefix?: string | null
+  authMode?: ReplicaAuthMode | null
+  allowInsecureHttpLoopback?: boolean | null
+  username?: string | null
+  password?: string | null
+}
+
+export interface SyncReplicaProbeDto {
+  reachable: boolean
+  hasSpaceManifest: boolean
+  capabilities: ReplicaCapabilitiesDto | null
+  errorCode: string | null
+}
+
+export interface SyncReplicaRunSummaryDto {
+  replicaId: string
+  kind: ReplicaKind
+  status: SyncRunOutcomeStatus
+  pushedCount: number
+  pulledCount: number
+  failedCount: number
+  missingOrCorruptCount: number
+  missingDeviceCount: number
+  uncommittedUploadedCount: number
+  manifestUploaded: boolean
+  errorCode: string | null
+  remoteSpaceIssue: RemoteSpaceManifestIssue
+  redactedSummary: string
+}
+
+export interface SyncRunResultDto {
+  status: SyncSchedulerStatus
+  replicaResults: SyncReplicaRunSummaryDto[]
+  pushedCount: number
+  pulledCount: number
+  conflictCount: number
+  failedCount: number
+  missingOrCorruptCount: number
+  missingDeviceCount: number
+  uncommittedUploadedCount: number
+  vaultLockedSkippedCredentials: boolean
+  credentialSyncRemoteOverride: boolean
+  overlapStatus: ReplicaOverlapStatus
+  remoteSpaceIssue: RemoteSpaceManifestIssue
+  errorCode: string | null
+  redactedSummary: string
 }
 
 // —— 守卫与校验工具 ——
@@ -242,6 +428,17 @@ export function isSyncStatusDto(value: unknown): value is SyncStatusDto {
   if (typeof value !== 'object' || value === null) return false
   const v = value as Record<string, unknown>
   return typeof v.initialized === 'boolean' && typeof v.loadState === 'string'
+}
+
+export function isSyncReplicasListDto(value: unknown): value is SyncReplicasListDto {
+  if (typeof value !== 'object' || value === null) return false
+  const v = value as Record<string, unknown>
+  return (
+    typeof v.loadState === 'string' &&
+    typeof v.paused === 'boolean' &&
+    typeof v.schedulerStatus === 'string' &&
+    Array.isArray(v.replicas)
+  )
 }
 
 export function isMainWindowSyncAllowed(): boolean {
@@ -271,14 +468,16 @@ export function isResetConfirmValid(input: string): boolean {
 
 /**
  * 防御性过滤允许的冲突裁决：
- * - `host-owned` 凭证、`transfer_event` 与 `setting` 严格禁止 `keep_both`。
+ * - `host-owned` 凭证、`transfer_event`、`setting` 与墓碑冲突（远端/本地已删除）严格禁止 `keep_both`。
  */
 export function filterAllowedResolutions(
   kind: RecordKind,
   isHostOwned: boolean,
   allowedFromBackend: readonly ConflictResolution[],
+  isTombstone = false,
 ): ConflictResolution[] {
   const forbidKeepBoth =
+    isTombstone ||
     (kind === 'credential' && isHostOwned) ||
     kind === 'transfer_event' ||
     kind === 'setting'
@@ -380,9 +579,93 @@ export function syncErrorMessageKey(code: SyncIpcErrorCode): string {
       return 'syncBackup.errBackupFailed'
     case 'rollback_incomplete':
       return 'syncBackup.errRollbackIncomplete'
+    case 'network':
+      return 'syncBackup.errNetwork'
+    case 'auth':
+      return 'syncBackup.errAuth'
+    case 'permission':
+      return 'syncBackup.errPermission'
+    case 'rate_limited':
+      return 'syncBackup.errRateLimited'
+    case 'tls':
+      return 'syncBackup.errTls'
+    case 'unsupported':
+      return 'syncBackup.errUnsupported'
+    case 'key_epoch_upgrade_required':
+      return 'syncBackup.errKeyEpochUpgradeRequired'
+    case 'epoch_rollback':
+      return 'syncBackup.errEpochRollback'
+    case 'device_revoked':
+      return 'syncBackup.errDeviceRevoked'
+    case 'replica_not_found':
+      return 'syncBackup.errReplicaNotFound'
+    case 'replica_kind_unsupported':
+      return 'syncBackup.errReplicaKindUnsupported'
+    case 'missing_credentials':
+      return 'syncBackup.errMissingCredentials'
+    case 'aborted':
+      return 'syncBackup.errAborted'
     case 'io':
       return 'syncBackup.errIo'
     case 'internal':
+      return 'syncBackup.errInternal'
+  }
+}
+
+/** 将适配器/同步运行返回的固定脱敏错误码映射为 i18n 文案键（永不回显原始文本）。 */
+export function syncAdapterErrorMessageKey(code: string): string {
+  switch (code) {
+    case 'network':
+      return 'syncBackup.errNetwork'
+    case 'auth':
+      return 'syncBackup.errAuth'
+    case 'permission':
+      return 'syncBackup.errPermission'
+    case 'rate_limited':
+      return 'syncBackup.errRateLimited'
+    case 'conflict':
+      return 'syncBackup.errConflict'
+    case 'not_found':
+      return 'syncBackup.errReplicaRemoteNotFound'
+    case 'corrupt':
+      return 'syncBackup.errCorrupt'
+    case 'tls':
+      return 'syncBackup.errTls'
+    case 'unsupported':
+      return 'syncBackup.errUnsupported'
+    case 'unsupported_version':
+      return 'syncBackup.errUnsupportedVersion'
+    case 'key_epoch_upgrade_required':
+      return 'syncBackup.errKeyEpochUpgradeRequired'
+    case 'epoch_rollback':
+      return 'syncBackup.errEpochRollback'
+    case 'device_revoked':
+      return 'syncBackup.errDeviceRevoked'
+    case 'vault_locked':
+      return 'syncBackup.errVaultLocked'
+    case 'aborted':
+      return 'syncBackup.errAborted'
+    case 'missing_credentials':
+      return 'syncBackup.errMissingCredentials'
+    case 'app_locked':
+      return 'syncBackup.errAppLocked'
+    case 'busy':
+      return 'syncBackup.errBusy'
+    case 'missing_device':
+      return 'syncBackup.errMissingDevice'
+    case 'unknown_device':
+      return 'syncBackup.errUnknownDevice'
+    case 'replay_or_fork':
+      return 'syncBackup.errReplayOrFork'
+    case 'missing_record':
+      return 'syncBackup.errMissingRecord'
+    case 'epoch_mismatch':
+      return 'syncBackup.errEpochMismatch'
+    case 'failed':
+      return 'syncBackup.errSyncFailed'
+    case 'partial_success':
+      return 'syncBackup.replicaStatusPartialSuccess'
+    default:
       return 'syncBackup.errInternal'
   }
 }
@@ -510,4 +793,58 @@ export function syncConflictResolve(
   resolution: ConflictResolution,
 ): Promise<SyncStatusDto> {
   return invoke<SyncStatusDto>('sync_conflict_resolve', { recordId, resolution })
+}
+
+// —— Phase 2a：8 条云端同步副本（WebDAV）与手动推拉 IPC 封装 ——
+
+export function syncReplicasList(): Promise<SyncReplicasListDto> {
+  return invoke<SyncReplicasListDto>('sync_replicas_list')
+}
+
+export function syncReplicaUpsert(
+  request: SyncReplicaUpsertRequestDto,
+): Promise<SyncReplicaDto> {
+  return invoke<SyncReplicaDto>('sync_replica_upsert', { request })
+}
+
+export function syncReplicaSetEnabled(
+  replicaId: string,
+  enabled: boolean,
+): Promise<SyncReplicasListDto> {
+  return invoke<SyncReplicasListDto>('sync_replica_set_enabled', {
+    replicaId,
+    enabled,
+  })
+}
+
+export function syncReplicaDelete(
+  replicaId: string,
+): Promise<SyncReplicasListDto> {
+  return invoke<SyncReplicasListDto>('sync_replica_delete', { replicaId })
+}
+
+export function syncReplicaTestConnection(
+  request: SyncReplicaTestRequestDto,
+): Promise<SyncReplicaProbeDto> {
+  return invoke<SyncReplicaProbeDto>('sync_replica_test_connection', { request })
+}
+
+export function syncRunNow(
+  replicaId?: string | null,
+): Promise<SyncRunResultDto> {
+  return invoke<SyncRunResultDto>('sync_run_now', {
+    replicaId: replicaId ?? null,
+  })
+}
+
+export function syncSetPaused(paused: boolean): Promise<SyncReplicasListDto> {
+  return invoke<SyncReplicasListDto>('sync_set_paused', { paused })
+}
+
+export function syncReplicasResetCorrupt(
+  confirmation: string,
+): Promise<SyncBackupActionResultDto> {
+  return invoke<SyncBackupActionResultDto>('sync_replicas_reset_corrupt', {
+    confirmation,
+  })
 }

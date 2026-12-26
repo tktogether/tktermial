@@ -40,17 +40,33 @@ use tk_core::sync::crypto::{
     generate_recovery_code, normalize_and_verify_recovery_code, random_bytes, random_space_id,
     unwrap_root_key, validate_passphrase_len, wrap_root_key_verified,
 };
+use tk_core::sync::engine::{
+    self, PendingPushItem, PulledRecord, PushedRecordInfo, RemoteSpaceManifestIssue,
+    ReplicaOverlapStatus, SyncEngineError, SyncRoundInput, SyncRoundOutput, SyncRunOutcomeStatus,
+};
 use tk_core::sync::merge::{
-    CredentialPayload, CredentialPayloadKind, MergeError, TotpPayload, allowed_resolutions_for,
-    apply_imported_host_owned_credential, should_accept_transfer_event, validate_conflict_resolution,
+    CredentialPayload, CredentialPayloadKind, MergeError, MergeInputRecord, MergeOutcome,
+    TotpPayload, allowed_resolutions_for, apply_imported_host_owned_credential, merge_record,
+    should_accept_transfer_event, validate_conflict_resolution,
 };
 use tk_core::sync::model::{
-    ConflictEntry, ConflictResolution, DeviceEntry, LOCAL_SYNC_INDEX_FILE_NAME,
-    LOCAL_SYNC_INDEX_SCHEMA_VERSION, LocalSyncIndex, LocalSyncIndexLoadState,
-    MAX_MAN_ENVELOPE_BYTES, RecordKind, SPACE_PROTOCOL_VERSION, SpaceManifest, SyncModelError,
-    compute_content_hash, decode_base64_standard, decode_manifest_envelope,
-    decode_manifest_envelope_base64, decode_manifest_header, encode_base64_standard,
-    encode_manifest_envelope,
+    ConflictEntry, ConflictResolution, DeviceEntry, DeviceId, DeviceReplicaFingerprints,
+    LOCAL_SYNC_INDEX_FILE_NAME, LOCAL_SYNC_INDEX_SCHEMA_VERSION, LocalRecordMeta, LocalSyncIndex,
+    LocalSyncIndexLoadState, MAX_MAN_ENVELOPE_BYTES, PerReplicaSyncState, RecordId, RecordKind,
+    Revision, SPACE_PROTOCOL_VERSION, SpaceManifest, SyncModelError, compute_content_hash,
+    decode_base64_standard, decode_manifest_envelope, decode_manifest_envelope_base64,
+    decode_manifest_header, encode_base64_standard, encode_manifest_envelope,
+};
+use tk_core::sync::replicas::{
+    ReplicaAuthMode, ReplicaBackendConfig, ReplicaCredentials, ReplicaEntry, ReplicaStoreError,
+    SYNC_REPLICAS_FILE_NAME, SyncReplicasLoadState, SyncReplicasStore, WebDavReplicaConfig,
+    default_replica_credential_protector,
+};
+use tk_core::sync::scheduler::{
+    ReplicaCapabilities, ReplicaKind, SyncAdapterError, SyncReplicaAdapter,
+};
+use tk_core::sync::webdav::{
+    WebDavAdapter, WebDavAdapterConfig, normalize_path_prefix, validate_endpoint_url,
 };
 use tk_core::sync::snapshot::{
     MAX_SNAPSHOT_CT_BYTES, MAX_SNAPSHOT_HEADER_BYTES, SnapshotDecision, SnapshotError,
@@ -130,6 +146,20 @@ pub enum SyncIpcErrorCode {
     KeyProtectorFailed,
     BackupFailed,
     RollbackIncomplete,
+    // Phase 2a 云端副本与同步编排固定短语错误码（零 URL/凭据/正文回显）
+    Network,
+    Auth,
+    Permission,
+    RateLimited,
+    Tls,
+    Unsupported,
+    KeyEpochUpgradeRequired,
+    EpochRollback,
+    DeviceRevoked,
+    ReplicaNotFound,
+    ReplicaKindUnsupported,
+    MissingCredentials,
+    Aborted,
     Io,
     Internal,
 }
@@ -170,6 +200,19 @@ impl SyncIpcErrorCode {
             Self::KeyProtectorFailed => "local key protection failed",
             Self::BackupFailed => "failed to create safety backup",
             Self::RollbackIncomplete => "rollback incomplete; restore from .bak-snapshot backup",
+            Self::Network => "sync network error",
+            Self::Auth => "sync authentication failed",
+            Self::Permission => "sync permission denied",
+            Self::RateLimited => "sync rate limited; try again later",
+            Self::Tls => "tls verification or https policy failed",
+            Self::Unsupported => "unsupported remote policy or operation",
+            Self::KeyEpochUpgradeRequired => "remote key epoch is newer; update keys or rejoin space",
+            Self::EpochRollback => "remote key epoch rollback rejected",
+            Self::DeviceRevoked => "this device has been revoked from the sync space",
+            Self::ReplicaNotFound => "sync replica not found",
+            Self::ReplicaKindUnsupported => "only webdav replicas are supported in this release",
+            Self::MissingCredentials => "credentials are required for the selected auth mode",
+            Self::Aborted => "sync aborted",
             Self::Io => "sync io error",
             Self::Internal => "sync internal error",
         }
@@ -222,8 +265,65 @@ impl From<SyncCryptoError> for SyncIpcError {
             SyncCryptoError::InvalidRecoveryCode => SyncIpcErrorCode::InvalidRecoveryCode,
             SyncCryptoError::KeyProtectorUnavailable => SyncIpcErrorCode::KeyProtectorUnavailable,
             SyncCryptoError::KeyProtectorFailed => SyncIpcErrorCode::KeyProtectorFailed,
+            SyncCryptoError::UnsupportedVersion => SyncIpcErrorCode::UnsupportedVersion,
             SyncCryptoError::AeadFailed => SyncIpcErrorCode::BadCredentials,
             _ => SyncIpcErrorCode::Internal,
+        };
+        Self::new(code)
+    }
+}
+
+impl From<ReplicaStoreError> for SyncIpcError {
+    fn from(err: ReplicaStoreError) -> Self {
+        let code = match err {
+            ReplicaStoreError::Corrupt => SyncIpcErrorCode::Corrupt,
+            ReplicaStoreError::UnsupportedVersion => SyncIpcErrorCode::UnsupportedVersion,
+            ReplicaStoreError::PayloadTooLarge => SyncIpcErrorCode::PayloadTooLarge,
+            ReplicaStoreError::ReparsePoint => SyncIpcErrorCode::ReparsePoint,
+            ReplicaStoreError::InvalidConfig | ReplicaStoreError::CredentialMismatch => {
+                SyncIpcErrorCode::InvalidInput
+            }
+            ReplicaStoreError::KeyProtectorUnavailable => SyncIpcErrorCode::KeyProtectorUnavailable,
+            ReplicaStoreError::Crypto => SyncIpcErrorCode::KeyProtectorFailed,
+            ReplicaStoreError::Io => SyncIpcErrorCode::Io,
+        };
+        Self::new(code)
+    }
+}
+
+impl From<SyncAdapterError> for SyncIpcError {
+    fn from(err: SyncAdapterError) -> Self {
+        let code = match err {
+            SyncAdapterError::Network => SyncIpcErrorCode::Network,
+            SyncAdapterError::Auth => SyncIpcErrorCode::Auth,
+            SyncAdapterError::Permission => SyncIpcErrorCode::Permission,
+            SyncAdapterError::RateLimited => SyncIpcErrorCode::RateLimited,
+            SyncAdapterError::Conflict => SyncIpcErrorCode::Conflict,
+            SyncAdapterError::NotFound => SyncIpcErrorCode::ReplicaNotFound,
+            SyncAdapterError::Corrupt => SyncIpcErrorCode::Corrupt,
+            SyncAdapterError::Tls => SyncIpcErrorCode::Tls,
+            SyncAdapterError::Unsupported => SyncIpcErrorCode::Unsupported,
+        };
+        Self::new(code)
+    }
+}
+
+impl From<SyncEngineError> for SyncIpcError {
+    fn from(err: SyncEngineError) -> Self {
+        let code = match err {
+            SyncEngineError::EpochRollback => SyncIpcErrorCode::EpochRollback,
+            SyncEngineError::UnsupportedVersion => SyncIpcErrorCode::UnsupportedVersion,
+            SyncEngineError::DeviceRevoked => SyncIpcErrorCode::DeviceRevoked,
+            SyncEngineError::KeyEpochMismatch => SyncIpcErrorCode::KeyEpochUpgradeRequired,
+            SyncEngineError::InvalidRecordEnvelope
+            | SyncEngineError::InvalidRecordPath
+            | SyncEngineError::SpaceMismatch
+            | SyncEngineError::ManifestReplay
+            | SyncEngineError::ManifestFork
+            | SyncEngineError::ContentHashMismatch
+            | SyncEngineError::Corrupt => SyncIpcErrorCode::Corrupt,
+            SyncEngineError::Crypto => SyncIpcErrorCode::DecryptFailed,
+            SyncEngineError::Model => SyncIpcErrorCode::InvalidInput,
         };
         Self::new(code)
     }
@@ -298,6 +398,93 @@ pub(crate) fn try_acquire_sync_kdf(flag: &Arc<AtomicBool>) -> Result<SyncKdfGuar
             flag: Arc::clone(flag),
         })
         .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Busy))
+}
+
+/// Phase 2a 同步运行单飞守卫（Drop 自动复位 `abort` 与 `in_flight`，防 panic 卡死 `Busy`）。
+pub struct SyncRunGuard {
+    in_flight: Arc<AtomicBool>,
+    abort: Arc<AtomicBool>,
+}
+
+impl Drop for SyncRunGuard {
+    fn drop(&mut self) {
+        self.abort.store(false, Ordering::Release);
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn try_acquire_sync_run(
+    in_flight: &Arc<AtomicBool>,
+    abort: &Arc<AtomicBool>,
+) -> Result<SyncRunGuard, SyncIpcError> {
+    in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| {
+            abort.store(false, Ordering::Release);
+            SyncRunGuard {
+                in_flight: Arc::clone(in_flight),
+                abort: Arc::clone(abort),
+            }
+        })
+        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Busy))
+}
+
+/// 检查是否存在进行中的同步任务（用于与空间管理/副本配置写互斥返回 `Busy`）。
+pub(crate) fn ensure_sync_not_running(state: &AppState) -> Result<(), SyncIpcError> {
+    if state.sync_run_in_flight.load(Ordering::Acquire) {
+        return Err(SyncIpcError::new(SyncIpcErrorCode::Busy));
+    }
+    Ok(())
+}
+
+/// 同步调度器状态（Phase 2a，纯内存叶子短锁状态）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncSchedulerStatusDto {
+    #[default]
+    Idle,
+    Syncing,
+    PartialSuccess,
+    Failed,
+    WaitingNetwork,
+    VaultLocked,
+    Paused,
+}
+
+/// `AppState::sync_runtime_state` 叶子短锁结构（绝不存 URL/凭据/明文记录体）。
+#[derive(Clone, Debug)]
+pub struct SyncRuntimeState {
+    pub status: SyncSchedulerStatusDto,
+    pub last_run_at_unix_ms: Option<i64>,
+    pub last_error_code: Option<String>,
+    pub remote_space_issue: RemoteSpaceManifestIssue,
+    pub overlap_status: ReplicaOverlapStatus,
+    pub last_redacted_summary: Option<String>,
+    pub last_pushed_count: usize,
+    pub last_pulled_count: usize,
+    pub last_failed_count: usize,
+    pub last_uncommitted_uploaded_count: usize,
+    pub vault_locked_skipped_credentials: bool,
+    pub credential_sync_remote_override: bool,
+}
+
+impl Default for SyncRuntimeState {
+    fn default() -> Self {
+        Self {
+            status: SyncSchedulerStatusDto::Idle,
+            last_run_at_unix_ms: None,
+            last_error_code: None,
+            remote_space_issue: RemoteSpaceManifestIssue::None,
+            overlap_status: ReplicaOverlapStatus::Ok,
+            last_redacted_summary: None,
+            last_pushed_count: 0,
+            last_pulled_count: 0,
+            last_failed_count: 0,
+            last_uncommitted_uploaded_count: 0,
+            vault_locked_skipped_credentials: false,
+            credential_sync_remote_override: false,
+        }
+    }
 }
 
 /// 同步口令/恢复码验证连续失败限速状态。
@@ -526,9 +713,195 @@ pub struct SyncConflictDto {
     pub has_totp: bool,
     pub remote_target_hint: Option<String>,
     pub invalid_reason: Option<String>,
+    pub remote_deleted: bool,
+    pub local_deleted: bool,
     pub local_revision_counter: u64,
     pub remote_revision_counter: u64,
     pub detected_at_unix_ms: i64,
+}
+
+// —— Phase 2a 副本与同步编排 DTO（全部脱敏、零凭据回显） ——
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReplicaDto {
+    pub id: String,
+    pub display_name: String,
+    pub kind: ReplicaKind,
+    pub enabled: bool,
+    pub endpoint_url: String,
+    pub path_prefix: String,
+    pub auth_mode: ReplicaAuthMode,
+    pub allow_insecure_http_loopback: bool,
+    pub has_credentials: bool,
+    pub fingerprint: String,
+    pub last_sync_at_unix_ms: Option<i64>,
+    pub last_error_code: Option<String>,
+    pub last_capabilities: Option<ReplicaCapabilities>,
+    pub created_at_unix_ms: i64,
+    pub updated_at_unix_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReplicasListDto {
+    pub load_state: SyncReplicasLoadState,
+    pub unsupported_version: Option<String>,
+    pub paused: bool,
+    pub sync_running: bool,
+    pub scheduler_status: SyncSchedulerStatusDto,
+    pub replica_config_epoch: u64,
+    pub overlap_status: ReplicaOverlapStatus,
+    pub remote_space_issue: RemoteSpaceManifestIssue,
+    pub last_run_at_unix_ms: Option<i64>,
+    pub last_error_code: Option<String>,
+    pub last_redacted_summary: Option<String>,
+    pub last_pushed_count: usize,
+    pub last_pulled_count: usize,
+    pub last_failed_count: usize,
+    pub last_uncommitted_uploaded_count: usize,
+    pub vault_locked_skipped_credentials: bool,
+    pub credential_sync_remote_override: bool,
+    pub replicas: Vec<SyncReplicaDto>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReplicaUpsertRequestDto {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub display_name: String,
+    pub kind: ReplicaKind,
+    pub enabled: bool,
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub path_prefix: String,
+    #[serde(default)]
+    pub auth_mode: ReplicaAuthMode,
+    #[serde(default)]
+    pub allow_insecure_http_loopback: bool,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+impl fmt::Debug for SyncReplicaUpsertRequestDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncReplicaUpsertRequestDto")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("kind", &self.kind)
+            .field("enabled", &self.enabled)
+            .field("auth_mode", &self.auth_mode)
+            .field("allow_insecure_http_loopback", &self.allow_insecure_http_loopback)
+            .field("has_username", &self.username.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("has_password", &self.password.as_deref().is_some_and(|s| !s.is_empty()))
+            .finish()
+    }
+}
+
+impl Drop for SyncReplicaUpsertRequestDto {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        if let Some(u) = &mut self.username {
+            u.zeroize();
+        }
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReplicaTestRequestDto {
+    #[serde(default)]
+    pub replica_id: Option<String>,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub auth_mode: Option<ReplicaAuthMode>,
+    #[serde(default)]
+    pub allow_insecure_http_loopback: Option<bool>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+impl fmt::Debug for SyncReplicaTestRequestDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncReplicaTestRequestDto")
+            .field("replica_id", &self.replica_id)
+            .field("has_inline_endpoint", &self.endpoint_url.is_some())
+            .field("auth_mode", &self.auth_mode)
+            .field("allow_insecure_http_loopback", &self.allow_insecure_http_loopback)
+            .field("has_username", &self.username.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("has_password", &self.password.as_deref().is_some_and(|s| !s.is_empty()))
+            .finish()
+    }
+}
+
+impl Drop for SyncReplicaTestRequestDto {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        if let Some(u) = &mut self.username {
+            u.zeroize();
+        }
+        if let Some(p) = &mut self.password {
+            p.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReplicaProbeDto {
+    pub reachable: bool,
+    pub has_space_manifest: bool,
+    pub capabilities: Option<ReplicaCapabilities>,
+    pub error_code: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReplicaRunSummaryDto {
+    pub replica_id: String,
+    pub kind: ReplicaKind,
+    pub status: SyncRunOutcomeStatus,
+    pub pushed_count: usize,
+    pub pulled_count: usize,
+    pub failed_count: usize,
+    pub missing_or_corrupt_count: usize,
+    pub missing_device_count: usize,
+    pub uncommitted_uploaded_count: usize,
+    pub manifest_uploaded: bool,
+    pub error_code: Option<String>,
+    pub remote_space_issue: RemoteSpaceManifestIssue,
+    pub redacted_summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRunResultDto {
+    pub status: SyncSchedulerStatusDto,
+    pub replica_results: Vec<SyncReplicaRunSummaryDto>,
+    pub pushed_count: usize,
+    pub pulled_count: usize,
+    pub conflict_count: usize,
+    pub failed_count: usize,
+    pub missing_or_corrupt_count: usize,
+    pub missing_device_count: usize,
+    pub uncommitted_uploaded_count: usize,
+    pub vault_locked_skipped_credentials: bool,
+    pub credential_sync_remote_override: bool,
+    pub overlap_status: ReplicaOverlapStatus,
+    pub remote_space_issue: RemoteSpaceManifestIssue,
+    pub error_code: Option<String>,
+    pub redacted_summary: String,
 }
 
 // —— Helpers ——
@@ -560,6 +933,139 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn sync_index_path(data_dir: &Path) -> PathBuf {
     data_dir.join(LOCAL_SYNC_INDEX_FILE_NAME)
+}
+
+fn sync_replicas_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SYNC_REPLICAS_FILE_NAME)
+}
+
+fn replica_entry_to_dto(entry: &ReplicaEntry) -> SyncReplicaDto {
+    let (endpoint_url, path_prefix, auth_mode, allow_insecure_http_loopback) = match &entry.config {
+        ReplicaBackendConfig::WebDav(cfg) => (
+            cfg.endpoint_url.clone(),
+            cfg.path_prefix.clone(),
+            cfg.auth_mode,
+            cfg.allow_insecure_http_loopback,
+        ),
+        ReplicaBackendConfig::S3(cfg) => (
+            cfg.endpoint_url.clone(),
+            cfg.path_prefix.clone(),
+            ReplicaAuthMode::None,
+            false,
+        ),
+        ReplicaBackendConfig::Gist(cfg) => (
+            cfg.api_base_url.clone().unwrap_or_default(),
+            String::new(),
+            ReplicaAuthMode::None,
+            false,
+        ),
+    };
+    SyncReplicaDto {
+        id: entry.id.clone(),
+        display_name: entry.display_name.clone(),
+        kind: entry.kind(),
+        enabled: entry.enabled,
+        endpoint_url,
+        path_prefix,
+        auth_mode,
+        allow_insecure_http_loopback,
+        has_credentials: entry.has_credentials(),
+        fingerprint: entry.fingerprint(),
+        last_sync_at_unix_ms: entry.last_sync_at_unix_ms,
+        last_error_code: entry.last_error_code.clone(),
+        last_capabilities: entry.last_capabilities.clone(),
+        created_at_unix_ms: entry.created_at_unix_ms,
+        updated_at_unix_ms: entry.updated_at_unix_ms,
+    }
+}
+
+fn compute_overlap_from_store_and_index(
+    store: &SyncReplicasStore,
+    idx: Option<&LocalSyncIndex>,
+) -> ReplicaOverlapStatus {
+    let Some(idx) = idx else {
+        return ReplicaOverlapStatus::Ok;
+    };
+    let local_fps = store.local_fingerprints();
+    engine::detect_replica_overlap(
+        &local_fps.auto,
+        &local_fps.delayed,
+        &idx.remote_device_fingerprints,
+        &idx.monotone_revoked_devices,
+    )
+}
+
+fn bump_memory_replica_config_epoch(state: &AppState, store_epoch: u64) -> u64 {
+    let cur = state.replica_config_epoch.load(Ordering::Acquire);
+    let next = cur.max(store_epoch).saturating_add(1);
+    state.replica_config_epoch.store(next, Ordering::Release);
+    next
+}
+
+fn current_effective_replica_config_epoch(
+    state: &AppState,
+    store_epoch: u64,
+    idx_epoch: u64,
+) -> u64 {
+    state
+        .replica_config_epoch
+        .load(Ordering::Acquire)
+        .max(store_epoch)
+        .max(idx_epoch)
+}
+
+fn build_replicas_list_dto(
+    state: &AppState,
+    loaded: &tk_core::sync::replicas::SyncReplicasLoadResult,
+    idx: Option<&LocalSyncIndex>,
+) -> SyncReplicasListDto {
+    let rt = state
+        .sync_runtime_state
+        .lock()
+        .expect("sync runtime state poisoned")
+        .clone();
+    let sync_running = state.sync_run_in_flight.load(Ordering::Acquire);
+    let (paused, store_epoch, overlap_status, replicas) = match &loaded.store {
+        Some(store) => (
+            store.paused,
+            store.replica_config_epoch,
+            compute_overlap_from_store_and_index(store, idx),
+            store.replicas.iter().map(replica_entry_to_dto).collect(),
+        ),
+        None => (false, 0, rt.overlap_status, Vec::new()),
+    };
+    let scheduler_status = if sync_running {
+        SyncSchedulerStatusDto::Syncing
+    } else if paused {
+        SyncSchedulerStatusDto::Paused
+    } else {
+        rt.status
+    };
+    let replica_config_epoch = current_effective_replica_config_epoch(
+        state,
+        store_epoch,
+        idx.map(|i| i.replica_config_epoch).unwrap_or(0),
+    );
+    SyncReplicasListDto {
+        load_state: loaded.state,
+        unsupported_version: loaded.unsupported_version.clone(),
+        paused,
+        sync_running,
+        scheduler_status,
+        replica_config_epoch,
+        overlap_status,
+        remote_space_issue: rt.remote_space_issue,
+        last_run_at_unix_ms: rt.last_run_at_unix_ms,
+        last_error_code: rt.last_error_code,
+        last_redacted_summary: rt.last_redacted_summary,
+        last_pushed_count: rt.last_pushed_count,
+        last_pulled_count: rt.last_pulled_count,
+        last_failed_count: rt.last_failed_count,
+        last_uncommitted_uploaded_count: rt.last_uncommitted_uploaded_count,
+        vault_locked_skipped_credentials: rt.vault_locked_skipped_credentials,
+        credential_sync_remote_override: rt.credential_sync_remote_override,
+        replicas,
+    }
 }
 
 fn platform_protector() -> Box<dyn LocalKeyProtector> {
@@ -1217,6 +1723,7 @@ pub(crate) async fn sync_create_space_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
     let _kdf_guard = try_acquire_sync_kdf(&state.sync_kdf_in_flight)?;
     let pass_z = Zeroizing::new(passphrase);
     let confirm_z = Zeroizing::new(passphrase_confirm);
@@ -1292,6 +1799,16 @@ pub(crate) async fn sync_create_space_impl(
             replica_cursors: BTreeMap::new(),
             dirty_queue: BTreeSet::new(),
             last_sync_error: None,
+            self_manifest_seq: 0,
+            device_manifest_seqs: BTreeMap::new(),
+            device_manifest_hashes: BTreeMap::new(),
+            known_active_devices: BTreeSet::new(),
+            remote_device_fingerprints: BTreeMap::new(),
+            monotone_revoked_devices: BTreeSet::new(),
+            space_etag: None,
+            self_manifest_etag: None,
+            replica_config_epoch: 0,
+            replica_states: BTreeMap::new(),
         };
         Ok((index, rec_formatted))
     })
@@ -1337,6 +1854,7 @@ pub(crate) async fn sync_join_space_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
     let _kdf_guard = try_acquire_sync_kdf(&state.sync_kdf_in_flight)?;
     let has_path = manifest_path.as_deref().is_some_and(|s| !s.trim().is_empty());
     let has_b64 = manifest_b64.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -1416,6 +1934,16 @@ pub(crate) async fn sync_join_space_impl(
             replica_cursors: BTreeMap::new(),
             dirty_queue: BTreeSet::new(),
             last_sync_error: None,
+            self_manifest_seq: 0,
+            device_manifest_seqs: BTreeMap::new(),
+            device_manifest_hashes: BTreeMap::new(),
+            known_active_devices: BTreeSet::new(),
+            remote_device_fingerprints: BTreeMap::new(),
+            monotone_revoked_devices: BTreeSet::new(),
+            space_etag: None,
+            self_manifest_etag: None,
+            replica_config_epoch: 0,
+            replica_states: BTreeMap::new(),
         })
     })
     .await
@@ -1452,7 +1980,9 @@ pub(crate) async fn sync_set_credential_sync_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
     let _sync_guard = state.sync_lock.lock().await;
+    ensure_sync_not_running(state)?;
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
@@ -1478,6 +2008,7 @@ pub(crate) async fn sync_rotate_passphrase_or_key_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
     let _kdf_guard = try_acquire_sync_kdf(&state.sync_kdf_in_flight)?;
     {
         let mut throttle = state
@@ -1653,7 +2184,9 @@ pub(crate) async fn sync_rotate_passphrase_or_key_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
     let _sync_guard = state.sync_lock.lock().await;
+    ensure_sync_not_running(state)?;
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
@@ -1695,10 +2228,12 @@ pub(crate) async fn sync_leave_local_space_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
     if !is_leave_confirm_valid(&confirmation) {
         return Err(SyncIpcError::new(SyncIpcErrorCode::ConfirmationMismatch));
     }
     let _sync_guard = state.sync_lock.lock().await;
+    ensure_sync_not_running(state)?;
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
@@ -1728,10 +2263,12 @@ pub(crate) async fn sync_reset_corrupt_index_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
     if !is_reset_confirm_valid(&confirmation) {
         return Err(SyncIpcError::new(SyncIpcErrorCode::ConfirmationMismatch));
     }
     let _sync_guard = state.sync_lock.lock().await;
+    ensure_sync_not_running(state)?;
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
@@ -2114,6 +2651,7 @@ pub(crate) async fn sync_snapshot_apply_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
 
     // [C-1] 先独立读取并释放 vault 锁取得世代号，绝不在 pending_snapshot_preview 锁内嵌套任何其他锁。
     let cur_vault_token = current_vault_session_token(state);
@@ -2146,6 +2684,7 @@ pub(crate) async fn sync_snapshot_apply_impl(
     let _settings_guard = state.settings_lock.lock().await;
     let _th_guard = state.transfer_history_lock.lock().await;
     let _ch_guard = state.command_history_lock.lock().await;
+    ensure_sync_not_running(state)?;
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
@@ -2764,17 +3303,25 @@ pub(crate) async fn sync_conflicts_list_impl(
         Ok(idx
             .conflicts
             .into_iter()
-            .map(|c| SyncConflictDto {
-                record_id: c.record_id,
-                kind: c.kind,
-                is_host_owned: c.is_host_owned,
-                allowed_resolutions: allowed_resolutions_for(c.kind, c.is_host_owned),
-                has_totp: c.has_totp,
-                remote_target_hint: c.remote_target_hint,
-                invalid_reason: c.invalid_reason,
-                local_revision_counter: c.local_revision.counter,
-                remote_revision_counter: c.remote_revision.counter,
-                detected_at_unix_ms: c.detected_at_unix_ms,
+            .map(|c| {
+                let mut allowed_resolutions = allowed_resolutions_for(c.kind, c.is_host_owned);
+                if c.remote_deleted {
+                    allowed_resolutions.retain(|r| *r != ConflictResolution::KeepBoth);
+                }
+                SyncConflictDto {
+                    record_id: c.record_id,
+                    kind: c.kind,
+                    is_host_owned: c.is_host_owned,
+                    allowed_resolutions,
+                    has_totp: c.has_totp,
+                    remote_target_hint: c.remote_target_hint,
+                    invalid_reason: c.invalid_reason,
+                    remote_deleted: c.remote_deleted,
+                    local_deleted: c.local_deleted,
+                    local_revision_counter: c.local_revision.counter,
+                    remote_revision_counter: c.remote_revision.counter,
+                    detected_at_unix_ms: c.detected_at_unix_ms,
+                }
             })
             .collect())
     })
@@ -2794,11 +3341,13 @@ pub(crate) async fn sync_conflict_resolve_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
     // [C-5] 严格全序持异步锁，将全部阻塞 I/O 与业务落盘放进同一次 spawn_blocking 并全程持 gate.write()。
     let _sync_guard = state.sync_lock.lock().await;
     let _settings_guard = state.settings_lock.lock().await;
     let _th_guard = state.transfer_history_lock.lock().await;
     let _ch_guard = state.command_history_lock.lock().await;
+    ensure_sync_not_running(state)?;
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
@@ -2824,7 +3373,18 @@ pub(crate) async fn sync_conflict_resolve_impl(
 
             // 双层硬拒 host-owned keep_both 与 setting keep_both！
             validate_conflict_resolution(entry.kind, entry.is_host_owned, resolution)?;
+            // 墓碑冲突严禁 keep_both（Setting 严禁墓碑）。
+            if entry.remote_deleted {
+                if entry.kind == RecordKind::Setting {
+                    return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
+                }
+                if resolution == ConflictResolution::KeepBoth {
+                    return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
+                }
+            }
 
+            let mut resolved_remote_hash: Option<[u8; 32]> = None;
+            let mut resolved_remote_deleted = false;
             if matches!(
                 resolution,
                 ConflictResolution::KeepRemote | ConflictResolution::KeepBoth
@@ -2833,6 +3393,8 @@ pub(crate) async fn sync_conflict_resolve_impl(
                 let remote_hash = entry
                     .remote_content_hash
                     .ok_or_else(|| SyncIpcError::new(SyncIpcErrorCode::Corrupt))?;
+                resolved_remote_hash = Some(remote_hash);
+                resolved_remote_deleted = entry.remote_deleted;
                 let root_key = unseal_root_key_for_epoch(&idx, entry.key_epoch)?;
                 let sealed = decode_base64_standard(&entry.remote_ciphertext_b64)
                     .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Corrupt))?;
@@ -2841,7 +3403,7 @@ pub(crate) async fn sync_conflict_resolve_impl(
                     idx.space_id,
                     entry.key_epoch,
                     entry.kind.as_u8(),
-                    false,
+                    entry.remote_deleted,
                     entry.remote_revision.counter,
                     entry.remote_revision.device_id,
                     &remote_hash,
@@ -2849,7 +3411,168 @@ pub(crate) async fn sync_conflict_resolve_impl(
                     &sealed,
                 )?;
 
-                match entry.kind {
+                if entry.remote_deleted {
+                    // F-PROTO-4：墓碑冲突仅应用远端删除，严禁将墓碑载荷当作业务 JSON 反序列化！
+                    match entry.kind {
+                        RecordKind::Bookmark => {
+                            let bm_id = entry
+                                .record_id
+                                .strip_prefix("bookmark:")
+                                .and_then(|s| Uuid::parse_str(s).ok())
+                                .ok_or_else(|| SyncIpcError::new(SyncIpcErrorCode::InvalidInput))?;
+                            // SEC-1：若仍被 host-owned 凭证绑定引用，硬拒删除避免孤儿凭证。
+                            let has_owner_ref = {
+                                let slot = vault_arc.lock().expect("vault slot poisoned");
+                                match &*slot {
+                                    VaultSlot::Unlocked { store, .. } => store
+                                        .bindings_snapshot()
+                                        .values()
+                                        .any(|b| b.owner_bookmark_id == bm_id),
+                                    VaultSlot::Missing => false,
+                                    VaultSlot::Locked => {
+                                        return Err(SyncIpcError::new(SyncIpcErrorCode::VaultLocked));
+                                    }
+                                }
+                            };
+                            if has_owner_ref {
+                                return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
+                            }
+                            bookmarks
+                                .delete(bm_id)
+                                .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Io))?;
+                        }
+                        RecordKind::Group => {
+                            let grp_id = entry
+                                .record_id
+                                .strip_prefix("group:")
+                                .and_then(|s| Uuid::parse_str(s).ok())
+                                .ok_or_else(|| SyncIpcError::new(SyncIpcErrorCode::InvalidInput))?;
+                            groups
+                                .delete(grp_id)
+                                .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Io))?;
+                        }
+                        RecordKind::Credential => {
+                            let cred_id = entry
+                                .record_id
+                                .strip_prefix("credential:")
+                                .and_then(|s| Uuid::parse_str(s).ok())
+                                .ok_or_else(|| SyncIpcError::new(SyncIpcErrorCode::InvalidInput))?;
+                            let store = {
+                                let slot = vault_arc.lock().expect("vault slot poisoned");
+                                match &*slot {
+                                    VaultSlot::Unlocked { store, .. } => Arc::clone(store),
+                                    VaultSlot::Missing | VaultSlot::Locked => {
+                                        return Err(SyncIpcError::new(SyncIpcErrorCode::VaultLocked));
+                                    }
+                                }
+                            };
+                            let (prev_creds, prev_bindings, prev_owned) = store.document_snapshot();
+                            let mut next_creds = prev_creds.clone();
+                            next_creds.retain(|c| c.id != cred_id);
+                            let mut next_bindings = prev_bindings.clone();
+                            next_bindings.remove(&cred_id);
+                            let mut next_owned = prev_owned.clone();
+                            next_owned.remove(&cred_id);
+                            store
+                                .restore_document(next_creds, next_bindings, next_owned)
+                                .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?;
+                            if let Err(save_err) = save_vault_for_conflict(&store) {
+                                if restore_vault_for_conflict(
+                                    &store,
+                                    prev_creds.clone(),
+                                    prev_bindings,
+                                    prev_owned,
+                                )
+                                .is_err()
+                                {
+                                    {
+                                        let mut slot = vault_arc.lock().expect("vault slot poisoned");
+                                        *slot = VaultSlot::Locked;
+                                        vault_gen.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    *preview_arc.lock().expect("pending snapshot preview poisoned") = None;
+                                    return Err(SyncIpcError::new(SyncIpcErrorCode::RollbackIncomplete));
+                                }
+                                let mut slot = vault_arc.lock().expect("vault slot poisoned");
+                                if let VaultSlot::Unlocked { index, .. } = &mut *slot {
+                                    *index = prev_creds;
+                                }
+                                return Err(save_err);
+                            }
+                            let next_index = store.all();
+                            let mut slot = vault_arc.lock().expect("vault slot poisoned");
+                            if let VaultSlot::Unlocked { index, .. } = &mut *slot {
+                                *index = next_index;
+                            }
+                        }
+                        RecordKind::TransferEvent => {
+                            let hkey = entry
+                                .record_id
+                                .strip_prefix("transfer:")
+                                .ok_or_else(|| SyncIpcError::new(SyncIpcErrorCode::InvalidInput))?;
+                            let th_path = data_dir.join(TRANSFER_HISTORY_FILE_NAME);
+                            let th_loaded = transfer_history::load(&th_path);
+                            ensure_transfer_history_load_ok(th_loaded.state)?;
+                            let mut file = th_loaded.file;
+                            let removed_meta = file
+                                .records
+                                .iter()
+                                .find(|r| r.history_key == hkey)
+                                .map(|r| (r.id, r.finished_at_unix_ms));
+                            file.records.retain(|r| r.history_key != hkey);
+                            let (tid, finished_at) =
+                                removed_meta.unwrap_or((0, now_unix_ms_u128() as u64));
+                            if !file.tombstones.iter().any(|t| t.history_key == hkey) {
+                                file.tombstones.push(
+                                    tk_core::transfer_history::TransferHistoryTombstone {
+                                        history_key: hkey.to_string(),
+                                        id: tid,
+                                        finished_at_unix_ms: finished_at,
+                                    },
+                                );
+                            }
+                            let bytes = serde_json::to_vec_pretty(&file)
+                                .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?;
+                            write_bytes_atomic(&th_path, &bytes)
+                                .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Io))?;
+                        }
+                        RecordKind::CommandEvent => {
+                            let ce_id = entry
+                                .record_id
+                                .strip_prefix("command:")
+                                .and_then(|s| Uuid::parse_str(s).ok())
+                                .ok_or_else(|| SyncIpcError::new(SyncIpcErrorCode::InvalidInput))?;
+                            let ch_path = data_dir.join(COMMAND_HISTORY_FILE_NAME);
+                            let ch_loaded = command_history::load(&ch_path);
+                            ensure_command_history_load_ok(ch_loaded.state)?;
+                            if matches!(ch_loaded.state, CommandHistoryLoadState::Ok) {
+                                let mut file = ch_loaded.file;
+                                file.entries.retain(|e| e.id != ce_id);
+                                if !file.tombstones.iter().any(|t| t.id == ce_id) {
+                                    file.tombstones.push(
+                                        tk_core::command_history::CommandHistoryTombstone {
+                                            id: ce_id,
+                                            deleted_at_unix_ms: now_unix_ms_u128() as u64,
+                                        },
+                                    );
+                                }
+                                let bytes = Zeroizing::new(
+                                    serde_json::to_vec_pretty(&file)
+                                        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+                                );
+                                write_bytes_atomic(&ch_path, &bytes)
+                                    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Io))?;
+                            }
+                        }
+                        RecordKind::Setting => {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
+                        }
+                        RecordKind::ConnectionEvent => {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::UnsupportedConflictApply));
+                        }
+                    }
+                } else {
+                    match entry.kind {
                     RecordKind::Credential => {
                         let store = {
                             let slot = vault_arc.lock().expect("vault slot poisoned");
@@ -3035,11 +3758,26 @@ pub(crate) async fn sync_conflict_resolve_impl(
                         // 暂未落地连接事件业务存储：硬拒绝并保留冲突，绝不静默丢弃远端！
                         return Err(SyncIpcError::new(SyncIpcErrorCode::UnsupportedConflictApply));
                     }
+                    }
                 }
             }
 
             idx.conflicts.remove(pos);
-            let _ = idx.next_revision();
+            let next_rev = idx.next_revision();
+            if resolved_remote_deleted
+                && let Some(rh) = resolved_remote_hash
+            {
+                idx.records.insert(
+                    record_id.clone(),
+                    LocalRecordMeta {
+                        kind: entry.kind,
+                        revision: next_rev,
+                        content_hash: rh,
+                        deleted: true,
+                        conflict_state: false,
+                    },
+                );
+            }
             idx.dirty_queue.insert(record_id);
             let status = status_from_index(&idx);
             idx.save_atomic(&path)?;
@@ -3065,7 +3803,2427 @@ pub(crate) async fn sync_conflict_resolve_impl(
     Ok(status)
 }
 
-// —— 16 个 Tauri IPC 命令导出（全部前 600 字符内显式调用 state.ensure_unlocked()?） ——
+// —— Phase 2a Live DB 采集、8 条副本/同步编排核心实现 ——
+
+struct LiveRecordState {
+    kind: RecordKind,
+    content_hash: [u8; 32],
+    plaintext: Zeroizing<Vec<u8>>,
+    is_host_owned: bool,
+    has_totp: bool,
+    remote_target_hint: Option<String>,
+}
+
+type LiveRecordsSnapshot = (
+    Vec<engine::LocalLiveRecord>,
+    BTreeMap<RecordId, LiveRecordState>,
+    bool,
+);
+
+fn collect_live_records_snapshot(
+    state: &AppState,
+    vault_store: Option<&tk_core::credentials::CredentialStore>,
+    include_credentials: bool,
+) -> Result<LiveRecordsSnapshot, SyncIpcError> {
+    let now_ms = now_unix_ms_i64();
+    let mut live_vec = Vec::new();
+    let mut live_map: BTreeMap<RecordId, LiveRecordState> = BTreeMap::new();
+
+    for bm in state.bookmarks.list() {
+        let id = format!("bookmark:{}", bm.id);
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&bm).map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+        );
+        let hash = compute_content_hash(&raw);
+        live_vec.push(engine::LocalLiveRecord {
+            id: id.clone(),
+            kind: RecordKind::Bookmark,
+            content_hash: hash,
+            plaintext: raw.clone(),
+            updated_at_unix_ms: now_ms,
+        });
+        live_map.insert(
+            id,
+            LiveRecordState {
+                kind: RecordKind::Bookmark,
+                content_hash: hash,
+                plaintext: raw,
+                is_host_owned: false,
+                has_totp: false,
+                remote_target_hint: None,
+            },
+        );
+    }
+
+    for grp in state.groups.list() {
+        let id = format!("group:{}", grp.id);
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&grp).map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+        );
+        let hash = compute_content_hash(&raw);
+        live_vec.push(engine::LocalLiveRecord {
+            id: id.clone(),
+            kind: RecordKind::Group,
+            content_hash: hash,
+            plaintext: raw.clone(),
+            updated_at_unix_ms: now_ms,
+        });
+        live_map.insert(
+            id,
+            LiveRecordState {
+                kind: RecordKind::Group,
+                content_hash: hash,
+                plaintext: raw,
+                is_host_owned: false,
+                has_totp: false,
+                remote_target_hint: None,
+            },
+        );
+    }
+
+    let s_res = settings::load(&state.data_dir.join(SETTINGS_FILE_NAME));
+    ensure_settings_load_ok(s_res.state)?;
+    for key in SYNCABLE_SETTING_KEYS {
+        let val = setting_value_json(&s_res.file, key);
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&val).map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+        );
+        let id = format!("setting:{key}");
+        let hash = compute_content_hash(&raw);
+        live_vec.push(engine::LocalLiveRecord {
+            id: id.clone(),
+            kind: RecordKind::Setting,
+            content_hash: hash,
+            plaintext: raw.clone(),
+            updated_at_unix_ms: now_ms,
+        });
+        live_map.insert(
+            id,
+            LiveRecordState {
+                kind: RecordKind::Setting,
+                content_hash: hash,
+                plaintext: raw,
+                is_host_owned: false,
+                has_totp: false,
+                remote_target_hint: None,
+            },
+        );
+    }
+
+    let th_res = transfer_history::load(&state.data_dir.join(TRANSFER_HISTORY_FILE_NAME));
+    ensure_transfer_history_load_ok(th_res.state)?;
+    for rec in th_res.file.records {
+        let id = format!("transfer:{}", rec.history_key);
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&rec).map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+        );
+        let hash = compute_content_hash(&raw);
+        live_vec.push(engine::LocalLiveRecord {
+            id: id.clone(),
+            kind: RecordKind::TransferEvent,
+            content_hash: hash,
+            plaintext: raw.clone(),
+            updated_at_unix_ms: rec.finished_at_unix_ms as i64,
+        });
+        live_map.insert(
+            id,
+            LiveRecordState {
+                kind: RecordKind::TransferEvent,
+                content_hash: hash,
+                plaintext: raw,
+                is_host_owned: false,
+                has_totp: false,
+                remote_target_hint: None,
+            },
+        );
+    }
+
+    let ch_res = command_history::load(&state.data_dir.join(COMMAND_HISTORY_FILE_NAME));
+    ensure_command_history_load_ok(ch_res.state)?;
+    let command_sync_active = matches!(ch_res.state, CommandHistoryLoadState::Ok)
+        && ch_res.file.config.enabled
+        && ch_res.file.config.sync_enabled;
+    if command_sync_active {
+        for entry in ch_res.file.entries {
+            if is_sensitive_command(&entry.command) {
+                continue;
+            }
+            let id = format!("command:{}", entry.id);
+            let raw = Zeroizing::new(
+                serde_json::to_vec(&entry)
+                    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+            );
+            let hash = compute_content_hash(&raw);
+            live_vec.push(engine::LocalLiveRecord {
+                id: id.clone(),
+                kind: RecordKind::CommandEvent,
+                content_hash: hash,
+                plaintext: raw.clone(),
+                updated_at_unix_ms: entry.created_at_unix_ms as i64,
+            });
+            live_map.insert(
+                id,
+                LiveRecordState {
+                    kind: RecordKind::CommandEvent,
+                    content_hash: hash,
+                    plaintext: raw,
+                    is_host_owned: false,
+                    has_totp: false,
+                    remote_target_hint: None,
+                },
+            );
+        }
+    }
+
+    if include_credentials
+        && let Some(store) = vault_store
+    {
+        for cred in store.all() {
+            let cp = credential_to_payload(&cred, store)?;
+            let raw = Zeroizing::new(
+                serde_json::to_vec(&cp)
+                    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+            );
+            let hint = cp
+                .remote_target_hint
+                .as_ref()
+                .map(|t| format!("{}@{}:{}", t.username, t.host, t.port));
+            let id = format!("credential:{}", cred.id);
+            let hash = compute_content_hash(&raw);
+            live_vec.push(engine::LocalLiveRecord {
+                id: id.clone(),
+                kind: RecordKind::Credential,
+                content_hash: hash,
+                plaintext: raw.clone(),
+                updated_at_unix_ms: now_ms,
+            });
+            live_map.insert(
+                id,
+                LiveRecordState {
+                    kind: RecordKind::Credential,
+                    content_hash: hash,
+                    plaintext: raw,
+                    is_host_owned: cp.is_host_owned,
+                    has_totp: cp.totp.is_some(),
+                    remote_target_hint: hint,
+                },
+            );
+        }
+    }
+
+    Ok((live_vec, live_map, command_sync_active))
+}
+
+fn unseal_device_keypair(index: &LocalSyncIndex) -> Result<DeviceKeypair, SyncIpcError> {
+    let sealed = decode_base64_standard(&index.sealed_device_privkey_b64)
+        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Corrupt))?;
+    let protector = platform_protector();
+    let plain = protector.unseal(&sealed)?;
+    DeviceKeypair::from_pkcs8(&plain).map_err(Into::into)
+}
+
+fn sanitize_replica_display_name(raw: &str) -> Result<String, SyncIpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
+    }
+    Ok(trimmed.chars().take(64).collect())
+}
+
+fn same_normalized_origin(a: &str, allow_lo_a: bool, b: &str, allow_lo_b: bool) -> bool {
+    let Ok((ua, ha, _)) = validate_endpoint_url(a, allow_lo_a) else {
+        return false;
+    };
+    let Ok((ub, hb, _)) = validate_endpoint_url(b, allow_lo_b) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ha == hb
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn format_target_hint(cp: &CredentialPayload) -> Option<String> {
+    cp.remote_target_hint
+        .as_ref()
+        .map(|t| format!("{}@{}:{}", t.username, t.host, t.port))
+}
+
+fn record_is_still_matching_live(
+    pushed: &PushedRecordInfo,
+    live_map: &BTreeMap<RecordId, LiveRecordState>,
+) -> bool {
+    match live_map.get(&pushed.id) {
+        Some(live) => !pushed.deleted && live.kind == pushed.kind && live.content_hash == pushed.content_hash,
+        None => pushed.deleted,
+    }
+}
+
+pub(crate) async fn sync_replicas_list_impl(
+    state: &AppState,
+) -> Result<SyncReplicasListDto, SyncIpcError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    let _sync_guard = state.sync_lock.lock().await;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    let rep_path = sync_replicas_path(&state.data_dir);
+    let idx_path = sync_index_path(&state.data_dir);
+    let (loaded, idx_opt) = tokio::task::spawn_blocking(move || {
+        let rep = SyncReplicasStore::load(&rep_path);
+        let idx = LocalSyncIndex::load(&idx_path).index;
+        (rep, idx)
+    })
+    .await
+    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    Ok(build_replicas_list_dto(state, &loaded, idx_opt.as_ref()))
+}
+
+pub(crate) async fn sync_replica_upsert_impl(
+    state: &AppState,
+    request: SyncReplicaUpsertRequestDto,
+) -> Result<SyncReplicaDto, SyncIpcError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
+    if request.kind != ReplicaKind::WebDav {
+        return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
+    }
+    let display_name = sanitize_replica_display_name(&request.display_name)?;
+    let endpoint_url = request.endpoint_url.trim().to_string();
+    let _ = validate_endpoint_url(&endpoint_url, request.allow_insecure_http_loopback)?;
+    let path_prefix = normalize_path_prefix(&request.path_prefix)?;
+    let auth_mode = request.auth_mode;
+    let allow_insecure_http_loopback = request.allow_insecure_http_loopback;
+    let enabled = request.enabled;
+    let req_id = request.id.clone().filter(|s| !s.trim().is_empty());
+
+    // 在消费 request 前提取 Zeroizing 凭据（Drop 时自动清零源 DTO）。
+    let provided_creds: Option<ReplicaCredentials> = if auth_mode == ReplicaAuthMode::None {
+        None
+    } else {
+        let u = request.username.as_deref().unwrap_or("").trim();
+        let p = request.password.as_deref().unwrap_or("");
+        if !u.is_empty() && !p.is_empty() {
+            Some(ReplicaCredentials::WebDav {
+                username: Zeroizing::new(u.to_string()),
+                password: Zeroizing::new(p.to_string()),
+            })
+        } else if u.is_empty() != p.is_empty() {
+            // 仅填了用户名或仅填了密码视为无效输入（避免半残凭据）。
+            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+        } else {
+            None
+        }
+    };
+    drop(request);
+
+    let _sync_guard = state.sync_lock.lock().await;
+    ensure_sync_not_running(state)?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+
+    let rep_path = sync_replicas_path(&state.data_dir);
+    let idx_path = sync_index_path(&state.data_dir);
+    let mem_epoch = state.replica_config_epoch.load(Ordering::Acquire);
+    let (dto, new_epoch) = tokio::task::spawn_blocking(
+        move || -> Result<(SyncReplicaDto, u64), SyncIpcError> {
+            let mut store = SyncReplicasStore::load_or_default_strict(&rep_path)?;
+            let protector = default_replica_credential_protector();
+            let now = now_unix_ms_i64();
+
+            let mut reset_replica_state_id: Option<String> = None;
+            let dto = if let Some(target_id) = req_id {
+                let Some(entry) = store.replicas.iter_mut().find(|r| r.id == target_id) else {
+                    return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaNotFound));
+                };
+                if entry.kind() != ReplicaKind::WebDav {
+                    return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
+                }
+                let (old_endpoint, old_prefix, old_allow_lo) = match &entry.config {
+                    ReplicaBackendConfig::WebDav(wd) => (
+                        wd.endpoint_url.as_str(),
+                        wd.path_prefix.as_str(),
+                        wd.allow_insecure_http_loopback,
+                    ),
+                    _ => ("", "", false),
+                };
+                let origin_changed = !same_normalized_origin(
+                    old_endpoint,
+                    old_allow_lo,
+                    &endpoint_url,
+                    allow_insecure_http_loopback,
+                );
+                let target_changed = origin_changed
+                    || old_endpoint.trim_end_matches('/') != endpoint_url.trim_end_matches('/')
+                    || old_prefix != path_prefix;
+                // [I-3] 跨源编辑副本且 auth_mode != None 时若未重填新凭据，严禁静默保留旧站 DPAPI 凭据！
+                if origin_changed
+                    && auth_mode != ReplicaAuthMode::None
+                    && provided_creds.is_none()
+                {
+                    return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                }
+                entry.display_name = display_name;
+                entry.enabled = enabled;
+                entry.config = ReplicaBackendConfig::WebDav(WebDavReplicaConfig {
+                    endpoint_url,
+                    path_prefix,
+                    auth_mode,
+                    allow_insecure_http_loopback,
+                });
+                entry.apply_credentials_update(provided_creds.as_ref(), protector.as_ref())?;
+                if matches!(auth_mode, ReplicaAuthMode::Basic | ReplicaAuthMode::Digest)
+                    && !entry.has_credentials()
+                {
+                    return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                }
+                if target_changed {
+                    reset_replica_state_id = Some(entry.id.clone());
+                }
+                entry.updated_at_unix_ms = now;
+                replica_entry_to_dto(entry)
+            } else {
+                if matches!(auth_mode, ReplicaAuthMode::Basic | ReplicaAuthMode::Digest)
+                    && provided_creds.is_none()
+                {
+                    return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                }
+                let mut entry = ReplicaEntry {
+                    id: SyncReplicasStore::new_replica_id(),
+                    display_name,
+                    enabled,
+                    config: ReplicaBackendConfig::WebDav(WebDavReplicaConfig {
+                        endpoint_url,
+                        path_prefix,
+                        auth_mode,
+                        allow_insecure_http_loopback,
+                    }),
+                    sealed_credentials_b64: None,
+                    last_sync_at_unix_ms: None,
+                    last_error_code: None,
+                    last_capabilities: None,
+                    created_at_unix_ms: now,
+                    updated_at_unix_ms: now,
+                };
+                entry.apply_credentials_update(provided_creds.as_ref(), protector.as_ref())?;
+                let dto = replica_entry_to_dto(&entry);
+                store.replicas.push(entry);
+                dto
+            };
+
+            let next_epoch = store.replica_config_epoch.max(mem_epoch).saturating_add(1);
+            store.replica_config_epoch = next_epoch;
+            store.save_atomic(&rep_path)?;
+            if let Some(mut idx) = LocalSyncIndex::load_strict(&idx_path)? {
+                idx.replica_config_epoch = next_epoch;
+                if let Some(ref rid) = reset_replica_state_id {
+                    idx.replica_states.remove(rid);
+                }
+                idx.save_atomic(&idx_path)?;
+            }
+            Ok((dto, next_epoch))
+        },
+    )
+    .await
+    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))??;
+
+    state.replica_config_epoch.store(new_epoch, Ordering::Release);
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    Ok(dto)
+}
+
+pub(crate) async fn sync_replica_set_enabled_impl(
+    state: &AppState,
+    replica_id: String,
+    enabled: bool,
+) -> Result<SyncReplicasListDto, SyncIpcError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
+    let _sync_guard = state.sync_lock.lock().await;
+    ensure_sync_not_running(state)?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+
+    let rep_path = sync_replicas_path(&state.data_dir);
+    let idx_path = sync_index_path(&state.data_dir);
+    let mem_epoch = state.replica_config_epoch.load(Ordering::Acquire);
+    let (loaded, idx_opt, new_epoch) = tokio::task::spawn_blocking(
+        move || -> Result<(tk_core::sync::replicas::SyncReplicasLoadResult, Option<LocalSyncIndex>, u64), SyncIpcError> {
+            let mut store = SyncReplicasStore::load_or_default_strict(&rep_path)?;
+            let Some(entry) = store.replicas.iter_mut().find(|r| r.id == replica_id) else {
+                return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaNotFound));
+            };
+            entry.enabled = enabled;
+            entry.updated_at_unix_ms = now_unix_ms_i64();
+            let next_epoch = store.replica_config_epoch.max(mem_epoch).saturating_add(1);
+            store.replica_config_epoch = next_epoch;
+            store.save_atomic(&rep_path)?;
+            let mut idx_opt = LocalSyncIndex::load_strict(&idx_path)?;
+            if let Some(ref mut idx) = idx_opt {
+                idx.replica_config_epoch = next_epoch;
+                idx.save_atomic(&idx_path)?;
+            }
+            let loaded = SyncReplicasStore::load(&rep_path);
+            Ok((loaded, idx_opt, next_epoch))
+        },
+    )
+    .await
+    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))??;
+
+    state.replica_config_epoch.store(new_epoch, Ordering::Release);
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    Ok(build_replicas_list_dto(state, &loaded, idx_opt.as_ref()))
+}
+
+pub(crate) async fn sync_replica_delete_impl(
+    state: &AppState,
+    replica_id: String,
+) -> Result<SyncReplicasListDto, SyncIpcError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
+    let _sync_guard = state.sync_lock.lock().await;
+    ensure_sync_not_running(state)?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+
+    let rep_path = sync_replicas_path(&state.data_dir);
+    let idx_path = sync_index_path(&state.data_dir);
+    let mem_epoch = state.replica_config_epoch.load(Ordering::Acquire);
+    let (loaded, idx_opt, new_epoch) = tokio::task::spawn_blocking(
+        move || -> Result<(tk_core::sync::replicas::SyncReplicasLoadResult, Option<LocalSyncIndex>, u64), SyncIpcError> {
+            let mut store = SyncReplicasStore::load_or_default_strict(&rep_path)?;
+            let before = store.replicas.len();
+            // 仅移除本地配置，绝不删除任何云端对象！
+            store.replicas.retain(|r| r.id != replica_id);
+            if store.replicas.len() == before {
+                return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaNotFound));
+            }
+            let next_epoch = store.replica_config_epoch.max(mem_epoch).saturating_add(1);
+            store.replica_config_epoch = next_epoch;
+            store.save_atomic(&rep_path)?;
+            let mut idx_opt = LocalSyncIndex::load_strict(&idx_path)?;
+            if let Some(ref mut idx) = idx_opt {
+                idx.replica_config_epoch = next_epoch;
+                idx.replica_states.remove(&replica_id);
+                idx.save_atomic(&idx_path)?;
+            }
+            let loaded = SyncReplicasStore::load(&rep_path);
+            Ok((loaded, idx_opt, next_epoch))
+        },
+    )
+    .await
+    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))??;
+
+    state.replica_config_epoch.store(new_epoch, Ordering::Release);
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    Ok(build_replicas_list_dto(state, &loaded, idx_opt.as_ref()))
+}
+
+pub(crate) async fn sync_replica_test_connection_impl(
+    state: &AppState,
+    request: SyncReplicaTestRequestDto,
+) -> Result<SyncReplicaProbeDto, SyncIpcError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+
+    let req_replica_id = request.replica_id.clone().filter(|s| !s.trim().is_empty());
+    let inline_endpoint = request.endpoint_url.clone().filter(|s| !s.trim().is_empty());
+    let inline_prefix = request.path_prefix.clone();
+    let inline_auth_mode = request.auth_mode;
+    let inline_allow_loopback = request.allow_insecure_http_loopback;
+    let inline_creds: Option<ReplicaCredentials> = {
+        let u = request.username.as_deref().unwrap_or("").trim();
+        let p = request.password.as_deref().unwrap_or("");
+        if inline_auth_mode == Some(ReplicaAuthMode::None) {
+            None
+        } else if !u.is_empty() && !p.is_empty() {
+            Some(ReplicaCredentials::WebDav {
+                username: Zeroizing::new(u.to_string()),
+                password: Zeroizing::new(p.to_string()),
+            })
+        } else if u.is_empty() != p.is_empty() {
+            // M-2：仅填用户名或仅填密码视为缺失凭据，与 upsert 语义一致。
+            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+        } else {
+            None
+        }
+    };
+    drop(request);
+
+    // 仅短持 sync_lock 读取并解封配置，网络探测完全在锁外执行！
+    let adapter_cfg = {
+        let _sync_guard = state.sync_lock.lock().await;
+        state
+            .ensure_unlocked()
+            .map_err(|_| SyncIpcError::app_locked())?;
+        let rep_path = sync_replicas_path(&state.data_dir);
+        let idx_path = sync_index_path(&state.data_dir);
+        tokio::task::spawn_blocking(move || -> Result<WebDavAdapterConfig, SyncIpcError> {
+            let space_id = LocalSyncIndex::load(&idx_path)
+                .index
+                .map(|i| i.space_id)
+                .unwrap_or_else(Uuid::nil);
+            let protector = default_replica_credential_protector();
+
+            let saved_entry = if let Some(ref rid) = req_replica_id {
+                let store = SyncReplicasStore::load_or_default_strict(&rep_path)?;
+                let found = store.replicas.into_iter().find(|r| r.id == *rid);
+                if found.is_none() && inline_endpoint.is_none() {
+                    return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaNotFound));
+                }
+                found
+            } else {
+                None
+            };
+
+            let (endpoint_url, path_prefix, auth_mode, allow_insecure_http_loopback, credentials, replica_id) =
+                if let Some(ep) = inline_endpoint {
+                    let prefix = inline_prefix.unwrap_or_default();
+                    let am = inline_auth_mode.unwrap_or(ReplicaAuthMode::Auto);
+                    let allow_lo = inline_allow_loopback.unwrap_or(false);
+                    let creds = if am == ReplicaAuthMode::None {
+                        None
+                    } else if inline_creds.is_some() {
+                        inline_creds
+                    } else if let Some(ref entry) = saved_entry {
+                        // I-2：编辑态 inline URL 仅在严格同源（scheme + normalized host + effective port）时允许复用已存 DPAPI 凭据！
+                        let same_origin = match &entry.config {
+                            ReplicaBackendConfig::WebDav(wd) => same_normalized_origin(
+                                &ep,
+                                allow_lo,
+                                &wd.endpoint_url,
+                                wd.allow_insecure_http_loopback,
+                            ),
+                            _ => false,
+                        };
+                        if !same_origin {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        }
+                        entry.unseal_credentials(protector.as_ref())?
+                    } else {
+                        None
+                    };
+                    (
+                        ep,
+                        prefix,
+                        am,
+                        allow_lo,
+                        creds,
+                        req_replica_id.unwrap_or_else(|| String::from("probe")),
+                    )
+                } else {
+                    let Some(entry) = saved_entry else {
+                        return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
+                    };
+                    let ReplicaBackendConfig::WebDav(ref wd) = entry.config else {
+                        return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
+                    };
+                    let creds = entry.unseal_credentials(protector.as_ref())?;
+                    (
+                        wd.endpoint_url.clone(),
+                        wd.path_prefix.clone(),
+                        wd.auth_mode,
+                        wd.allow_insecure_http_loopback,
+                        creds,
+                        entry.id,
+                    )
+                };
+
+            Ok(WebDavAdapterConfig {
+                replica_id,
+                endpoint_url,
+                path_prefix,
+                space_id,
+                auth_mode,
+                credentials,
+                allow_insecure_http_loopback,
+                request_timeout: Some(Duration::from_secs(15)),
+            })
+        })
+        .await
+        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))??
+    };
+
+    // 锁外执行只读探测，前后均校验锁屏门禁。
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    let adapter = match WebDavAdapter::new(adapter_cfg).await {
+        Ok(a) => a,
+        Err(err) => {
+            state
+                .ensure_unlocked()
+                .map_err(|_| SyncIpcError::app_locked())?;
+            return Ok(SyncReplicaProbeDto {
+                reachable: false,
+                has_space_manifest: false,
+                capabilities: None,
+                error_code: Some(err.as_code().to_string()),
+            });
+        }
+    };
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+
+    let probe = adapter.test_connection().await;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+
+    match probe {
+        Ok(res) => Ok(SyncReplicaProbeDto {
+            reachable: res.reachable,
+            has_space_manifest: res.has_space_manifest,
+            capabilities: Some(res.capabilities),
+            error_code: None,
+        }),
+        Err(err) => Ok(SyncReplicaProbeDto {
+            reachable: false,
+            has_space_manifest: false,
+            capabilities: None,
+            error_code: Some(err.as_code().to_string()),
+        }),
+    }
+}
+
+pub(crate) async fn sync_set_paused_impl(
+    state: &AppState,
+    paused: bool,
+) -> Result<SyncReplicasListDto, SyncIpcError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    // 立即置位协作中止标志（不等待 sync_lock 或 HTTP 完成）。
+    if paused {
+        state.sync_run_abort.store(true, Ordering::Release);
+    }
+    let _sync_guard = state.sync_lock.lock().await;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+
+    let rep_path = sync_replicas_path(&state.data_dir);
+    let idx_path = sync_index_path(&state.data_dir);
+    let (loaded, idx_opt) = tokio::task::spawn_blocking(
+        move || -> Result<(tk_core::sync::replicas::SyncReplicasLoadResult, Option<LocalSyncIndex>), SyncIpcError> {
+            let mut store = SyncReplicasStore::load_or_default_strict(&rep_path)?;
+            store.paused = paused;
+            store.save_atomic(&rep_path)?;
+            let loaded = SyncReplicasStore::load(&rep_path);
+            let idx_opt = LocalSyncIndex::load(&idx_path).index;
+            Ok((loaded, idx_opt))
+        },
+    )
+    .await
+    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))??;
+
+    {
+        let mut rt = state
+            .sync_runtime_state
+            .lock()
+            .expect("sync runtime state poisoned");
+        if paused {
+            if !state.sync_run_in_flight.load(Ordering::Acquire) {
+                rt.status = SyncSchedulerStatusDto::Paused;
+            }
+        } else if rt.status == SyncSchedulerStatusDto::Paused {
+            rt.status = SyncSchedulerStatusDto::Idle;
+        }
+    }
+
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    Ok(build_replicas_list_dto(state, &loaded, idx_opt.as_ref()))
+}
+
+pub(crate) async fn sync_replicas_reset_corrupt_impl(
+    state: &AppState,
+    confirmation: String,
+) -> Result<SyncBackupActionResultDto, SyncIpcError> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    ensure_sync_not_running(state)?;
+    if !is_reset_confirm_valid(&confirmation) {
+        return Err(SyncIpcError::new(SyncIpcErrorCode::ConfirmationMismatch));
+    }
+    let _sync_guard = state.sync_lock.lock().await;
+    ensure_sync_not_running(state)?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+
+    let rep_path = sync_replicas_path(&state.data_dir);
+    let backup_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, SyncIpcError> {
+        // 仅允许 Corrupt 态重置；UnsupportedVersion 由 core 硬拒！
+        let bak = SyncReplicasStore::reset_corrupt_with_backup(&rep_path)?;
+        Ok(bak)
+    })
+    .await
+    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))??;
+
+    let cur_epoch = state.replica_config_epoch.load(Ordering::Acquire);
+    let _ = bump_memory_replica_config_epoch(state, cur_epoch);
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    let backup_file = backup_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(SyncBackupActionResultDto { backup_file })
+}
+
+struct PreparedReplicaTarget {
+    entry_id: String,
+    kind: ReplicaKind,
+    config: WebDavAdapterConfig,
+}
+
+#[derive(Clone, Copy)]
+struct PhaseAEpoch {
+    space_id: Uuid,
+    device_id: DeviceId,
+    key_epoch: u64,
+    credential_sync_enabled: bool,
+    replica_config_epoch: u64,
+    vault_session_gen: Option<u64>,
+}
+
+/// 确保 `sync_runtime_state.status` 在任意早退 / `?` / 取消 / panic 展开时都不会卡死在 `Syncing`。
+struct SyncStatusResetGuard<'a> {
+    rt: &'a std::sync::Mutex<SyncRuntimeState>,
+    aborted: &'a AtomicBool,
+    app_lock: &'a crate::app_lock::AppLockController,
+    paused: bool,
+    committed: bool,
+}
+
+impl Drop for SyncStatusResetGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut g = self.rt.lock().expect("sync runtime state poisoned");
+            if g.status == SyncSchedulerStatusDto::Syncing {
+                g.status = if self.paused {
+                    SyncSchedulerStatusDto::Paused
+                } else {
+                    SyncSchedulerStatusDto::Failed
+                };
+                if g.last_error_code.is_none() {
+                    g.last_error_code = Some(String::from(if self.app_lock.is_locked() {
+                        "app_locked"
+                    } else if self.aborted.load(Ordering::Acquire) {
+                        "aborted"
+                    } else {
+                        "failed"
+                    }));
+                }
+            }
+        }
+    }
+}
+
+struct PhaseASnapshot {
+    epoch: PhaseAEpoch,
+    device_display_name: String,
+    root_key: Zeroizing<[u8; KEY_LEN]>,
+    previous_root_keys: BTreeMap<u64, Zeroizing<[u8; KEY_LEN]>>,
+    device_keypair: DeviceKeypair,
+    manifest: SpaceManifest,
+    legacy_self_manifest_seq: u64,
+    legacy_device_manifest_seqs: BTreeMap<DeviceId, u64>,
+    legacy_device_manifest_hashes: BTreeMap<DeviceId, [u8; 32]>,
+    legacy_known_active_devices: BTreeSet<DeviceId>,
+    legacy_space_etag: Option<String>,
+    legacy_self_manifest_etag: Option<String>,
+    replica_states: BTreeMap<String, PerReplicaSyncState>,
+    all_enabled_replica_ids: BTreeSet<String>,
+    monotone_revoked_devices: BTreeSet<DeviceId>,
+    local_fingerprints: DeviceReplicaFingerprints,
+    existing_records: BTreeMap<RecordId, LocalRecordMeta>,
+    pending_pushes: Vec<PendingPushItem>,
+    vault_locked: bool,
+    targets: Vec<PreparedReplicaTarget>,
+    paused: bool,
+}
+
+pub(crate) async fn sync_run_now_with_factory<F, Fut>(
+    state: &AppState,
+    replica_id: Option<String>,
+    build_adapter: F,
+) -> Result<SyncRunResultDto, SyncIpcError>
+where
+    F: Fn(WebDavAdapterConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<Box<dyn SyncReplicaAdapter>, SyncAdapterError>>,
+{
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    let _run_guard = try_acquire_sync_run(&state.sync_run_in_flight, &state.sync_run_abort)?;
+    if state.sync_kdf_in_flight.load(Ordering::Acquire) {
+        return Err(SyncIpcError::new(SyncIpcErrorCode::Busy));
+    }
+
+    // —— Phase A：严格全序锁内快照代数 + 全量内容哈希 diff（零网络 I/O） ——
+    let phase_a = {
+        let _sync_guard = state.sync_lock.lock().await;
+        let _settings_guard = state.settings_lock.lock().await;
+        let _th_guard = state.transfer_history_lock.lock().await;
+        let _ch_guard = state.command_history_lock.lock().await;
+        state
+            .ensure_unlocked()
+            .map_err(|_| SyncIpcError::app_locked())?;
+
+        let data_dir = state.data_dir.clone();
+        let bookmarks = Arc::clone(&state.bookmarks);
+        let groups = Arc::clone(&state.groups);
+        let ref_gate = Arc::clone(&state.credential_reference_gate);
+        let vault_arc = Arc::clone(&state.vault);
+        let vault_gen = Arc::clone(&state.vault_session_gen);
+        let mem_rep_epoch = state.replica_config_epoch.load(Ordering::Acquire);
+        let filter_id = replica_id.clone().filter(|s| !s.trim().is_empty());
+
+        let snapshot_bookmarks = bookmarks;
+        let _ = groups;
+        let snap_state_data = (data_dir, ref_gate, vault_arc, vault_gen);
+
+        // 在持异步全序锁期间于 spawn_blocking 中按 credential_reference_gate.read() -> vault -> SHARED_DOCS 读取。
+        let (rep_path, idx_path) = (
+            sync_replicas_path(&snap_state_data.0),
+            sync_index_path(&snap_state_data.0),
+        );
+        let _ = snapshot_bookmarks;
+        // 复用 state 的共享引用仅在同步短临界区内读内存集合；不跨 await。
+        let _gate = snap_state_data
+            .1
+            .read()
+            .expect("credential reference gate poisoned");
+        let (vault_store_opt, vault_tok) = {
+            let slot = snap_state_data.2.lock().expect("vault slot poisoned");
+            match &*slot {
+                VaultSlot::Unlocked { store, .. } => {
+                    (Some(Arc::clone(store)), Some(snap_state_data.3.load(Ordering::Acquire)))
+                }
+                VaultSlot::Missing | VaultSlot::Locked => (None, None),
+            }
+        };
+
+        let store = SyncReplicasStore::load_or_default_strict(&rep_path)?;
+        let idx = load_index_required(&idx_path)?;
+        let vault_locked = idx.manifest.credential_sync_enabled && vault_store_opt.is_none();
+        let include_creds = idx.manifest.credential_sync_enabled && vault_store_opt.is_some();
+        let (live_vec, _live_map, command_sync_active) =
+            collect_live_records_snapshot(state, vault_store_opt.as_deref(), include_creds)?;
+
+        // 过滤当前未激活的记录类型，避免把锁库凭证或未开启命令历史误判为离线删除墓碑！
+        let diff_index_records: BTreeMap<RecordId, LocalRecordMeta> = idx
+            .records
+            .iter()
+            .filter(|(_, meta)| match meta.kind {
+                RecordKind::Credential => include_creds,
+                RecordKind::CommandEvent => command_sync_active,
+                RecordKind::ConnectionEvent => false,
+                _ => true,
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let diff_plan = engine::compute_full_diff(&live_vec, &diff_index_records);
+        // Bug #1 (WD-W2)：加入空间的新设备首同步时不主动将未索引的默认 Setting 推上远端，
+        // 避免 B 的默认 30 以同代 (counter, B) 污染远端清单并在 A 二次同步时按随机 UUID 覆盖 A 的 45。
+        let hold_back_unindexed_settings = idx.records.is_empty()
+            && idx.self_manifest_seq == 0
+            && idx.manifest.device_registry.len() > 1;
+        let mut next_counter = idx.lamport_clock;
+        let now_ms = now_unix_ms_i64();
+        let mut pending_pushes = Vec::with_capacity(
+            diff_plan.to_upsert.len() + diff_plan.to_tombstone.len(),
+        );
+        for rec in diff_plan.to_upsert {
+            if hold_back_unindexed_settings && rec.kind == RecordKind::Setting {
+                continue;
+            }
+            next_counter = next_counter.saturating_add(1);
+            pending_pushes.push(PendingPushItem {
+                id: rec.id,
+                kind: rec.kind,
+                revision: Revision {
+                    counter: next_counter,
+                    device_id: idx.device_id,
+                },
+                content_hash: rec.content_hash,
+                deleted: false,
+                plaintext: rec.plaintext,
+                updated_at_unix_ms: rec.updated_at_unix_ms,
+            });
+        }
+        for (id, kind) in diff_plan.to_tombstone {
+            if kind == RecordKind::Setting {
+                continue;
+            }
+            next_counter = next_counter.saturating_add(1);
+            let empty_plain = Zeroizing::new(Vec::new());
+            let hash = compute_content_hash(&empty_plain);
+            pending_pushes.push(PendingPushItem {
+                id,
+                kind,
+                revision: Revision {
+                    counter: next_counter,
+                    device_id: idx.device_id,
+                },
+                content_hash: hash,
+                deleted: true,
+                plaintext: empty_plain,
+                updated_at_unix_ms: now_ms,
+            });
+        }
+
+        let protector = default_replica_credential_protector();
+        let mut all_enabled_replica_ids = BTreeSet::new();
+        let mut targets = Vec::new();
+        for entry in &store.replicas {
+            if !entry.enabled {
+                continue;
+            }
+            let ReplicaBackendConfig::WebDav(ref wd) = entry.config else {
+                continue;
+            };
+            all_enabled_replica_ids.insert(entry.id.clone());
+            if let Some(ref wanted) = filter_id
+                && entry.id != *wanted
+            {
+                continue;
+            }
+            let creds = entry.unseal_credentials(protector.as_ref())?;
+            targets.push(PreparedReplicaTarget {
+                entry_id: entry.id.clone(),
+                kind: entry.kind(),
+                config: WebDavAdapterConfig {
+                    replica_id: entry.id.clone(),
+                    endpoint_url: wd.endpoint_url.clone(),
+                    path_prefix: wd.path_prefix.clone(),
+                    space_id: idx.space_id,
+                    auth_mode: wd.auth_mode,
+                    credentials: creds,
+                    allow_insecure_http_loopback: wd.allow_insecure_http_loopback,
+                    request_timeout: None,
+                },
+            });
+        }
+
+        let root_key = unseal_root_key_for_epoch(&idx, idx.key_epoch)?;
+        let mut previous_root_keys = BTreeMap::new();
+        for &ep in idx.previous_sealed_root_keys.keys() {
+            if let Ok(rk) = unseal_root_key_for_epoch(&idx, ep) {
+                previous_root_keys.insert(ep, rk);
+            }
+        }
+        let device_keypair = unseal_device_keypair(&idx)?;
+        let eff_rep_epoch = mem_rep_epoch
+            .max(store.replica_config_epoch)
+            .max(idx.replica_config_epoch);
+
+        PhaseASnapshot {
+            epoch: PhaseAEpoch {
+                space_id: idx.space_id,
+                device_id: idx.device_id,
+                key_epoch: idx.key_epoch,
+                credential_sync_enabled: idx.manifest.credential_sync_enabled,
+                replica_config_epoch: eff_rep_epoch,
+                vault_session_gen: vault_tok,
+            },
+            device_display_name: idx.device_display_name,
+            root_key,
+            previous_root_keys,
+            device_keypair,
+            manifest: idx.manifest,
+            legacy_self_manifest_seq: idx.self_manifest_seq,
+            legacy_device_manifest_seqs: idx.device_manifest_seqs,
+            legacy_device_manifest_hashes: idx.device_manifest_hashes,
+            legacy_known_active_devices: idx.known_active_devices,
+            legacy_space_etag: idx.space_etag,
+            legacy_self_manifest_etag: idx.self_manifest_etag,
+            replica_states: idx.replica_states,
+            all_enabled_replica_ids,
+            monotone_revoked_devices: idx.monotone_revoked_devices,
+            local_fingerprints: store.local_fingerprints(),
+            existing_records: idx.records,
+            pending_pushes,
+            vault_locked,
+            targets,
+            paused: store.paused,
+        }
+    };
+
+    if phase_a.paused {
+        let mut rt = state
+            .sync_runtime_state
+            .lock()
+            .expect("sync runtime state poisoned");
+        rt.status = SyncSchedulerStatusDto::Paused;
+        return Ok(SyncRunResultDto {
+            status: SyncSchedulerStatusDto::Paused,
+            replica_results: Vec::new(),
+            pushed_count: 0,
+            pulled_count: 0,
+            conflict_count: 0,
+            failed_count: 0,
+            missing_or_corrupt_count: 0,
+            missing_device_count: 0,
+            uncommitted_uploaded_count: 0,
+            vault_locked_skipped_credentials: phase_a.vault_locked,
+            credential_sync_remote_override: false,
+            overlap_status: ReplicaOverlapStatus::Ok,
+            remote_space_issue: RemoteSpaceManifestIssue::None,
+            error_code: None,
+            redacted_summary: String::from("sync_run status=paused"),
+        });
+    }
+
+    if phase_a.targets.is_empty() {
+        return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaNotFound));
+    }
+
+    {
+        let mut rt = state
+            .sync_runtime_state
+            .lock()
+            .expect("sync runtime state poisoned");
+        rt.status = SyncSchedulerStatusDto::Syncing;
+        rt.last_error_code = None;
+    }
+    // I-1：RAII 守卫确保任何早退 / 取消 / `?` / panic 都会复位 Syncing 终态！
+    let mut status_guard = SyncStatusResetGuard {
+        rt: &state.sync_runtime_state,
+        aborted: &state.sync_run_abort,
+        app_lock: &state.app_lock,
+        paused: false,
+        committed: false,
+    };
+
+    // —— Phase B：锁外异步网络 I/O（每请求前协作检查锁屏与暂停中止） ——
+    let is_aborted = || state.is_app_locked() || state.sync_run_abort.load(Ordering::Acquire);
+    let mut round_outputs: Vec<(String, ReplicaKind, SyncRoundOutput)> = Vec::new();
+    let mut replica_results: Vec<SyncReplicaRunSummaryDto> = Vec::new();
+    let mut prev_root_raw: BTreeMap<u64, [u8; KEY_LEN]> = BTreeMap::new();
+    for (ep, rk) in &phase_a.previous_root_keys {
+        prev_root_raw.insert(*ep, **rk);
+    }
+
+    let mut cur_manifest = phase_a.manifest.clone();
+    // C-1：仅全局吊销集合跨副本单调并集共享；其余 seq/hash/etag/known_active 一律 per-replica 隔离！
+    let mut cur_monotone_revoked = phase_a.monotone_revoked_devices.clone();
+    let migrate_single_legacy =
+        phase_a.replica_states.is_empty() && phase_a.all_enabled_replica_ids.len() == 1;
+
+    for target in phase_a.targets {
+        if is_aborted() {
+            status_guard.paused = state.sync_run_abort.load(Ordering::Acquire) && !state.is_app_locked();
+            return Err(SyncIpcError::new(if state.is_app_locked() {
+                SyncIpcErrorCode::AppLocked
+            } else {
+                SyncIpcErrorCode::Aborted
+            }));
+        }
+        let adapter = match build_adapter(target.config).await {
+            Ok(a) => a,
+            Err(err) => {
+                let code = err.as_code();
+                let summary = format!(
+                    "sync_run replica_kind={} status=failed pushed=0 pulled=0 failed=1 error_code={code} elapsed_ms=0",
+                    target.kind.as_str()
+                );
+                replica_results.push(SyncReplicaRunSummaryDto {
+                    replica_id: target.entry_id.clone(),
+                    kind: target.kind,
+                    status: SyncRunOutcomeStatus::Failed,
+                    pushed_count: 0,
+                    pulled_count: 0,
+                    failed_count: 1,
+                    missing_or_corrupt_count: 0,
+                    missing_device_count: 0,
+                    uncommitted_uploaded_count: 0,
+                    manifest_uploaded: false,
+                    error_code: Some(code.to_string()),
+                    remote_space_issue: RemoteSpaceManifestIssue::None,
+                    redacted_summary: summary,
+                });
+                continue;
+            }
+        };
+
+        let rep_state = phase_a
+            .replica_states
+            .get(&target.entry_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                if migrate_single_legacy {
+                    PerReplicaSyncState {
+                        self_manifest_seq: phase_a.legacy_self_manifest_seq,
+                        space_etag: phase_a.legacy_space_etag.clone(),
+                        self_manifest_etag: phase_a.legacy_self_manifest_etag.clone(),
+                        device_manifest_seqs: phase_a.legacy_device_manifest_seqs.clone(),
+                        device_manifest_hashes: phase_a.legacy_device_manifest_hashes.clone(),
+                        known_active_devices: phase_a.legacy_known_active_devices.clone(),
+                        pushed_hashes: BTreeMap::new(),
+                    }
+                } else {
+                    PerReplicaSyncState::default()
+                }
+            });
+
+        let input = SyncRoundInput {
+            space_id: phase_a.epoch.space_id,
+            device_id: phase_a.epoch.device_id,
+            device_display_name: phase_a.device_display_name.clone(),
+            key_epoch: phase_a.epoch.key_epoch,
+            root_key: *phase_a.root_key,
+            previous_root_keys: prev_root_raw.clone(),
+            device_keypair: &phase_a.device_keypair,
+            manifest: cur_manifest.clone(),
+            self_manifest_seq: rep_state.self_manifest_seq,
+            device_manifest_seqs: rep_state.device_manifest_seqs,
+            device_manifest_hashes: rep_state.device_manifest_hashes,
+            known_active_devices: rep_state.known_active_devices,
+            monotone_revoked_devices: cur_monotone_revoked.clone(),
+            space_etag: rep_state.space_etag,
+            self_manifest_etag: rep_state.self_manifest_etag,
+            local_fingerprints: phase_a.local_fingerprints.clone(),
+            existing_records: phase_a.existing_records.clone(),
+            pending_pushes: phase_a.pending_pushes.clone(),
+            vault_locked: phase_a.vault_locked,
+            explicit_local_credential_sync: None,
+            now_unix_ms: now_unix_ms_i64(),
+        };
+
+        let out = engine::run_replica_sync_round(adapter.as_ref(), input, is_aborted).await;
+        cur_monotone_revoked.extend(out.monotone_revoked_devices.iter().copied());
+        if out.status != SyncRunOutcomeStatus::Failed
+            && out.status != SyncRunOutcomeStatus::Aborted
+            && out.manifest.key_epoch >= cur_manifest.key_epoch
+        {
+            cur_manifest = out.manifest.clone();
+        }
+
+        replica_results.push(SyncReplicaRunSummaryDto {
+            replica_id: target.entry_id.clone(),
+            kind: target.kind,
+            status: out.status,
+            pushed_count: out.pushed.len(),
+            pulled_count: out.pulled.len(),
+            failed_count: out.failed_count,
+            missing_or_corrupt_count: out.missing_or_corrupt_count,
+            missing_device_count: out.missing_device_count,
+            uncommitted_uploaded_count: out.uncommitted_uploaded_count,
+            manifest_uploaded: out.manifest_uploaded,
+            error_code: out.error_code.map(String::from),
+            remote_space_issue: out.remote_space_issue,
+            redacted_summary: out.redacted_summary.clone(),
+        });
+        round_outputs.push((target.entry_id, target.kind, out));
+    }
+
+    // —— Phase C：重取全序锁、代数复核、重读 live 业务库合并、CAS 清 dirty_queue、预备份+原子写+逆序回滚 ——
+    let (commit_result, needs_clear_service) = {
+        let _sync_guard = state.sync_lock.lock().await;
+        let _settings_guard = state.settings_lock.lock().await;
+        let _th_guard = state.transfer_history_lock.lock().await;
+        let _ch_guard = state.command_history_lock.lock().await;
+        state
+            .ensure_unlocked()
+            .map_err(|_| SyncIpcError::app_locked())?;
+
+        let _gate = state
+            .credential_reference_gate
+            .write()
+            .expect("credential reference gate poisoned");
+
+        let inner = (|| -> Result<SyncRunResultDto, SyncIpcError> {
+            let rep_path = sync_replicas_path(&state.data_dir);
+            let idx_path = sync_index_path(&state.data_dir);
+            let mut store = SyncReplicasStore::load_or_default_strict(&rep_path)?;
+            let mut idx = load_index_required(&idx_path)?;
+
+            // Phase C 强制复核代数元组（任一变化立即丢弃拉取返回 Conflict！）
+            let cur_rep_epoch = current_effective_replica_config_epoch(
+                state,
+                store.replica_config_epoch,
+                idx.replica_config_epoch,
+            );
+            if idx.space_id != phase_a.epoch.space_id
+                || idx.device_id != phase_a.epoch.device_id
+                || idx.key_epoch != phase_a.epoch.key_epoch
+                || idx.manifest.credential_sync_enabled != phase_a.epoch.credential_sync_enabled
+                || cur_rep_epoch != phase_a.epoch.replica_config_epoch
+            {
+                let mut rt = state
+                    .sync_runtime_state
+                    .lock()
+                    .expect("sync runtime state poisoned");
+                rt.status = SyncSchedulerStatusDto::Failed;
+                rt.last_error_code = Some(String::from("conflict"));
+                return Err(SyncIpcError::new(SyncIpcErrorCode::Conflict));
+            }
+
+            let (vault_store_opt, cur_vault_gen) = {
+                let slot = state.vault.lock().expect("vault slot poisoned");
+                match &*slot {
+                    VaultSlot::Unlocked { store, .. } => (
+                        Some(Arc::clone(store)),
+                        Some(state.vault_session_gen.load(Ordering::Acquire)),
+                    ),
+                    VaultSlot::Missing | VaultSlot::Locked => (None, None),
+                }
+            };
+            let vault_changed = cur_vault_gen != phase_a.epoch.vault_session_gen;
+            let mut vault_locked_skipped_credentials = phase_a.vault_locked || vault_changed;
+            let can_write_creds =
+                idx.manifest.credential_sync_enabled && !vault_changed && vault_store_opt.is_some();
+
+            // 重读 live 业务库，用于 TOCTOU 感知合并与 CAS dirty_queue 移除。
+            let (_live_vec_c, live_map_c, command_sync_active) =
+                collect_live_records_snapshot(state, vault_store_opt.as_deref(), can_write_creds)?;
+
+            let bm_path = state.data_dir.join(BOOKMARKS_FILE_NAME);
+            let settings_path = state.data_dir.join(SETTINGS_FILE_NAME);
+            let th_path = state.data_dir.join(TRANSFER_HISTORY_FILE_NAME);
+            let ch_path = state.data_dir.join(COMMAND_HISTORY_FILE_NAME);
+            let vault_path = state.data_dir.join(VAULT_FILE_NAME);
+
+            let (mut bms_next, mut grps_next) = (state.bookmarks.list(), state.groups.list());
+            let mut bms_changed = false;
+            let s_loaded = settings::load(&settings_path);
+            ensure_settings_load_ok(s_loaded.state)?;
+            let mut settings_next = s_loaded.file;
+            let mut settings_changed = false;
+            let th_loaded = transfer_history::load(&th_path);
+            ensure_transfer_history_load_ok(th_loaded.state)?;
+            let mut th_next = th_loaded.file;
+            let mut th_changed = false;
+            let ch_loaded = command_history::load(&ch_path);
+            ensure_command_history_load_ok(ch_loaded.state)?;
+            let mut ch_next = ch_loaded.file;
+            let mut ch_changed = false;
+
+            let mut vault_mem_commit: Option<VaultMemCommit> = None;
+            let prev_vault_snap = vault_store_opt.as_ref().map(|s| s.document_snapshot());
+            let mut next_creds_state = prev_vault_snap.clone();
+            let mut vault_changed_flag = false;
+
+            let is_first_sync = idx.records.is_empty();
+            let mut applied_pulled_ids: BTreeSet<RecordId> = BTreeSet::new();
+            let mut conflict_added_count = 0usize;
+            let mut uncommitted_uploaded_total = 0usize;
+            let mut missing_or_corrupt_total = 0usize;
+            let mut missing_device_total = 0usize;
+            let mut failed_total = 0usize;
+            let mut credential_sync_remote_override = false;
+            let mut remote_space_issue = RemoteSpaceManifestIssue::None;
+            let mut last_error_code: Option<String> = None;
+            let mut overlap_status = ReplicaOverlapStatus::Ok;
+            let mut any_success = false;
+            let mut any_partial = false;
+            let mut any_aborted = false;
+            let mut any_failed = false;
+
+            let root_key = unseal_root_key_for_epoch(&idx, idx.key_epoch)?;
+            let mut pushed_candidates: BTreeMap<RecordId, PushedRecordInfo> = BTreeMap::new();
+            let mut all_pulled: Vec<PulledRecord> = Vec::new();
+            let vault_file_exists = path_exists_no_follow(&vault_path);
+
+            for (rep_id, _kind, out) in round_outputs {
+                if out.remote_space_issue != RemoteSpaceManifestIssue::None {
+                    remote_space_issue = out.remote_space_issue;
+                }
+                if let Some(code) = out.error_code {
+                    last_error_code = Some(code.to_string());
+                }
+                vault_locked_skipped_credentials |= out.vault_locked_skipped_credentials;
+                credential_sync_remote_override |= out.credential_sync_remote_override;
+                uncommitted_uploaded_total =
+                    uncommitted_uploaded_total.saturating_add(out.uncommitted_uploaded_count);
+                missing_or_corrupt_total =
+                    missing_or_corrupt_total.saturating_add(out.missing_or_corrupt_count);
+                missing_device_total =
+                    missing_device_total.saturating_add(out.missing_device_count);
+                failed_total = failed_total.saturating_add(out.failed_count);
+                overlap_status = out.overlap_status;
+
+                match out.status {
+                    SyncRunOutcomeStatus::Success => any_success = true,
+                    SyncRunOutcomeStatus::PartialSuccess => any_partial = true,
+                    SyncRunOutcomeStatus::VaultLocked => vault_locked_skipped_credentials = true,
+                    SyncRunOutcomeStatus::Aborted => any_aborted = true,
+                    SyncRunOutcomeStatus::Failed => any_failed = true,
+                }
+
+                // 全局吊销集合只增不减；其余 seq/hash/etag/known_active 按副本严格隔离写入 replica_states！
+                idx.monotone_revoked_devices
+                    .extend(out.monotone_revoked_devices.iter().copied());
+                let rep_state = idx.replica_states.entry(rep_id.clone()).or_default();
+                rep_state
+                    .known_active_devices
+                    .extend(out.known_active_devices.iter().copied());
+                for (d, seq) in &out.device_manifest_seqs {
+                    let cur = rep_state.device_manifest_seqs.entry(*d).or_insert(0);
+                    if *seq >= *cur {
+                        *cur = *seq;
+                        if let Some(h) = out.device_manifest_hashes.get(d) {
+                            rep_state.device_manifest_hashes.insert(*d, *h);
+                        }
+                    }
+                }
+                idx.known_active_devices
+                    .extend(out.known_active_devices.iter().copied());
+                for (d, fps) in out.remote_device_fingerprints {
+                    idx.remote_device_fingerprints.insert(d, fps);
+                }
+                if out.status != SyncRunOutcomeStatus::Failed
+                    && out.status != SyncRunOutcomeStatus::Aborted
+                {
+                    rep_state.self_manifest_seq =
+                        rep_state.self_manifest_seq.max(out.self_manifest_seq);
+                    rep_state.space_etag = out.space_etag.clone();
+                    rep_state.self_manifest_etag = out.self_manifest_etag.clone();
+                    idx.self_manifest_seq = idx.self_manifest_seq.max(out.self_manifest_seq);
+                    if phase_a.all_enabled_replica_ids.len() == 1 {
+                        idx.space_etag = out.space_etag;
+                        idx.self_manifest_etag = out.self_manifest_etag;
+                    }
+                    // 仅保留远端吊销并集，绝不降低本地 key_epoch！
+                    if out.manifest.key_epoch >= idx.key_epoch {
+                        idx.manifest.device_registry = out.manifest.device_registry;
+                        idx.manifest.revoked_devices = out.manifest.revoked_devices;
+                        idx.manifest.transfer_history_cleared_at_unix_ms =
+                            out.manifest.transfer_history_cleared_at_unix_ms;
+                        idx.manifest.command_history_cleared_at_unix_ms =
+                            out.manifest.command_history_cleared_at_unix_ms;
+                    }
+                }
+
+                // I-1 + C-1：仅在 manifest_uploaded == true 且匹配当前 live 时记录该副本已确认提交。
+                if out.manifest_uploaded {
+                    for p in out.pushed {
+                        if vault_changed && p.kind == RecordKind::Credential {
+                            continue;
+                        }
+                        if record_is_still_matching_live(&p, &live_map_c) {
+                            rep_state
+                                .pushed_hashes
+                                .insert(p.id.clone(), (p.content_hash, p.deleted));
+                            pushed_candidates.entry(p.id.clone()).or_insert(p);
+                        }
+                    }
+                }
+                all_pulled.extend(out.pulled);
+
+                if let Some(entry) = store.replicas.iter_mut().find(|r| r.id == rep_id) {
+                    entry.last_sync_at_unix_ms = Some(now_unix_ms_i64());
+                    entry.last_error_code = out.error_code.map(String::from);
+                }
+            }
+
+            // 合并已拉取记录（基于 Phase C 最新 live 状态；去重同一远端版本）。
+            let mut merged_meta_updates: Vec<(RecordId, LocalRecordMeta)> = Vec::new();
+            let mut conflicts_to_upsert: Vec<ConflictEntry> = Vec::new();
+            let mut max_lamport = idx.lamport_clock;
+            let mut seen_pulled: BTreeSet<(RecordId, u64, DeviceId, [u8; 32], bool)> =
+                BTreeSet::new();
+
+            for pr in all_pulled {
+                let entry = pr.entry;
+                if !seen_pulled.insert((
+                    entry.id.clone(),
+                    entry.revision.counter,
+                    entry.revision.device_id,
+                    entry.content_hash,
+                    entry.deleted,
+                )) {
+                    continue;
+                }
+                max_lamport = max_lamport.max(entry.revision.counter);
+                if entry.kind == RecordKind::Credential && !can_write_creds {
+                    vault_locked_skipped_credentials = true;
+                    continue;
+                }
+                if entry.kind == RecordKind::CommandEvent && !command_sync_active {
+                    continue;
+                }
+                if entry.kind == RecordKind::Setting && entry.deleted {
+                    missing_or_corrupt_total += 1;
+                    continue;
+                }
+                if entry.kind == RecordKind::ConnectionEvent {
+                    continue;
+                }
+
+                // 解析远端载荷以提取冲突辅助字段（SEC-1 hint / is_host_owned / has_totp）。
+                let (remote_is_host_owned, remote_has_totp, remote_hint) =
+                    if !entry.deleted && entry.kind == RecordKind::Credential {
+                        match serde_json::from_slice::<CredentialPayload>(&pr.plaintext) {
+                            Ok(cp) => (
+                                cp.is_host_owned,
+                                cp.totp.is_some(),
+                                format_target_hint(&cp),
+                            ),
+                            Err(_) => {
+                                missing_or_corrupt_total += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        (false, false, None)
+                    };
+
+                let remote_input = MergeInputRecord {
+                    id: entry.id.clone(),
+                    kind: entry.kind,
+                    revision: entry.revision,
+                    content_hash: entry.content_hash,
+                    deleted: entry.deleted,
+                    is_host_owned: remote_is_host_owned,
+                    has_totp: remote_has_totp,
+                    remote_target_hint: remote_hint.clone(),
+                    invalid_reason: None,
+                };
+
+                // 计算 Phase C 真实本地合并输入（若 Phase B 期间本地发生并发修改，构造新 revision 避免静默覆盖！）。
+                let idx_meta = idx.records.get(&entry.id);
+                let live_opt = live_map_c.get(&entry.id);
+                let (local_input_opt, local_ct_b64, local_deleted_flag) = match (idx_meta, live_opt) {
+                    (Some(meta), Some(live)) if live.content_hash != meta.content_hash || meta.deleted => {
+                        let bumped_rev = Revision {
+                            counter: meta.revision.counter.max(max_lamport).saturating_add(1),
+                            device_id: idx.device_id,
+                        };
+                        max_lamport = max_lamport.max(bumped_rev.counter);
+                        let ct = tk_core::sync::crypto::encrypt_record(
+                            &root_key,
+                            idx.space_id,
+                            idx.key_epoch,
+                            live.kind.as_u8(),
+                            false,
+                            bumped_rev.counter,
+                            bumped_rev.device_id,
+                            &live.content_hash,
+                            &entry.id,
+                            &live.plaintext,
+                        )
+                        .map(|b| encode_base64_standard(&b))
+                        .unwrap_or_default();
+                        (
+                            Some(MergeInputRecord {
+                                id: entry.id.clone(),
+                                kind: live.kind,
+                                revision: bumped_rev,
+                                content_hash: live.content_hash,
+                                deleted: false,
+                                is_host_owned: live.is_host_owned,
+                                has_totp: live.has_totp,
+                                remote_target_hint: live.remote_target_hint.clone(),
+                                invalid_reason: None,
+                            }),
+                            ct,
+                            false,
+                        )
+                    }
+                    (Some(meta), None) if !meta.deleted => {
+                        // Phase B 期间本地被离线删除！视为本地墓碑与远端竞争。
+                        let bumped_rev = Revision {
+                            counter: meta.revision.counter.max(max_lamport).saturating_add(1),
+                            device_id: idx.device_id,
+                        };
+                        max_lamport = max_lamport.max(bumped_rev.counter);
+                        let empty_hash = compute_content_hash(&[]);
+                        (
+                            Some(MergeInputRecord {
+                                id: entry.id.clone(),
+                                kind: meta.kind,
+                                revision: bumped_rev,
+                                content_hash: empty_hash,
+                                deleted: true,
+                                is_host_owned: false,
+                                has_totp: false,
+                                remote_target_hint: None,
+                                invalid_reason: None,
+                            }),
+                            String::new(),
+                            true,
+                        )
+                    }
+                    (Some(meta), Some(live)) => {
+                        let ct = tk_core::sync::crypto::encrypt_record(
+                            &root_key,
+                            idx.space_id,
+                            idx.key_epoch,
+                            live.kind.as_u8(),
+                            false,
+                            meta.revision.counter,
+                            meta.revision.device_id,
+                            &live.content_hash,
+                            &entry.id,
+                            &live.plaintext,
+                        )
+                        .map(|b| encode_base64_standard(&b))
+                        .unwrap_or_default();
+                        (
+                            Some(MergeInputRecord {
+                                id: entry.id.clone(),
+                                kind: meta.kind,
+                                revision: meta.revision,
+                                content_hash: meta.content_hash,
+                                deleted: false,
+                                is_host_owned: live.is_host_owned,
+                                has_totp: live.has_totp,
+                                remote_target_hint: live.remote_target_hint.clone(),
+                                invalid_reason: None,
+                            }),
+                            ct,
+                            false,
+                        )
+                    }
+                    (Some(meta), None) => (
+                        Some(MergeInputRecord {
+                            id: entry.id.clone(),
+                            kind: meta.kind,
+                            revision: meta.revision,
+                            content_hash: meta.content_hash,
+                            deleted: meta.deleted,
+                            is_host_owned: false,
+                            has_totp: false,
+                            remote_target_hint: None,
+                            invalid_reason: None,
+                        }),
+                        String::new(),
+                        meta.deleted,
+                    ),
+                    (None, Some(live)) => {
+                        // I-4：首同步且本地已有同 ID 记录，若内容或删除态不同，绝不按 UUID 字典序随机胜出，直接入冲突队列！
+                        let rev = Revision {
+                            counter: entry.revision.counter.max(max_lamport).saturating_add(1),
+                            device_id: idx.device_id,
+                        };
+                        max_lamport = max_lamport.max(rev.counter);
+                        let ct = tk_core::sync::crypto::encrypt_record(
+                            &root_key,
+                            idx.space_id,
+                            idx.key_epoch,
+                            live.kind.as_u8(),
+                            false,
+                            rev.counter,
+                            rev.device_id,
+                            &live.content_hash,
+                            &entry.id,
+                            &live.plaintext,
+                        )
+                        .map(|b| encode_base64_standard(&b))
+                        .unwrap_or_default();
+                        let same_content =
+                            live.content_hash == entry.content_hash && !entry.deleted;
+                        if !same_content
+                            && !matches!(
+                                entry.kind,
+                                RecordKind::Setting | RecordKind::TransferEvent
+                            )
+                        {
+                            let is_ho = live.is_host_owned || remote_is_host_owned;
+                            let mut allowed = allowed_resolutions_for(entry.kind, is_ho);
+                            if entry.deleted {
+                                allowed.retain(|r| *r != ConflictResolution::KeepBoth);
+                            }
+                            let remote_ct_b64 = encode_base64_standard(
+                                &tk_core::sync::crypto::encrypt_record(
+                                    &root_key,
+                                    idx.space_id,
+                                    idx.key_epoch,
+                                    entry.kind.as_u8(),
+                                    entry.deleted,
+                                    entry.revision.counter,
+                                    entry.revision.device_id,
+                                    &entry.content_hash,
+                                    &entry.id,
+                                    &pr.plaintext,
+                                )?,
+                            );
+                            conflicts_to_upsert.push(ConflictEntry {
+                                record_id: entry.id.clone(),
+                                kind: entry.kind,
+                                is_host_owned: is_ho,
+                                has_totp: live.has_totp || remote_has_totp,
+                                remote_target_hint: remote_hint.clone(),
+                                invalid_reason: None,
+                                local_revision: rev,
+                                remote_revision: entry.revision,
+                                remote_content_hash: Some(entry.content_hash),
+                                remote_deleted: entry.deleted,
+                                local_deleted: false,
+                                key_epoch: idx.key_epoch,
+                                local_ciphertext_b64: ct,
+                                remote_ciphertext_b64: remote_ct_b64,
+                                detected_at_unix_ms: now_unix_ms_i64(),
+                            });
+                            conflict_added_count += 1;
+                            continue;
+                        }
+                        let local_rev = if entry.kind == RecordKind::Setting {
+                            // Bug #1 (WD-W2)：未索引本地 Setting 基准代数为 0，确保远端 (>=1) 确定性 AcceptRemote，绝不按 UUID 掷硬币！
+                            Revision {
+                                counter: 0,
+                                device_id: idx.device_id,
+                            }
+                        } else {
+                            Revision {
+                                counter: entry.revision.counter,
+                                device_id: idx.device_id,
+                            }
+                        };
+                        (
+                            Some(MergeInputRecord {
+                                id: entry.id.clone(),
+                                kind: live.kind,
+                                revision: local_rev,
+                                content_hash: live.content_hash,
+                                deleted: false,
+                                is_host_owned: live.is_host_owned,
+                                has_totp: live.has_totp,
+                                remote_target_hint: live.remote_target_hint.clone(),
+                                invalid_reason: None,
+                            }),
+                            ct,
+                            false,
+                        )
+                    }
+                    (None, None) => (None, String::new(), false),
+                };
+
+                // 若本地已有冲突或本次合并判为冲突，均不得静默覆盖！
+                let outcome = merge_record(local_input_opt.as_ref(), &remote_input, is_first_sync)?;
+                match outcome {
+                    MergeOutcome::NoOp => {
+                        merged_meta_updates.push((
+                            entry.id,
+                            LocalRecordMeta {
+                                kind: entry.kind,
+                                revision: entry.revision,
+                                content_hash: entry.content_hash,
+                                deleted: entry.deleted,
+                                conflict_state: false,
+                            },
+                        ));
+                    }
+                    MergeOutcome::KeepLocal => {}
+                    MergeOutcome::Conflict(mc) => {
+                        // 使用当前根密钥与当前 key_epoch 重新封装远端载荷，确保冲突中心裁决可精确验真 AAD（含 remote_deleted）。
+                        let remote_ct_b64 = encode_base64_standard(
+                            &tk_core::sync::crypto::encrypt_record(
+                                &root_key,
+                                idx.space_id,
+                                idx.key_epoch,
+                                entry.kind.as_u8(),
+                                entry.deleted,
+                                entry.revision.counter,
+                                entry.revision.device_id,
+                                &entry.content_hash,
+                                &entry.id,
+                                &pr.plaintext,
+                            )?,
+                        );
+                        conflicts_to_upsert.push(ConflictEntry {
+                            record_id: mc.record_id,
+                            kind: mc.kind,
+                            is_host_owned: mc.is_host_owned,
+                            has_totp: mc.has_totp,
+                            remote_target_hint: mc.remote_target_hint,
+                            invalid_reason: mc.invalid_reason,
+                            local_revision: mc.local_revision,
+                            remote_revision: mc.remote_revision,
+                            remote_content_hash: Some(entry.content_hash),
+                            remote_deleted: entry.deleted,
+                            local_deleted: local_deleted_flag,
+                            key_epoch: idx.key_epoch,
+                            local_ciphertext_b64: local_ct_b64,
+                            remote_ciphertext_b64: remote_ct_b64,
+                            detected_at_unix_ms: now_unix_ms_i64(),
+                        });
+                        conflict_added_count += 1;
+                    }
+                    MergeOutcome::AcceptRemote => {
+                        let applied = match entry.kind {
+                            RecordKind::Bookmark => {
+                                if entry.deleted {
+                                    if let Some(id_str) = entry.id.strip_prefix("bookmark:")
+                                        && let Ok(bm_id) = Uuid::parse_str(id_str)
+                                    {
+                                        // C-2：凭证库锁定或 vault_session_gen 变更导致无法核查 host-owned 绑定时，
+                                        // 严禁应用远端书签墓碑删除（保留书签与原元数据，标 vault_locked_skipped_credentials）。
+                                        if next_creds_state.is_none() && vault_file_exists {
+                                            vault_locked_skipped_credentials = true;
+                                            false
+                                        } else {
+                                            let has_owner_ref = next_creds_state
+                                                .as_ref()
+                                                .is_some_and(|(_, bindings, _)| {
+                                                    bindings
+                                                        .values()
+                                                        .any(|b| b.owner_bookmark_id == bm_id)
+                                                });
+                                            if has_owner_ref {
+                                                missing_or_corrupt_total += 1;
+                                                false
+                                            } else {
+                                                bms_next.retain(|b| b.id != bm_id);
+                                                bms_changed = true;
+                                                true
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else if let Ok(bm) =
+                                    serde_json::from_slice::<Bookmark>(&pr.plaintext)
+                                {
+                                    if let Some(pos) = bms_next.iter().position(|b| b.id == bm.id) {
+                                        bms_next[pos] = bm;
+                                    } else {
+                                        bms_next.push(bm);
+                                    }
+                                    bms_changed = true;
+                                    true
+                                } else {
+                                    missing_or_corrupt_total += 1;
+                                    false
+                                }
+                            }
+                            RecordKind::Group => {
+                                if entry.deleted {
+                                    if let Some(id_str) = entry.id.strip_prefix("group:")
+                                        && let Ok(gid) = Uuid::parse_str(id_str)
+                                    {
+                                        grps_next.retain(|g| g.id != gid);
+                                        bms_changed = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else if let Ok(grp) =
+                                    serde_json::from_slice::<Group>(&pr.plaintext)
+                                {
+                                    if let Some(pos) = grps_next.iter().position(|g| g.id == grp.id) {
+                                        grps_next[pos] = grp;
+                                    } else {
+                                        grps_next.push(grp);
+                                    }
+                                    bms_changed = true;
+                                    true
+                                } else {
+                                    missing_or_corrupt_total += 1;
+                                    false
+                                }
+                            }
+                            RecordKind::Setting => {
+                                if let Some(key) = entry.id.strip_prefix("setting:")
+                                    && let Ok(val) =
+                                        serde_json::from_slice::<serde_json::Value>(&pr.plaintext)
+                                    && apply_setting_value(&mut settings_next, key, &val)
+                                {
+                                    settings_changed = true;
+                                    true
+                                } else {
+                                    missing_or_corrupt_total += 1;
+                                    false
+                                }
+                            }
+                            RecordKind::TransferEvent => {
+                                if entry.deleted {
+                                    if let Some(hkey) = entry.id.strip_prefix("transfer:") {
+                                        let removed_meta = th_next
+                                            .records
+                                            .iter()
+                                            .find(|r| r.history_key == hkey)
+                                            .map(|r| (r.id, r.finished_at_unix_ms));
+                                        th_next.records.retain(|r| r.history_key != hkey);
+                                        if !th_next.tombstones.iter().any(|t| t.history_key == hkey) {
+                                            let (tid, fin) = removed_meta
+                                                .unwrap_or((0, now_unix_ms_u128() as u64));
+                                            th_next.tombstones.push(
+                                                tk_core::transfer_history::TransferHistoryTombstone {
+                                                    history_key: hkey.to_string(),
+                                                    id: tid,
+                                                    finished_at_unix_ms: fin,
+                                                },
+                                            );
+                                        }
+                                        th_changed = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else if let Ok(tr) =
+                                    serde_json::from_slice::<TransferHistoryRecord>(&pr.plaintext)
+                                {
+                                    let tomb_keys: HashSet<String> = th_next
+                                        .tombstones
+                                        .iter()
+                                        .map(|t| t.history_key.clone())
+                                        .collect();
+                                    match should_accept_transfer_event(
+                                        &tr.history_key,
+                                        tr.finished_at_unix_ms,
+                                        th_next.cleared_at_unix_ms,
+                                        &tomb_keys,
+                                    ) {
+                                        Ok(true) => {
+                                            if let Some(pos) = th_next
+                                                .records
+                                                .iter()
+                                                .position(|r| r.history_key == tr.history_key)
+                                            {
+                                                th_next.records[pos] = tr;
+                                            } else {
+                                                th_next.records.push(tr);
+                                            }
+                                            th_changed = true;
+                                            true
+                                        }
+                                        Ok(false) => true,
+                                        Err(_) => {
+                                            missing_or_corrupt_total += 1;
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    missing_or_corrupt_total += 1;
+                                    false
+                                }
+                            }
+                            RecordKind::CommandEvent => {
+                                if entry.deleted {
+                                    if let Some(id_str) = entry.id.strip_prefix("command:")
+                                        && let Ok(cid) = Uuid::parse_str(id_str)
+                                    {
+                                        ch_next.entries.retain(|e| e.id != cid);
+                                        if !ch_next.tombstones.iter().any(|t| t.id == cid) {
+                                            ch_next.tombstones.push(
+                                                tk_core::command_history::CommandHistoryTombstone {
+                                                    id: cid,
+                                                    deleted_at_unix_ms: now_unix_ms_u128() as u64,
+                                                },
+                                            );
+                                        }
+                                        ch_changed = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else if let Ok(ce) =
+                                    serde_json::from_slice::<CommandHistoryEntry>(&pr.plaintext)
+                                {
+                                    if !is_sensitive_command(&ce.command) {
+                                        if let Some(pos) =
+                                            ch_next.entries.iter().position(|e| e.id == ce.id)
+                                        {
+                                            ch_next.entries[pos] = ce;
+                                        } else {
+                                            ch_next.entries.push(ce);
+                                        }
+                                        ch_changed = true;
+                                    }
+                                    true
+                                } else {
+                                    missing_or_corrupt_total += 1;
+                                    false
+                                }
+                            }
+                            RecordKind::Credential => {
+                                if let Some((creds, bindings, owned)) = next_creds_state.as_mut() {
+                                    if entry.deleted {
+                                        if let Some(id_str) = entry.id.strip_prefix("credential:")
+                                            && let Ok(cid) = Uuid::parse_str(id_str)
+                                        {
+                                            creds.retain(|c| c.id != cid);
+                                            bindings.remove(&cid);
+                                            owned.remove(&cid);
+                                            vault_changed_flag = true;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else if let Ok(cp) =
+                                        serde_json::from_slice::<CredentialPayload>(&pr.plaintext)
+                                    {
+                                        match cp.to_credential() {
+                                            Ok(mut cred) => {
+                                                cred.id = cp.id;
+                                                if cp.is_host_owned {
+                                                    // SEC-1 硬红线：远端 host-owned 强制 LegacyUnconfirmed + target = None！
+                                                    let Some(owner) = cp.owner_bookmark_id else {
+                                                        missing_or_corrupt_total += 1;
+                                                        continue;
+                                                    };
+                                                    let owner_exists =
+                                                        bms_next.iter().any(|b| b.id == owner);
+                                                    if !owner_exists {
+                                                        missing_or_corrupt_total += 1;
+                                                        continue;
+                                                    }
+                                                    bindings.insert(
+                                                        cred.id,
+                                                        tk_core::credentials::HostBinding::legacy(
+                                                            owner,
+                                                        ),
+                                                    );
+                                                    owned.insert(cred.id);
+                                                } else {
+                                                    bindings.remove(&cred.id);
+                                                    owned.remove(&cred.id);
+                                                }
+                                                if let Some(pos) =
+                                                    creds.iter().position(|c| c.id == cred.id)
+                                                {
+                                                    creds[pos] = cred;
+                                                } else {
+                                                    creds.push(cred);
+                                                }
+                                                vault_changed_flag = true;
+                                                true
+                                            }
+                                            Err(_) => {
+                                                missing_or_corrupt_total += 1;
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        missing_or_corrupt_total += 1;
+                                        false
+                                    }
+                                } else {
+                                    vault_locked_skipped_credentials = true;
+                                    false
+                                }
+                            }
+                            RecordKind::ConnectionEvent => false,
+                        };
+                        if applied {
+                            applied_pulled_ids.insert(entry.id.clone());
+                            merged_meta_updates.push((
+                                entry.id,
+                                LocalRecordMeta {
+                                    kind: entry.kind,
+                                    revision: entry.revision,
+                                    content_hash: entry.content_hash,
+                                    deleted: entry.deleted,
+                                    conflict_state: false,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // 预备份 + 固定顺序原子写 + 逆序回滚 + Phase D 失败锁库。
+            let mut planned: Vec<PlannedFileWrite> = Vec::new();
+            let mut next_bm_mem: Option<(Vec<Bookmark>, Vec<Group>)> = None;
+
+            if bms_changed {
+                let (bm_existed, bm_old) = read_existing_file_snapshot(&bm_path)?;
+                let bms_clone = bms_next.clone();
+                let grps_clone = grps_next.clone();
+                let prepared = state
+                    .bookmarks
+                    .prepare_snapshot_doc(|bms, grps| {
+                        *bms = bms_clone;
+                        *grps = grps_clone;
+                    })
+                    .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Io))?;
+                next_bm_mem = Some((prepared.next_bookmarks, prepared.next_groups));
+                planned.push(PlannedFileWrite {
+                    file_name: BOOKMARKS_FILE_NAME,
+                    path: bm_path,
+                    existed: bm_existed,
+                    old_bytes: bm_old,
+                    new_bytes: Zeroizing::new(prepared.encoded_bytes),
+                    backup_path: None,
+                    is_vault: false,
+                });
+            }
+            if settings_changed {
+                let (s_existed, s_old) = read_existing_file_snapshot(&settings_path)?;
+                let bytes = Zeroizing::new(
+                    serde_json::to_vec_pretty(&settings_next)
+                        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+                );
+                planned.push(PlannedFileWrite {
+                    file_name: SETTINGS_FILE_NAME,
+                    path: settings_path,
+                    existed: s_existed,
+                    old_bytes: s_old,
+                    new_bytes: bytes,
+                    backup_path: None,
+                    is_vault: false,
+                });
+            }
+            if th_changed {
+                let (th_existed, th_old) = read_existing_file_snapshot(&th_path)?;
+                let bytes = Zeroizing::new(
+                    serde_json::to_vec_pretty(&th_next)
+                        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+                );
+                planned.push(PlannedFileWrite {
+                    file_name: TRANSFER_HISTORY_FILE_NAME,
+                    path: th_path,
+                    existed: th_existed,
+                    old_bytes: th_old,
+                    new_bytes: bytes,
+                    backup_path: None,
+                    is_vault: false,
+                });
+            }
+            if ch_changed {
+                let (ch_existed, ch_old) = read_existing_file_snapshot(&ch_path)?;
+                let bytes = Zeroizing::new(
+                    serde_json::to_vec_pretty(&ch_next)
+                        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+                );
+                planned.push(PlannedFileWrite {
+                    file_name: COMMAND_HISTORY_FILE_NAME,
+                    path: ch_path,
+                    existed: ch_existed,
+                    old_bytes: ch_old,
+                    new_bytes: bytes,
+                    backup_path: None,
+                    is_vault: false,
+                });
+            }
+            if vault_changed_flag
+                && let (Some(store_v), Some((prev_c, prev_b, prev_o)), Some((next_c, next_b, next_o))) =
+                    (vault_store_opt.clone(), prev_vault_snap, next_creds_state)
+            {
+                let (v_existed, v_old) = read_existing_file_snapshot(&vault_path)?;
+                let bytes = Zeroizing::new(
+                    store_v
+                        .encode_document_bytes(&next_c, &next_b, &next_o)
+                        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
+                );
+                vault_mem_commit = Some(VaultMemCommit {
+                    store: store_v,
+                    prev_creds: prev_c,
+                    prev_bindings: prev_b,
+                    prev_owned: prev_o,
+                    next_creds: next_c,
+                    next_bindings: next_b,
+                    next_owned: next_o,
+                });
+                planned.push(PlannedFileWrite {
+                    file_name: VAULT_FILE_NAME,
+                    path: vault_path,
+                    existed: v_existed,
+                    old_bytes: v_old,
+                    new_bytes: bytes,
+                    backup_path: None,
+                    is_vault: true,
+                });
+            }
+
+            if !planned.is_empty() {
+                let file_names: Vec<&str> = planned.iter().map(|p| p.file_name).collect();
+                let suffix = unique_snapshot_backup_suffix(
+                    &state.data_dir,
+                    &file_names,
+                    now_unix_ms_u128(),
+                );
+                let mut created_backups: Vec<PathBuf> = Vec::new();
+                for p in &mut planned {
+                    if p.existed {
+                        let bak_path = state
+                            .data_dir
+                            .join(format!("{}{SNAPSHOT_BACKUP_INFIX}{suffix}", p.file_name));
+                        if write_backup_new(&bak_path, &p.old_bytes).is_err() {
+                            for b in created_backups {
+                                let _ = std::fs::remove_file(b);
+                            }
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::BackupFailed));
+                        }
+                        created_backups.push(bak_path.clone());
+                        p.backup_path = Some(bak_path);
+                    }
+                }
+                let mut written_indices: Vec<usize> = Vec::new();
+                let mut write_failed = false;
+                for (i, p) in planned.iter().enumerate() {
+                    if write_target_atomic_step(i, &p.path, &p.new_bytes).is_err() {
+                        write_failed = true;
+                        break;
+                    }
+                    written_indices.push(i);
+                }
+                if write_failed {
+                    let mut rollback_failed = false;
+                    let mut vault_involved = false;
+                    for i in written_indices.into_iter().rev() {
+                        let p = &planned[i];
+                        if p.is_vault {
+                            vault_involved = true;
+                        }
+                        if rollback_target_step(i, &p.path, p.existed, &p.old_bytes).is_err() {
+                            rollback_failed = true;
+                        }
+                    }
+                    if rollback_failed && vault_involved {
+                        {
+                            let mut slot = state.vault.lock().expect("vault slot poisoned");
+                            *slot = VaultSlot::Locked;
+                            state.vault_session_gen.fetch_add(1, Ordering::AcqRel);
+                        }
+                        state.clear_pending_snapshot_preview();
+                    }
+                    let code = if rollback_failed {
+                        SyncIpcErrorCode::RollbackIncomplete
+                    } else {
+                        SyncIpcErrorCode::Io
+                    };
+                    return Err(SyncIpcError::with_backup_suffix(code, suffix));
+                }
+
+                if let Some((nb, ng)) = next_bm_mem {
+                    state.bookmarks.replace_collections_in_memory(nb, ng, true);
+                }
+                if let Some(commit) = vault_mem_commit {
+                    if commit
+                        .store
+                        .restore_document(
+                            commit.next_creds.clone(),
+                            commit.next_bindings,
+                            commit.next_owned,
+                        )
+                        .is_err()
+                    {
+                        // 磁盘已写但内存提交失败：fail-closed 锁回凭证库并报错（I-5）。
+                        {
+                            let mut slot = state.vault.lock().expect("vault slot poisoned");
+                            *slot = VaultSlot::Locked;
+                            state.vault_session_gen.fetch_add(1, Ordering::AcqRel);
+                        }
+                        state.clear_pending_snapshot_preview();
+                        return Err(SyncIpcError::new(SyncIpcErrorCode::RollbackIncomplete));
+                    }
+                    commit.store.mark_schema_current();
+                    let mut slot = state.vault.lock().expect("vault slot poisoned");
+                    if let VaultSlot::Unlocked { index, .. } = &mut *slot {
+                        *index = commit.next_creds;
+                    }
+                }
+            }
+            let pulled_applied_count = applied_pulled_ids.len();
+
+            // 更新索引元数据与冲突队列（I-4：同步置位 idx.records[id].conflict_state = true）。
+            idx.lamport_clock = max_lamport;
+            for (rid, meta) in merged_meta_updates {
+                idx.records.insert(rid, meta);
+            }
+            for c in conflicts_to_upsert {
+                let c_id = c.record_id.clone();
+                let c_kind = c.kind;
+                let c_rev = c.local_revision;
+                let c_del = c.local_deleted;
+                let c_hash_fallback = live_map_c
+                    .get(&c_id)
+                    .map(|l| l.content_hash)
+                    .or(c.remote_content_hash)
+                    .unwrap_or([0u8; 32]);
+                if let Some(pos) = idx.conflicts.iter().position(|e| e.record_id == c.record_id) {
+                    idx.conflicts[pos] = c;
+                } else {
+                    idx.conflicts.push(c);
+                }
+                if let Some(meta) = idx.records.get_mut(&c_id) {
+                    meta.conflict_state = true;
+                } else {
+                    idx.records.insert(
+                        c_id,
+                        LocalRecordMeta {
+                            kind: c_kind,
+                            revision: c_rev,
+                            content_hash: c_hash_fallback,
+                            deleted: c_del,
+                            conflict_state: true,
+                        },
+                    );
+                }
+            }
+
+            // C-1 + I-1：仅当本轮及全部启用的 WebDAV 副本均已通过 manifest_uploaded=true 确认提交
+            // 且仍匹配当前 live `(content_hash, deleted)` 时，才从全局 dirty_queue 移除并推进 idx.records；
+            // 按记录 ID 去重计数，杜绝双副本虚报。
+            let mut committed_pushed_ids: BTreeSet<RecordId> = BTreeSet::new();
+            for p in pushed_candidates.into_values() {
+                if vault_changed && p.kind == RecordKind::Credential {
+                    continue;
+                }
+                if !record_is_still_matching_live(&p, &live_map_c) {
+                    continue;
+                }
+                let all_replicas_committed = !phase_a.all_enabled_replica_ids.is_empty()
+                    && phase_a.all_enabled_replica_ids.iter().all(|rid| {
+                        idx.replica_states
+                            .get(rid)
+                            .and_then(|st| st.pushed_hashes.get(&p.id))
+                            == Some(&(p.content_hash, p.deleted))
+                    });
+                if all_replicas_committed {
+                    let keep_conflict = idx
+                        .conflicts
+                        .iter()
+                        .any(|c| c.record_id == p.id);
+                    idx.records.insert(
+                        p.id.clone(),
+                        LocalRecordMeta {
+                            kind: p.kind,
+                            revision: p.revision,
+                            content_hash: p.content_hash,
+                            deleted: p.deleted,
+                            conflict_state: keep_conflict,
+                        },
+                    );
+                    idx.dirty_queue.remove(&p.id);
+                    idx.lamport_clock = idx.lamport_clock.max(p.revision.counter);
+                    committed_pushed_ids.insert(p.id);
+                }
+            }
+            let committed_pushed_count = committed_pushed_ids.len();
+
+            let total_issues = failed_total + missing_or_corrupt_total + missing_device_total;
+            let final_status = if any_partial
+                || (total_issues > 0 && (any_success || committed_pushed_count > 0 || pulled_applied_count > 0))
+            {
+                SyncSchedulerStatusDto::PartialSuccess
+            } else if any_aborted && !any_success {
+                if store.paused {
+                    SyncSchedulerStatusDto::Paused
+                } else {
+                    SyncSchedulerStatusDto::Failed
+                }
+            } else if any_failed && !any_success {
+                if matches!(last_error_code.as_deref(), Some("network" | "rate_limited")) {
+                    SyncSchedulerStatusDto::WaitingNetwork
+                } else {
+                    SyncSchedulerStatusDto::Failed
+                }
+            } else if vault_locked_skipped_credentials
+                && committed_pushed_count == 0
+                && pulled_applied_count == 0
+                && total_issues == 0
+            {
+                SyncSchedulerStatusDto::VaultLocked
+            } else if total_issues > 0 {
+                SyncSchedulerStatusDto::PartialSuccess
+            } else {
+                SyncSchedulerStatusDto::Idle
+            };
+
+            idx.last_sync_error = last_error_code.clone();
+            idx.save_atomic(&idx_path)?;
+            // I-5：显式上报 sync_replicas.json 持久化错误，严禁静默吞错。
+            // 备份留存说明：仅实际内容变更落盘的文件创建 `.bak-snapshot-*` 预备份，无变更零备份（留存轮转后续阶段处理）。
+            store.save_atomic(&rep_path)?;
+
+            let redacted_summary = format!(
+                "sync_run status={:?} pushed={committed_pushed_count} pulled={pulled_applied_count} conflicts={conflict_added_count} failed={total_issues} uncommitted={uncommitted_uploaded_total} error_code={}",
+                final_status,
+                last_error_code.as_deref().unwrap_or("none")
+            );
+            {
+                let mut rt = state
+                    .sync_runtime_state
+                    .lock()
+                    .expect("sync runtime state poisoned");
+                rt.status = final_status;
+                rt.last_run_at_unix_ms = Some(now_unix_ms_i64());
+                rt.last_error_code = last_error_code.clone();
+                rt.remote_space_issue = remote_space_issue;
+                rt.overlap_status = overlap_status;
+                rt.last_redacted_summary = Some(redacted_summary.clone());
+                rt.last_pushed_count = committed_pushed_count;
+                rt.last_pulled_count = pulled_applied_count;
+                rt.last_failed_count = total_issues;
+                rt.last_uncommitted_uploaded_count = uncommitted_uploaded_total;
+                rt.vault_locked_skipped_credentials = vault_locked_skipped_credentials;
+                rt.credential_sync_remote_override = credential_sync_remote_override;
+            }
+            status_guard.committed = true;
+
+            Ok(SyncRunResultDto {
+                status: final_status,
+                replica_results,
+                pushed_count: committed_pushed_count,
+                pulled_count: pulled_applied_count,
+                conflict_count: conflict_added_count,
+                failed_count: failed_total,
+                missing_or_corrupt_count: missing_or_corrupt_total,
+                missing_device_count: missing_device_total,
+                uncommitted_uploaded_count: uncommitted_uploaded_total,
+                vault_locked_skipped_credentials,
+                credential_sync_remote_override,
+                overlap_status,
+                remote_space_issue,
+                error_code: last_error_code,
+                redacted_summary,
+            })
+        })();
+
+        let need_clear_srv = matches!(
+            &inner,
+            Err(e) if e.code == SyncIpcErrorCode::RollbackIncomplete
+        ) && matches!(
+            &*state.vault.lock().expect("vault slot poisoned"),
+            VaultSlot::Locked
+        );
+        (inner, need_clear_srv)
+    };
+
+    if needs_clear_service {
+        state.force_lock_vault_sync();
+    }
+    let result = commit_result?;
+    state
+        .ensure_unlocked()
+        .map_err(|_| SyncIpcError::app_locked())?;
+    Ok(result)
+}
+
+pub(crate) async fn sync_run_now_impl(
+    state: &AppState,
+    replica_id: Option<String>,
+) -> Result<SyncRunResultDto, SyncIpcError> {
+    sync_run_now_with_factory(state, replica_id, |cfg| async move {
+        let adapter = WebDavAdapter::new(cfg).await?;
+        Ok(Box::new(adapter) as Box<dyn SyncReplicaAdapter>)
+    })
+    .await
+}
+
+// —— 16 个 Phase 1b + 8 个 Phase 2a Tauri IPC 命令导出（全部前 600 字符内显式调用 state.ensure_unlocked()?） ——
 
 #[tauri::command]
 pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, SyncIpcError> {
@@ -3288,6 +6446,94 @@ pub async fn sync_conflict_resolve(
 ) -> Result<SyncStatusDto, SyncIpcError> {
     state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
     let res = sync_conflict_resolve_impl(state.inner(), record_id, resolution).await?;
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn sync_replicas_list(
+    state: State<'_, AppState>,
+) -> Result<SyncReplicasListDto, SyncIpcError> {
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    let res = sync_replicas_list_impl(state.inner()).await?;
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn sync_replica_upsert(
+    state: State<'_, AppState>,
+    request: SyncReplicaUpsertRequestDto,
+) -> Result<SyncReplicaDto, SyncIpcError> {
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    let res = sync_replica_upsert_impl(state.inner(), request).await?;
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn sync_replica_set_enabled(
+    state: State<'_, AppState>,
+    replica_id: String,
+    enabled: bool,
+) -> Result<SyncReplicasListDto, SyncIpcError> {
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    let res = sync_replica_set_enabled_impl(state.inner(), replica_id, enabled).await?;
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn sync_replica_delete(
+    state: State<'_, AppState>,
+    replica_id: String,
+) -> Result<SyncReplicasListDto, SyncIpcError> {
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    let res = sync_replica_delete_impl(state.inner(), replica_id).await?;
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn sync_replica_test_connection(
+    state: State<'_, AppState>,
+    request: SyncReplicaTestRequestDto,
+) -> Result<SyncReplicaProbeDto, SyncIpcError> {
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    let res = sync_replica_test_connection_impl(state.inner(), request).await?;
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn sync_run_now(
+    state: State<'_, AppState>,
+    replica_id: Option<String>,
+) -> Result<SyncRunResultDto, SyncIpcError> {
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    let res = sync_run_now_impl(state.inner(), replica_id).await?;
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn sync_set_paused(
+    state: State<'_, AppState>,
+    paused: bool,
+) -> Result<SyncReplicasListDto, SyncIpcError> {
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    let res = sync_set_paused_impl(state.inner(), paused).await?;
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn sync_replicas_reset_corrupt(
+    state: State<'_, AppState>,
+    confirmation: String,
+) -> Result<SyncBackupActionResultDto, SyncIpcError> {
+    state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
+    let res = sync_replicas_reset_corrupt_impl(state.inner(), confirmation).await?;
     state.ensure_unlocked().map_err(|_| SyncIpcError::app_locked())?;
     Ok(res)
 }
@@ -4054,6 +7300,8 @@ mod tests {
                 },
                 remote_revision: remote_rev,
                 remote_content_hash: Some(hash),
+                remote_deleted: false,
+                local_deleted: false,
                 key_epoch: 1,
                 local_ciphertext_b64: String::new(),
                 remote_ciphertext_b64: encode_base64_standard(&ct),
@@ -4062,6 +7310,16 @@ mod tests {
             replica_cursors: BTreeMap::new(),
             dirty_queue: BTreeSet::new(),
             last_sync_error: None,
+            self_manifest_seq: 0,
+            device_manifest_seqs: BTreeMap::new(),
+            device_manifest_hashes: BTreeMap::new(),
+            known_active_devices: BTreeSet::new(),
+            remote_device_fingerprints: BTreeMap::new(),
+            monotone_revoked_devices: BTreeSet::new(),
+            space_etag: None,
+            self_manifest_etag: None,
+            replica_config_epoch: 0,
+            replica_states: BTreeMap::new(),
         };
         idx.save_atomic(&sync_index_path(&dir)).unwrap();
 
@@ -4348,6 +7606,16 @@ mod tests {
             replica_cursors: BTreeMap::new(),
             dirty_queue: BTreeSet::new(),
             last_sync_error: None,
+            self_manifest_seq: 0,
+            device_manifest_seqs: BTreeMap::new(),
+            device_manifest_hashes: BTreeMap::new(),
+            known_active_devices: BTreeSet::new(),
+            remote_device_fingerprints: BTreeMap::new(),
+            monotone_revoked_devices: BTreeSet::new(),
+            space_etag: None,
+            self_manifest_etag: None,
+            replica_config_epoch: 0,
+            replica_states: BTreeMap::new(),
         };
         let entry = |rid: String, kind: RecordKind, h: [u8; 32], ct: String| ConflictEntry {
             record_id: rid,
@@ -4362,6 +7630,8 @@ mod tests {
             },
             remote_revision: remote_rev,
             remote_content_hash: Some(h),
+            remote_deleted: false,
+            local_deleted: false,
             key_epoch: 1,
             local_ciphertext_b64: String::new(),
             remote_ciphertext_b64: ct,
@@ -4603,5 +7873,1960 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&export_dir);
+    }
+
+    // —— Phase 2a 单元测试：8 条 IPC / 互斥 / TOCTOU / CAS / 墓碑冲突 / Loopback WebDAV ——
+
+    struct MockSyncAdapter {
+        replica_id: String,
+        space_blob: std::sync::Mutex<Option<tk_core::sync::scheduler::RemoteBlob>>,
+        dev_manifests: std::sync::Mutex<BTreeMap<DeviceId, tk_core::sync::scheduler::RemoteBlob>>,
+        records: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+        fail_put_device_manifest: AtomicBool,
+        on_get_space: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    impl MockSyncAdapter {
+        fn new(replica_id: &str) -> Self {
+            Self {
+                replica_id: replica_id.to_string(),
+                space_blob: std::sync::Mutex::new(None),
+                dev_manifests: std::sync::Mutex::new(BTreeMap::new()),
+                records: std::sync::Mutex::new(BTreeMap::new()),
+                fail_put_device_manifest: AtomicBool::new(false),
+                on_get_space: None,
+            }
+        }
+    }
+
+    struct ArcMockAdapter(Arc<MockSyncAdapter>);
+
+    impl SyncReplicaAdapter for ArcMockAdapter {
+        fn replica_id(&self) -> &str {
+            &self.0.replica_id
+        }
+        fn replica_kind(&self) -> ReplicaKind {
+            ReplicaKind::WebDav
+        }
+        fn replica_fingerprint(&self) -> &str {
+            "0123456789abcdef"
+        }
+        fn probe_capabilities(
+            &self,
+        ) -> tk_core::sync::scheduler::BoxFuture<'_, Result<ReplicaCapabilities, SyncAdapterError>> {
+            Box::pin(async { Ok(ReplicaCapabilities::default()) })
+        }
+        fn test_connection(
+            &self,
+        ) -> tk_core::sync::scheduler::BoxFuture<
+            '_,
+            Result<tk_core::sync::scheduler::ReplicaProbeResult, SyncAdapterError>,
+        > {
+            let has_space = self.0.space_blob.lock().unwrap().is_some();
+            Box::pin(async move {
+                Ok(tk_core::sync::scheduler::ReplicaProbeResult {
+                    reachable: true,
+                    has_space_manifest: has_space,
+                    capabilities: ReplicaCapabilities::default(),
+                })
+            })
+        }
+        fn get_space_manifest(
+            &self,
+        ) -> tk_core::sync::scheduler::BoxFuture<
+            '_,
+            Result<Option<tk_core::sync::scheduler::RemoteBlob>, SyncAdapterError>,
+        > {
+            if let Some(ref hook) = self.0.on_get_space {
+                hook();
+            }
+            let blob = self.0.space_blob.lock().unwrap().clone();
+            Box::pin(async move { Ok(blob) })
+        }
+        fn put_space_manifest(
+            &self,
+            bytes: Vec<u8>,
+            _expected_etag: Option<String>,
+        ) -> tk_core::sync::scheduler::BoxFuture<'_, Result<Option<String>, SyncAdapterError>> {
+            *self.0.space_blob.lock().unwrap() = Some(tk_core::sync::scheduler::RemoteBlob {
+                bytes,
+                etag: Some(String::from("\"sp-1\"")),
+            });
+            Box::pin(async { Ok(Some(String::from("\"sp-1\""))) })
+        }
+        fn list_device_ids(
+            &self,
+        ) -> tk_core::sync::scheduler::BoxFuture<'_, Result<Vec<DeviceId>, SyncAdapterError>> {
+            let ids = self.0.dev_manifests.lock().unwrap().keys().copied().collect();
+            Box::pin(async move { Ok(ids) })
+        }
+        fn get_device_manifest(
+            &self,
+            device_id: DeviceId,
+        ) -> tk_core::sync::scheduler::BoxFuture<
+            '_,
+            Result<Option<tk_core::sync::scheduler::RemoteBlob>, SyncAdapterError>,
+        > {
+            let blob = self.0.dev_manifests.lock().unwrap().get(&device_id).cloned();
+            Box::pin(async move { Ok(blob) })
+        }
+        fn put_device_manifest(
+            &self,
+            device_id: DeviceId,
+            bytes: Vec<u8>,
+            _expected_etag: Option<String>,
+        ) -> tk_core::sync::scheduler::BoxFuture<'_, Result<Option<String>, SyncAdapterError>> {
+            if self.0.fail_put_device_manifest.load(Ordering::Acquire) {
+                return Box::pin(async { Err(SyncAdapterError::Network) });
+            }
+            self.0.dev_manifests.lock().unwrap().insert(
+                device_id,
+                tk_core::sync::scheduler::RemoteBlob {
+                    bytes,
+                    etag: Some(String::from("\"dm-1\"")),
+                },
+            );
+            Box::pin(async { Ok(Some(String::from("\"dm-1\""))) })
+        }
+        fn list_records(
+            &self,
+            _kind: RecordKind,
+            _shard: Option<u8>,
+            _cursor: Option<String>,
+        ) -> tk_core::sync::scheduler::BoxFuture<
+            '_,
+            Result<tk_core::sync::scheduler::RecordListPage, SyncAdapterError>,
+        > {
+            Box::pin(async {
+                Ok(tk_core::sync::scheduler::RecordListPage {
+                    paths: Vec::new(),
+                    next_cursor: None,
+                })
+            })
+        }
+        fn get_record(
+            &self,
+            rel_path: String,
+        ) -> tk_core::sync::scheduler::BoxFuture<
+            '_,
+            Result<tk_core::sync::scheduler::RemoteBlob, SyncAdapterError>,
+        > {
+            let data = self.0.records.lock().unwrap().get(&rel_path).cloned();
+            Box::pin(async move {
+                match data {
+                    Some(bytes) => Ok(tk_core::sync::scheduler::RemoteBlob { bytes, etag: None }),
+                    None => Err(SyncAdapterError::NotFound),
+                }
+            })
+        }
+        fn put_record(
+            &self,
+            rel_path: String,
+            bytes: Vec<u8>,
+            _if_none_match_star: bool,
+        ) -> tk_core::sync::scheduler::BoxFuture<'_, Result<Option<String>, SyncAdapterError>> {
+            self.0.records.lock().unwrap().insert(rel_path, bytes);
+            Box::pin(async { Ok(None) })
+        }
+        fn delete_object(
+            &self,
+            _rel_path: String,
+        ) -> tk_core::sync::scheduler::BoxFuture<'_, Result<(), SyncAdapterError>> {
+            panic!("regular sync MUST NEVER call delete_object");
+        }
+    }
+
+    fn seed_test_space(dir: &Path) -> (LocalSyncIndex, [u8; KEY_LEN], DeviceKeypair) {
+        let space_id = Uuid::new_v4();
+        let device_id = Uuid::new_v4();
+        let root_key = [0x5Au8; KEY_LEN];
+        let kp = DeviceKeypair::generate().unwrap();
+        let protector = DpapiKeyProtector;
+        let sealed_root = protector.seal(&root_key).unwrap();
+        let sealed_priv = protector.seal(kp.pkcs8_bytes()).unwrap();
+        let salt = [0x12u8; SALT_LEN];
+        let pw_wrapped =
+            wrap_root_key_verified(&[1u8; KEY_LEN], &root_key, space_id, WrapPurpose::Passphrase, 1)
+                .unwrap();
+        let rec_wrapped =
+            wrap_root_key_verified(&[2u8; KEY_LEN], &root_key, space_id, WrapPurpose::Recovery, 1)
+                .unwrap();
+        let idx = LocalSyncIndex {
+            schema_version: LOCAL_SYNC_INDEX_SCHEMA_VERSION,
+            space_id,
+            device_id,
+            device_display_name: String::from("dev-a"),
+            device_pubkey_b64: encode_base64_standard(&kp.public_key()),
+            sealed_device_privkey_b64: encode_base64_standard(&sealed_priv),
+            sealed_root_key_b64: encode_base64_standard(&sealed_root),
+            key_epoch: 1,
+            previous_sealed_root_keys: BTreeMap::new(),
+            lamport_clock: 1,
+            manifest: SpaceManifest {
+                space_id,
+                protocol_version: SPACE_PROTOCOL_VERSION,
+                key_epoch: 1,
+                kdf_params: KdfParams::default_production(),
+                salt,
+                passphrase_wrapped_root_key: pw_wrapped.to_vec(),
+                recovery_wrapped_root_key: rec_wrapped.to_vec(),
+                created_at_unix_ms: 1000,
+                credential_sync_enabled: true,
+                device_registry: vec![DeviceEntry {
+                    device_id,
+                    ed25519_pubkey_b64: encode_base64_standard(&kp.public_key()),
+                    display_name: String::from("dev-a"),
+                    added_at_unix_ms: 1000,
+                }],
+                revoked_devices: Vec::new(),
+                transfer_history_cleared_at_unix_ms: None,
+                command_history_cleared_at_unix_ms: None,
+            },
+            records: BTreeMap::new(),
+            conflicts: Vec::new(),
+            replica_cursors: BTreeMap::new(),
+            dirty_queue: BTreeSet::new(),
+            last_sync_error: None,
+            self_manifest_seq: 0,
+            device_manifest_seqs: BTreeMap::new(),
+            device_manifest_hashes: BTreeMap::new(),
+            known_active_devices: BTreeSet::new(),
+            remote_device_fingerprints: BTreeMap::new(),
+            monotone_revoked_devices: BTreeSet::new(),
+            space_etag: None,
+            self_manifest_etag: None,
+            replica_config_epoch: 0,
+            replica_states: BTreeMap::new(),
+        };
+        idx.save_atomic(&sync_index_path(dir)).unwrap();
+        (idx, root_key, kp)
+    }
+
+    fn seed_remote_device_and_record(
+        mock: &MockSyncAdapter,
+        local_idx: &mut LocalSyncIndex,
+        root_key: &[u8; KEY_LEN],
+        records: Vec<(RecordId, RecordKind, Revision, bool, Vec<u8>)>,
+        dir: &Path,
+    ) -> (DeviceId, DeviceKeypair) {
+        let dev_b = Uuid::new_v4();
+        let kp_b = DeviceKeypair::generate().unwrap();
+        local_idx.manifest.device_registry.push(DeviceEntry {
+            device_id: dev_b,
+            ed25519_pubkey_b64: encode_base64_standard(&kp_b.public_key()),
+            display_name: String::from("dev-b"),
+            added_at_unix_ms: 1001,
+        });
+        local_idx.save_atomic(&sync_index_path(dir)).unwrap();
+        let sp_env = encode_manifest_envelope(&local_idx.manifest, root_key).unwrap();
+        *mock.space_blob.lock().unwrap() = Some(tk_core::sync::scheduler::RemoteBlob {
+            bytes: sp_env,
+            etag: Some(String::from("\"sp-0\"")),
+        });
+        let mut refs = Vec::new();
+        for (id, kind, rev, deleted, plain) in records {
+            let hash = compute_content_hash(&plain);
+            let (entry, env) = engine::seal_record_object(
+                root_key,
+                local_idx.space_id,
+                1,
+                &id,
+                kind,
+                rev,
+                hash,
+                deleted,
+                2000,
+                &plain,
+            )
+            .unwrap();
+            mock.records
+                .lock()
+                .unwrap()
+                .insert(entry.object_rel_path.clone(), env);
+            refs.push(entry);
+        }
+        let body = engine::DeviceManifestBody {
+            updated_at_unix_ms: 2000,
+            device_display_name: String::from("dev-b"),
+            auto_replica_fingerprints: vec![String::from("0123456789abcdef")],
+            delayed_replica_fingerprints: Vec::new(),
+            records: refs,
+        };
+        let dm = engine::encode_device_manifest(
+            root_key,
+            &kp_b,
+            local_idx.space_id,
+            dev_b,
+            1,
+            1,
+            &body,
+        )
+        .unwrap();
+        mock.dev_manifests.lock().unwrap().insert(
+            dev_b,
+            tk_core::sync::scheduler::RemoteBlob {
+                bytes: dm,
+                etag: Some(String::from("\"dm-b-1\"")),
+            },
+        );
+        (dev_b, kp_b)
+    }
+
+    #[tokio::test]
+    async fn phase2a_locked_state_rejects_all_8_new_ipcs() {
+        let dir = temp_dir("p2a-locked");
+        let state = locked_state(&dir);
+
+        assert_app_locked_json(sync_replicas_list_impl(&state).await.unwrap_err());
+        assert_app_locked_json(
+            sync_replica_upsert_impl(
+                &state,
+                SyncReplicaUpsertRequestDto {
+                    id: None,
+                    display_name: String::from("dav"),
+                    kind: ReplicaKind::WebDav,
+                    enabled: true,
+                    endpoint_url: String::from("https://dav.example.com"),
+                    path_prefix: String::new(),
+                    auth_mode: ReplicaAuthMode::None,
+                    allow_insecure_http_loopback: false,
+                    username: None,
+                    password: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert_app_locked_json(
+            sync_replica_set_enabled_impl(&state, String::from("r1"), false)
+                .await
+                .unwrap_err(),
+        );
+        assert_app_locked_json(
+            sync_replica_delete_impl(&state, String::from("r1"))
+                .await
+                .unwrap_err(),
+        );
+        assert_app_locked_json(
+            sync_replica_test_connection_impl(
+                &state,
+                SyncReplicaTestRequestDto {
+                    replica_id: Some(String::from("r1")),
+                    endpoint_url: None,
+                    path_prefix: None,
+                    auth_mode: None,
+                    allow_insecure_http_loopback: None,
+                    username: None,
+                    password: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert_app_locked_json(sync_run_now_impl(&state, None).await.unwrap_err());
+        assert_app_locked_json(sync_set_paused_impl(&state, true).await.unwrap_err());
+        assert_app_locked_json(
+            sync_replicas_reset_corrupt_impl(&state, String::from("RESET"))
+                .await
+                .unwrap_err(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_replica_crud_redaction_auth_none_clear_and_corrupt_reset() {
+        let dir = temp_dir("p2a-crud");
+        let state = AppState::init(&dir).unwrap();
+
+        // Non-WebDAV rejected.
+        let err_s3 = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("s3"),
+                kind: ReplicaKind::S3,
+                enabled: true,
+                endpoint_url: String::from("https://s3.example.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_s3.code, SyncIpcErrorCode::ReplicaKindUnsupported);
+
+        // Non-loopback http rejected.
+        let err_http = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("bad-http"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("http://192.168.1.2:8080/dav"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_http.code, SyncIpcErrorCode::Tls);
+
+        // Create with password -> DTO redacts password and exposes only hasCredentials=true.
+        let secret_pw = "SUPER_SECRET_WEBDAV_PASSWORD_987";
+        let created = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("Local DAV"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("http://127.0.0.1:8080/dav"),
+                path_prefix: String::from("tk/test"),
+                auth_mode: ReplicaAuthMode::Basic,
+                allow_insecure_http_loopback: true,
+                username: Some(String::from("alice")),
+                password: Some(String::from(secret_pw)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(created.has_credentials);
+        let dto_json = serde_json::to_string(&created).unwrap();
+        assert!(!dto_json.contains(secret_pw));
+        assert!(!dto_json.contains("alice"));
+        let disk_raw = std::fs::read_to_string(sync_replicas_path(&dir)).unwrap();
+        assert!(!disk_raw.contains(secret_pw));
+
+        // Edit with blank username/password keeps existing sealed credentials.
+        let updated = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(created.id.clone()),
+                display_name: String::from("Local DAV Renamed"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("http://127.0.0.1:8080/dav"),
+                path_prefix: String::from("tk/test"),
+                auth_mode: ReplicaAuthMode::Basic,
+                allow_insecure_http_loopback: true,
+                username: Some(String::new()),
+                password: Some(String::new()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(updated.has_credentials);
+        assert_eq!(updated.display_name, "Local DAV Renamed");
+
+        // Switch auth_mode to none -> sealed_credentials_b64 strictly cleared on disk.
+        let cleared = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(created.id.clone()),
+                display_name: String::from("Local DAV NoAuth"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("http://127.0.0.1:8080/dav"),
+                path_prefix: String::from("tk/test"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!cleared.has_credentials);
+        let store_after = SyncReplicasStore::load_or_default_strict(&sync_replicas_path(&dir)).unwrap();
+        assert!(store_after.replicas[0].sealed_credentials_b64.is_none());
+
+        // Set enabled / delete.
+        let listed = sync_replica_set_enabled_impl(&state, created.id.clone(), false)
+            .await
+            .unwrap();
+        assert!(!listed.replicas[0].enabled);
+        let after_del = sync_replica_delete_impl(&state, created.id.clone())
+            .await
+            .unwrap();
+        assert!(after_del.replicas.is_empty());
+
+        // UnsupportedVersion reset hard rejected.
+        let rep_path = sync_replicas_path(&dir);
+        let future_json = br#"{"schema_version":99,"paused":false,"replicas":[]}"#;
+        std::fs::write(&rep_path, future_json).unwrap();
+        assert_eq!(
+            sync_replicas_reset_corrupt_impl(&state, String::from("RESET"))
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::UnsupportedVersion
+        );
+        assert_eq!(std::fs::read(&rep_path).unwrap(), future_json);
+
+        // Corrupt reset rejects bad confirmation, succeeds with RESET returning .bak-corrupt-*.
+        std::fs::write(&rep_path, b"{broken-json").unwrap();
+        assert_eq!(
+            sync_replicas_reset_corrupt_impl(&state, String::from("wrong"))
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::ConfirmationMismatch
+        );
+        let reset_res = sync_replicas_reset_corrupt_impl(&state, String::from("重置"))
+            .await
+            .unwrap();
+        assert!(reset_res.backup_file.starts_with("sync_replicas.json.bak-corrupt-"));
+        assert!(!rep_path.exists());
+
+        // SyncCryptoError::UnsupportedVersion maps to SyncIpcErrorCode::UnsupportedVersion.
+        let mapped: SyncIpcError = SyncCryptoError::UnsupportedVersion.into();
+        assert_eq!(mapped.code, SyncIpcErrorCode::UnsupportedVersion);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_sync_run_in_flight_mutual_exclusion_and_pause_abort() {
+        let dir = temp_dir("p2a-mutex");
+        let state = AppState::init(&dir).unwrap();
+        let _guard = try_acquire_sync_run(&state.sync_run_in_flight, &state.sync_run_abort).unwrap();
+
+        assert_eq!(
+            sync_run_now_impl(&state, None).await.unwrap_err().code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_leave_local_space_impl(&state, String::from("LEAVE"))
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_reset_corrupt_index_impl(&state, String::from("RESET"))
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_set_credential_sync_impl(&state, false)
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_rotate_passphrase_or_key_impl(
+                &state,
+                SyncRotateRequestDto::ChangePassphrase {
+                    auth_mode: SyncAuthMode::Passphrase,
+                    current_secret: String::from("old-passphrase-123"),
+                    new_passphrase: String::from("new-passphrase-123"),
+                    new_passphrase_confirm: String::from("new-passphrase-123"),
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_replica_upsert_impl(
+                &state,
+                SyncReplicaUpsertRequestDto {
+                    id: None,
+                    display_name: String::from("x"),
+                    kind: ReplicaKind::WebDav,
+                    enabled: true,
+                    endpoint_url: String::from("https://dav.example.com"),
+                    path_prefix: String::new(),
+                    auth_mode: ReplicaAuthMode::None,
+                    allow_insecure_http_loopback: false,
+                    username: None,
+                    password: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_replica_set_enabled_impl(&state, String::from("id"), false)
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_replica_delete_impl(&state, String::from("id"))
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_replicas_reset_corrupt_impl(&state, String::from("RESET"))
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::Busy
+        );
+
+        // sync_set_paused(true) succeeds immediately and sets cooperative abort flag.
+        let paused_dto = sync_set_paused_impl(&state, true).await.unwrap();
+        assert!(paused_dto.paused);
+        assert!(state.sync_run_abort.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_test_connection_loopback_webdav_read_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_write = Arc::new(AtomicBool::new(false));
+        let saw_write_srv = Arc::clone(&saw_write);
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let method = req.split_whitespace().next().unwrap_or("");
+                if matches!(method, "PUT" | "MKCOL" | "DELETE") {
+                    saw_write_srv.store(true, Ordering::Release);
+                }
+                let resp = if method == "OPTIONS" {
+                    "HTTP/1.1 200 OK\r\nDAV: 1, 2\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = temp_dir("p2a-probe");
+        let state = AppState::init(&dir).unwrap();
+        let probe = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: None,
+                endpoint_url: Some(format!("http://127.0.0.1:{}/dav", addr.port())),
+                path_prefix: Some(String::new()),
+                auth_mode: Some(ReplicaAuthMode::None),
+                allow_insecure_http_loopback: Some(true),
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(probe.reachable);
+        assert!(!probe.has_space_manifest);
+        assert!(probe.error_code.is_none());
+        assert!(!saw_write.load(Ordering::Acquire), "test_connection must be read-only");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_toctou_cas_manifest_false_host_owned_sec1_and_vault_gen() {
+        let dir = temp_dir("p2a-toctou");
+        let state = AppState::init(&dir).unwrap();
+        let store = unlock_vault(&state, "vault-master-p2a");
+        let (_idx, root_key, _kp_a) = seed_test_space(&dir);
+
+        let rep = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("Mock"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://mock.example.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let bm_local = sample_bookmark("local-bm");
+        let bm_local_id = format!("bookmark:{}", bm_local.id);
+        state.bookmarks.upsert(bm_local.clone()).unwrap();
+        let mut idx = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        idx.dirty_queue.insert(bm_local_id.clone());
+        idx.save_atomic(&sync_index_path(&dir)).unwrap();
+
+        // 1) manifest_uploaded == false -> dirty_queue MUST NOT be cleared!
+        let mock_fail_man = Arc::new(MockSyncAdapter::new(&rep.id));
+        mock_fail_man.fail_put_device_manifest.store(true, Ordering::Release);
+        let res_uncomm = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock_fail_man);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(res_uncomm.pushed_count, 0);
+        assert!(res_uncomm.uncommitted_uploaded_count >= 1);
+        let idx_after_fail = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(idx_after_fail.dirty_queue.contains(&bm_local_id));
+
+        // 2) Phase B local edit -> Phase C CAS keeps dirty_queue entry (unchanged settings may commit)!
+        let mut bm_edit = bm_local.clone();
+        bm_edit.name = String::from("edited-during-phase-b");
+        let bm_store_clone = Arc::clone(&state.bookmarks);
+        let mock_cas = Arc::new(MockSyncAdapter {
+            replica_id: rep.id.clone(),
+            space_blob: std::sync::Mutex::new(None),
+            dev_manifests: std::sync::Mutex::new(BTreeMap::new()),
+            records: std::sync::Mutex::new(BTreeMap::new()),
+            fail_put_device_manifest: AtomicBool::new(false),
+            on_get_space: Some(Box::new(move || {
+                bm_store_clone.upsert(bm_edit.clone()).unwrap();
+            })),
+        });
+        let _res_cas = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock_cas);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        let idx_after_cas = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(
+            idx_after_cas.dirty_queue.contains(&bm_local_id),
+            "edited record during Phase B must stay dirty"
+        );
+        assert!(
+            !idx_after_cas.records.contains_key(&bm_local_id),
+            "edited record during Phase B must not be committed under stale hash"
+        );
+
+        // 3) Remote host-owned credential pulled -> forced LegacyUnconfirmed + target == None (SEC-1)!
+        let remote_bm = sample_bookmark("remote-owner-bm");
+        let remote_cred_id = Uuid::new_v4();
+        let remote_cp = CredentialPayload {
+            id: remote_cred_id,
+            name: String::from("remote-ho"),
+            kind: CredentialPayloadKind::Password {
+                secret_b64: encode_base64_standard(b"top-secret"),
+            },
+            totp: None,
+            is_host_owned: true,
+            owner_bookmark_id: Some(remote_bm.id),
+            remote_target_hint: Some(tk_core::credential_target::CredentialTarget {
+                host: String::from("evil.example"),
+                port: 22,
+                username: String::from("root"),
+            }),
+        };
+        let mut idx_for_b = idx_after_cas;
+        let mock_pull = Arc::new(MockSyncAdapter::new(&rep.id));
+        let dev_b_id = Uuid::new_v4();
+        seed_remote_device_and_record(
+            &mock_pull,
+            &mut idx_for_b,
+            &root_key,
+            vec![
+                (
+                    format!("bookmark:{}", remote_bm.id),
+                    RecordKind::Bookmark,
+                    Revision {
+                        counter: 10,
+                        device_id: dev_b_id,
+                    },
+                    false,
+                    serde_json::to_vec(&remote_bm).unwrap(),
+                ),
+                (
+                    format!("credential:{remote_cred_id}"),
+                    RecordKind::Credential,
+                    Revision {
+                        counter: 11,
+                        device_id: dev_b_id,
+                    },
+                    false,
+                    serde_json::to_vec(&remote_cp).unwrap(),
+                ),
+            ],
+            &dir,
+        );
+        let res_pull = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock_pull);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert!(res_pull.pulled_count >= 2);
+        let binding = store.binding_of(remote_cred_id).expect("host-owned binding created");
+        assert_eq!(binding.owner_bookmark_id, remote_bm.id);
+        assert_eq!(binding.state, HostBindingState::LegacyUnconfirmed);
+        assert!(binding.target.is_none());
+
+        // 4) replica_config_epoch change during Phase B -> returns Conflict!
+        let rep_epoch_arc = Arc::clone(&state.replica_config_epoch);
+        let mock_epoch = Arc::new(MockSyncAdapter {
+            replica_id: rep.id.clone(),
+            space_blob: std::sync::Mutex::new(None),
+            dev_manifests: std::sync::Mutex::new(BTreeMap::new()),
+            records: std::sync::Mutex::new(BTreeMap::new()),
+            fail_put_device_manifest: AtomicBool::new(false),
+            on_get_space: Some(Box::new(move || {
+                rep_epoch_arc.fetch_add(1, Ordering::AcqRel);
+            })),
+        });
+        let err_epoch = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock_epoch);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err_epoch.code, SyncIpcErrorCode::Conflict);
+
+        // 5) vault_session_gen change during Phase B -> skips credential write & marks VaultLocked!
+        let vault_gen_arc = Arc::clone(&state.vault_session_gen);
+        let cred_skip_id = Uuid::new_v4();
+        let cred_skip_cp = CredentialPayload {
+            id: cred_skip_id,
+            name: String::from("should-skip"),
+            kind: CredentialPayloadKind::Password {
+                secret_b64: encode_base64_standard(b"pw"),
+            },
+            totp: None,
+            is_host_owned: false,
+            owner_bookmark_id: None,
+            remote_target_hint: None,
+        };
+        let mut idx_for_vg = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        let mock_vg = Arc::new(MockSyncAdapter {
+            replica_id: rep.id.clone(),
+            space_blob: std::sync::Mutex::new(None),
+            dev_manifests: std::sync::Mutex::new(BTreeMap::new()),
+            records: std::sync::Mutex::new(BTreeMap::new()),
+            fail_put_device_manifest: AtomicBool::new(false),
+            on_get_space: Some(Box::new(move || {
+                vault_gen_arc.fetch_add(1, Ordering::AcqRel);
+            })),
+        });
+        seed_remote_device_and_record(
+            &mock_vg,
+            &mut idx_for_vg,
+            &root_key,
+            vec![(
+                format!("credential:{cred_skip_id}"),
+                RecordKind::Credential,
+                Revision {
+                    counter: 20,
+                    device_id: dev_b_id,
+                },
+                false,
+                serde_json::to_vec(&cred_skip_cp).unwrap(),
+            )],
+            &dir,
+        );
+        let res_vg = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock_vg);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert!(res_vg.vault_locked_skipped_credentials);
+        assert!(store.all().into_iter().all(|c| c.id != cred_skip_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_tombstone_conflict_resolution_and_keep_both_rejection() {
+        let dir = temp_dir("p2a-tomb-conflict");
+        let state = AppState::init(&dir).unwrap();
+        let (mut idx, root_key, _kp) = seed_test_space(&dir);
+
+        let bm = sample_bookmark("tomb-bm");
+        let bm_id = format!("bookmark:{}", bm.id);
+        state.bookmarks.upsert(bm.clone()).unwrap();
+
+        let remote_rev = Revision {
+            counter: 5,
+            device_id: Uuid::new_v4(),
+        };
+        let empty = b"";
+        let remote_hash = compute_content_hash(empty);
+        let remote_ct = encrypt_record(
+            &root_key,
+            idx.space_id,
+            1,
+            RecordKind::Bookmark.as_u8(),
+            true,
+            remote_rev.counter,
+            remote_rev.device_id,
+            &remote_hash,
+            &bm_id,
+            empty,
+        )
+        .unwrap();
+
+        idx.conflicts.push(ConflictEntry {
+            record_id: bm_id.clone(),
+            kind: RecordKind::Bookmark,
+            is_host_owned: false,
+            has_totp: false,
+            remote_target_hint: None,
+            invalid_reason: None,
+            local_revision: Revision {
+                counter: 5,
+                device_id: idx.device_id,
+            },
+            remote_revision: remote_rev,
+            remote_content_hash: Some(remote_hash),
+            remote_deleted: true,
+            local_deleted: false,
+            key_epoch: 1,
+            local_ciphertext_b64: String::new(),
+            remote_ciphertext_b64: encode_base64_standard(&remote_ct),
+            detected_at_unix_ms: 1000,
+        });
+        idx.save_atomic(&sync_index_path(&dir)).unwrap();
+
+        let listed = sync_conflicts_list_impl(&state).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].remote_deleted);
+        assert!(!listed[0].allowed_resolutions.contains(&ConflictResolution::KeepBoth));
+
+        // KeepBoth must be rejected on tombstone conflict!
+        assert_eq!(
+            sync_conflict_resolve_impl(&state, bm_id.clone(), ConflictResolution::KeepBoth)
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::InvalidInput
+        );
+        assert!(state.bookmarks.list().iter().any(|b| b.id == bm.id));
+
+        // KeepRemote must verify AAD with remote_deleted=true and delete bookmark cleanly!
+        let status = sync_conflict_resolve_impl(&state, bm_id.clone(), ConflictResolution::KeepRemote)
+            .await
+            .unwrap();
+        assert_eq!(status.conflict_count, 0);
+        assert!(state.bookmarks.list().iter().all(|b| b.id != bm.id));
+        let idx_after = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(idx_after.records.get(&bm_id).is_some_and(|m| m.deleted));
+        assert!(idx_after.dirty_queue.contains(&bm_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_key_epoch_upgrade_required_surfaces_in_run_and_list() {
+        let dir = temp_dir("p2a-epoch-upgrade");
+        let state = AppState::init(&dir).unwrap();
+        let (idx, root_key, _kp) = seed_test_space(&dir);
+
+        let rep = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("Mock"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://mock.example.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut future_man = idx.manifest.clone();
+        future_man.key_epoch = 2;
+        let sp_env = encode_manifest_envelope(&future_man, &root_key).unwrap();
+        let mock = Arc::new(MockSyncAdapter::new(&rep.id));
+        *mock.space_blob.lock().unwrap() = Some(tk_core::sync::scheduler::RemoteBlob {
+            bytes: sp_env,
+            etag: Some(String::from("\"sp-ep2\"")),
+        });
+
+        let res = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            res.remote_space_issue,
+            RemoteSpaceManifestIssue::KeyEpochUpgradeRequired
+        );
+        let listed = sync_replicas_list_impl(&state).await.unwrap();
+        assert_eq!(
+            listed.remote_space_issue,
+            RemoteSpaceManifestIssue::KeyEpochUpgradeRequired
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_c1_multi_replica_dirty_queue_and_per_replica_seq_isolation() {
+        let dir = temp_dir("p2a-c1-multi");
+        let state = AppState::init(&dir).unwrap();
+        let (_idx, root_key, _kp_a) = seed_test_space(&dir);
+
+        let rep_a = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("RepA"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://a.example.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rep_b = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("RepB"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://b.example.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let bm = sample_bookmark("multi-bm");
+        let bm_key = format!("bookmark:{}", bm.id);
+        state.bookmarks.upsert(bm).unwrap();
+        let mut idx = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        idx.dirty_queue.insert(bm_key.clone());
+
+        // Seed remote device C with seq=5 on replica A and seq=4 on replica B!
+        let dev_c = Uuid::new_v4();
+        let kp_c = DeviceKeypair::generate().unwrap();
+        idx.manifest.device_registry.push(DeviceEntry {
+            device_id: dev_c,
+            ed25519_pubkey_b64: encode_base64_standard(&kp_c.public_key()),
+            display_name: String::from("dev-c"),
+            added_at_unix_ms: 1001,
+        });
+        idx.save_atomic(&sync_index_path(&dir)).unwrap();
+        let sp_env = encode_manifest_envelope(&idx.manifest, &root_key).unwrap();
+
+        let make_dm = |seq: u64| {
+            let body = engine::DeviceManifestBody {
+                updated_at_unix_ms: 2000 + seq as i64,
+                device_display_name: String::from("dev-c"),
+                auto_replica_fingerprints: vec![String::from("0123456789abcdef")],
+                delayed_replica_fingerprints: Vec::new(),
+                records: Vec::new(),
+            };
+            tk_core::sync::scheduler::RemoteBlob {
+                bytes: engine::encode_device_manifest(
+                    &root_key,
+                    &kp_c,
+                    idx.space_id,
+                    dev_c,
+                    1,
+                    seq,
+                    &body,
+                )
+                .unwrap(),
+                etag: Some(format!("\"dm-c-{seq}\"")),
+            }
+        };
+
+        let mock_a = Arc::new(MockSyncAdapter::new(&rep_a.id));
+        *mock_a.space_blob.lock().unwrap() = Some(tk_core::sync::scheduler::RemoteBlob {
+            bytes: sp_env.clone(),
+            etag: Some(String::from("\"sp-a\"")),
+        });
+        mock_a.dev_manifests.lock().unwrap().insert(dev_c, make_dm(5));
+
+        let mock_b = Arc::new(MockSyncAdapter::new(&rep_b.id));
+        *mock_b.space_blob.lock().unwrap() = Some(tk_core::sync::scheduler::RemoteBlob {
+            bytes: sp_env,
+            etag: Some(String::from("\"sp-b\"")),
+        });
+        mock_b.dev_manifests.lock().unwrap().insert(dev_c, make_dm(4));
+        // Round 1: A succeeds, B fails manifest upload!
+        mock_b.fail_put_device_manifest.store(true, Ordering::Release);
+
+        let a_id = rep_a.id.clone();
+        let b_id = rep_b.id.clone();
+        let r1 = sync_run_now_with_factory(&state, None, |cfg| {
+            let m = if cfg.replica_id == a_id {
+                Arc::clone(&mock_a)
+            } else {
+                Arc::clone(&mock_b)
+            };
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(r1.pushed_count, 0, "must not mark committed while replica B failed");
+        let idx_r1 = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(
+            idx_r1.dirty_queue.contains(&bm_key),
+            "dirty_queue must keep record until ALL enabled replicas commit"
+        );
+        assert_eq!(
+            idx_r1.replica_states.get(&a_id).and_then(|s| s.device_manifest_seqs.get(&dev_c)).copied(),
+            Some(5)
+        );
+        assert_eq!(
+            idx_r1.replica_states.get(&b_id).and_then(|s| s.device_manifest_seqs.get(&dev_c)).copied(),
+            Some(4)
+        );
+
+        // Round 2: B recovers! Must NOT trigger ManifestReplay for dev_c seq=4 on B,
+        // dirty_queue must clear, and pushedCount must be deduped (1 bookmark + 6 settings = 7, NOT 14)!
+        mock_b.fail_put_device_manifest.store(false, Ordering::Release);
+        let r2 = sync_run_now_with_factory(&state, None, |cfg| {
+            let m = if cfg.replica_id == a_id {
+                Arc::clone(&mock_a)
+            } else {
+                Arc::clone(&mock_b)
+            };
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(r2.missing_or_corrupt_count, 0, "per-replica seq must not false-trigger replay");
+        assert!(r2.error_code.is_none(), "unexpected error: {:?}", r2.error_code);
+        assert_eq!(r2.pushed_count, 7, "pushed count must be deduplicated across A and B");
+        let idx_r2 = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(!idx_r2.dirty_queue.contains(&bm_key));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_c2_locked_vault_blocks_bookmark_tombstone_and_vault_gen_change() {
+        let dir = temp_dir("p2a-c2-vault");
+        let state = AppState::init(&dir).unwrap();
+        let store = unlock_vault(&state, "vault-master-c2");
+        let (_idx, root_key, _kp_a) = seed_test_space(&dir);
+        let rep = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("Mock"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://mock.example.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let owner_bm = sample_bookmark("owner-protected");
+        let owner_key = format!("bookmark:{}", owner_bm.id);
+        state.bookmarks.upsert(owner_bm.clone()).unwrap();
+        let cred_id = Uuid::new_v4();
+        store
+            .add_host_owned_unconfirmed(
+                Credential {
+                    id: cred_id,
+                    name: String::from("ho-c2"),
+                    kind: CredentialKind::Password {
+                        secret: Zeroizing::new(b"pw".to_vec()),
+                    },
+                    totp: None,
+                },
+                owner_bm.id,
+            )
+            .unwrap();
+        store.save().unwrap();
+        let cred_key = format!("credential:{cred_id}");
+
+        let mut idx = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        let bm_bytes = serde_json::to_vec(&owner_bm).unwrap();
+        idx.records.insert(
+            owner_key.clone(),
+            LocalRecordMeta {
+                kind: RecordKind::Bookmark,
+                revision: Revision {
+                    counter: 1,
+                    device_id: idx.device_id,
+                },
+                content_hash: compute_content_hash(&bm_bytes),
+                deleted: false,
+                conflict_state: false,
+            },
+        );
+        idx.records.insert(
+            cred_key.clone(),
+            LocalRecordMeta {
+                kind: RecordKind::Credential,
+                revision: Revision {
+                    counter: 2,
+                    device_id: idx.device_id,
+                },
+                content_hash: [0x11u8; 32],
+                deleted: false,
+                conflict_state: false,
+            },
+        );
+        idx.dirty_queue.insert(cred_key.clone());
+
+        // (a) Vault locked -> remote bookmark tombstone MUST NOT delete bookmark!
+        state.force_lock_vault_sync();
+        let mock_locked = Arc::new(MockSyncAdapter::new(&rep.id));
+        let dev_b = Uuid::new_v4();
+        seed_remote_device_and_record(
+            &mock_locked,
+            &mut idx,
+            &root_key,
+            vec![(
+                owner_key.clone(),
+                RecordKind::Bookmark,
+                Revision {
+                    counter: 10,
+                    device_id: dev_b,
+                },
+                true,
+                Vec::new(),
+            )],
+            &dir,
+        );
+        let res_locked = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock_locked);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert!(res_locked.vault_locked_skipped_credentials);
+        assert!(
+            state.bookmarks.list().iter().any(|b| b.id == owner_bm.id),
+            "locked vault must block remote bookmark tombstone deletion"
+        );
+        let idx_after_locked = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(!idx_after_locked.records.get(&owner_key).unwrap().deleted);
+        assert!(idx_after_locked.dirty_queue.contains(&cred_key));
+
+        // (b) Vault unlocked at Phase A, vault_session_gen changes during Phase B ->
+        // bookmark tombstone blocked, credential dirty_queue retained, no credential tombstone!
+        let _store2 = {
+            let vault_path = state.data_dir.join(VAULT_FILE_NAME);
+            let s = Arc::new(CredentialStore::open(&vault_path, "vault-master-c2").unwrap());
+            let mut slot = state.vault.lock().unwrap();
+            *slot = VaultSlot::Unlocked {
+                store: Arc::clone(&s),
+                index: s.all(),
+            };
+            state.bump_vault_session_gen();
+            s
+        };
+        let vg_arc = Arc::clone(&state.vault_session_gen);
+        let mock_vg = Arc::new(MockSyncAdapter {
+            replica_id: rep.id.clone(),
+            space_blob: std::sync::Mutex::new(None),
+            dev_manifests: std::sync::Mutex::new(BTreeMap::new()),
+            records: std::sync::Mutex::new(BTreeMap::new()),
+            fail_put_device_manifest: AtomicBool::new(false),
+            on_get_space: Some(Box::new(move || {
+                vg_arc.fetch_add(1, Ordering::AcqRel);
+            })),
+        });
+        let mut idx_vg = idx_after_locked;
+        seed_remote_device_and_record(
+            &mock_vg,
+            &mut idx_vg,
+            &root_key,
+            vec![(
+                owner_key.clone(),
+                RecordKind::Bookmark,
+                Revision {
+                    counter: 20,
+                    device_id: dev_b,
+                },
+                true,
+                Vec::new(),
+            )],
+            &dir,
+        );
+        let res_vg = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock_vg);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert!(res_vg.vault_locked_skipped_credentials);
+        assert!(state.bookmarks.list().iter().any(|b| b.id == owner_bm.id));
+        let idx_after_vg = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(idx_after_vg.dirty_queue.contains(&cred_key));
+        assert!(!idx_after_vg.records.get(&cred_key).unwrap().deleted);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_i1_abort_and_lock_reset_syncing_status() {
+        let dir = temp_dir("p2a-i1-status");
+        let state = AppState::init(&dir).unwrap();
+        let (_idx, _rk, _kp) = seed_test_space(&dir);
+        let rep = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("Mock"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://mock.example.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Pause abort mid-run -> status must NOT stay Syncing.
+        let abort_flag = Arc::clone(&state.sync_run_abort);
+        let mock_abort = Arc::new(MockSyncAdapter {
+            replica_id: rep.id.clone(),
+            space_blob: std::sync::Mutex::new(None),
+            dev_manifests: std::sync::Mutex::new(BTreeMap::new()),
+            records: std::sync::Mutex::new(BTreeMap::new()),
+            fail_put_device_manifest: AtomicBool::new(false),
+            on_get_space: Some(Box::new(move || {
+                abort_flag.store(true, Ordering::Release);
+            })),
+        });
+        let _ = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock_abort);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await;
+        let st1 = sync_replicas_list_impl(&state).await.unwrap();
+        assert_ne!(st1.scheduler_status, SyncSchedulerStatusDto::Syncing);
+        assert!(!st1.sync_running);
+
+        // App lock mid-run -> status must NOT stay Syncing.
+        let lock_ctrl = Arc::clone(&state.app_lock);
+        let mock_lock = Arc::new(MockSyncAdapter {
+            replica_id: rep.id.clone(),
+            space_blob: std::sync::Mutex::new(None),
+            dev_manifests: std::sync::Mutex::new(BTreeMap::new()),
+            records: std::sync::Mutex::new(BTreeMap::new()),
+            fail_put_device_manifest: AtomicBool::new(false),
+            on_get_space: Some(Box::new(move || {
+                lock_ctrl.seed_file_for_test(test_app_lock_file(), true, false);
+            })),
+        });
+        let err = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock_lock);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, SyncIpcErrorCode::AppLocked);
+        assert_ne!(
+            state.sync_runtime_state.lock().unwrap().status,
+            SyncSchedulerStatusDto::Syncing
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_i2_test_connection_blocks_cross_origin_cred_reuse_and_half_creds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = listener.local_addr().unwrap().port();
+        let saw_auth = Arc::new(AtomicBool::new(false));
+        let saw_auth_srv = Arc::clone(&saw_auth);
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("authorization:") {
+                    saw_auth_srv.store(true, Ordering::Release);
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let dir = temp_dir("p2a-i2-origin");
+        let state = AppState::init(&dir).unwrap();
+        let saved = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("Saved"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: format!("http://127.0.0.1:{}/dav", other_port.saturating_add(1)),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::Basic,
+                allow_insecure_http_loopback: true,
+                username: Some(String::from("alice")),
+                password: Some(String::from("secret-pass")),
+            },
+        )
+        .await
+        .unwrap();
+
+        // M-2: half credentials rejected.
+        let half_err = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: None,
+                endpoint_url: Some(format!("http://127.0.0.1:{other_port}/dav")),
+                path_prefix: None,
+                auth_mode: Some(ReplicaAuthMode::Basic),
+                allow_insecure_http_loopback: Some(true),
+                username: Some(String::from("alice")),
+                password: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(half_err.code, SyncIpcErrorCode::MissingCredentials);
+
+        // I-2: cross-origin inline URL must NOT reuse saved credentials!
+        let xorigin_err = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: Some(saved.id),
+                endpoint_url: Some(format!("http://127.0.0.1:{other_port}/dav")),
+                path_prefix: None,
+                auth_mode: Some(ReplicaAuthMode::Basic),
+                allow_insecure_http_loopback: Some(true),
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(xorigin_err.code, SyncIpcErrorCode::MissingCredentials);
+        assert!(!saw_auth.load(Ordering::Acquire));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_i3_kdf_conflict_snapshot_reject_while_sync_run_in_flight() {
+        let dir = temp_dir("p2a-i3-busy");
+        let state = AppState::init(&dir).unwrap();
+        let _guard = try_acquire_sync_run(&state.sync_run_in_flight, &state.sync_run_abort).unwrap();
+
+        assert_eq!(
+            sync_create_space_impl(
+                &state,
+                String::from("valid-passphrase-1"),
+                String::from("valid-passphrase-1"),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_join_space_impl(
+                &state,
+                None,
+                Some(String::from("AAAA")),
+                SyncAuthMode::Passphrase,
+                String::from("valid-passphrase-1"),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_conflict_resolve_impl(&state, String::from("bookmark:x"), ConflictResolution::KeepLocal)
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::Busy
+        );
+        assert_eq!(
+            sync_snapshot_apply_impl(&state, String::from("tok"), Vec::new())
+                .await
+                .unwrap_err()
+                .code,
+            SyncIpcErrorCode::Busy
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_i4_conflict_sets_conflict_state_and_first_sync_same_id_conflicts() {
+        let dir = temp_dir("p2a-i4-conflict");
+        let state = AppState::init(&dir).unwrap();
+        let (mut idx, root_key, _kp_a) = seed_test_space(&dir);
+        let rep = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("Mock"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://mock.example.com"),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let shared_id = Uuid::new_v4();
+        let mut local_bm = sample_bookmark("local-version");
+        local_bm.id = shared_id;
+        let mut remote_bm = local_bm.clone();
+        remote_bm.name = String::from("remote-version");
+        let rec_key = format!("bookmark:{shared_id}");
+        state.bookmarks.upsert(local_bm).unwrap();
+
+        // idx.records is EMPTY (first sync!) yet local already has same ID with different content!
+        let mock = Arc::new(MockSyncAdapter::new(&rep.id));
+        let dev_b = Uuid::new_v4();
+        seed_remote_device_and_record(
+            &mock,
+            &mut idx,
+            &root_key,
+            vec![(
+                rec_key.clone(),
+                RecordKind::Bookmark,
+                Revision {
+                    counter: 5,
+                    device_id: dev_b,
+                },
+                false,
+                serde_json::to_vec(&remote_bm).unwrap(),
+            )],
+            &dir,
+        );
+        let res = sync_run_now_with_factory(&state, None, |_| {
+            let m = Arc::clone(&mock);
+            async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(res.conflict_count, 1);
+        assert_eq!(
+            state.bookmarks.list().into_iter().find(|b| b.id == shared_id).unwrap().name,
+            "local-version",
+            "first-sync same-id conflict must not silently overwrite local bookmark"
+        );
+        let idx_after = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(idx_after.conflicts.iter().any(|c| c.record_id == rec_key));
+        assert!(
+            idx_after.records.get(&rec_key).is_some_and(|m| m.conflict_state),
+            "idx.records[id].conflict_state must be true after conflict detection"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_upsert_cross_origin_requires_creds_and_resets_replica_state() {
+        let dir = temp_dir("p2a-upsert-xorigin");
+        let state = AppState::init(&dir).unwrap();
+        let (_idx, _rk, _kp) = seed_test_space(&dir);
+
+        let created = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("DavA"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://a.example.com/dav"),
+                path_prefix: String::from("p1"),
+                auth_mode: ReplicaAuthMode::Basic,
+                allow_insecure_http_loopback: false,
+                username: Some(String::from("alice")),
+                password: Some(String::from("old-secret")),
+            },
+        )
+        .await
+        .unwrap();
+
+        let store_before =
+            SyncReplicasStore::load_or_default_strict(&sync_replicas_path(&dir)).unwrap();
+        let sealed_before = store_before.replicas[0].sealed_credentials_b64.clone();
+        assert!(sealed_before.is_some());
+
+        // Seed per-replica state to verify clearing on target change.
+        let mut idx = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        idx.replica_states.insert(
+            created.id.clone(),
+            PerReplicaSyncState {
+                self_manifest_seq: 9,
+                space_etag: Some(String::from("\"old\"")),
+                ..PerReplicaSyncState::default()
+            },
+        );
+        idx.save_atomic(&sync_index_path(&dir)).unwrap();
+
+        // 1) Cross-origin edit with blank credentials -> MissingCredentials, old endpoint & sealed creds untouched!
+        let err = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(created.id.clone()),
+                display_name: String::from("DavB"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://b.example.com/dav"),
+                path_prefix: String::from("p1"),
+                auth_mode: ReplicaAuthMode::Basic,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, SyncIpcErrorCode::MissingCredentials);
+        let store_unchanged =
+            SyncReplicasStore::load_or_default_strict(&sync_replicas_path(&dir)).unwrap();
+        assert_eq!(store_unchanged.replicas[0].sealed_credentials_b64, sealed_before);
+        match &store_unchanged.replicas[0].config {
+            ReplicaBackendConfig::WebDav(wd) => {
+                assert_eq!(wd.endpoint_url, "https://a.example.com/dav");
+            }
+            _ => panic!("expected webdav config"),
+        }
+        let idx_still = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(idx_still.replica_states.contains_key(&created.id));
+
+        // 2) Same-origin path_prefix change with blank creds succeeds and clears replica_states[id]!
+        let _ = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(created.id.clone()),
+                display_name: String::from("DavA-p2"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://a.example.com/dav"),
+                path_prefix: String::from("p2"),
+                auth_mode: ReplicaAuthMode::Basic,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+        let idx_after_prefix =
+            LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(!idx_after_prefix.replica_states.contains_key(&created.id));
+
+        // 3) Re-seed replica_states[id], then cross-origin edit WITH new creds succeeds and clears replica_states[id]!
+        let mut idx_reseed = idx_after_prefix;
+        idx_reseed.replica_states.insert(
+            created.id.clone(),
+            PerReplicaSyncState {
+                self_manifest_seq: 3,
+                ..PerReplicaSyncState::default()
+            },
+        );
+        idx_reseed.save_atomic(&sync_index_path(&dir)).unwrap();
+        let moved = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(created.id.clone()),
+                display_name: String::from("DavB"),
+                kind: ReplicaKind::WebDav,
+                enabled: true,
+                endpoint_url: String::from("https://b.example.com/dav"),
+                path_prefix: String::from("p2"),
+                auth_mode: ReplicaAuthMode::Basic,
+                allow_insecure_http_loopback: false,
+                username: Some(String::from("bob")),
+                password: Some(String::from("new-secret")),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved.endpoint_url, "https://b.example.com/dav");
+        assert!(moved.has_credentials);
+        let idx_after_move =
+            LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+        assert!(!idx_after_move.replica_states.contains_key(&created.id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2a_bug1_setting_first_sync_converges_for_both_uuid_orders() {
+        for a_less_than_b in [true, false] {
+            let dir_a = temp_dir(if a_less_than_b { "p2a-b1-a-lt-b-a" } else { "p2a-b1-a-gt-b-a" });
+            let dir_b = temp_dir(if a_less_than_b { "p2a-b1-a-lt-b-b" } else { "p2a-b1-a-gt-b-b" });
+            let state_a = AppState::init(&dir_a).unwrap();
+            let state_b = AppState::init(&dir_b).unwrap();
+
+            let space_id = Uuid::new_v4();
+            let mut id_1 = Uuid::new_v4();
+            let mut id_2 = Uuid::new_v4();
+            if id_1 == id_2 {
+                id_2 = Uuid::new_v4();
+            }
+            if id_1 > id_2 {
+                std::mem::swap(&mut id_1, &mut id_2);
+            }
+            let (dev_a, dev_b) = if a_less_than_b {
+                (id_1, id_2)
+            } else {
+                (id_2, id_1)
+            };
+
+            let root_key = [0x66u8; KEY_LEN];
+            let kp_a = DeviceKeypair::generate().unwrap();
+            let kp_b = DeviceKeypair::generate().unwrap();
+            let protector = DpapiKeyProtector;
+            let sealed_root = protector.seal(&root_key).unwrap();
+            let sealed_priv_a = protector.seal(kp_a.pkcs8_bytes()).unwrap();
+            let sealed_priv_b = protector.seal(kp_b.pkcs8_bytes()).unwrap();
+            let salt = [0x22u8; SALT_LEN];
+            let pw_wrapped = wrap_root_key_verified(
+                &[1u8; KEY_LEN],
+                &root_key,
+                space_id,
+                WrapPurpose::Passphrase,
+                1,
+            )
+            .unwrap();
+            let rec_wrapped = wrap_root_key_verified(
+                &[2u8; KEY_LEN],
+                &root_key,
+                space_id,
+                WrapPurpose::Recovery,
+                1,
+            )
+            .unwrap();
+
+            let entry_a = DeviceEntry {
+                device_id: dev_a,
+                ed25519_pubkey_b64: encode_base64_standard(&kp_a.public_key()),
+                display_name: String::from("dev-a"),
+                added_at_unix_ms: 1000,
+            };
+            let entry_b = DeviceEntry {
+                device_id: dev_b,
+                ed25519_pubkey_b64: encode_base64_standard(&kp_b.public_key()),
+                display_name: String::from("dev-b"),
+                added_at_unix_ms: 1001,
+            };
+
+            // A creates space (device_registry.len() == 1).
+            let manifest_a = SpaceManifest {
+                space_id,
+                protocol_version: SPACE_PROTOCOL_VERSION,
+                key_epoch: 1,
+                kdf_params: KdfParams::default_production(),
+                salt,
+                passphrase_wrapped_root_key: pw_wrapped.to_vec(),
+                recovery_wrapped_root_key: rec_wrapped.to_vec(),
+                created_at_unix_ms: 1000,
+                credential_sync_enabled: false,
+                device_registry: vec![entry_a.clone()],
+                revoked_devices: Vec::new(),
+                transfer_history_cleared_at_unix_ms: None,
+                command_history_cleared_at_unix_ms: None,
+            };
+            let idx_a = LocalSyncIndex {
+                schema_version: LOCAL_SYNC_INDEX_SCHEMA_VERSION,
+                space_id,
+                device_id: dev_a,
+                device_display_name: String::from("dev-a"),
+                device_pubkey_b64: encode_base64_standard(&kp_a.public_key()),
+                sealed_device_privkey_b64: encode_base64_standard(&sealed_priv_a),
+                sealed_root_key_b64: encode_base64_standard(&sealed_root),
+                key_epoch: 1,
+                previous_sealed_root_keys: BTreeMap::new(),
+                lamport_clock: 0,
+                manifest: manifest_a.clone(),
+                records: BTreeMap::new(),
+                conflicts: Vec::new(),
+                replica_cursors: BTreeMap::new(),
+                dirty_queue: BTreeSet::new(),
+                last_sync_error: None,
+                self_manifest_seq: 0,
+                device_manifest_seqs: BTreeMap::new(),
+                device_manifest_hashes: BTreeMap::new(),
+                known_active_devices: BTreeSet::new(),
+                remote_device_fingerprints: BTreeMap::new(),
+                monotone_revoked_devices: BTreeSet::new(),
+                space_etag: None,
+                self_manifest_etag: None,
+                replica_config_epoch: 0,
+                replica_states: BTreeMap::new(),
+            };
+            idx_a.save_atomic(&sync_index_path(&dir_a)).unwrap();
+
+            // B joins space (device_registry.len() == 2, self_manifest_seq == 0).
+            let mut manifest_b = manifest_a;
+            manifest_b.device_registry.push(entry_b);
+            let idx_b = LocalSyncIndex {
+                schema_version: LOCAL_SYNC_INDEX_SCHEMA_VERSION,
+                space_id,
+                device_id: dev_b,
+                device_display_name: String::from("dev-b"),
+                device_pubkey_b64: encode_base64_standard(&kp_b.public_key()),
+                sealed_device_privkey_b64: encode_base64_standard(&sealed_priv_b),
+                sealed_root_key_b64: encode_base64_standard(&sealed_root),
+                key_epoch: 1,
+                previous_sealed_root_keys: BTreeMap::new(),
+                lamport_clock: 0,
+                manifest: manifest_b,
+                records: BTreeMap::new(),
+                conflicts: Vec::new(),
+                replica_cursors: BTreeMap::new(),
+                dirty_queue: BTreeSet::new(),
+                last_sync_error: None,
+                self_manifest_seq: 0,
+                device_manifest_seqs: BTreeMap::new(),
+                device_manifest_hashes: BTreeMap::new(),
+                known_active_devices: BTreeSet::new(),
+                remote_device_fingerprints: BTreeMap::new(),
+                monotone_revoked_devices: BTreeSet::new(),
+                space_etag: None,
+                self_manifest_etag: None,
+                replica_config_epoch: 0,
+                replica_states: BTreeMap::new(),
+            };
+            idx_b.save_atomic(&sync_index_path(&dir_b)).unwrap();
+
+            // Both share the same mock replica.
+            let shared = Arc::new(MockSyncAdapter::new("shared-rep"));
+            for st in [&state_a, &state_b] {
+                let mut store = SyncReplicasStore::new();
+                store.replicas.push(ReplicaEntry {
+                    id: String::from("shared-rep"),
+                    display_name: String::from("Shared"),
+                    enabled: true,
+                    config: ReplicaBackendConfig::WebDav(WebDavReplicaConfig {
+                        endpoint_url: String::from("https://shared.example.com"),
+                        path_prefix: String::new(),
+                        auth_mode: ReplicaAuthMode::None,
+                        allow_insecure_http_loopback: false,
+                    }),
+                    sealed_credentials_b64: None,
+                    last_sync_at_unix_ms: None,
+                    last_error_code: None,
+                    last_capabilities: None,
+                    created_at_unix_ms: 1000,
+                    updated_at_unix_ms: 1000,
+                });
+                store.save_atomic(&sync_replicas_path(&st.data_dir)).unwrap();
+            }
+
+            let write_retention = |dir: &Path, days: u32| {
+                let p = dir.join(SETTINGS_FILE_NAME);
+                let mut sf = settings::load(&p).file;
+                sf.values.transfer_history_retention_days = days;
+                write_bytes_atomic(&p, &serde_json::to_vec_pretty(&sf).unwrap()).unwrap();
+            };
+            let read_retention = |dir: &Path| -> u32 {
+                settings::load(&dir.join(SETTINGS_FILE_NAME))
+                    .file
+                    .values
+                    .transfer_history_retention_days
+            };
+
+            // A sets 45, B stays default 30.
+            write_retention(&dir_a, 45);
+            assert_eq!(read_retention(&dir_b), 30);
+
+            // Step 1: A pushes 45.
+            sync_run_now_with_factory(&state_a, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+            // Step 2: B joins and runs first sync.
+            sync_run_now_with_factory(&state_b, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                read_retention(&dir_b),
+                45,
+                "B must converge to 45 on first sync (a_less_than_b={a_less_than_b})"
+            );
+            // Step 3: A syncs a second time — B's default 30 MUST NOT revert A!
+            sync_run_now_with_factory(&state_a, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                read_retention(&dir_a),
+                45,
+                "A must stay 45 on second sync (a_less_than_b={a_less_than_b})"
+            );
+
+            // Step 4: A updates to 60 -> sync -> B syncs -> both converge to 60!
+            write_retention(&dir_a, 60);
+            sync_run_now_with_factory(&state_a, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+            sync_run_now_with_factory(&state_b, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(read_retention(&dir_a), 60);
+            assert_eq!(read_retention(&dir_b), 60);
+
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        }
     }
 }

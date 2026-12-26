@@ -84,6 +84,13 @@
   - [ ] 人工物理鼠标操作 Win32 `GetSaveFileNameW` / `GetOpenFileNameW` 对话框导出/导入 `.tkman` 与 `.tksnap` 文件；
   - [ ] 点击「同步与备份」中「打开数据目录」按钮，人工目视确认 Windows Explorer 窗口弹出前台。
 
+### 11. Phase 2a — WebDAV 云端同步物理桌面项
+- 关联报告：[2026-12-26-phase2a-webdav-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-26-phase2a-webdav-report.md)
+- 已通过部分：隔离真实 WebView2 + Python WebDAV loopback 验收已闭环全部 **`WD-W1..WD-W8`（8/8 PASS，Round 2 复测闭合 Bug #1 与 Bug #2）**。
+- **待补测步骤**：
+  - [ ] `sync_replicas.json` 损坏重置完成后点击「打开数据目录」，人工目视确认 Windows Explorer 前台聚焦并可见 `.bak-corrupt-*` 备份；
+  - [ ] 凭证库锁定态下的主 UI 交互视觉复核（当前自动化主 UI 受锁库遮罩覆盖，锁库跳过逻辑已由 Rust 单测覆盖）。
+
 ---
 
 ## 二、外部真实 OpenSSH 主机 B 补测项
@@ -132,6 +139,15 @@
 - **待补测步骤**：
   - [ ] 真实外部 Linux `vim`/`less`/`tmux` 会话切换 alt buffer 断线重连交互，及 512 KiB / 2000 行满额滚动体感压测。
   - （本地 Windows Explorer / `exit_from_tray` / 强杀 / 关机 / 崩溃 / NSIS 卸载保留 3 项已归入 §一.8。）
+
+### 6. Phase 2a — `WD-EXT`（外部真实 HTTPS WebDAV 服务端 & 双独立物理机）
+- 关联报告：[2026-12-26-phase2a-webdav-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-26-phase2a-webdav-report.md)
+- 前置条件：至少一个真实外部 HTTPS WebDAV 测试账号/目录（如 Nextcloud / 坚果云 / Synology WebDAV Server / 自建 Caddy+Apache）及两台独立物理机（或独立网络环境）。
+- **当前状态**：`BLOCKED`（无外部 WebDAV 账号/凭据及第二物理机，绝不伪造 PASS）。
+- **待补测步骤**：
+  - [ ] 真实 TLS 证书（含系统根证书、Let's Encrypt / 企业私有 CA 与自签失败 fail-closed）握手验证；
+  - [ ] 真实服务商对 `OPTIONS`/`PROPFIND`/`MKCOL`/`If-Match`/`If-None-Match: *`、`Depth` 限制、Basic / RFC 7616 Digest（含真实 `stale=true` nonce 轮换）、`429`/`503`/限流与跨源跳转的行为复测；
+  - [ ] 两台独立物理机通过同一真实 HTTPS WebDAV 空间完成双向推拉收敛、SEC-1 `host-owned` 导入确认、墓碑冲突裁决与零明文抽检。
 
 ---
 

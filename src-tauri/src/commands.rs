@@ -687,6 +687,14 @@ pub struct AppState {
     pub sync_lock: Arc<tokio::sync::Mutex<()>>,
     /// Phase 1b 独立 Argon2id 单飞守卫（RAII Drop 复位，防并发双 512 MiB OOM）。
     pub sync_kdf_in_flight: Arc<AtomicBool>,
+    /// Phase 2a 同步运行单飞守卫（RAII Drop 复位，与空间管理/副本写互斥）。
+    pub sync_run_in_flight: Arc<AtomicBool>,
+    /// Phase 2a 同步协作中止标志（`sync_set_paused(true)` 立即置位）。
+    pub sync_run_abort: Arc<AtomicBool>,
+    /// Phase 2a 同步运行时状态快照（独立叶子短锁，严禁与任何其他锁嵌套）。
+    pub sync_runtime_state: Arc<Mutex<crate::sync_commands::SyncRuntimeState>>,
+    /// Phase 2a 内存副本配置代数（独立于 `local_sync_index.json`，供 Phase C TOCTOU 复核）。
+    pub replica_config_epoch: Arc<AtomicU64>,
     /// Phase 1b 挂起的快照导入预览（独立叶子同步短锁，含 `Instant` TTL 与 `vault_session_token`）。
     pub pending_snapshot_preview:
         Arc<Mutex<Option<crate::sync_commands::PendingSnapshotPreview>>>,
@@ -837,6 +845,12 @@ impl AppState {
             command_history_lock: Arc::new(tokio::sync::Mutex::new(())),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             sync_kdf_in_flight: Arc::new(AtomicBool::new(false)),
+            sync_run_in_flight: Arc::new(AtomicBool::new(false)),
+            sync_run_abort: Arc::new(AtomicBool::new(false)),
+            sync_runtime_state: Arc::new(Mutex::new(
+                crate::sync_commands::SyncRuntimeState::default(),
+            )),
+            replica_config_epoch: Arc::new(AtomicU64::new(0)),
             pending_snapshot_preview: Arc::new(Mutex::new(None)),
             sync_rotate_throttle: Mutex::new(crate::sync_commands::SyncRotateThrottle::default()),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
@@ -4403,9 +4417,12 @@ fn backup_name_is_valid(name: &str) -> bool {
     backup_kind_for(name).is_some()
 }
 
-/// 不跟随链接的存在性判定（悬空符号链接也视为已占用）。
+/// 不跟随链接的存在性判定（悬空符号链接与权限/IO异常均保守视为已存在，避免误绕过安全门禁）。
 pub(crate) fn path_exists_no_follow(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// 选定本次重建的备份后缀：以 UNIX 毫秒为基准；同名备份已存在时追加
@@ -13616,6 +13633,7 @@ mod unlock_tests {
             "local_sync_index.json.bak-leave-1790000000000",
             "local_sync_index.json.bak-corrupt-1790000000000",
             "local_sync_index.json.bak-rotate-1790000000000",
+            "sync_replicas.json.bak-corrupt-1790000000000",
         ] {
             assert!(
                 backup_kind_for(exempt).is_none(),
@@ -19476,7 +19494,7 @@ mod m3_b4_app_lock_integration_tests {
             assert!(src.contains(sig), "missing upgraded signature: {sig}");
         }
 
-        // 2. 全部 141 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
+        // 2. 全部 149 个门禁命令逐条检查真实 #[tauri::command] 入口含 ensure_unlocked() / is_app_locked()
         let all_cmds = [
             commands_rs.as_str(),
             store_rs.as_str(),
@@ -19488,7 +19506,7 @@ mod m3_b4_app_lock_integration_tests {
             sync_commands_rs.as_str(),
         ]
         .join("\n");
-        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 141);
+        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 149);
         for cmd in crate::app_lock::APP_LOCK_GATED_COMMANDS {
             let sync_marker = format!("#[tauri::command]\npub fn {cmd}(");
             let async_marker = format!("#[tauri::command]\npub async fn {cmd}(");

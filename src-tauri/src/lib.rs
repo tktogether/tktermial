@@ -269,6 +269,15 @@ pub fn run() {
       sync_commands::sync_snapshot_apply,
       sync_commands::sync_conflicts_list,
       sync_commands::sync_conflict_resolve,
+      // Phase 2a 云端副本（WebDAV）与端到端同步编排（8 命令，全门禁）
+      sync_commands::sync_replicas_list,
+      sync_commands::sync_replica_upsert,
+      sync_commands::sync_replica_set_enabled,
+      sync_commands::sync_replica_delete,
+      sync_commands::sync_replica_test_connection,
+      sync_commands::sync_run_now,
+      sync_commands::sync_set_paused,
+      sync_commands::sync_replicas_reset_corrupt,
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

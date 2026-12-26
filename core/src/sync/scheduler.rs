@@ -1,60 +1,186 @@
-//! Phase 1b 离线同步调度抽象：[`SyncReplicaAdapter`] trait、单飞状态机与指数退避。
+//! 同步调度抽象：异步 [`SyncReplicaAdapter`] trait、统一错误分类、单飞状态机与指数退避。
 //!
-//! 本模块不接入 WebDAV / S3 / Gist / LAN 网络实现（留待 Phase 2 / Phase 3）。
+//! 本模块使用标准库 `BoxFuture`（零新增过程宏依赖）定义对象安全异步适配器契约，
+//! 供 WebDAV（Phase 2a）、S3（Phase 2b）、Gist（Phase 2c）、LAN（Phase 3）与 Android（Phase 4/5）复用。
 
-use crate::sync::model::{RecordId, SyncRecord};
+use std::future::Future;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
+
+use crate::sync::model::{DeviceId, RecordKind};
+
+/// 零依赖对象安全异步 Future 别名。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// 指数退避初始延迟（秒）。
 pub const BACKOFF_BASE_SECS: u64 = 5;
 /// 指数退避最大延迟（秒）。
 pub const BACKOFF_MAX_SECS: u64 = 300;
 
-/// 副本适配器错误（固定短语、零路径/零凭证回显）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SyncAdapterError {
-    #[error("sync adapter: network unavailable")]
-    NetworkUnavailable,
-    #[error("sync adapter: authentication failed")]
-    AuthFailed,
-    #[error("sync adapter: conflict or precondition failed")]
-    PreconditionFailed,
-    #[error("sync adapter: not found")]
-    NotFound,
-    #[error("sync adapter: rate limited")]
-    RateLimited,
-    #[error("sync adapter: internal error")]
-    Internal,
+/// 同步副本类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaKind {
+    WebDav,
+    S3,
+    Gist,
+    Lan,
 }
 
-/// 副本探测信息。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReplicaProbeInfo {
+impl ReplicaKind {
+    /// 仅 WebDAV / S3 / LAN 属于自动副本；Gist 属于包级延迟副本。
+    pub fn is_auto_replica(self) -> bool {
+        !matches!(self, Self::Gist)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WebDav => "webdav",
+            Self::S3 => "s3",
+            Self::Gist => "gist",
+            Self::Lan => "lan",
+        }
+    }
+}
+
+/// 副本能力探测结果（零秘密字段）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaCapabilities {
+    pub supports_conditional_write: bool,
+    pub supports_etag: bool,
+    pub supports_pagination: bool,
+    pub supports_rate_limit_hint: bool,
+    pub supports_directory_listing: bool,
+    pub binary_safe: bool,
+    #[serde(default)]
+    pub auth_schemes: Vec<String>,
+}
+
+/// 只读连接探测结果（零写入副作用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaProbeResult {
     pub reachable: bool,
-    pub has_manifest: bool,
-    pub remote_cursor: Option<String>,
+    pub has_space_manifest: bool,
+    pub capabilities: ReplicaCapabilities,
 }
 
-/// 远端空间清单密文信封及其版本标记（ETag / 游标）。
+/// 远端二进制对象及其可选 ETag。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteManifestBlob {
-    pub envelope_bytes: Vec<u8>,
+pub struct RemoteBlob {
+    pub bytes: Vec<u8>,
     pub etag: Option<String>,
 }
 
-/// 同步副本离线抽象接口（为 Phase 2 云端 / Phase 3 局域网 / Phase 4-5 Android 预留）。
+/// 记录路径分页结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordListPage {
+    pub paths: Vec<String>,
+    pub next_cursor: Option<String>,
+}
+
+/// 副本适配器错误（全部编译期固定短语，严禁回显 URL/用户名/响应正文/OS 路径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SyncAdapterError {
+    #[error("sync adapter: network error")]
+    Network,
+    #[error("sync adapter: authentication failed")]
+    Auth,
+    #[error("sync adapter: permission denied")]
+    Permission,
+    #[error("sync adapter: rate limited")]
+    RateLimited,
+    #[error("sync adapter: conflict or precondition failed")]
+    Conflict,
+    #[error("sync adapter: not found")]
+    NotFound,
+    #[error("sync adapter: corrupt or invalid response")]
+    Corrupt,
+    #[error("sync adapter: tls verification failed")]
+    Tls,
+    #[error("sync adapter: unsupported operation or policy")]
+    Unsupported,
+}
+
+impl SyncAdapterError {
+    /// 返回用于日志与 UI 的固定脱敏错误码。
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Auth => "auth",
+            Self::Permission => "permission",
+            Self::RateLimited => "rate_limited",
+            Self::Conflict => "conflict",
+            Self::NotFound => "not_found",
+            Self::Corrupt => "corrupt",
+            Self::Tls => "tls",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// 异步同步副本适配器契约（对象安全，支持 `Box<dyn SyncReplicaAdapter>` 调度）。
 pub trait SyncReplicaAdapter: Send + Sync {
-    fn probe(&self) -> Result<ReplicaProbeInfo, SyncAdapterError>;
-    fn pull_manifest(&self) -> Result<Option<RemoteManifestBlob>, SyncAdapterError>;
-    fn pull_records(
+    /// 本地配置的副本唯一标识。
+    fn replica_id(&self) -> &str;
+    /// 副本类型。
+    fn replica_kind(&self) -> ReplicaKind;
+    /// 是否属于自动副本（Gist 为 `false`）。
+    fn is_auto_replica(&self) -> bool {
+        self.replica_kind().is_auto_replica()
+    }
+    /// 仅包含 `SHA-256` 前 16 位 hex 的副本指纹（零明文 URL / 凭据）。
+    fn replica_fingerprint(&self) -> &str;
+
+    /// 探测副本能力（只读，零写入）。
+    fn probe_capabilities(&self) -> BoxFuture<'_, Result<ReplicaCapabilities, SyncAdapterError>>;
+    /// 执行连接测试（只读，零写入）。
+    fn test_connection(&self) -> BoxFuture<'_, Result<ReplicaProbeResult, SyncAdapterError>>;
+
+    /// 读取远端 `space.enc`（缺失返回 `Ok(None)`）。
+    fn get_space_manifest(&self) -> BoxFuture<'_, Result<Option<RemoteBlob>, SyncAdapterError>>;
+    /// 写入远端 `space.enc`（优先携带 `If-Match: expected_etag`）。
+    fn put_space_manifest(
         &self,
-        since_cursor: Option<&str>,
-    ) -> Result<(Vec<SyncRecord>, Option<String>), SyncAdapterError>;
-    fn push_records(&self, records: &[SyncRecord]) -> Result<Vec<RecordId>, SyncAdapterError>;
-    fn push_manifest(
+        bytes: Vec<u8>,
+        expected_etag: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<String>, SyncAdapterError>>;
+
+    /// 列举远端 `devices/` 下的设备 ID 列表。
+    fn list_device_ids(&self) -> BoxFuture<'_, Result<Vec<DeviceId>, SyncAdapterError>>;
+    /// 读取指定设备的 `manifest.enc`（缺失返回 `Ok(None)`）。
+    fn get_device_manifest(
         &self,
-        envelope_bytes: &[u8],
-        expected_etag: Option<&str>,
-    ) -> Result<Option<String>, SyncAdapterError>;
+        device_id: DeviceId,
+    ) -> BoxFuture<'_, Result<Option<RemoteBlob>, SyncAdapterError>>;
+    /// 写入指定设备的 `manifest.enc`（优先携带 `If-Match: expected_etag`）。
+    fn put_device_manifest(
+        &self,
+        device_id: DeviceId,
+        bytes: Vec<u8>,
+        expected_etag: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<String>, SyncAdapterError>>;
+
+    /// 分页列举指定记录类型（及可选分片 `0..=255`）的对象相对路径。
+    fn list_records(
+        &self,
+        kind: RecordKind,
+        shard: Option<u8>,
+        cursor: Option<String>,
+    ) -> BoxFuture<'_, Result<RecordListPage, SyncAdapterError>>;
+    /// 下载单条记录密文对象（`rel_path` 相对空间根目录）。
+    fn get_record(&self, rel_path: String) -> BoxFuture<'_, Result<RemoteBlob, SyncAdapterError>>;
+    /// 上传不可变记录密文对象；`if_none_match_star == true` 时若远端支持条件写则带 `If-None-Match: *`。
+    fn put_record(
+        &self,
+        rel_path: String,
+        bytes: Vec<u8>,
+        if_none_match_star: bool,
+    ) -> BoxFuture<'_, Result<Option<String>, SyncAdapterError>>;
+
+    /// 预留显式 GC/重建接口；常规同步删除**只写墓碑，永不调用 `delete_object`**。
+    fn delete_object(&self, rel_path: String) -> BoxFuture<'_, Result<(), SyncAdapterError>>;
 }
 
 /// 调度器运行状态。
@@ -258,12 +384,10 @@ mod tests {
         assert!(sched.begin_sync(15, false).is_ok());
 
         // 失败 + 成功复位。
-        sched.finish_failed("network_unavailable", 15);
+        sched.finish_failed("network", 15);
         assert_eq!(
             sched.state(),
-            SyncSchedulerState::Failed {
-                code: "network_unavailable"
-            }
+            SyncSchedulerState::Failed { code: "network" }
         );
         assert_eq!(sched.backoff().consecutive_failures(), 2);
         assert!(sched.begin_sync(25, false).is_ok());
@@ -275,5 +399,29 @@ mod tests {
         assert_eq!(sched.state(), SyncSchedulerState::WaitingNetwork);
         sched.set_vault_locked();
         assert_eq!(sched.state(), SyncSchedulerState::VaultLocked);
+    }
+
+    #[test]
+    fn replica_kind_and_error_codes_are_fixed_and_redacted() {
+        assert!(ReplicaKind::WebDav.is_auto_replica());
+        assert!(ReplicaKind::S3.is_auto_replica());
+        assert!(ReplicaKind::Lan.is_auto_replica());
+        assert!(!ReplicaKind::Gist.is_auto_replica());
+
+        let all_errs = [
+            SyncAdapterError::Network,
+            SyncAdapterError::Auth,
+            SyncAdapterError::Permission,
+            SyncAdapterError::RateLimited,
+            SyncAdapterError::Conflict,
+            SyncAdapterError::NotFound,
+            SyncAdapterError::Corrupt,
+            SyncAdapterError::Tls,
+            SyncAdapterError::Unsupported,
+        ];
+        for err in all_errs {
+            assert!(!err.as_code().is_empty());
+            assert!(err.to_string().starts_with("sync adapter:"));
+        }
     }
 }

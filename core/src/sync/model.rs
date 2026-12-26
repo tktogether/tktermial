@@ -196,6 +196,8 @@ pub fn reject_excluded_asset_or_key(id_or_key: &str) -> Result<(), SyncModelErro
         "osc_133",
         "local_sync_index",
         "local_sync_index.json",
+        "sync_replicas",
+        "sync_replicas.json",
         "sync_key",
         "device_privkey",
         "recovery_code",
@@ -633,6 +635,10 @@ pub struct ConflictEntry {
     pub remote_revision: Revision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_content_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub remote_deleted: bool,
+    #[serde(default)]
+    pub local_deleted: bool,
     pub key_epoch: u64,
     pub local_ciphertext_b64: String,
     pub remote_ciphertext_b64: String,
@@ -646,11 +652,44 @@ impl fmt::Debug for ConflictEntry {
             .field("kind", &self.kind)
             .field("is_host_owned", &self.is_host_owned)
             .field("has_totp", &self.has_totp)
+            .field("remote_deleted", &self.remote_deleted)
+            .field("local_deleted", &self.local_deleted)
             .field("key_epoch", &self.key_epoch)
             .field("local_ct_len", &self.local_ciphertext_b64.len())
             .field("remote_ct_len", &self.remote_ciphertext_b64.len())
             .finish()
     }
+}
+
+/// 远端设备公开声明的副本指纹摘要（仅含 `SHA-256` 前 16 位 hex，零明文 URL）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceReplicaFingerprints {
+    #[serde(default)]
+    pub auto: BTreeSet<String>,
+    #[serde(default)]
+    pub delayed: BTreeSet<String>,
+}
+
+/// 单个副本的独立同步进度与防回放状态（避免多副本间 `device_manifest_seqs` / ETag / 推送确认相互串扰）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerReplicaSyncState {
+    #[serde(default)]
+    pub self_manifest_seq: u64,
+    #[serde(default)]
+    pub space_etag: Option<String>,
+    #[serde(default)]
+    pub self_manifest_etag: Option<String>,
+    #[serde(default)]
+    pub device_manifest_seqs: BTreeMap<DeviceId, u64>,
+    #[serde(default)]
+    pub device_manifest_hashes: BTreeMap<DeviceId, [u8; 32]>,
+    #[serde(default)]
+    pub known_active_devices: BTreeSet<DeviceId>,
+    /// 该副本已通过 `manifest_uploaded == true` 确认提交的记录 `(content_hash, deleted)`。
+    #[serde(default)]
+    pub pushed_hashes: BTreeMap<RecordId, ([u8; 32], bool)>,
 }
 
 /// `local_sync_index.json` v1（独立于业务库，永不同步、永不进入快照）。
@@ -678,6 +717,36 @@ pub struct LocalSyncIndex {
     #[serde(default)]
     pub dirty_queue: BTreeSet<RecordId>,
     pub last_sync_error: Option<String>,
+    /// 本机已发布的 `TKDEV1\0` 单调递增序号。
+    #[serde(default)]
+    pub self_manifest_seq: u64,
+    /// 各远端设备已接受的最高 `manifest_seq`（防回放）。
+    #[serde(default)]
+    pub device_manifest_seqs: BTreeMap<DeviceId, u64>,
+    /// 各远端设备已接受的最新 `manifest.enc` SHA-256 哈希（同 seq 分叉检测，持久化防重启丢失）。
+    #[serde(default)]
+    pub device_manifest_hashes: BTreeMap<DeviceId, [u8; 32]>,
+    /// 本地已确认活跃且未吊销的已知设备集合（失踪须告警进 `PartialSuccess`）。
+    #[serde(default)]
+    pub known_active_devices: BTreeSet<DeviceId>,
+    /// 各远端设备公开声明的副本指纹（用于共同自动副本检测）。
+    #[serde(default)]
+    pub remote_device_fingerprints: BTreeMap<DeviceId, DeviceReplicaFingerprints>,
+    /// 本地只增不减的已吊销设备集合（抵御旧 `space.enc` 回放）。
+    #[serde(default)]
+    pub monotone_revoked_devices: BTreeSet<DeviceId>,
+    /// 最近观察到的远端 `space.enc` ETag。
+    #[serde(default)]
+    pub space_etag: Option<String>,
+    /// 最近观察到的本机 `manifest.enc` ETag。
+    #[serde(default)]
+    pub self_manifest_etag: Option<String>,
+    /// 本地副本配置代数（变更副本配置时递增，供 Phase C TOCTOU 复核）。
+    #[serde(default)]
+    pub replica_config_epoch: u64,
+    /// 各副本独立的防回放、ETag 与推送确认状态（Phase 2a `C-1` 隔离修复）。
+    #[serde(default)]
+    pub replica_states: BTreeMap<String, PerReplicaSyncState>,
 }
 
 impl fmt::Debug for LocalSyncIndex {
@@ -696,6 +765,12 @@ impl fmt::Debug for LocalSyncIndex {
             .field("record_count", &self.records.len())
             .field("conflict_count", &self.conflicts.len())
             .field("dirty_count", &self.dirty_queue.len())
+            .field("self_manifest_seq", &self.self_manifest_seq)
+            .field("device_manifest_hash_count", &self.device_manifest_hashes.len())
+            .field("known_active_device_count", &self.known_active_devices.len())
+            .field("monotone_revoked_count", &self.monotone_revoked_devices.len())
+            .field("replica_config_epoch", &self.replica_config_epoch)
+            .field("replica_state_count", &self.replica_states.len())
             .field("last_sync_error", &self.last_sync_error)
             .finish()
     }
@@ -1009,6 +1084,8 @@ mod tests {
             "session-restore/tab1",
             "known_hosts",
             "local_sync_index.json",
+            "sync_replicas",
+            "sync_replicas.json",
             "quick_commands.json",
             "tk-download-settings",
             "tk-transfers",
@@ -1162,6 +1239,16 @@ mod tests {
             replica_cursors: BTreeMap::new(),
             dirty_queue: BTreeSet::new(),
             last_sync_error: None,
+            self_manifest_seq: 0,
+            device_manifest_seqs: BTreeMap::new(),
+            device_manifest_hashes: BTreeMap::new(),
+            known_active_devices: BTreeSet::new(),
+            remote_device_fingerprints: BTreeMap::new(),
+            monotone_revoked_devices: BTreeSet::new(),
+            space_etag: None,
+            self_manifest_etag: None,
+            replica_config_epoch: 0,
+            replica_states: BTreeMap::new(),
         };
         idx.save_atomic(&path).expect("save ok");
         let reloaded = LocalSyncIndex::load_strict(&path).expect("load ok").unwrap();
@@ -1225,6 +1312,72 @@ mod tests {
             assert_eq!(&*prot.unseal(&s2).unwrap(), &root_v2);
         }
         let _ = root_v1;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase1b_legacy_local_sync_index_and_conflict_entry_deserialize_with_defaults() {
+        let root_v1 = [0x42u8; KEY_LEN];
+        let manifest = sample_manifest_with_epoch(&root_v1, 1);
+        let space_id = manifest.space_id;
+        let device_id = Uuid::new_v4();
+
+        // 构造缺失全部 Phase 2a 新增字段的旧 Phase 1b ConflictEntry JSON。
+        let legacy_conflict = serde_json::json!({
+            "record_id": format!("bookmark:{}", Uuid::new_v4()),
+            "kind": "bookmark",
+            "is_host_owned": false,
+            "has_totp": false,
+            "remote_target_hint": null,
+            "invalid_reason": null,
+            "local_revision": { "counter": 1, "device_id": device_id },
+            "remote_revision": { "counter": 2, "device_id": Uuid::new_v4() },
+            "key_epoch": 1,
+            "local_ciphertext_b64": "AAAA",
+            "remote_ciphertext_b64": "BBBB",
+            "detected_at_unix_ms": 1_790_000_000_000i64
+        });
+        let parsed_conflict: ConflictEntry =
+            serde_json::from_value(legacy_conflict.clone()).expect("legacy conflict deserializes");
+        assert!(!parsed_conflict.remote_deleted);
+        assert!(!parsed_conflict.local_deleted);
+
+        // 构造缺失全部 Phase 2a 新增 #[serde(default)] 字段的旧 Phase 1b LocalSyncIndex JSON。
+        let legacy_idx = serde_json::json!({
+            "schema_version": LOCAL_SYNC_INDEX_SCHEMA_VERSION,
+            "space_id": space_id,
+            "device_id": device_id,
+            "device_display_name": "legacy-win",
+            "device_pubkey_b64": STANDARD.encode([0xAAu8; 32]),
+            "sealed_device_privkey_b64": STANDARD.encode([0xBBu8; 48]),
+            "sealed_root_key_b64": STANDARD.encode(root_v1),
+            "key_epoch": 1,
+            "lamport_clock": 3,
+            "manifest": manifest,
+            "conflicts": [legacy_conflict],
+            "last_sync_error": null
+        });
+        let dir = temp_dir("legacy_v1_compat");
+        let path = dir.join(LOCAL_SYNC_INDEX_FILE_NAME);
+        std::fs::write(&path, serde_json::to_vec(&legacy_idx).unwrap()).unwrap();
+
+        let loaded = LocalSyncIndex::load(&path);
+        assert_eq!(loaded.state, LocalSyncIndexLoadState::Ok);
+        let idx = loaded.index.expect("index present");
+        assert_eq!(idx.self_manifest_seq, 0);
+        assert!(idx.device_manifest_seqs.is_empty());
+        assert!(idx.device_manifest_hashes.is_empty());
+        assert!(idx.known_active_devices.is_empty());
+        assert!(idx.remote_device_fingerprints.is_empty());
+        assert!(idx.monotone_revoked_devices.is_empty());
+        assert_eq!(idx.space_etag, None);
+        assert_eq!(idx.self_manifest_etag, None);
+        assert_eq!(idx.replica_config_epoch, 0);
+        assert!(idx.replica_states.is_empty());
+        assert_eq!(idx.conflicts.len(), 1);
+        assert!(!idx.conflicts[0].remote_deleted);
+        assert!(!idx.conflicts[0].local_deleted);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

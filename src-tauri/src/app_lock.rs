@@ -57,7 +57,7 @@ pub const APP_LOCK_ALLOWLIST: &[&str] = &[
     "tray_set_enabled",
 ];
 
-/// 锁定态强制拒绝的 IPC 门禁清单（141 项 = 125 既有 + 16 Phase 1b 同步与快照）。
+/// 锁定态强制拒绝的 IPC 门禁清单（149 项 = 125 既有 + 16 Phase 1b + 8 Phase 2a 云端副本与同步编排）。
 pub const APP_LOCK_GATED_COMMANDS: &[&str] = &[
     // 会话与 2FA/HostKey (7)
     "session_open",
@@ -218,6 +218,15 @@ pub const APP_LOCK_GATED_COMMANDS: &[&str] = &[
     "sync_snapshot_apply",
     "sync_conflicts_list",
     "sync_conflict_resolve",
+    // Phase 2a 云端副本（WebDAV）与端到端同步编排 (8)
+    "sync_replicas_list",
+    "sync_replica_upsert",
+    "sync_replica_set_enabled",
+    "sync_replica_delete",
+    "sync_replica_test_connection",
+    "sync_run_now",
+    "sync_set_paused",
+    "sync_replicas_reset_corrupt",
 ];
 
 /// 新增 `app_lock_*` 命令统一错误码（design §3.2）。
@@ -1109,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn static_handler_classification_covers_all_151_commands() {
+    fn static_handler_classification_covers_all_159_commands() {
         let registered = parse_registered_commands_from_lib_rs();
         let allow: BTreeSet<String> = APP_LOCK_ALLOWLIST.iter().map(|s| (*s).to_owned()).collect();
         let gated: BTreeSet<String> = APP_LOCK_GATED_COMMANDS
@@ -1120,13 +1129,13 @@ mod tests {
         assert_eq!(allow.len(), APP_LOCK_ALLOWLIST.len(), "allowlist duplicates");
         assert_eq!(gated.len(), APP_LOCK_GATED_COMMANDS.len(), "gated duplicates");
         assert_eq!(allow.len(), 10, "expected 10 allowlisted commands");
-        assert_eq!(gated.len(), 141, "expected 141 gated commands");
+        assert_eq!(gated.len(), 149, "expected 149 gated commands");
 
         let overlap: Vec<_> = allow.intersection(&gated).collect();
         assert!(overlap.is_empty(), "commands in both lists: {overlap:?}");
 
         let combined: BTreeSet<String> = allow.union(&gated).cloned().collect();
-        assert_eq!(registered.len(), 151, "expected 151 registered IPC commands");
+        assert_eq!(registered.len(), 159, "expected 159 registered IPC commands");
 
         let unclassified: Vec<_> = registered.difference(&combined).collect();
         let ghosts: Vec<_> = combined.difference(&registered).collect();
