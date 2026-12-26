@@ -510,6 +510,7 @@ pub fn migrate_from_legacy(
 
     let mut applied = 0usize;
     let mut skipped = 0usize;
+    let defaults = SettingsValues::default();
 
     if let Some(raw) = &legacy.theme
         && !file.field_updated_at_unix_ms.contains_key("theme")
@@ -517,8 +518,11 @@ pub fn migrate_from_legacy(
         match parse_legacy_theme(raw) {
             Some(v) => {
                 file.values.theme = v;
-                file.field_updated_at_unix_ms
-                    .insert(String::from("theme"), now_unix_ms);
+                // 仅当迁移值不同于默认值时写入时间戳，以便同步层区分“迁移默认值”与“用户显式改回默认值”。
+                if v != defaults.theme {
+                    file.field_updated_at_unix_ms
+                        .insert(String::from("theme"), now_unix_ms);
+                }
                 applied += 1;
             }
             None => skipped += 1,
@@ -532,8 +536,10 @@ pub fn migrate_from_legacy(
         match raw.as_bool() {
             Some(v) => {
                 file.values.cursor_highlight = v;
-                file.field_updated_at_unix_ms
-                    .insert(String::from("cursor_highlight"), now_unix_ms);
+                if v != defaults.cursor_highlight {
+                    file.field_updated_at_unix_ms
+                        .insert(String::from("cursor_highlight"), now_unix_ms);
+                }
                 applied += 1;
             }
             None => skipped += 1,
@@ -547,8 +553,10 @@ pub fn migrate_from_legacy(
         match raw.as_bool() {
             Some(v) => {
                 file.values.terminal_cursor_blink = v;
-                file.field_updated_at_unix_ms
-                    .insert(String::from("terminal_cursor_blink"), now_unix_ms);
+                if v != defaults.terminal_cursor_blink {
+                    file.field_updated_at_unix_ms
+                        .insert(String::from("terminal_cursor_blink"), now_unix_ms);
+                }
                 applied += 1;
             }
             None => skipped += 1,
@@ -562,8 +570,10 @@ pub fn migrate_from_legacy(
         match raw.as_bool() {
             Some(v) => {
                 file.values.transfer_verify_sha256 = v;
-                file.field_updated_at_unix_ms
-                    .insert(String::from("transfer_verify_sha256"), now_unix_ms);
+                if v != defaults.transfer_verify_sha256 {
+                    file.field_updated_at_unix_ms
+                        .insert(String::from("transfer_verify_sha256"), now_unix_ms);
+                }
                 applied += 1;
             }
             None => skipped += 1,
@@ -581,8 +591,10 @@ pub fn migrate_from_legacy(
         ) {
             Some(v) => {
                 file.values.transfer_history_retention_days = v;
-                file.field_updated_at_unix_ms
-                    .insert(String::from("transfer_history_retention_days"), now_unix_ms);
+                if v != defaults.transfer_history_retention_days {
+                    file.field_updated_at_unix_ms
+                        .insert(String::from("transfer_history_retention_days"), now_unix_ms);
+                }
                 applied += 1;
             }
             None => skipped += 1,
@@ -600,8 +612,10 @@ pub fn migrate_from_legacy(
         ) {
             Some(v) => {
                 file.values.transfer_history_retention_count = v;
-                file.field_updated_at_unix_ms
-                    .insert(String::from("transfer_history_retention_count"), now_unix_ms);
+                if v != defaults.transfer_history_retention_count {
+                    file.field_updated_at_unix_ms
+                        .insert(String::from("transfer_history_retention_count"), now_unix_ms);
+                }
                 applied += 1;
             }
             None => skipped += 1,

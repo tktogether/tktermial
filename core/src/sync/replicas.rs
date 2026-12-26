@@ -35,6 +35,29 @@ pub const SYNC_REPLICAS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SYNC_REPLICAS_BYTES: u64 = 1024 * 1024;
 /// 副本凭据 DPAPI 独立域熵（严禁与 `vault.json` 或 `local_sync_index.json` 混用）。
 pub const SYNC_REPLICA_DPAPI_ENTROPY: &[u8] = b"TKtermial/sync/replica-credentials/v1";
+/// S3 凭据单字段（Access Key / Secret Key / Session Token）硬上限（4096 字节）。
+pub const MAX_S3_CREDENTIAL_FIELD_BYTES: usize = 4096;
+
+/// 校验 S3 凭据字段（拒绝空必需项、ASCII 控制字符及 `> 4096` 字节）。
+pub fn validate_s3_credential_field(raw: &str, allow_empty: bool) -> Result<(), ReplicaStoreError> {
+    if raw.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(ReplicaStoreError::InvalidConfig)
+        };
+    }
+    if !allow_empty && raw.trim().is_empty() {
+        return Err(ReplicaStoreError::InvalidConfig);
+    }
+    if raw.len() > MAX_S3_CREDENTIAL_FIELD_BYTES {
+        return Err(ReplicaStoreError::InvalidConfig);
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(ReplicaStoreError::InvalidConfig);
+    }
+    Ok(())
+}
 
 const REPLICAS_ALLOWED_BACKUP_TAGS: &[&str] = &[BACKUP_TAG_CORRUPT];
 
@@ -317,7 +340,7 @@ pub struct WebDavReplicaConfig {
     pub allow_insecure_http_loopback: bool,
 }
 
-/// S3 兼容副本非敏感配置（Phase 2b 预留）。
+/// S3 兼容副本非敏感配置（Phase 2b）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3ReplicaConfig {
@@ -328,6 +351,10 @@ pub struct S3ReplicaConfig {
     pub path_prefix: String,
     #[serde(default)]
     pub path_style: bool,
+    #[serde(default)]
+    pub allow_insecure_http_loopback: bool,
+    #[serde(default)]
+    pub has_session_token: bool,
 }
 
 /// Gist 副本非敏感配置（Phase 2c 预留）。
@@ -438,6 +465,26 @@ fn normalize_endpoint_for_fingerprint(raw_url: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
+/// 构造归一化 S3 副本指纹（供 `ReplicaEntry::fingerprint` 与 `S3Adapter` 共享同源口径）。
+pub fn canonical_s3_fingerprint(
+    endpoint_url: &str,
+    region: &str,
+    bucket: &str,
+    path_prefix: &str,
+    path_style: bool,
+) -> String {
+    let style = if path_style { "path" } else { "vhost" };
+    let canonical = format!(
+        "{}/{}/{}/{}/{}",
+        normalize_endpoint_for_fingerprint(endpoint_url),
+        region.trim().to_ascii_lowercase(),
+        bucket.trim(),
+        path_prefix.trim_matches('/'),
+        style
+    );
+    compute_replica_fingerprint(ReplicaKind::S3, &canonical)
+}
+
 impl ReplicaEntry {
     pub fn kind(&self) -> ReplicaKind {
         self.config.kind()
@@ -449,33 +496,33 @@ impl ReplicaEntry {
 
     /// 计算该副本的公开脱敏指纹（归一化默认端口与 `localhost.` 尾点）。
     pub fn fingerprint(&self) -> String {
-        let canonical = match &self.config {
+        match &self.config {
             ReplicaBackendConfig::WebDav(cfg) => {
-                format!(
+                let canonical = format!(
                     "{}/{}",
                     normalize_endpoint_for_fingerprint(&cfg.endpoint_url),
                     cfg.path_prefix.trim_matches('/')
-                )
+                );
+                compute_replica_fingerprint(self.kind(), &canonical)
             }
-            ReplicaBackendConfig::S3(cfg) => {
-                format!(
-                    "{}/{}/{}/{}",
-                    normalize_endpoint_for_fingerprint(&cfg.endpoint_url),
-                    cfg.region.to_ascii_lowercase(),
-                    cfg.bucket,
-                    cfg.path_prefix.trim_matches('/')
-                )
-            }
+            ReplicaBackendConfig::S3(cfg) => canonical_s3_fingerprint(
+                &cfg.endpoint_url,
+                &cfg.region,
+                &cfg.bucket,
+                &cfg.path_prefix,
+                cfg.path_style,
+            ),
             ReplicaBackendConfig::Gist(cfg) => {
-                cfg.gist_id.clone().unwrap_or_default()
+                let canonical = cfg.gist_id.clone().unwrap_or_default();
+                compute_replica_fingerprint(self.kind(), &canonical)
             }
-        };
-        compute_replica_fingerprint(self.kind(), &canonical)
+        }
     }
 
     /// 更新认证模式与凭据密文：
     /// - 当 `auth_mode == None` 时**强制清空 `sealed_credentials_b64`**；
-    /// - 否则若提供新凭据则加密替换；若留空则保留原密文。
+    /// - 若为 S3，先校验凭据字段无控制字符与超长（`> 4096` B），并**单点维护 `cfg.has_session_token`**；
+    /// - 若留空且 `sealed_credentials_b64` 已空，强制将 S3 `cfg.has_session_token` 置 `false`。
     pub fn apply_credentials_update(
         &mut self,
         new_credentials: Option<&ReplicaCredentials>,
@@ -489,7 +536,32 @@ impl ReplicaEntry {
             if !creds.matches_kind(self.kind()) {
                 return Err(ReplicaStoreError::CredentialMismatch);
             }
+            if let ReplicaCredentials::S3 {
+                access_key_id,
+                secret_access_key,
+                session_token,
+            } = creds
+            {
+                validate_s3_credential_field(access_key_id, false)?;
+                validate_s3_credential_field(secret_access_key, false)?;
+                if let Some(tok) = session_token {
+                    validate_s3_credential_field(tok, true)?;
+                }
+            }
             self.sealed_credentials_b64 = Some(creds.seal_b64(protector)?);
+            if let ReplicaBackendConfig::S3(ref mut cfg) = self.config {
+                cfg.has_session_token = matches!(
+                    creds,
+                    ReplicaCredentials::S3 {
+                        session_token: Some(t),
+                        ..
+                    } if !t.is_empty()
+                );
+            }
+        } else if self.sealed_credentials_b64.is_none()
+            && let ReplicaBackendConfig::S3(ref mut cfg) = self.config
+        {
+            cfg.has_session_token = false;
         }
         Ok(())
     }
@@ -994,6 +1066,149 @@ mod tests {
         let _ = Command::new("cmd")
             .args(["/C", "rmdir", &link.to_string_lossy()])
             .status();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s3_legacy_v1_compat_session_token_single_write_point_validation_and_fingerprint() {
+        let prot = FakeProtector { tag: 0x33 };
+
+        // 1. 旧 v1 S3 JSON（不含 allow_insecure_http_loopback / has_session_token）100% 向后兼容。
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "paused": false,
+            "replica_config_epoch": 1,
+            "replicas": [
+                {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "display_name": "Legacy S3",
+                    "enabled": true,
+                    "config": {
+                        "backend": "s3",
+                        "endpoint_url": "https://s3.us-east-1.amazonaws.com",
+                        "region": "us-east-1",
+                        "bucket": "my-bucket",
+                        "path_prefix": "tk",
+                        "path_style": false
+                    },
+                    "created_at_unix_ms": 1000,
+                    "updated_at_unix_ms": 1000
+                }
+            ]
+        });
+        let dir = temp_dir("s3_legacy");
+        let path = dir.join(SYNC_REPLICAS_FILE_NAME);
+        std::fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let loaded = SyncReplicasStore::load(&path);
+        assert_eq!(loaded.state, SyncReplicasLoadState::Ok);
+        let mut store = loaded.store.unwrap();
+        let mut entry = store.replicas.pop().unwrap();
+        match &entry.config {
+            ReplicaBackendConfig::S3(cfg) => {
+                assert!(!cfg.allow_insecure_http_loopback);
+                assert!(!cfg.has_session_token);
+            }
+            _ => panic!("expected s3"),
+        }
+
+        // 2. apply_credentials_update 单点维护 has_session_token + Debug 脱敏。
+        let creds_with_tok = ReplicaCredentials::S3 {
+            access_key_id: Zeroizing::new(String::from("AKIASECRETKEYTEST")),
+            secret_access_key: Zeroizing::new(String::from("SECRETVALUETEST123")),
+            session_token: Some(Zeroizing::new(String::from("SESSIONTOKENTEST999"))),
+        };
+        let dbg = format!("{creds_with_tok:?}");
+        assert!(!dbg.contains("AKIASECRETKEYTEST"));
+        assert!(!dbg.contains("SECRETVALUETEST123"));
+        assert!(!dbg.contains("SESSIONTOKENTEST999"));
+        assert!(dbg.contains("has_session_token: true"));
+
+        entry
+            .apply_credentials_update(Some(&creds_with_tok), &prot)
+            .expect("seal s3 with token");
+        assert!(matches!(
+            &entry.config,
+            ReplicaBackendConfig::S3(cfg) if cfg.has_session_token
+        ));
+
+        // 留空保留原有 session_token 与状态位。
+        entry
+            .apply_credentials_update(None, &prot)
+            .expect("keep s3 creds");
+        assert!(matches!(
+            &entry.config,
+            ReplicaBackendConfig::S3(cfg) if cfg.has_session_token
+        ));
+
+        // 替换为无 session_token 凭据 -> 自动置 false。
+        let creds_no_tok = ReplicaCredentials::S3 {
+            access_key_id: Zeroizing::new(String::from("AKIASECOND")),
+            secret_access_key: Zeroizing::new(String::from("SECRETSECOND")),
+            session_token: None,
+        };
+        entry
+            .apply_credentials_update(Some(&creds_no_tok), &prot)
+            .expect("seal s3 without token");
+        assert!(matches!(
+            &entry.config,
+            ReplicaBackendConfig::S3(cfg) if !cfg.has_session_token
+        ));
+
+        // 若 sealed_credentials_b64 为 None，apply_credentials_update(None) 强置 has_session_token=false。
+        if let ReplicaBackendConfig::S3(ref mut cfg) = entry.config {
+            cfg.has_session_token = true;
+        }
+        entry.sealed_credentials_b64 = None;
+        entry
+            .apply_credentials_update(None, &prot)
+            .expect("reconcile cleared state");
+        assert!(matches!(
+            &entry.config,
+            ReplicaBackendConfig::S3(cfg) if !cfg.has_session_token
+        ));
+
+        // 3. 控制字符 / 空必需项 / > 4096 B 拒收。
+        assert_eq!(
+            validate_s3_credential_field("", false),
+            Err(ReplicaStoreError::InvalidConfig)
+        );
+        assert_eq!(
+            validate_s3_credential_field("   ", false),
+            Err(ReplicaStoreError::InvalidConfig)
+        );
+        assert_eq!(validate_s3_credential_field("", true), Ok(()));
+        assert_eq!(
+            validate_s3_credential_field("abc\r\ndef", false),
+            Err(ReplicaStoreError::InvalidConfig)
+        );
+        assert_eq!(
+            validate_s3_credential_field("abc\0def", true),
+            Err(ReplicaStoreError::InvalidConfig)
+        );
+        let too_long = "a".repeat(MAX_S3_CREDENTIAL_FIELD_BYTES + 1);
+        assert_eq!(
+            validate_s3_credential_field(&too_long, false),
+            Err(ReplicaStoreError::InvalidConfig)
+        );
+        let exact_max = "a".repeat(MAX_S3_CREDENTIAL_FIELD_BYTES);
+        assert_eq!(validate_s3_credential_field(&exact_max, false), Ok(()));
+
+        // 4. S3 指纹归一化（region 大小写、默认端口、尾点、path_style 区分）。
+        let fp_vhost = entry.fingerprint();
+        let mut norm_variant = entry.clone();
+        if let ReplicaBackendConfig::S3(ref mut cfg) = norm_variant.config {
+            cfg.endpoint_url = String::from("https://S3.US-EAST-1.AMAZONAWS.COM.:443/");
+            cfg.region = String::from("US-EAST-1");
+            cfg.path_prefix = String::from("/tk/");
+        }
+        assert_eq!(norm_variant.fingerprint(), fp_vhost);
+
+        let mut path_style_variant = entry.clone();
+        if let ReplicaBackendConfig::S3(ref mut cfg) = path_style_variant.config {
+            cfg.path_style = true;
+        }
+        assert_ne!(path_style_variant.fingerprint(), fp_vhost);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

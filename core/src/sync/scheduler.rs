@@ -99,6 +99,8 @@ pub enum SyncAdapterError {
     Corrupt,
     #[error("sync adapter: tls verification failed")]
     Tls,
+    #[error("sync adapter: system clock skewed")]
+    ClockSkew,
     #[error("sync adapter: unsupported operation or policy")]
     Unsupported,
 }
@@ -115,6 +117,7 @@ impl SyncAdapterError {
             Self::NotFound => "not_found",
             Self::Corrupt => "corrupt",
             Self::Tls => "tls",
+            Self::ClockSkew => "clock_skew",
             Self::Unsupported => "unsupported",
         }
     }
@@ -417,6 +420,7 @@ mod tests {
             SyncAdapterError::NotFound,
             SyncAdapterError::Corrupt,
             SyncAdapterError::Tls,
+            SyncAdapterError::ClockSkew,
             SyncAdapterError::Unsupported,
         ];
         for err in all_errs {

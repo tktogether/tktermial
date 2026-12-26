@@ -91,6 +91,12 @@
   - [ ] `sync_replicas.json` 损坏重置完成后点击「打开数据目录」，人工目视确认 Windows Explorer 前台聚焦并可见 `.bak-corrupt-*` 备份；
   - [ ] 凭证库锁定态下的主 UI 交互视觉复核（当前自动化主 UI 受锁库遮罩覆盖，锁库跳过逻辑已由 Rust 单测覆盖）。
 
+### 12. Phase 2b — S3 兼容云端同步物理桌面项
+- 关联报告：[2026-12-26-phase2b-s3-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-26-phase2b-s3-report.md)
+- 已通过部分：隔离真实 WebView2 + 独立 AWS SigV4 验签 Python S3 loopback 验收已闭环全部 **`S3-W1..S3-W8`（8/8 PASS，零产品 Bug，SigV4 累计 `59 ok / 0 fail`，并闭合 Phase 2a `I-1`）**。
+- **待补测步骤**：
+  - [ ] 与 WebDAV 共用的物理桌面项：`sync_replicas.json` 损坏重置后「打开数据目录」人工目视 Explorer 前台聚焦。
+
 ---
 
 ## 二、外部真实 OpenSSH 主机 B 补测项
@@ -148,6 +154,15 @@
   - [ ] 真实 TLS 证书（含系统根证书、Let's Encrypt / 企业私有 CA 与自签失败 fail-closed）握手验证；
   - [ ] 真实服务商对 `OPTIONS`/`PROPFIND`/`MKCOL`/`If-Match`/`If-None-Match: *`、`Depth` 限制、Basic / RFC 7616 Digest（含真实 `stale=true` nonce 轮换）、`429`/`503`/限流与跨源跳转的行为复测；
   - [ ] 两台独立物理机通过同一真实 HTTPS WebDAV 空间完成双向推拉收敛、SEC-1 `host-owned` 导入确认、墓碑冲突裁决与零明文抽检。
+
+### 7. Phase 2b — `S3-EXT`（外部真实 HTTPS AWS S3 / R2 / MinIO / 阿里云 OSS & 双独立物理机）
+- 关联报告：[2026-12-26-phase2b-s3-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-26-phase2b-s3-report.md)
+- 前置条件：至少一个真实外部 HTTPS S3 兼容测试桶与 AK/SK（建议同时覆盖 AWS S3 / Cloudflare R2 / MinIO / 阿里云 OSS 之一，含 STS 临时凭据与 `virtual-hosted-style` TLS 证书）及两台独立物理机。
+- **当前状态**：`BLOCKED`（无外部 S3 账号/桶/凭据与第二物理机，绝不伪造 PASS）。
+- **待补测步骤**：
+  - [ ] 真实 HTTPS `virtual-hosted-style` / `path-style` SigV4 签名握手、`ListObjectsV2` 分页、`If-None-Match: *` / `If-Match` 非对称支持度验证（含含 `.` bucket 的 TLS 通配证书提示核验）；
+  - [ ] 真实 STS 临时 `session_token` 使用/轮换/过期提示与跨区域 `301`/`307` 重定向拒绝提示；
+  - [ ] 两台独立物理机通过同一真实 S3 桶双向推拉收敛、零明文抽检与 WebDAV + S3 双副本共存验收。
 
 ---
 

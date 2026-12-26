@@ -59,8 +59,11 @@ use tk_core::sync::model::{
 };
 use tk_core::sync::replicas::{
     ReplicaAuthMode, ReplicaBackendConfig, ReplicaCredentials, ReplicaEntry, ReplicaStoreError,
-    SYNC_REPLICAS_FILE_NAME, SyncReplicasLoadState, SyncReplicasStore, WebDavReplicaConfig,
-    default_replica_credential_protector,
+    S3ReplicaConfig, SYNC_REPLICAS_FILE_NAME, SyncReplicasLoadState, SyncReplicasStore,
+    WebDavReplicaConfig, default_replica_credential_protector, validate_s3_credential_field,
+};
+use tk_core::sync::s3::{
+    S3Adapter, S3AdapterConfig, bucket_contains_dot, validate_s3_bucket, validate_s3_region,
 };
 use tk_core::sync::scheduler::{
     ReplicaCapabilities, ReplicaKind, SyncAdapterError, SyncReplicaAdapter,
@@ -152,6 +155,7 @@ pub enum SyncIpcErrorCode {
     Permission,
     RateLimited,
     Tls,
+    ClockSkew,
     Unsupported,
     KeyEpochUpgradeRequired,
     EpochRollback,
@@ -205,12 +209,13 @@ impl SyncIpcErrorCode {
             Self::Permission => "sync permission denied",
             Self::RateLimited => "sync rate limited; try again later",
             Self::Tls => "tls verification or https policy failed",
+            Self::ClockSkew => "system clock is skewed; check system time and retry",
             Self::Unsupported => "unsupported remote policy or operation",
             Self::KeyEpochUpgradeRequired => "remote key epoch is newer; update keys or rejoin space",
             Self::EpochRollback => "remote key epoch rollback rejected",
             Self::DeviceRevoked => "this device has been revoked from the sync space",
             Self::ReplicaNotFound => "sync replica not found",
-            Self::ReplicaKindUnsupported => "only webdav replicas are supported in this release",
+            Self::ReplicaKindUnsupported => "replica kind is not supported in this release",
             Self::MissingCredentials => "credentials are required for the selected auth mode",
             Self::Aborted => "sync aborted",
             Self::Io => "sync io error",
@@ -302,6 +307,7 @@ impl From<SyncAdapterError> for SyncIpcError {
             SyncAdapterError::NotFound => SyncIpcErrorCode::ReplicaNotFound,
             SyncAdapterError::Corrupt => SyncIpcErrorCode::Corrupt,
             SyncAdapterError::Tls => SyncIpcErrorCode::Tls,
+            SyncAdapterError::ClockSkew => SyncIpcErrorCode::ClockSkew,
             SyncAdapterError::Unsupported => SyncIpcErrorCode::Unsupported,
         };
         Self::new(code)
@@ -734,6 +740,16 @@ pub struct SyncReplicaDto {
     pub auth_mode: ReplicaAuthMode,
     pub allow_insecure_http_loopback: bool,
     pub has_credentials: bool,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub path_style: bool,
+    #[serde(default)]
+    pub has_session_token: bool,
+    #[serde(default)]
+    pub bucket_contains_dot: bool,
     pub fingerprint: String,
     pub last_sync_at_unix_ms: Option<i64>,
     pub last_error_code: Option<String>,
@@ -784,6 +800,20 @@ pub struct SyncReplicaUpsertRequestDto {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub path_style: Option<bool>,
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
+    #[serde(default)]
+    pub session_token: Option<String>,
+    #[serde(default)]
+    pub clear_session_token: bool,
 }
 
 impl fmt::Debug for SyncReplicaUpsertRequestDto {
@@ -797,6 +827,13 @@ impl fmt::Debug for SyncReplicaUpsertRequestDto {
             .field("allow_insecure_http_loopback", &self.allow_insecure_http_loopback)
             .field("has_username", &self.username.as_deref().is_some_and(|s| !s.is_empty()))
             .field("has_password", &self.password.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("path_style", &self.path_style)
+            .field("has_access_key_id", &self.access_key_id.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("has_secret_access_key", &self.secret_access_key.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("has_session_token", &self.session_token.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("clear_session_token", &self.clear_session_token)
             .finish()
     }
 }
@@ -810,6 +847,15 @@ impl Drop for SyncReplicaUpsertRequestDto {
         if let Some(p) = &mut self.password {
             p.zeroize();
         }
+        if let Some(ak) = &mut self.access_key_id {
+            ak.zeroize();
+        }
+        if let Some(sk) = &mut self.secret_access_key {
+            sk.zeroize();
+        }
+        if let Some(tok) = &mut self.session_token {
+            tok.zeroize();
+        }
     }
 }
 
@@ -818,6 +864,8 @@ impl Drop for SyncReplicaUpsertRequestDto {
 pub struct SyncReplicaTestRequestDto {
     #[serde(default)]
     pub replica_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<ReplicaKind>,
     #[serde(default)]
     pub endpoint_url: Option<String>,
     #[serde(default)]
@@ -830,17 +878,39 @@ pub struct SyncReplicaTestRequestDto {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub path_style: Option<bool>,
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
+    #[serde(default)]
+    pub session_token: Option<String>,
+    #[serde(default)]
+    pub clear_session_token: bool,
 }
 
 impl fmt::Debug for SyncReplicaTestRequestDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SyncReplicaTestRequestDto")
             .field("replica_id", &self.replica_id)
+            .field("kind", &self.kind)
             .field("has_inline_endpoint", &self.endpoint_url.is_some())
             .field("auth_mode", &self.auth_mode)
             .field("allow_insecure_http_loopback", &self.allow_insecure_http_loopback)
             .field("has_username", &self.username.as_deref().is_some_and(|s| !s.is_empty()))
             .field("has_password", &self.password.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("path_style", &self.path_style)
+            .field("has_access_key_id", &self.access_key_id.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("has_secret_access_key", &self.secret_access_key.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("has_session_token", &self.session_token.as_deref().is_some_and(|s| !s.is_empty()))
+            .field("clear_session_token", &self.clear_session_token)
             .finish()
     }
 }
@@ -853,6 +923,15 @@ impl Drop for SyncReplicaTestRequestDto {
         }
         if let Some(p) = &mut self.password {
             p.zeroize();
+        }
+        if let Some(ak) = &mut self.access_key_id {
+            ak.zeroize();
+        }
+        if let Some(sk) = &mut self.secret_access_key {
+            sk.zeroize();
+        }
+        if let Some(tok) = &mut self.session_token {
+            tok.zeroize();
         }
     }
 }
@@ -940,23 +1019,48 @@ fn sync_replicas_path(data_dir: &Path) -> PathBuf {
 }
 
 fn replica_entry_to_dto(entry: &ReplicaEntry) -> SyncReplicaDto {
-    let (endpoint_url, path_prefix, auth_mode, allow_insecure_http_loopback) = match &entry.config {
+    let (
+        endpoint_url,
+        path_prefix,
+        auth_mode,
+        allow_insecure_http_loopback,
+        region,
+        bucket,
+        path_style,
+        has_session_token,
+        bucket_contains_dot_flag,
+    ) = match &entry.config {
         ReplicaBackendConfig::WebDav(cfg) => (
             cfg.endpoint_url.clone(),
             cfg.path_prefix.clone(),
             cfg.auth_mode,
             cfg.allow_insecure_http_loopback,
+            None,
+            None,
+            false,
+            false,
+            false,
         ),
         ReplicaBackendConfig::S3(cfg) => (
             cfg.endpoint_url.clone(),
             cfg.path_prefix.clone(),
             ReplicaAuthMode::None,
-            false,
+            cfg.allow_insecure_http_loopback,
+            Some(cfg.region.clone()),
+            Some(cfg.bucket.clone()),
+            cfg.path_style,
+            entry.has_credentials() && cfg.has_session_token,
+            bucket_contains_dot(&cfg.bucket),
         ),
         ReplicaBackendConfig::Gist(cfg) => (
             cfg.api_base_url.clone().unwrap_or_default(),
             String::new(),
             ReplicaAuthMode::None,
+            false,
+            None,
+            None,
+            false,
+            false,
             false,
         ),
     };
@@ -970,6 +1074,11 @@ fn replica_entry_to_dto(entry: &ReplicaEntry) -> SyncReplicaDto {
         auth_mode,
         allow_insecure_http_loopback,
         has_credentials: entry.has_credentials(),
+        region,
+        bucket,
+        path_style,
+        has_session_token,
+        bucket_contains_dot: bucket_contains_dot_flag,
         fingerprint: entry.fingerprint(),
         last_sync_at_unix_ms: entry.last_sync_at_unix_ms,
         last_error_code: entry.last_error_code.clone(),
@@ -3814,11 +3923,106 @@ struct LiveRecordState {
     remote_target_hint: Option<String>,
 }
 
-type LiveRecordsSnapshot = (
-    Vec<engine::LocalLiveRecord>,
-    BTreeMap<RecordId, LiveRecordState>,
-    bool,
-);
+fn is_setting_default(values: &tk_core::settings::SettingsValues, key: &str) -> bool {
+    let def = tk_core::settings::SettingsValues::default();
+    match key {
+        "theme" => values.theme == def.theme,
+        "cursor_highlight" => values.cursor_highlight == def.cursor_highlight,
+        "terminal_cursor_blink" => values.terminal_cursor_blink == def.terminal_cursor_blink,
+        "transfer_verify_sha256" => values.transfer_verify_sha256 == def.transfer_verify_sha256,
+        "transfer_history_retention_days" => {
+            values.transfer_history_retention_days == def.transfer_history_retention_days
+        }
+        "transfer_history_retention_count" => {
+            values.transfer_history_retention_count == def.transfer_history_retention_count
+        }
+        _ => false,
+    }
+}
+
+/// 远端 `Setting` 时间戳允许的最大未来时钟偏差（5 分钟）。
+const MAX_SETTING_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
+
+fn clamp_remote_setting_ts(remote_updated_at_unix_ms: i64, now_ms: u64) -> u64 {
+    let raw = u64::try_from(remote_updated_at_unix_ms).unwrap_or(0);
+    raw.min(now_ms.saturating_add(MAX_SETTING_CLOCK_SKEW_MS))
+}
+
+/// 确定性 `Setting` 本地比较版本：
+/// - `is_unindexed == true`：无时间戳（未修改或迁移默认值）确定性 `AcceptRemote`；有时间戳则按 LWW 比较（含用户显式改回默认值）；
+/// - `is_unindexed == false`：远端时间戳明显超前（超过 `now + 5m`）时回退 Lamport `fallback_rev`，绝不让异常未来时钟压制本地正常新修改；
+///   其余仅在并发同代 `counter` 或本地存在并发显式修改时采用 LWW 比较，防止退化为随机 UUID 掷硬币。
+#[allow(clippy::too_many_arguments)]
+fn resolve_setting_local_revision(
+    key: &str,
+    settings_field_updated_at: &BTreeMap<String, u64>,
+    remote_rev: Revision,
+    remote_updated_at_unix_ms: i64,
+    idx_device_id: DeviceId,
+    is_unindexed: bool,
+    local_edited: bool,
+    now_ms: u64,
+    fallback_rev: Revision,
+) -> Revision {
+    let local_ts_opt = settings_field_updated_at.get(key).copied();
+    let raw_remote_ts = u64::try_from(remote_updated_at_unix_ms).unwrap_or(0);
+    let max_allowed_ts = now_ms.saturating_add(MAX_SETTING_CLOCK_SKEW_MS);
+    let remote_is_future_skewed = raw_remote_ts > max_allowed_ts;
+    let remote_ts = raw_remote_ts.min(max_allowed_ts);
+
+    if is_unindexed {
+        let Some(local_ts) = local_ts_opt else {
+            return Revision {
+                counter: 0,
+                device_id: idx_device_id,
+            };
+        };
+        if local_ts < remote_ts {
+            Revision {
+                counter: 0,
+                device_id: idx_device_id,
+            }
+        } else if local_ts > remote_ts {
+            Revision {
+                counter: remote_rev.counter.saturating_add(1),
+                device_id: idx_device_id,
+            }
+        } else {
+            Revision {
+                counter: remote_rev.counter,
+                device_id: idx_device_id,
+            }
+        }
+    } else if remote_is_future_skewed {
+        fallback_rev
+    } else if (remote_rev.counter == fallback_rev.counter || local_edited)
+        && let Some(local_ts) = local_ts_opt
+    {
+        if local_ts < remote_ts {
+            Revision {
+                counter: 0,
+                device_id: idx_device_id,
+            }
+        } else if local_ts > remote_ts {
+            Revision {
+                counter: remote_rev.counter.saturating_add(1),
+                device_id: idx_device_id,
+            }
+        } else {
+            fallback_rev
+        }
+    } else {
+        fallback_rev
+    }
+}
+
+struct LiveRecordsSnapshot {
+    records: Vec<engine::LocalLiveRecord>,
+    map: BTreeMap<RecordId, LiveRecordState>,
+    command_sync_active: bool,
+    settings_field_updated_at: BTreeMap<String, u64>,
+    settings_values: tk_core::settings::SettingsValues,
+}
 
 fn collect_live_records_snapshot(
     state: &AppState,
@@ -3883,6 +4087,8 @@ fn collect_live_records_snapshot(
 
     let s_res = settings::load(&state.data_dir.join(SETTINGS_FILE_NAME));
     ensure_settings_load_ok(s_res.state)?;
+    let settings_field_updated_at = s_res.file.field_updated_at_unix_ms.clone();
+    let settings_values = s_res.file.values.clone();
     for key in SYNCABLE_SETTING_KEYS {
         let val = setting_value_json(&s_res.file, key);
         let raw = Zeroizing::new(
@@ -3890,12 +4096,19 @@ fn collect_live_records_snapshot(
         );
         let id = format!("setting:{key}");
         let hash = compute_content_hash(&raw);
+        let updated_at_unix_ms = s_res
+            .file
+            .field_updated_at_unix_ms
+            .get(*key)
+            .copied()
+            .and_then(|ts| i64::try_from(ts).ok())
+            .unwrap_or(now_ms);
         live_vec.push(engine::LocalLiveRecord {
             id: id.clone(),
             kind: RecordKind::Setting,
             content_hash: hash,
             plaintext: raw.clone(),
-            updated_at_unix_ms: now_ms,
+            updated_at_unix_ms,
         });
         live_map.insert(
             id,
@@ -4011,7 +4224,103 @@ fn collect_live_records_snapshot(
         }
     }
 
-    Ok((live_vec, live_map, command_sync_active))
+    Ok(LiveRecordsSnapshot {
+        records: live_vec,
+        map: live_map,
+        command_sync_active,
+        settings_field_updated_at,
+        settings_values,
+    })
+}
+
+/// 校验 S3 配置字段（与 `S3Adapter::new` 保持同源规则）。
+fn validate_s3_config_fields(
+    endpoint_url: &str,
+    raw_region: &str,
+    raw_bucket: &str,
+    path_style: bool,
+    allow_insecure_http_loopback: bool,
+) -> Result<(String, String), SyncIpcError> {
+    let (base_url, normalized_host, is_loopback_http) =
+        validate_endpoint_url(endpoint_url, allow_insecure_http_loopback)?;
+    if is_loopback_http && !path_style {
+        return Err(SyncIpcError::new(SyncIpcErrorCode::Unsupported));
+    }
+    if !path_style {
+        if normalized_host.parse::<std::net::IpAddr>().is_ok() {
+            return Err(SyncIpcError::new(SyncIpcErrorCode::Unsupported));
+        }
+        let path = base_url.path();
+        if !path.is_empty() && path != "/" {
+            return Err(SyncIpcError::new(SyncIpcErrorCode::Unsupported));
+        }
+    }
+    let region = validate_s3_region(raw_region)?;
+    let bucket = validate_s3_bucket(raw_bucket, path_style)?;
+    Ok((region, bucket))
+}
+
+struct ExtractedS3Credentials {
+    full_creds: Option<ReplicaCredentials>,
+    session_token_update: Option<Zeroizing<String>>,
+    clear_session_token: bool,
+}
+
+/// 提取并校验 S3 凭据字段（拒绝控制字符、>4096B、半填 AK/SK、同时设置新 token 与清除 token）。
+fn extract_s3_credentials(
+    raw_ak: Option<&str>,
+    raw_sk: Option<&str>,
+    raw_tok: Option<&str>,
+    clear_session_token: bool,
+) -> Result<ExtractedS3Credentials, SyncIpcError> {
+    let ak_str = raw_ak.unwrap_or("");
+    let sk_str = raw_sk.unwrap_or("");
+    let tok_str = raw_tok.unwrap_or("");
+    validate_s3_credential_field(ak_str, true)
+        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::InvalidInput))?;
+    validate_s3_credential_field(sk_str, true)
+        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::InvalidInput))?;
+    validate_s3_credential_field(tok_str, true)
+        .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::InvalidInput))?;
+
+    let ak_trimmed = ak_str.trim();
+    let has_ak = !ak_trimmed.is_empty();
+    let sk_trimmed = sk_str.trim();
+    let has_sk = !sk_trimmed.is_empty();
+    let tok_trimmed = tok_str.trim();
+    let has_tok = !tok_trimmed.is_empty();
+
+    if clear_session_token && has_tok {
+        return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
+    }
+    if has_ak != has_sk {
+        return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+    }
+    if has_ak && has_sk {
+        Ok(ExtractedS3Credentials {
+            full_creds: Some(ReplicaCredentials::S3 {
+                access_key_id: Zeroizing::new(ak_trimmed.to_string()),
+                secret_access_key: Zeroizing::new(sk_trimmed.to_string()),
+                session_token: if has_tok {
+                    Some(Zeroizing::new(tok_trimmed.to_string()))
+                } else {
+                    None
+                },
+            }),
+            session_token_update: None,
+            clear_session_token: false,
+        })
+    } else {
+        Ok(ExtractedS3Credentials {
+            full_creds: None,
+            session_token_update: if has_tok {
+                Some(Zeroizing::new(tok_trimmed.to_string()))
+            } else {
+                None
+            },
+            clear_session_token,
+        })
+    }
 }
 
 fn unseal_device_keypair(index: &LocalSyncIndex) -> Result<DeviceKeypair, SyncIpcError> {
@@ -4091,34 +4400,83 @@ pub(crate) async fn sync_replica_upsert_impl(
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
     ensure_sync_not_running(state)?;
-    if request.kind != ReplicaKind::WebDav {
+    if !matches!(request.kind, ReplicaKind::WebDav | ReplicaKind::S3) {
         return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
     }
+    let kind = request.kind;
     let display_name = sanitize_replica_display_name(&request.display_name)?;
     let endpoint_url = request.endpoint_url.trim().to_string();
-    let _ = validate_endpoint_url(&endpoint_url, request.allow_insecure_http_loopback)?;
     let path_prefix = normalize_path_prefix(&request.path_prefix)?;
-    let auth_mode = request.auth_mode;
     let allow_insecure_http_loopback = request.allow_insecure_http_loopback;
     let enabled = request.enabled;
     let req_id = request.id.clone().filter(|s| !s.trim().is_empty());
 
-    // 在消费 request 前提取 Zeroizing 凭据（Drop 时自动清零源 DTO）。
-    let provided_creds: Option<ReplicaCredentials> = if auth_mode == ReplicaAuthMode::None {
-        None
-    } else {
-        let u = request.username.as_deref().unwrap_or("").trim();
-        let p = request.password.as_deref().unwrap_or("");
-        if !u.is_empty() && !p.is_empty() {
-            Some(ReplicaCredentials::WebDav {
-                username: Zeroizing::new(u.to_string()),
-                password: Zeroizing::new(p.to_string()),
-            })
-        } else if u.is_empty() != p.is_empty() {
-            // 仅填了用户名或仅填了密码视为无效输入（避免半残凭据）。
-            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
-        } else {
-            None
+    // 严格按 request.kind 分支校验与提取凭据（严禁 S3 走 auth_mode == None 分支！）。
+    enum PreparedUpsertBackend {
+        WebDav {
+            auth_mode: ReplicaAuthMode,
+            provided_creds: Option<ReplicaCredentials>,
+        },
+        S3 {
+            region: String,
+            bucket: String,
+            path_style: bool,
+            extracted: ExtractedS3Credentials,
+        },
+    }
+
+    let prepared_backend = match kind {
+        ReplicaKind::WebDav => {
+            let _ = validate_endpoint_url(&endpoint_url, allow_insecure_http_loopback)?;
+            let auth_mode = request.auth_mode;
+            let provided_creds: Option<ReplicaCredentials> = if auth_mode == ReplicaAuthMode::None {
+                None
+            } else {
+                let u = request.username.as_deref().unwrap_or("").trim();
+                let p = request.password.as_deref().unwrap_or("");
+                if !u.is_empty() && !p.is_empty() {
+                    Some(ReplicaCredentials::WebDav {
+                        username: Zeroizing::new(u.to_string()),
+                        password: Zeroizing::new(p.to_string()),
+                    })
+                } else if u.is_empty() != p.is_empty() {
+                    // 仅填了用户名或仅填了密码视为无效输入（避免半残凭据）。
+                    return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                } else {
+                    None
+                }
+            };
+            PreparedUpsertBackend::WebDav {
+                auth_mode,
+                provided_creds,
+            }
+        }
+        ReplicaKind::S3 => {
+            let path_style = request.path_style.unwrap_or(false);
+            let raw_region = request.region.as_deref().unwrap_or("");
+            let raw_bucket = request.bucket.as_deref().unwrap_or("").trim();
+            let (region, bucket) = validate_s3_config_fields(
+                &endpoint_url,
+                raw_region,
+                raw_bucket,
+                path_style,
+                allow_insecure_http_loopback,
+            )?;
+            let extracted = extract_s3_credentials(
+                request.access_key_id.as_deref(),
+                request.secret_access_key.as_deref(),
+                request.session_token.as_deref(),
+                request.clear_session_token,
+            )?;
+            PreparedUpsertBackend::S3 {
+                region,
+                bucket,
+                path_style,
+                extracted,
+            }
+        }
+        ReplicaKind::Gist | ReplicaKind::Lan => {
+            return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
         }
     };
     drop(request);
@@ -4143,76 +4501,241 @@ pub(crate) async fn sync_replica_upsert_impl(
                 let Some(entry) = store.replicas.iter_mut().find(|r| r.id == target_id) else {
                     return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaNotFound));
                 };
-                if entry.kind() != ReplicaKind::WebDav {
+                if entry.kind() != kind {
                     return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
                 }
-                let (old_endpoint, old_prefix, old_allow_lo) = match &entry.config {
-                    ReplicaBackendConfig::WebDav(wd) => (
-                        wd.endpoint_url.as_str(),
-                        wd.path_prefix.as_str(),
-                        wd.allow_insecure_http_loopback,
-                    ),
-                    _ => ("", "", false),
-                };
-                let origin_changed = !same_normalized_origin(
-                    old_endpoint,
-                    old_allow_lo,
-                    &endpoint_url,
-                    allow_insecure_http_loopback,
-                );
-                let target_changed = origin_changed
-                    || old_endpoint.trim_end_matches('/') != endpoint_url.trim_end_matches('/')
-                    || old_prefix != path_prefix;
-                // [I-3] 跨源编辑副本且 auth_mode != None 时若未重填新凭据，严禁静默保留旧站 DPAPI 凭据！
-                if origin_changed
-                    && auth_mode != ReplicaAuthMode::None
-                    && provided_creds.is_none()
-                {
-                    return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
-                }
-                entry.display_name = display_name;
-                entry.enabled = enabled;
-                entry.config = ReplicaBackendConfig::WebDav(WebDavReplicaConfig {
-                    endpoint_url,
-                    path_prefix,
-                    auth_mode,
-                    allow_insecure_http_loopback,
-                });
-                entry.apply_credentials_update(provided_creds.as_ref(), protector.as_ref())?;
-                if matches!(auth_mode, ReplicaAuthMode::Basic | ReplicaAuthMode::Digest)
-                    && !entry.has_credentials()
-                {
-                    return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
-                }
-                if target_changed {
-                    reset_replica_state_id = Some(entry.id.clone());
+                match prepared_backend {
+                    PreparedUpsertBackend::WebDav {
+                        auth_mode,
+                        provided_creds,
+                    } => {
+                        let (old_endpoint, old_prefix, old_allow_lo) = match &entry.config {
+                            ReplicaBackendConfig::WebDav(wd) => (
+                                wd.endpoint_url.as_str(),
+                                wd.path_prefix.as_str(),
+                                wd.allow_insecure_http_loopback,
+                            ),
+                            _ => ("", "", false),
+                        };
+                        let origin_changed = !same_normalized_origin(
+                            old_endpoint,
+                            old_allow_lo,
+                            &endpoint_url,
+                            allow_insecure_http_loopback,
+                        );
+                        let target_changed = origin_changed
+                            || old_endpoint.trim_end_matches('/') != endpoint_url.trim_end_matches('/')
+                            || old_prefix != path_prefix;
+                        // [I-3] 跨源编辑副本且 auth_mode != None 时若未重填新凭据，严禁静默保留旧站 DPAPI 凭据！
+                        if origin_changed
+                            && auth_mode != ReplicaAuthMode::None
+                            && provided_creds.is_none()
+                        {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        }
+                        entry.display_name = display_name;
+                        entry.enabled = enabled;
+                        entry.config = ReplicaBackendConfig::WebDav(WebDavReplicaConfig {
+                            endpoint_url,
+                            path_prefix,
+                            auth_mode,
+                            allow_insecure_http_loopback,
+                        });
+                        entry.apply_credentials_update(
+                            provided_creds.as_ref(),
+                            protector.as_ref(),
+                        )?;
+                        if matches!(auth_mode, ReplicaAuthMode::Basic | ReplicaAuthMode::Digest)
+                            && !entry.has_credentials()
+                        {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        }
+                        if target_changed {
+                            reset_replica_state_id = Some(entry.id.clone());
+                        }
+                    }
+                    PreparedUpsertBackend::S3 {
+                        region,
+                        bucket,
+                        path_style,
+                        extracted,
+                    } => {
+                        let (
+                            old_endpoint,
+                            old_prefix,
+                            old_region,
+                            old_bucket,
+                            old_path_style,
+                            old_allow_lo,
+                            old_has_session_token,
+                        ) = match &entry.config {
+                            ReplicaBackendConfig::S3(s3) => (
+                                s3.endpoint_url.as_str(),
+                                s3.path_prefix.as_str(),
+                                s3.region.as_str(),
+                                s3.bucket.as_str(),
+                                s3.path_style,
+                                s3.allow_insecure_http_loopback,
+                                s3.has_session_token,
+                            ),
+                            _ => ("", "", "", "", false, false, false),
+                        };
+                        let origin_changed = !same_normalized_origin(
+                            old_endpoint,
+                            old_allow_lo,
+                            &endpoint_url,
+                            allow_insecure_http_loopback,
+                        );
+                        let bucket_changed = old_bucket != bucket;
+                        let region_changed = !old_region.eq_ignore_ascii_case(&region);
+                        let path_style_changed = old_path_style != path_style;
+                        let cred_scope_changed = origin_changed
+                            || bucket_changed
+                            || region_changed
+                            || path_style_changed;
+                        let target_changed = cred_scope_changed
+                            || old_endpoint.trim_end_matches('/') != endpoint_url.trim_end_matches('/')
+                            || old_prefix != path_prefix
+                            || old_allow_lo != allow_insecure_http_loopback;
+
+                        // F-7: 跨源 / 换 bucket / 换 region / 换 path_style 任一变更且未重填完整 AK+SK，
+                        // 严禁解封/外发/保留旧 DPAPI 凭据！
+                        if cred_scope_changed && extracted.full_creds.is_none() {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        }
+
+                        // 在修改 entry.config 前先解封处理仅变更/清除 session_token 的情况。
+                        let replacement_creds = if extracted.full_creds.is_some() {
+                            extracted.full_creds
+                        } else if extracted.clear_session_token {
+                            match entry.unseal_credentials(protector.as_ref())? {
+                                Some(ReplicaCredentials::S3 {
+                                    access_key_id,
+                                    secret_access_key,
+                                    ..
+                                }) => Some(ReplicaCredentials::S3 {
+                                    access_key_id,
+                                    secret_access_key,
+                                    session_token: None,
+                                }),
+                                _ => {
+                                    return Err(SyncIpcError::new(
+                                        SyncIpcErrorCode::MissingCredentials,
+                                    ));
+                                }
+                            }
+                        } else if let Some(new_tok) = extracted.session_token_update {
+                            match entry.unseal_credentials(protector.as_ref())? {
+                                Some(ReplicaCredentials::S3 {
+                                    access_key_id,
+                                    secret_access_key,
+                                    ..
+                                }) => Some(ReplicaCredentials::S3 {
+                                    access_key_id,
+                                    secret_access_key,
+                                    session_token: Some(new_tok),
+                                }),
+                                _ => {
+                                    return Err(SyncIpcError::new(
+                                        SyncIpcErrorCode::MissingCredentials,
+                                    ));
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        entry.display_name = display_name;
+                        entry.enabled = enabled;
+                        entry.config = ReplicaBackendConfig::S3(S3ReplicaConfig {
+                            endpoint_url,
+                            region,
+                            bucket,
+                            path_prefix,
+                            path_style,
+                            allow_insecure_http_loopback,
+                            has_session_token: old_has_session_token,
+                        });
+                        entry.apply_credentials_update(
+                            replacement_creds.as_ref(),
+                            protector.as_ref(),
+                        )?;
+                        drop(replacement_creds);
+                        if !entry.has_credentials() {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        }
+                        if target_changed {
+                            reset_replica_state_id = Some(entry.id.clone());
+                        }
+                    }
                 }
                 entry.updated_at_unix_ms = now;
                 replica_entry_to_dto(entry)
             } else {
-                if matches!(auth_mode, ReplicaAuthMode::Basic | ReplicaAuthMode::Digest)
-                    && provided_creds.is_none()
-                {
-                    return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
-                }
-                let mut entry = ReplicaEntry {
-                    id: SyncReplicasStore::new_replica_id(),
-                    display_name,
-                    enabled,
-                    config: ReplicaBackendConfig::WebDav(WebDavReplicaConfig {
-                        endpoint_url,
-                        path_prefix,
+                let entry = match prepared_backend {
+                    PreparedUpsertBackend::WebDav {
                         auth_mode,
-                        allow_insecure_http_loopback,
-                    }),
-                    sealed_credentials_b64: None,
-                    last_sync_at_unix_ms: None,
-                    last_error_code: None,
-                    last_capabilities: None,
-                    created_at_unix_ms: now,
-                    updated_at_unix_ms: now,
+                        provided_creds,
+                    } => {
+                        if matches!(auth_mode, ReplicaAuthMode::Basic | ReplicaAuthMode::Digest)
+                            && provided_creds.is_none()
+                        {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        }
+                        let mut e = ReplicaEntry {
+                            id: SyncReplicasStore::new_replica_id(),
+                            display_name,
+                            enabled,
+                            config: ReplicaBackendConfig::WebDav(WebDavReplicaConfig {
+                                endpoint_url,
+                                path_prefix,
+                                auth_mode,
+                                allow_insecure_http_loopback,
+                            }),
+                            sealed_credentials_b64: None,
+                            last_sync_at_unix_ms: None,
+                            last_error_code: None,
+                            last_capabilities: None,
+                            created_at_unix_ms: now,
+                            updated_at_unix_ms: now,
+                        };
+                        e.apply_credentials_update(provided_creds.as_ref(), protector.as_ref())?;
+                        e
+                    }
+                    PreparedUpsertBackend::S3 {
+                        region,
+                        bucket,
+                        path_style,
+                        extracted,
+                    } => {
+                        let Some(full_creds) = extracted.full_creds else {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        };
+                        let mut e = ReplicaEntry {
+                            id: SyncReplicasStore::new_replica_id(),
+                            display_name,
+                            enabled,
+                            config: ReplicaBackendConfig::S3(S3ReplicaConfig {
+                                endpoint_url,
+                                region,
+                                bucket,
+                                path_prefix,
+                                path_style,
+                                allow_insecure_http_loopback,
+                                has_session_token: false,
+                            }),
+                            sealed_credentials_b64: None,
+                            last_sync_at_unix_ms: None,
+                            last_error_code: None,
+                            last_capabilities: None,
+                            created_at_unix_ms: now,
+                            updated_at_unix_ms: now,
+                        };
+                        e.apply_credentials_update(Some(&full_creds), protector.as_ref())?;
+                        drop(full_creds);
+                        e
+                    }
                 };
-                entry.apply_credentials_update(provided_creds.as_ref(), protector.as_ref())?;
                 let dto = replica_entry_to_dto(&entry);
                 store.replicas.push(entry);
                 dto
@@ -4220,7 +4743,7 @@ pub(crate) async fn sync_replica_upsert_impl(
 
             let next_epoch = store.replica_config_epoch.max(mem_epoch).saturating_add(1);
             store.replica_config_epoch = next_epoch;
-            store.save_atomic(&rep_path)?;
+            // T2-M2: 先落盘索引（清旧 replica_states）再写新副本配置，避免失败时留下新源配旧 pushed_hashes。
             if let Some(mut idx) = LocalSyncIndex::load_strict(&idx_path)? {
                 idx.replica_config_epoch = next_epoch;
                 if let Some(ref rid) = reset_replica_state_id {
@@ -4228,6 +4751,7 @@ pub(crate) async fn sync_replica_upsert_impl(
                 }
                 idx.save_atomic(&idx_path)?;
             }
+            store.save_atomic(&rep_path)?;
             Ok((dto, next_epoch))
         },
     )
@@ -4347,27 +4871,29 @@ pub(crate) async fn sync_replica_test_connection_impl(
         .map_err(|_| SyncIpcError::app_locked())?;
 
     let req_replica_id = request.replica_id.clone().filter(|s| !s.trim().is_empty());
+    let inline_kind = request.kind;
     let inline_endpoint = request.endpoint_url.clone().filter(|s| !s.trim().is_empty());
     let inline_prefix = request.path_prefix.clone();
     let inline_auth_mode = request.auth_mode;
     let inline_allow_loopback = request.allow_insecure_http_loopback;
-    let inline_creds: Option<ReplicaCredentials> = {
-        let u = request.username.as_deref().unwrap_or("").trim();
-        let p = request.password.as_deref().unwrap_or("");
-        if inline_auth_mode == Some(ReplicaAuthMode::None) {
-            None
-        } else if !u.is_empty() && !p.is_empty() {
-            Some(ReplicaCredentials::WebDav {
-                username: Zeroizing::new(u.to_string()),
-                password: Zeroizing::new(p.to_string()),
-            })
-        } else if u.is_empty() != p.is_empty() {
-            // M-2：仅填用户名或仅填密码视为缺失凭据，与 upsert 语义一致。
-            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
-        } else {
-            None
-        }
-    };
+    let inline_username = request.username.as_deref().map(|s| Zeroizing::new(s.to_string()));
+    let inline_password = request.password.as_deref().map(|s| Zeroizing::new(s.to_string()));
+    let inline_region = request.region.clone();
+    let inline_bucket = request.bucket.clone();
+    let inline_path_style = request.path_style;
+    let inline_ak = request
+        .access_key_id
+        .as_deref()
+        .map(|s| Zeroizing::new(s.to_string()));
+    let inline_sk = request
+        .secret_access_key
+        .as_deref()
+        .map(|s| Zeroizing::new(s.to_string()));
+    let inline_tok = request
+        .session_token
+        .as_deref()
+        .map(|s| Zeroizing::new(s.to_string()));
+    let inline_clear_tok = request.clear_session_token;
     drop(request);
 
     // 仅短持 sync_lock 读取并解封配置，网络探测完全在锁外执行！
@@ -4378,7 +4904,7 @@ pub(crate) async fn sync_replica_test_connection_impl(
             .map_err(|_| SyncIpcError::app_locked())?;
         let rep_path = sync_replicas_path(&state.data_dir);
         let idx_path = sync_index_path(&state.data_dir);
-        tokio::task::spawn_blocking(move || -> Result<WebDavAdapterConfig, SyncIpcError> {
+        tokio::task::spawn_blocking(move || -> Result<PreparedReplicaAdapterConfig, SyncIpcError> {
             let space_id = LocalSyncIndex::load(&idx_path)
                 .index
                 .map(|i| i.space_id)
@@ -4396,69 +4922,259 @@ pub(crate) async fn sync_replica_test_connection_impl(
                 None
             };
 
-            let (endpoint_url, path_prefix, auth_mode, allow_insecure_http_loopback, credentials, replica_id) =
-                if let Some(ep) = inline_endpoint {
-                    let prefix = inline_prefix.unwrap_or_default();
-                    let am = inline_auth_mode.unwrap_or(ReplicaAuthMode::Auto);
-                    let allow_lo = inline_allow_loopback.unwrap_or(false);
-                    let creds = if am == ReplicaAuthMode::None {
-                        None
-                    } else if inline_creds.is_some() {
-                        inline_creds
-                    } else if let Some(ref entry) = saved_entry {
-                        // I-2：编辑态 inline URL 仅在严格同源（scheme + normalized host + effective port）时允许复用已存 DPAPI 凭据！
-                        let same_origin = match &entry.config {
-                            ReplicaBackendConfig::WebDav(wd) => same_normalized_origin(
-                                &ep,
-                                allow_lo,
-                                &wd.endpoint_url,
-                                wd.allow_insecure_http_loopback,
-                            ),
-                            _ => false,
-                        };
-                        if !same_origin {
-                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
-                        }
-                        entry.unseal_credentials(protector.as_ref())?
-                    } else {
-                        None
-                    };
-                    (
-                        ep,
-                        prefix,
-                        am,
-                        allow_lo,
-                        creds,
-                        req_replica_id.unwrap_or_else(|| String::from("probe")),
-                    )
-                } else {
-                    let Some(entry) = saved_entry else {
-                        return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
-                    };
-                    let ReplicaBackendConfig::WebDav(ref wd) = entry.config else {
-                        return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
-                    };
-                    let creds = entry.unseal_credentials(protector.as_ref())?;
-                    (
-                        wd.endpoint_url.clone(),
-                        wd.path_prefix.clone(),
-                        wd.auth_mode,
-                        wd.allow_insecure_http_loopback,
-                        creds,
-                        entry.id,
-                    )
-                };
+            if let (Some(req_k), Some(saved)) = (inline_kind, saved_entry.as_ref())
+                && req_k != saved.kind()
+            {
+                return Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported));
+            }
 
-            Ok(WebDavAdapterConfig {
-                replica_id,
-                endpoint_url,
-                path_prefix,
-                space_id,
-                auth_mode,
-                credentials,
-                allow_insecure_http_loopback,
-                request_timeout: Some(Duration::from_secs(15)),
-            })
+            let target_kind = inline_kind
+                .or_else(|| saved_entry.as_ref().map(ReplicaEntry::kind))
+                .unwrap_or(ReplicaKind::WebDav);
+
+            match target_kind {
+                ReplicaKind::WebDav => {
+                    let inline_creds: Option<ReplicaCredentials> = {
+                        let u = inline_username
+                            .as_deref()
+                            .map(|s| s.trim())
+                            .unwrap_or("");
+                        let p = inline_password.as_deref().map(String::as_str).unwrap_or("");
+                        if inline_auth_mode == Some(ReplicaAuthMode::None) {
+                            None
+                        } else if !u.is_empty() && !p.is_empty() {
+                            Some(ReplicaCredentials::WebDav {
+                                username: Zeroizing::new(u.to_string()),
+                                password: Zeroizing::new(p.to_string()),
+                            })
+                        } else if u.is_empty() != p.is_empty() {
+                            // M-2：仅填用户名或仅填密码视为缺失凭据，与 upsert 语义一致。
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        } else {
+                            None
+                        }
+                    };
+                    let (endpoint_url, path_prefix, auth_mode, allow_insecure_http_loopback, credentials, replica_id) =
+                        if let Some(ep) = inline_endpoint {
+                            let prefix = inline_prefix.unwrap_or_default();
+                            let am = inline_auth_mode.unwrap_or(ReplicaAuthMode::Auto);
+                            let allow_lo = inline_allow_loopback.unwrap_or(false);
+                            let creds = if am == ReplicaAuthMode::None {
+                                None
+                            } else if inline_creds.is_some() {
+                                inline_creds
+                            } else if let Some(ref entry) = saved_entry {
+                                // I-2：编辑态 inline URL 仅在严格同源时允许复用已存 DPAPI 凭据！
+                                let same_origin = match &entry.config {
+                                    ReplicaBackendConfig::WebDav(wd) => same_normalized_origin(
+                                        &ep,
+                                        allow_lo,
+                                        &wd.endpoint_url,
+                                        wd.allow_insecure_http_loopback,
+                                    ),
+                                    _ => false,
+                                };
+                                if !same_origin {
+                                    return Err(SyncIpcError::new(
+                                        SyncIpcErrorCode::MissingCredentials,
+                                    ));
+                                }
+                                entry.unseal_credentials(protector.as_ref())?
+                            } else {
+                                None
+                            };
+                            (
+                                ep,
+                                prefix,
+                                am,
+                                allow_lo,
+                                creds,
+                                req_replica_id.unwrap_or_else(|| String::from("probe")),
+                            )
+                        } else {
+                            let Some(entry) = saved_entry else {
+                                return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
+                            };
+                            let ReplicaBackendConfig::WebDav(ref wd) = entry.config else {
+                                return Err(SyncIpcError::new(
+                                    SyncIpcErrorCode::ReplicaKindUnsupported,
+                                ));
+                            };
+                            let creds = entry.unseal_credentials(protector.as_ref())?;
+                            (
+                                wd.endpoint_url.clone(),
+                                wd.path_prefix.clone(),
+                                wd.auth_mode,
+                                wd.allow_insecure_http_loopback,
+                                creds,
+                                entry.id,
+                            )
+                        };
+                    Ok(PreparedReplicaAdapterConfig::WebDav(WebDavAdapterConfig {
+                        replica_id,
+                        endpoint_url,
+                        path_prefix,
+                        space_id,
+                        auth_mode,
+                        credentials,
+                        allow_insecure_http_loopback,
+                        request_timeout: Some(Duration::from_secs(15)),
+                    }))
+                }
+                ReplicaKind::S3 => {
+                    // 严禁 S3 走 auth_mode == None 分支！
+                    let extracted = extract_s3_credentials(
+                        inline_ak.as_deref().map(String::as_str),
+                        inline_sk.as_deref().map(String::as_str),
+                        inline_tok.as_deref().map(String::as_str),
+                        inline_clear_tok,
+                    )?;
+                    if let Some(ep) = inline_endpoint {
+                        let saved_s3 = saved_entry.as_ref().and_then(|e| match &e.config {
+                            ReplicaBackendConfig::S3(s3) => Some(s3),
+                            _ => None,
+                        });
+                        let prefix = inline_prefix.unwrap_or_else(|| {
+                            saved_s3
+                                .map(|s| s.path_prefix.clone())
+                                .unwrap_or_default()
+                        });
+                        let region = inline_region
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .or_else(|| saved_s3.map(|s| s.region.clone()))
+                            .unwrap_or_default();
+                        let bucket = inline_bucket
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.trim().to_string())
+                            .or_else(|| saved_s3.map(|s| s.bucket.clone()))
+                            .unwrap_or_default();
+                        let path_style = inline_path_style
+                            .or_else(|| saved_s3.map(|s| s.path_style))
+                            .unwrap_or(false);
+                        let allow_lo = inline_allow_loopback.unwrap_or(false);
+
+                        let (ak, sk, tok) = if let Some(ReplicaCredentials::S3 {
+                            access_key_id,
+                            secret_access_key,
+                            session_token,
+                        }) = extracted.full_creds
+                        {
+                            (access_key_id, secret_access_key, session_token)
+                        } else if let Some(ref entry) = saved_entry {
+                            // F-7：仅在 origin、bucket、region（ignore ASCII case）、path_style 完全一致时复用旧凭据！
+                            let can_reuse = match &entry.config {
+                                ReplicaBackendConfig::S3(s3) => {
+                                    same_normalized_origin(
+                                        &ep,
+                                        allow_lo,
+                                        &s3.endpoint_url,
+                                        s3.allow_insecure_http_loopback,
+                                    ) && s3.bucket == bucket
+                                        && s3.region.eq_ignore_ascii_case(&region)
+                                        && s3.path_style == path_style
+                                }
+                                _ => false,
+                            };
+                            if !can_reuse {
+                                return Err(SyncIpcError::new(
+                                    SyncIpcErrorCode::MissingCredentials,
+                                ));
+                            }
+                            let Some(ReplicaCredentials::S3 {
+                                access_key_id,
+                                secret_access_key,
+                                session_token,
+                            }) = entry.unseal_credentials(protector.as_ref())?
+                            else {
+                                return Err(SyncIpcError::new(
+                                    SyncIpcErrorCode::MissingCredentials,
+                                ));
+                            };
+                            let eff_tok = if extracted.clear_session_token {
+                                None
+                            } else if extracted.session_token_update.is_some() {
+                                extracted.session_token_update
+                            } else {
+                                session_token
+                            };
+                            (access_key_id, secret_access_key, eff_tok)
+                        } else {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                        };
+
+                        Ok(PreparedReplicaAdapterConfig::S3(S3AdapterConfig {
+                            replica_id: req_replica_id.unwrap_or_else(|| String::from("probe")),
+                            endpoint_url: ep.trim().to_string(),
+                            region,
+                            bucket,
+                            path_prefix: prefix,
+                            path_style,
+                            space_id,
+                            access_key_id: ak,
+                            secret_access_key: sk,
+                            session_token: tok,
+                            allow_insecure_http_loopback: allow_lo,
+                            request_timeout: Some(Duration::from_secs(15)),
+                        }))
+                    } else {
+                        let Some(entry) = saved_entry else {
+                            return Err(SyncIpcError::new(SyncIpcErrorCode::InvalidInput));
+                        };
+                        let ReplicaBackendConfig::S3(ref s3) = entry.config else {
+                            return Err(SyncIpcError::new(
+                                SyncIpcErrorCode::ReplicaKindUnsupported,
+                            ));
+                        };
+                        let (ak, sk, tok) = if let Some(ReplicaCredentials::S3 {
+                            access_key_id,
+                            secret_access_key,
+                            session_token,
+                        }) = extracted.full_creds
+                        {
+                            (access_key_id, secret_access_key, session_token)
+                        } else {
+                            let Some(ReplicaCredentials::S3 {
+                                access_key_id,
+                                secret_access_key,
+                                session_token,
+                            }) = entry.unseal_credentials(protector.as_ref())?
+                            else {
+                                return Err(SyncIpcError::new(
+                                    SyncIpcErrorCode::MissingCredentials,
+                                ));
+                            };
+                            let eff_tok = if extracted.clear_session_token {
+                                None
+                            } else if extracted.session_token_update.is_some() {
+                                extracted.session_token_update
+                            } else {
+                                session_token
+                            };
+                            (access_key_id, secret_access_key, eff_tok)
+                        };
+                        Ok(PreparedReplicaAdapterConfig::S3(S3AdapterConfig {
+                            replica_id: entry.id,
+                            endpoint_url: s3.endpoint_url.clone(),
+                            region: s3.region.clone(),
+                            bucket: s3.bucket.clone(),
+                            path_prefix: s3.path_prefix.clone(),
+                            path_style: s3.path_style,
+                            space_id,
+                            access_key_id: ak,
+                            secret_access_key: sk,
+                            session_token: tok,
+                            allow_insecure_http_loopback: s3.allow_insecure_http_loopback,
+                            request_timeout: Some(Duration::from_secs(15)),
+                        }))
+                    }
+                }
+                ReplicaKind::Gist | ReplicaKind::Lan => {
+                    Err(SyncIpcError::new(SyncIpcErrorCode::ReplicaKindUnsupported))
+                }
+            }
         })
         .await
         .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))??
@@ -4468,7 +5184,7 @@ pub(crate) async fn sync_replica_test_connection_impl(
     state
         .ensure_unlocked()
         .map_err(|_| SyncIpcError::app_locked())?;
-    let adapter = match WebDavAdapter::new(adapter_cfg).await {
+    let adapter: Box<dyn SyncReplicaAdapter> = match build_replica_adapter(adapter_cfg).await {
         Ok(a) => a,
         Err(err) => {
             state
@@ -4596,10 +5312,40 @@ pub(crate) async fn sync_replicas_reset_corrupt_impl(
     Ok(SyncBackupActionResultDto { backup_file })
 }
 
+pub(crate) enum PreparedReplicaAdapterConfig {
+    WebDav(WebDavAdapterConfig),
+    S3(S3AdapterConfig),
+}
+
+impl PreparedReplicaAdapterConfig {
+    #[cfg(test)]
+    pub(crate) fn replica_id(&self) -> &str {
+        match self {
+            Self::WebDav(cfg) => &cfg.replica_id,
+            Self::S3(cfg) => &cfg.replica_id,
+        }
+    }
+}
+
+async fn build_replica_adapter(
+    cfg: PreparedReplicaAdapterConfig,
+) -> Result<Box<dyn SyncReplicaAdapter>, SyncAdapterError> {
+    match cfg {
+        PreparedReplicaAdapterConfig::WebDav(wd) => {
+            let adapter = WebDavAdapter::new(wd).await?;
+            Ok(Box::new(adapter) as Box<dyn SyncReplicaAdapter>)
+        }
+        PreparedReplicaAdapterConfig::S3(s3) => {
+            let adapter = S3Adapter::new(s3).await?;
+            Ok(Box::new(adapter) as Box<dyn SyncReplicaAdapter>)
+        }
+    }
+}
+
 struct PreparedReplicaTarget {
     entry_id: String,
     kind: ReplicaKind,
-    config: WebDavAdapterConfig,
+    config: PreparedReplicaAdapterConfig,
 }
 
 #[derive(Clone, Copy)]
@@ -4675,7 +5421,7 @@ pub(crate) async fn sync_run_now_with_factory<F, Fut>(
     build_adapter: F,
 ) -> Result<SyncRunResultDto, SyncIpcError>
 where
-    F: Fn(WebDavAdapterConfig) -> Fut,
+    F: Fn(PreparedReplicaAdapterConfig) -> Fut,
     Fut: std::future::Future<Output = Result<Box<dyn SyncReplicaAdapter>, SyncAdapterError>>,
 {
     state
@@ -4734,7 +5480,7 @@ where
         let idx = load_index_required(&idx_path)?;
         let vault_locked = idx.manifest.credential_sync_enabled && vault_store_opt.is_none();
         let include_creds = idx.manifest.credential_sync_enabled && vault_store_opt.is_some();
-        let (live_vec, _live_map, command_sync_active) =
+        let live_snap =
             collect_live_records_snapshot(state, vault_store_opt.as_deref(), include_creds)?;
 
         // 过滤当前未激活的记录类型，避免把锁库凭证或未开启命令历史误判为离线删除墓碑！
@@ -4743,26 +5489,44 @@ where
             .iter()
             .filter(|(_, meta)| match meta.kind {
                 RecordKind::Credential => include_creds,
-                RecordKind::CommandEvent => command_sync_active,
+                RecordKind::CommandEvent => live_snap.command_sync_active,
                 RecordKind::ConnectionEvent => false,
                 _ => true,
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
-        let diff_plan = engine::compute_full_diff(&live_vec, &diff_index_records);
-        // Bug #1 (WD-W2)：加入空间的新设备首同步时不主动将未索引的默认 Setting 推上远端，
-        // 避免 B 的默认 30 以同代 (counter, B) 污染远端清单并在 A 二次同步时按随机 UUID 覆盖 A 的 45。
-        let hold_back_unindexed_settings = idx.records.is_empty()
-            && idx.self_manifest_seq == 0
-            && idx.manifest.device_registry.len() > 1;
+        let diff_plan = engine::compute_full_diff(&live_snap.records, &diff_index_records);
+        // Phase 2b 完整收口 I-1（F-2 / T2-C1）：
+        // 1) 未索引、无修改时间戳且仍为默认值的设置（含 migrate_from_legacy 迁入默认值，现已不写时间戳），
+        //    无论同步几次一律暂缓首推；
+        // 2) 新加入设备（idx.records.is_empty() && device_registry.len() > 1）对无时间戳设置一律暂缓首推；
+        // 3) 用户显式修改（has_ts == true，即便改回默认值 30）正常推送并参与确定性 LWW。
+        let is_joining_device = idx.records.is_empty() && idx.manifest.device_registry.len() > 1;
+        let should_hold_back_setting = |rec: &engine::LocalLiveRecord| -> bool {
+            if rec.kind != RecordKind::Setting || idx.records.contains_key(&rec.id) {
+                return false;
+            }
+            let Some(key) = rec.id.strip_prefix("setting:") else {
+                return false;
+            };
+            let has_ts = live_snap.settings_field_updated_at.contains_key(key);
+            let is_default = is_setting_default(&live_snap.settings_values, key);
+            if !has_ts && is_default {
+                return true;
+            }
+            if is_joining_device && !has_ts {
+                return true;
+            }
+            false
+        };
         let mut next_counter = idx.lamport_clock;
         let now_ms = now_unix_ms_i64();
         let mut pending_pushes = Vec::with_capacity(
             diff_plan.to_upsert.len() + diff_plan.to_tombstone.len(),
         );
         for rec in diff_plan.to_upsert {
-            if hold_back_unindexed_settings && rec.kind == RecordKind::Setting {
+            if should_hold_back_setting(&rec) {
                 continue;
             }
             next_counter = next_counter.saturating_add(1);
@@ -4807,30 +5571,66 @@ where
             if !entry.enabled {
                 continue;
             }
-            let ReplicaBackendConfig::WebDav(ref wd) = entry.config else {
-                continue;
-            };
-            all_enabled_replica_ids.insert(entry.id.clone());
-            if let Some(ref wanted) = filter_id
-                && entry.id != *wanted
-            {
-                continue;
+            match &entry.config {
+                ReplicaBackendConfig::WebDav(wd) => {
+                    all_enabled_replica_ids.insert(entry.id.clone());
+                    if let Some(ref wanted) = filter_id
+                        && entry.id != *wanted
+                    {
+                        continue;
+                    }
+                    let creds = entry.unseal_credentials(protector.as_ref())?;
+                    targets.push(PreparedReplicaTarget {
+                        entry_id: entry.id.clone(),
+                        kind: entry.kind(),
+                        config: PreparedReplicaAdapterConfig::WebDav(WebDavAdapterConfig {
+                            replica_id: entry.id.clone(),
+                            endpoint_url: wd.endpoint_url.clone(),
+                            path_prefix: wd.path_prefix.clone(),
+                            space_id: idx.space_id,
+                            auth_mode: wd.auth_mode,
+                            credentials: creds,
+                            allow_insecure_http_loopback: wd.allow_insecure_http_loopback,
+                            request_timeout: None,
+                        }),
+                    });
+                }
+                ReplicaBackendConfig::S3(s3) => {
+                    all_enabled_replica_ids.insert(entry.id.clone());
+                    if let Some(ref wanted) = filter_id
+                        && entry.id != *wanted
+                    {
+                        continue;
+                    }
+                    let Some(ReplicaCredentials::S3 {
+                        access_key_id,
+                        secret_access_key,
+                        session_token,
+                    }) = entry.unseal_credentials(protector.as_ref())?
+                    else {
+                        return Err(SyncIpcError::new(SyncIpcErrorCode::MissingCredentials));
+                    };
+                    targets.push(PreparedReplicaTarget {
+                        entry_id: entry.id.clone(),
+                        kind: entry.kind(),
+                        config: PreparedReplicaAdapterConfig::S3(S3AdapterConfig {
+                            replica_id: entry.id.clone(),
+                            endpoint_url: s3.endpoint_url.clone(),
+                            region: s3.region.clone(),
+                            bucket: s3.bucket.clone(),
+                            path_prefix: s3.path_prefix.clone(),
+                            path_style: s3.path_style,
+                            space_id: idx.space_id,
+                            access_key_id,
+                            secret_access_key,
+                            session_token,
+                            allow_insecure_http_loopback: s3.allow_insecure_http_loopback,
+                            request_timeout: None,
+                        }),
+                    });
+                }
+                ReplicaBackendConfig::Gist(_) => {}
             }
-            let creds = entry.unseal_credentials(protector.as_ref())?;
-            targets.push(PreparedReplicaTarget {
-                entry_id: entry.id.clone(),
-                kind: entry.kind(),
-                config: WebDavAdapterConfig {
-                    replica_id: entry.id.clone(),
-                    endpoint_url: wd.endpoint_url.clone(),
-                    path_prefix: wd.path_prefix.clone(),
-                    space_id: idx.space_id,
-                    auth_mode: wd.auth_mode,
-                    credentials: creds,
-                    allow_insecure_http_loopback: wd.allow_insecure_http_loopback,
-                    request_timeout: None,
-                },
-            });
         }
 
         let root_key = unseal_root_key_for_epoch(&idx, idx.key_epoch)?;
@@ -5103,8 +5903,12 @@ where
                 idx.manifest.credential_sync_enabled && !vault_changed && vault_store_opt.is_some();
 
             // 重读 live 业务库，用于 TOCTOU 感知合并与 CAS dirty_queue 移除。
-            let (_live_vec_c, live_map_c, command_sync_active) =
+            let live_snap_c =
                 collect_live_records_snapshot(state, vault_store_opt.as_deref(), can_write_creds)?;
+            let live_map_c = live_snap_c.map;
+            let command_sync_active = live_snap_c.command_sync_active;
+            let settings_field_updated_at_c = live_snap_c.settings_field_updated_at;
+            let now_ms_c = now_unix_ms_u128() as u64;
 
             let bm_path = state.data_dir.join(BOOKMARKS_FILE_NAME);
             let settings_path = state.data_dir.join(SETTINGS_FILE_NAME);
@@ -5333,11 +6137,28 @@ where
                         )
                         .map(|b| encode_base64_standard(&b))
                         .unwrap_or_default();
+                        let effective_rev = if entry.kind == RecordKind::Setting
+                            && let Some(key) = entry.id.strip_prefix("setting:")
+                        {
+                            resolve_setting_local_revision(
+                                key,
+                                &settings_field_updated_at_c,
+                                entry.revision,
+                                entry.updated_at_unix_ms,
+                                idx.device_id,
+                                false,
+                                true,
+                                now_ms_c,
+                                bumped_rev,
+                            )
+                        } else {
+                            bumped_rev
+                        };
                         (
                             Some(MergeInputRecord {
                                 id: entry.id.clone(),
                                 kind: live.kind,
-                                revision: bumped_rev,
+                                revision: effective_rev,
                                 content_hash: live.content_hash,
                                 deleted: false,
                                 is_host_owned: live.is_host_owned,
@@ -5388,11 +6209,28 @@ where
                         )
                         .map(|b| encode_base64_standard(&b))
                         .unwrap_or_default();
+                        let effective_rev = if entry.kind == RecordKind::Setting
+                            && let Some(key) = entry.id.strip_prefix("setting:")
+                        {
+                            resolve_setting_local_revision(
+                                key,
+                                &settings_field_updated_at_c,
+                                entry.revision,
+                                entry.updated_at_unix_ms,
+                                idx.device_id,
+                                false,
+                                false,
+                                now_ms_c,
+                                meta.revision,
+                            )
+                        } else {
+                            meta.revision
+                        };
                         (
                             Some(MergeInputRecord {
                                 id: entry.id.clone(),
                                 kind: meta.kind,
-                                revision: meta.revision,
+                                revision: effective_rev,
                                 content_hash: meta.content_hash,
                                 deleted: false,
                                 is_host_owned: live.is_host_owned,
@@ -5487,12 +6325,25 @@ where
                             conflict_added_count += 1;
                             continue;
                         }
-                        let local_rev = if entry.kind == RecordKind::Setting {
-                            // Bug #1 (WD-W2)：未索引本地 Setting 基准代数为 0，确保远端 (>=1) 确定性 AcceptRemote，绝不按 UUID 掷硬币！
-                            Revision {
-                                counter: 0,
-                                device_id: idx.device_id,
-                            }
+                        let local_rev = if entry.kind == RecordKind::Setting
+                            && let Some(key) = entry.id.strip_prefix("setting:")
+                        {
+                            // Phase 2b I-1（F-2 / T2-C1）：未索引本地 Setting 采用确定性 field_updated_at_unix_ms LWW 比较，
+                            // 无修改时间戳（含迁移默认值）直接 AcceptRemote；绝不盲用随机 UUID 掷硬币！
+                            resolve_setting_local_revision(
+                                key,
+                                &settings_field_updated_at_c,
+                                entry.revision,
+                                entry.updated_at_unix_ms,
+                                idx.device_id,
+                                true,
+                                false,
+                                now_ms_c,
+                                Revision {
+                                    counter: entry.revision.counter,
+                                    device_id: idx.device_id,
+                                },
+                            )
                         } else {
                             Revision {
                                 counter: entry.revision.counter,
@@ -5648,6 +6499,13 @@ where
                                         serde_json::from_slice::<serde_json::Value>(&pr.plaintext)
                                     && apply_setting_value(&mut settings_next, key, &val)
                                 {
+                                    let clamped_ts =
+                                        clamp_remote_setting_ts(entry.updated_at_unix_ms, now_ms_c);
+                                    if clamped_ts > 0 {
+                                        settings_next
+                                            .field_updated_at_unix_ms
+                                            .insert(key.to_string(), clamped_ts);
+                                    }
                                     settings_changed = true;
                                     true
                                 } else {
@@ -6216,11 +7074,7 @@ pub(crate) async fn sync_run_now_impl(
     state: &AppState,
     replica_id: Option<String>,
 ) -> Result<SyncRunResultDto, SyncIpcError> {
-    sync_run_now_with_factory(state, replica_id, |cfg| async move {
-        let adapter = WebDavAdapter::new(cfg).await?;
-        Ok(Box::new(adapter) as Box<dyn SyncReplicaAdapter>)
-    })
-    .await
+    sync_run_now_with_factory(state, replica_id, build_replica_adapter).await
 }
 
 // —— 16 个 Phase 1b + 8 个 Phase 2a Tauri IPC 命令导出（全部前 600 字符内显式调用 state.ensure_unlocked()?） ——
@@ -8192,6 +9046,13 @@ mod tests {
                     allow_insecure_http_loopback: false,
                     username: None,
                     password: None,
+                    region: None,
+                    bucket: None,
+                    path_style: None,
+                    access_key_id: None,
+                    secret_access_key: None,
+                    session_token: None,
+                    clear_session_token: false,
                 },
             )
             .await
@@ -8212,12 +9073,20 @@ mod tests {
                 &state,
                 SyncReplicaTestRequestDto {
                     replica_id: Some(String::from("r1")),
+                    kind: None,
                     endpoint_url: None,
                     path_prefix: None,
                     auth_mode: None,
                     allow_insecure_http_loopback: None,
                     username: None,
                     password: None,
+                    region: None,
+                    bucket: None,
+                    path_style: None,
+                    access_key_id: None,
+                    secret_access_key: None,
+                    session_token: None,
+                    clear_session_token: false,
                 },
             )
             .await
@@ -8238,25 +9107,34 @@ mod tests {
         let dir = temp_dir("p2a-crud");
         let state = AppState::init(&dir).unwrap();
 
-        // Non-WebDAV rejected.
-        let err_s3 = sync_replica_upsert_impl(
-            &state,
-            SyncReplicaUpsertRequestDto {
-                id: None,
-                display_name: String::from("s3"),
-                kind: ReplicaKind::S3,
-                enabled: true,
-                endpoint_url: String::from("https://s3.example.com"),
-                path_prefix: String::new(),
-                auth_mode: ReplicaAuthMode::None,
-                allow_insecure_http_loopback: false,
-                username: None,
-                password: None,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err_s3.code, SyncIpcErrorCode::ReplicaKindUnsupported);
+        // Non-WebDAV/non-S3 (Gist & Lan) rejected.
+        for unsupported_kind in [ReplicaKind::Gist, ReplicaKind::Lan] {
+            let err_kind = sync_replica_upsert_impl(
+                &state,
+                SyncReplicaUpsertRequestDto {
+                    id: None,
+                    display_name: String::from("unsupported"),
+                    kind: unsupported_kind,
+                    enabled: true,
+                    endpoint_url: String::from("https://s3.example.com"),
+                    path_prefix: String::new(),
+                    auth_mode: ReplicaAuthMode::None,
+                    allow_insecure_http_loopback: false,
+                    username: None,
+                    password: None,
+                    region: None,
+                    bucket: None,
+                    path_style: None,
+                    access_key_id: None,
+                    secret_access_key: None,
+                    session_token: None,
+                    clear_session_token: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_kind.code, SyncIpcErrorCode::ReplicaKindUnsupported);
+        }
 
         // Non-loopback http rejected.
         let err_http = sync_replica_upsert_impl(
@@ -8272,6 +9150,13 @@ mod tests {
                 allow_insecure_http_loopback: true,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -8293,6 +9178,13 @@ mod tests {
                 allow_insecure_http_loopback: true,
                 username: Some(String::from("alice")),
                 password: Some(String::from(secret_pw)),
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -8318,6 +9210,13 @@ mod tests {
                 allow_insecure_http_loopback: true,
                 username: Some(String::new()),
                 password: Some(String::new()),
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -8339,6 +9238,13 @@ mod tests {
                 allow_insecure_http_loopback: true,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -8452,6 +9358,13 @@ mod tests {
                     allow_insecure_http_loopback: false,
                     username: None,
                     password: None,
+                    region: None,
+                    bucket: None,
+                    path_style: None,
+                    access_key_id: None,
+                    secret_access_key: None,
+                    session_token: None,
+                    clear_session_token: false,
                 },
             )
             .await
@@ -8522,12 +9435,20 @@ mod tests {
             &state,
             SyncReplicaTestRequestDto {
                 replica_id: None,
+                kind: None,
                 endpoint_url: Some(format!("http://127.0.0.1:{}/dav", addr.port())),
                 path_prefix: Some(String::new()),
                 auth_mode: Some(ReplicaAuthMode::None),
                 allow_insecure_http_loopback: Some(true),
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -8560,6 +9481,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -8849,6 +9777,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -8901,6 +9836,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -8918,6 +9860,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -8983,7 +9932,7 @@ mod tests {
         let a_id = rep_a.id.clone();
         let b_id = rep_b.id.clone();
         let r1 = sync_run_now_with_factory(&state, None, |cfg| {
-            let m = if cfg.replica_id == a_id {
+            let m = if cfg.replica_id() == a_id {
                 Arc::clone(&mock_a)
             } else {
                 Arc::clone(&mock_b)
@@ -9008,10 +9957,11 @@ mod tests {
         );
 
         // Round 2: B recovers! Must NOT trigger ManifestReplay for dev_c seq=4 on B,
-        // dirty_queue must clear, and pushedCount must be deduped (1 bookmark + 6 settings = 7, NOT 14)!
+        // dirty_queue must clear, and pushedCount must be deduped (1 bookmark; unedited default
+        // settings are held back per I-1/F-2 even after self_manifest_seq advances).
         mock_b.fail_put_device_manifest.store(false, Ordering::Release);
         let r2 = sync_run_now_with_factory(&state, None, |cfg| {
-            let m = if cfg.replica_id == a_id {
+            let m = if cfg.replica_id() == a_id {
                 Arc::clone(&mock_a)
             } else {
                 Arc::clone(&mock_b)
@@ -9022,7 +9972,7 @@ mod tests {
         .unwrap();
         assert_eq!(r2.missing_or_corrupt_count, 0, "per-replica seq must not false-trigger replay");
         assert!(r2.error_code.is_none(), "unexpected error: {:?}", r2.error_code);
-        assert_eq!(r2.pushed_count, 7, "pushed count must be deduplicated across A and B");
+        assert_eq!(r2.pushed_count, 1, "pushed count must be deduplicated across A and B");
         let idx_r2 = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
         assert!(!idx_r2.dirty_queue.contains(&bm_key));
 
@@ -9048,6 +9998,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9212,6 +10169,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9300,6 +10264,13 @@ mod tests {
                 allow_insecure_http_loopback: true,
                 username: Some(String::from("alice")),
                 password: Some(String::from("secret-pass")),
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9310,12 +10281,20 @@ mod tests {
             &state,
             SyncReplicaTestRequestDto {
                 replica_id: None,
+                kind: None,
                 endpoint_url: Some(format!("http://127.0.0.1:{other_port}/dav")),
                 path_prefix: None,
                 auth_mode: Some(ReplicaAuthMode::Basic),
                 allow_insecure_http_loopback: Some(true),
                 username: Some(String::from("alice")),
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9327,12 +10306,20 @@ mod tests {
             &state,
             SyncReplicaTestRequestDto {
                 replica_id: Some(saved.id),
+                kind: None,
                 endpoint_url: Some(format!("http://127.0.0.1:{other_port}/dav")),
                 path_prefix: None,
                 auth_mode: Some(ReplicaAuthMode::Basic),
                 allow_insecure_http_loopback: Some(true),
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9411,6 +10398,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9484,6 +10478,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: Some(String::from("alice")),
                 password: Some(String::from("old-secret")),
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9520,6 +10521,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9551,6 +10559,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: None,
                 password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9582,6 +10597,13 @@ mod tests {
                 allow_insecure_http_loopback: false,
                 username: Some(String::from("bob")),
                 password: Some(String::from("new-secret")),
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
             },
         )
         .await
@@ -9828,5 +10850,1230 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir_a);
             let _ = std::fs::remove_dir_all(&dir_b);
         }
+    }
+
+    fn seed_pair_spaces(
+        dir_a: &Path,
+        dir_b: &Path,
+        a_less_than_b: bool,
+    ) -> (Uuid, Uuid) {
+        let space_id = Uuid::new_v4();
+        let mut id_1 = Uuid::new_v4();
+        let mut id_2 = Uuid::new_v4();
+        if id_1 == id_2 {
+            id_2 = Uuid::new_v4();
+        }
+        if id_1 > id_2 {
+            std::mem::swap(&mut id_1, &mut id_2);
+        }
+        let (dev_a, dev_b) = if a_less_than_b {
+            (id_1, id_2)
+        } else {
+            (id_2, id_1)
+        };
+
+        let root_key = [0x66u8; KEY_LEN];
+        let kp_a = DeviceKeypair::generate().unwrap();
+        let kp_b = DeviceKeypair::generate().unwrap();
+        let protector = DpapiKeyProtector;
+        let sealed_root = protector.seal(&root_key).unwrap();
+        let sealed_priv_a = protector.seal(kp_a.pkcs8_bytes()).unwrap();
+        let sealed_priv_b = protector.seal(kp_b.pkcs8_bytes()).unwrap();
+        let salt = [0x22u8; SALT_LEN];
+        let pw_wrapped = wrap_root_key_verified(
+            &[1u8; KEY_LEN],
+            &root_key,
+            space_id,
+            WrapPurpose::Passphrase,
+            1,
+        )
+        .unwrap();
+        let rec_wrapped = wrap_root_key_verified(
+            &[2u8; KEY_LEN],
+            &root_key,
+            space_id,
+            WrapPurpose::Recovery,
+            1,
+        )
+        .unwrap();
+
+        let entry_a = DeviceEntry {
+            device_id: dev_a,
+            ed25519_pubkey_b64: encode_base64_standard(&kp_a.public_key()),
+            display_name: String::from("dev-a"),
+            added_at_unix_ms: 1000,
+        };
+        let entry_b = DeviceEntry {
+            device_id: dev_b,
+            ed25519_pubkey_b64: encode_base64_standard(&kp_b.public_key()),
+            display_name: String::from("dev-b"),
+            added_at_unix_ms: 1001,
+        };
+
+        let manifest_a = SpaceManifest {
+            space_id,
+            protocol_version: SPACE_PROTOCOL_VERSION,
+            key_epoch: 1,
+            kdf_params: KdfParams::default_production(),
+            salt,
+            passphrase_wrapped_root_key: pw_wrapped.to_vec(),
+            recovery_wrapped_root_key: rec_wrapped.to_vec(),
+            created_at_unix_ms: 1000,
+            credential_sync_enabled: false,
+            device_registry: vec![entry_a],
+            revoked_devices: Vec::new(),
+            transfer_history_cleared_at_unix_ms: None,
+            command_history_cleared_at_unix_ms: None,
+        };
+        let idx_a = LocalSyncIndex {
+            schema_version: LOCAL_SYNC_INDEX_SCHEMA_VERSION,
+            space_id,
+            device_id: dev_a,
+            device_display_name: String::from("dev-a"),
+            device_pubkey_b64: encode_base64_standard(&kp_a.public_key()),
+            sealed_device_privkey_b64: encode_base64_standard(&sealed_priv_a),
+            sealed_root_key_b64: encode_base64_standard(&sealed_root),
+            key_epoch: 1,
+            previous_sealed_root_keys: BTreeMap::new(),
+            lamport_clock: 0,
+            manifest: manifest_a.clone(),
+            records: BTreeMap::new(),
+            conflicts: Vec::new(),
+            replica_cursors: BTreeMap::new(),
+            dirty_queue: BTreeSet::new(),
+            last_sync_error: None,
+            self_manifest_seq: 0,
+            device_manifest_seqs: BTreeMap::new(),
+            device_manifest_hashes: BTreeMap::new(),
+            known_active_devices: BTreeSet::new(),
+            remote_device_fingerprints: BTreeMap::new(),
+            monotone_revoked_devices: BTreeSet::new(),
+            space_etag: None,
+            self_manifest_etag: None,
+            replica_config_epoch: 0,
+            replica_states: BTreeMap::new(),
+        };
+        idx_a.save_atomic(&sync_index_path(dir_a)).unwrap();
+
+        let mut manifest_b = manifest_a;
+        manifest_b.device_registry.push(entry_b);
+        let idx_b = LocalSyncIndex {
+            schema_version: LOCAL_SYNC_INDEX_SCHEMA_VERSION,
+            space_id,
+            device_id: dev_b,
+            device_display_name: String::from("dev-b"),
+            device_pubkey_b64: encode_base64_standard(&kp_b.public_key()),
+            sealed_device_privkey_b64: encode_base64_standard(&sealed_priv_b),
+            sealed_root_key_b64: encode_base64_standard(&sealed_root),
+            key_epoch: 1,
+            previous_sealed_root_keys: BTreeMap::new(),
+            lamport_clock: 0,
+            manifest: manifest_b,
+            records: BTreeMap::new(),
+            conflicts: Vec::new(),
+            replica_cursors: BTreeMap::new(),
+            dirty_queue: BTreeSet::new(),
+            last_sync_error: None,
+            self_manifest_seq: 0,
+            device_manifest_seqs: BTreeMap::new(),
+            device_manifest_hashes: BTreeMap::new(),
+            known_active_devices: BTreeSet::new(),
+            remote_device_fingerprints: BTreeMap::new(),
+            monotone_revoked_devices: BTreeSet::new(),
+            space_etag: None,
+            self_manifest_etag: None,
+            replica_config_epoch: 0,
+            replica_states: BTreeMap::new(),
+        };
+        idx_b.save_atomic(&sync_index_path(dir_b)).unwrap();
+        (dev_a, dev_b)
+    }
+
+    fn seed_shared_mock_replica(state_a: &AppState, state_b: &AppState) {
+        for st in [state_a, state_b] {
+            let mut store = SyncReplicasStore::new();
+            store.replicas.push(ReplicaEntry {
+                id: String::from("shared-rep"),
+                display_name: String::from("Shared"),
+                enabled: true,
+                config: ReplicaBackendConfig::WebDav(WebDavReplicaConfig {
+                    endpoint_url: String::from("https://shared.example.com"),
+                    path_prefix: String::new(),
+                    auth_mode: ReplicaAuthMode::None,
+                    allow_insecure_http_loopback: false,
+                }),
+                sealed_credentials_b64: None,
+                last_sync_at_unix_ms: None,
+                last_error_code: None,
+                last_capabilities: None,
+                created_at_unix_ms: 1000,
+                updated_at_unix_ms: 1000,
+            });
+            store.save_atomic(&sync_replicas_path(&st.data_dir)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn phase2b_s3_crud_dto_redaction_validation_and_clock_skew() {
+        // 1) ClockSkew mapping.
+        let skew_err: SyncIpcError = SyncAdapterError::ClockSkew.into();
+        assert_eq!(skew_err.code, SyncIpcErrorCode::ClockSkew);
+        assert_eq!(
+            serde_json::to_value(skew_err.code).unwrap(),
+            serde_json::json!("clock_skew")
+        );
+
+        let dir = temp_dir("p2b-s3-crud");
+        let state = AppState::init(&dir).unwrap();
+
+        // 2) Gist / Lan rejected in upsert & test_connection.
+        for unsupported in [ReplicaKind::Gist, ReplicaKind::Lan] {
+            let err_u = sync_replica_upsert_impl(
+                &state,
+                SyncReplicaUpsertRequestDto {
+                    id: None,
+                    display_name: String::from("u"),
+                    kind: unsupported,
+                    enabled: true,
+                    endpoint_url: String::from("https://example.com"),
+                    path_prefix: String::new(),
+                    auth_mode: ReplicaAuthMode::None,
+                    allow_insecure_http_loopback: false,
+                    username: None,
+                    password: None,
+                    region: None,
+                    bucket: None,
+                    path_style: None,
+                    access_key_id: None,
+                    secret_access_key: None,
+                    session_token: None,
+                    clear_session_token: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_u.code, SyncIpcErrorCode::ReplicaKindUnsupported);
+            let err_t = sync_replica_test_connection_impl(
+                &state,
+                SyncReplicaTestRequestDto {
+                    replica_id: None,
+                    kind: Some(unsupported),
+                    endpoint_url: Some(String::from("https://example.com")),
+                    path_prefix: None,
+                    auth_mode: None,
+                    allow_insecure_http_loopback: None,
+                    username: None,
+                    password: None,
+                    region: None,
+                    bucket: None,
+                    path_style: None,
+                    access_key_id: None,
+                    secret_access_key: None,
+                    session_token: None,
+                    clear_session_token: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_t.code, SyncIpcErrorCode::ReplicaKindUnsupported);
+        }
+
+        // 3) Debug redaction on DTOs.
+        let secret_ak = "AKIASECRETKEYTEST123";
+        let secret_sk = "SUPERSECRETACCESSKEYVALUE999";
+        let secret_tok = "IQoJb3JpZ2luX2VjEC_SESSION_TOKEN_SECRET";
+        let req_dbg = SyncReplicaUpsertRequestDto {
+            id: None,
+            display_name: String::from("s3-dbg"),
+            kind: ReplicaKind::S3,
+            enabled: true,
+            endpoint_url: String::from("https://s3.us-east-1.amazonaws.com"),
+            path_prefix: String::new(),
+            auth_mode: ReplicaAuthMode::None,
+            allow_insecure_http_loopback: false,
+            username: None,
+            password: None,
+            region: Some(String::from("US-EAST-1")),
+            bucket: Some(String::from("my.dot.bucket")),
+            path_style: Some(false),
+            access_key_id: Some(String::from(secret_ak)),
+            secret_access_key: Some(String::from(secret_sk)),
+            session_token: Some(String::from(secret_tok)),
+            clear_session_token: false,
+        };
+        let dbg_str = format!("{req_dbg:?}");
+        assert!(!dbg_str.contains(secret_ak));
+        assert!(!dbg_str.contains(secret_sk));
+        assert!(!dbg_str.contains(secret_tok));
+        assert!(dbg_str.contains("has_access_key_id: true"));
+        assert!(dbg_str.contains("has_secret_access_key: true"));
+        assert!(dbg_str.contains("has_session_token: true"));
+
+        let test_dbg = SyncReplicaTestRequestDto {
+            replica_id: None,
+            kind: Some(ReplicaKind::S3),
+            endpoint_url: Some(String::from("https://s3.us-east-1.amazonaws.com")),
+            path_prefix: None,
+            auth_mode: Some(ReplicaAuthMode::None),
+            allow_insecure_http_loopback: Some(false),
+            username: None,
+            password: None,
+            region: Some(String::from("us-east-1")),
+            bucket: Some(String::from("my-bucket")),
+            path_style: Some(true),
+            access_key_id: Some(String::from(secret_ak)),
+            secret_access_key: Some(String::from(secret_sk)),
+            session_token: Some(String::from(secret_tok)),
+            clear_session_token: false,
+        };
+        let tdbg = format!("{test_dbg:?}");
+        assert!(!tdbg.contains(secret_ak));
+        assert!(!tdbg.contains(secret_sk));
+        assert!(!tdbg.contains(secret_tok));
+
+        // 4) Policy checks: non-loopback HTTP -> Tls, loopback path_style=false -> Unsupported,
+        //    control chars / >4096B -> InvalidInput, half AK/SK -> MissingCredentials,
+        //    conflicting session_token + clear_session_token -> InvalidInput.
+        let base_s3 = |ep: &str, allow_lo: bool, ps: bool, ak: Option<&str>, sk: Option<&str>, tok: Option<&str>, clr: bool| {
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("S3"),
+                kind: ReplicaKind::S3,
+                enabled: true,
+                endpoint_url: ep.to_string(),
+                path_prefix: String::from("sync/root"),
+                auth_mode: ReplicaAuthMode::None, // Must be ignored for S3!
+                allow_insecure_http_loopback: allow_lo,
+                username: None,
+                password: None,
+                region: Some(String::from("US-West-2")),
+                bucket: Some(String::from("my.dot.bucket")),
+                path_style: Some(ps),
+                access_key_id: ak.map(String::from),
+                secret_access_key: sk.map(String::from),
+                session_token: tok.map(String::from),
+                clear_session_token: clr,
+            }
+        };
+        assert_eq!(
+            sync_replica_upsert_impl(
+                &state,
+                base_s3("http://192.168.1.10:9000", true, true, Some(secret_ak), Some(secret_sk), None, false)
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::Tls
+        );
+        assert_eq!(
+            sync_replica_upsert_impl(
+                &state,
+                base_s3("http://127.0.0.1:9000", true, false, Some(secret_ak), Some(secret_sk), None, false)
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::Unsupported
+        );
+        assert_eq!(
+            sync_replica_upsert_impl(
+                &state,
+                base_s3("http://127.0.0.1:9000", true, true, Some("bad\nak"), Some(secret_sk), None, false)
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::InvalidInput
+        );
+        let too_long = "a".repeat(4097);
+        assert_eq!(
+            sync_replica_upsert_impl(
+                &state,
+                base_s3("http://127.0.0.1:9000", true, true, Some(secret_ak), Some(&too_long), None, false)
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::InvalidInput
+        );
+        assert_eq!(
+            sync_replica_upsert_impl(
+                &state,
+                base_s3("http://127.0.0.1:9000", true, true, Some(secret_ak), None, None, false)
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::MissingCredentials
+        );
+        assert_eq!(
+            sync_replica_upsert_impl(
+                &state,
+                base_s3("http://127.0.0.1:9000", true, true, Some(secret_ak), Some(secret_sk), Some(secret_tok), true)
+            )
+            .await
+            .unwrap_err()
+            .code,
+            SyncIpcErrorCode::InvalidInput
+        );
+
+        // 5) Create S3 with loopback + session_token (even with auth_mode == None!).
+        let created = sync_replica_upsert_impl(
+            &state,
+            base_s3(
+                "http://127.0.0.1:9000",
+                true,
+                true,
+                Some(secret_ak),
+                Some(secret_sk),
+                Some(secret_tok),
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.kind, ReplicaKind::S3);
+        assert!(created.allow_insecure_http_loopback, "replica_entry_to_dto must preserve allow_insecure_http_loopback");
+        assert!(created.has_credentials);
+        assert!(created.has_session_token);
+        assert!(created.path_style);
+        assert_eq!(created.region.as_deref(), Some("us-west-2"));
+        assert_eq!(created.bucket.as_deref(), Some("my.dot.bucket"));
+        assert!(created.bucket_contains_dot);
+        let json = serde_json::to_string(&created).unwrap();
+        assert!(!json.contains(secret_ak));
+        assert!(!json.contains(secret_sk));
+        assert!(!json.contains(secret_tok));
+
+        // 6) Defensive replica_entry_to_dto check when sealed_credentials_b64 is None.
+        let mut forged = SyncReplicasStore::load_or_default_strict(&sync_replicas_path(&dir))
+            .unwrap()
+            .replicas[0]
+            .clone();
+        forged.sealed_credentials_b64 = None;
+        if let ReplicaBackendConfig::S3(ref mut cfg) = forged.config {
+            cfg.has_session_token = true;
+        }
+        let forged_dto = replica_entry_to_dto(&forged);
+        assert!(!forged_dto.has_credentials);
+        assert!(!forged_dto.has_session_token);
+
+        // 7) Edit leaving AK/SK/token blank preserves session_token and AK/SK.
+        let mut req_kept = base_s3("http://127.0.0.1:9000", true, true, None, None, None, false);
+        req_kept.id = Some(created.id.clone());
+        req_kept.display_name = String::from("S3 Kept");
+        let kept = sync_replica_upsert_impl(&state, req_kept).await.unwrap();
+        assert!(kept.has_credentials);
+        assert!(kept.has_session_token);
+
+        // 8) Edit with clear_session_token=true & blank AK/SK clears token while keeping AK/SK!
+        let mut req_cleared = base_s3("http://127.0.0.1:9000", true, true, None, None, None, true);
+        req_cleared.id = Some(created.id.clone());
+        req_cleared.display_name = String::from("S3 Cleared");
+        let cleared = sync_replica_upsert_impl(&state, req_cleared).await.unwrap();
+        assert!(cleared.has_credentials);
+        assert!(!cleared.has_session_token);
+        let protector = default_replica_credential_protector();
+        let entry_cleared = SyncReplicasStore::load_or_default_strict(&sync_replicas_path(&dir))
+            .unwrap()
+            .replicas
+            .into_iter()
+            .next()
+            .unwrap();
+        match entry_cleared.unseal_credentials(protector.as_ref()).unwrap() {
+            Some(ReplicaCredentials::S3 {
+                access_key_id,
+                secret_access_key,
+                session_token,
+            }) => {
+                assert_eq!(access_key_id.as_str(), secret_ak);
+                assert_eq!(secret_access_key.as_str(), secret_sk);
+                assert!(session_token.is_none());
+            }
+            other => panic!("unexpected creds: {other:?}"),
+        }
+
+        // 9) Edit replacing session_token with blank AK/SK updates token while keeping AK/SK.
+        let new_tok = "NEW_STS_TOKEN_ABC";
+        let mut req_replaced =
+            base_s3("http://127.0.0.1:9000", true, true, None, None, Some(new_tok), false);
+        req_replaced.id = Some(created.id.clone());
+        req_replaced.display_name = String::from("S3 Replaced");
+        let replaced = sync_replica_upsert_impl(&state, req_replaced).await.unwrap();
+        assert!(replaced.has_credentials);
+        assert!(replaced.has_session_token);
+        let entry_rep = SyncReplicasStore::load_or_default_strict(&sync_replicas_path(&dir))
+            .unwrap()
+            .replicas
+            .into_iter()
+            .next()
+            .unwrap();
+        match entry_rep.unseal_credentials(protector.as_ref()).unwrap() {
+            Some(ReplicaCredentials::S3 {
+                session_token, ..
+            }) => {
+                assert_eq!(session_token.as_deref().map(String::as_str), Some(new_tok));
+            }
+            other => panic!("unexpected creds: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2b_s3_cross_scope_edit_and_test_reject_credential_reuse() {
+        let dir = temp_dir("p2b-s3-xscope");
+        let state = AppState::init(&dir).unwrap();
+        let (_idx, _rk, _kp) = seed_test_space(&dir);
+
+        let created = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("S3A"),
+                kind: ReplicaKind::S3,
+                enabled: true,
+                endpoint_url: String::from("https://s3-a.example.com"),
+                path_prefix: String::from("p1"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: Some(String::from("us-east-1")),
+                bucket: Some(String::from("bucket-a")),
+                path_style: Some(true),
+                access_key_id: Some(String::from("AKIAOLD1")),
+                secret_access_key: Some(String::from("SECRETOLD1")),
+                session_token: Some(String::from("TOKOLD1")),
+                clear_session_token: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let reseed_state = |dir: &Path, id: &str| {
+            let mut idx = LocalSyncIndex::load_strict(&sync_index_path(dir)).unwrap().unwrap();
+            idx.replica_states.insert(
+                id.to_string(),
+                PerReplicaSyncState {
+                    self_manifest_seq: 7,
+                    space_etag: Some(String::from("\"etag\"")),
+                    ..PerReplicaSyncState::default()
+                },
+            );
+            idx.save_atomic(&sync_index_path(dir)).unwrap();
+        };
+        reseed_state(&dir, &created.id);
+
+        // 4 scope changes must ALL fail with MissingCredentials in both upsert & inline test_connection
+        // without clearing replica_states!
+        let cases = [
+            ("https://s3-b.example.com", "us-east-1", "bucket-a", true),
+            ("https://s3-a.example.com", "eu-west-1", "bucket-a", true),
+            ("https://s3-a.example.com", "us-east-1", "bucket-b", true),
+            ("https://s3-a.example.com", "us-east-1", "bucket-a", false),
+        ];
+        for (ep, reg, bkt, ps) in cases {
+            let err_u = sync_replica_upsert_impl(
+                &state,
+                SyncReplicaUpsertRequestDto {
+                    id: Some(created.id.clone()),
+                    display_name: String::from("S3A"),
+                    kind: ReplicaKind::S3,
+                    enabled: true,
+                    endpoint_url: ep.to_string(),
+                    path_prefix: String::from("p1"),
+                    auth_mode: ReplicaAuthMode::None,
+                    allow_insecure_http_loopback: false,
+                    username: None,
+                    password: None,
+                    region: Some(reg.to_string()),
+                    bucket: Some(bkt.to_string()),
+                    path_style: Some(ps),
+                    access_key_id: None,
+                    secret_access_key: None,
+                    session_token: None,
+                    clear_session_token: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_u.code, SyncIpcErrorCode::MissingCredentials, "upsert {ep}/{reg}/{bkt}/{ps}");
+
+            let err_t = sync_replica_test_connection_impl(
+                &state,
+                SyncReplicaTestRequestDto {
+                    replica_id: Some(created.id.clone()),
+                    kind: Some(ReplicaKind::S3),
+                    endpoint_url: Some(ep.to_string()),
+                    path_prefix: Some(String::from("p1")),
+                    auth_mode: Some(ReplicaAuthMode::None),
+                    allow_insecure_http_loopback: Some(false),
+                    username: None,
+                    password: None,
+                    region: Some(reg.to_string()),
+                    bucket: Some(bkt.to_string()),
+                    path_style: Some(ps),
+                    access_key_id: None,
+                    secret_access_key: None,
+                    session_token: None,
+                    clear_session_token: false,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_t.code, SyncIpcErrorCode::MissingCredentials, "test {ep}/{reg}/{bkt}/{ps}");
+
+            let idx_still = LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap();
+            assert!(idx_still.replica_states.contains_key(&created.id));
+        }
+
+        // Case-only region change is allowed with blank creds.
+        let same_reg = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(created.id.clone()),
+                display_name: String::from("S3A"),
+                kind: ReplicaKind::S3,
+                enabled: true,
+                endpoint_url: String::from("https://s3-a.example.com"),
+                path_prefix: String::from("p1"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: Some(String::from("US-EAST-1")),
+                bucket: Some(String::from("bucket-a")),
+                path_style: Some(true),
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(same_reg.region.as_deref(), Some("us-east-1"));
+        assert!(LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap().replica_states.contains_key(&created.id));
+
+        // path_prefix change succeeds with blank creds AND clears replica_states.
+        let _ = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(created.id.clone()),
+                display_name: String::from("S3A"),
+                kind: ReplicaKind::S3,
+                enabled: true,
+                endpoint_url: String::from("https://s3-a.example.com"),
+                path_prefix: String::from("p2"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: Some(String::from("us-east-1")),
+                bucket: Some(String::from("bucket-a")),
+                path_style: Some(true),
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap().replica_states.contains_key(&created.id));
+
+        // Re-seed, then change bucket WITH new AK/SK -> succeeds and clears replica_states.
+        reseed_state(&dir, &created.id);
+        let moved = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: Some(created.id.clone()),
+                display_name: String::from("S3B"),
+                kind: ReplicaKind::S3,
+                enabled: true,
+                endpoint_url: String::from("https://s3-a.example.com"),
+                path_prefix: String::from("p2"),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: false,
+                username: None,
+                password: None,
+                region: Some(String::from("eu-west-1")),
+                bucket: Some(String::from("bucket-b")),
+                path_style: Some(false),
+                access_key_id: Some(String::from("AKIANEW2")),
+                secret_access_key: Some(String::from("SECRETNEW2")),
+                session_token: None,
+                clear_session_token: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved.bucket.as_deref(), Some("bucket-b"));
+        assert_eq!(moved.region.as_deref(), Some("eu-west-1"));
+        assert!(!moved.path_style);
+        assert!(!moved.has_session_token);
+        assert!(!LocalSyncIndex::load_strict(&sync_index_path(&dir)).unwrap().unwrap().replica_states.contains_key(&created.id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2b_s3_test_connection_loopback_read_only_and_sigv4() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_write = Arc::new(AtomicBool::new(false));
+        let saw_sigv4 = Arc::new(AtomicBool::new(false));
+        let saw_tok = Arc::new(AtomicBool::new(false));
+        let saw_write_srv = Arc::clone(&saw_write);
+        let saw_sigv4_srv = Arc::clone(&saw_sigv4);
+        let saw_tok_srv = Arc::clone(&saw_tok);
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let method = req.split_whitespace().next().unwrap_or("");
+                if matches!(method, "PUT" | "POST" | "DELETE") {
+                    saw_write_srv.store(true, Ordering::Release);
+                }
+                let lower = req.to_ascii_lowercase();
+                if lower.contains("authorization: aws4-hmac-sha256 ") {
+                    saw_sigv4_srv.store(true, Ordering::Release);
+                }
+                if lower.contains("x-amz-security-token: sts-probe-tok") {
+                    saw_tok_srv.store(true, Ordering::Release);
+                }
+                let resp = if req.contains("space.enc") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = temp_dir("p2b-s3-probe");
+        let state = AppState::init(&dir).unwrap();
+        let probe = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: None,
+                kind: Some(ReplicaKind::S3),
+                endpoint_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+                path_prefix: Some(String::new()),
+                auth_mode: Some(ReplicaAuthMode::None),
+                allow_insecure_http_loopback: Some(true),
+                username: None,
+                password: None,
+                region: Some(String::from("us-east-1")),
+                bucket: Some(String::from("test-bucket")),
+                path_style: Some(true),
+                access_key_id: Some(String::from("AKIATEST")),
+                secret_access_key: Some(String::from("SECRETTEST")),
+                session_token: Some(String::from("sts-probe-tok")),
+                clear_session_token: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(probe.reachable, "expected reachable: {probe:?}");
+        assert!(!probe.has_space_manifest);
+        assert!(probe.error_code.is_none());
+        assert!(!saw_write.load(Ordering::Acquire));
+        assert!(saw_sigv4.load(Ordering::Acquire));
+        assert!(saw_tok.load(Ordering::Acquire));
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2b_i1_a_joiner_two_empty_syncs_before_a_pushes_45() {
+        let dir_a = temp_dir("p2b-i1-a-a");
+        let dir_b = temp_dir("p2b-i1-a-b");
+        let state_a = AppState::init(&dir_a).unwrap();
+        let state_b = AppState::init(&dir_b).unwrap();
+        let (_dev_a, _dev_b) = seed_pair_spaces(&dir_a, &dir_b, true); // dev_b > dev_a
+        seed_shared_mock_replica(&state_a, &state_b);
+        let shared = Arc::new(MockSyncAdapter::new("shared-rep"));
+
+        let read_ret = |d: &Path| {
+            settings::load(&d.join(SETTINGS_FILE_NAME))
+                .file
+                .values
+                .transfer_history_retention_days
+        };
+        // A modifies 45 (not pushed yet).
+        settings::patch(
+            &dir_a.join(SETTINGS_FILE_NAME),
+            &settings::SettingsPatch {
+                transfer_history_retention_days: Some(45),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(read_ret(&dir_b), 30);
+
+        // B (default 30) runs 2 consecutive empty syncs before A pushes!
+        for _ in 0..2 {
+            sync_run_now_with_factory(&state_b, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+        }
+        assert!(
+            LocalSyncIndex::load_strict(&sync_index_path(&dir_b))
+                .unwrap()
+                .unwrap()
+                .self_manifest_seq
+                >= 1
+        );
+
+        // Now A pushes 45, then B syncs, then A syncs -> both converge to 45!
+        for st in [&state_a, &state_b, &state_a] {
+            sync_run_now_with_factory(st, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(read_ret(&dir_a), 45);
+        assert_eq!(read_ret(&dir_b), 45);
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn phase2b_i1_b_migrated_default_30_with_timestamp_still_held_back() {
+        let dir_a = temp_dir("p2b-i1-b-a");
+        let dir_b = temp_dir("p2b-i1-b-b");
+        let state_a = AppState::init(&dir_a).unwrap();
+        let state_b = AppState::init(&dir_b).unwrap();
+        let (_dev_a, _dev_b) = seed_pair_spaces(&dir_a, &dir_b, true); // dev_b > dev_a
+        seed_shared_mock_replica(&state_a, &state_b);
+        let shared = Arc::new(MockSyncAdapter::new("shared-rep"));
+
+        let read_ret = |d: &Path| {
+            settings::load(&d.join(SETTINGS_FILE_NAME))
+                .file
+                .values
+                .transfer_history_retention_days
+        };
+        // A sets 45 at T=1000.
+        settings::patch(
+            &dir_a.join(SETTINGS_FILE_NAME),
+            &settings::SettingsPatch {
+                transfer_history_retention_days: Some(45),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+        // B migrates default 30 via migrate_from_legacy -> must NOT record timestamp!
+        let mig = settings::migrate_from_legacy(
+            &dir_b.join(SETTINGS_FILE_NAME),
+            &settings::SettingsLegacyInput {
+                transfer_history_retention_days: Some(serde_json::json!(30)),
+                ..Default::default()
+            },
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(mig.file.values.transfer_history_retention_days, 30);
+        assert!(
+            !mig.file
+                .field_updated_at_unix_ms
+                .contains_key("transfer_history_retention_days"),
+            "migrate_from_legacy must not timestamp default values"
+        );
+
+        // B runs 2 syncs before A pushes 45 -> default 30 must remain held back!
+        for _ in 0..2 {
+            sync_run_now_with_factory(&state_b, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+        }
+        // A pushes 45, B syncs, A syncs -> both converge to 45!
+        for st in [&state_a, &state_b, &state_a] {
+            sync_run_now_with_factory(st, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(read_ret(&dir_a), 45);
+        assert_eq!(read_ret(&dir_b), 45);
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn phase2b_i1_c_delayed_push_uses_field_updated_at_unix_ms_lww() {
+        for a_less_than_b in [true, false] {
+            let dir_a = temp_dir(if a_less_than_b { "p2b-i1-c-lt-a" } else { "p2b-i1-c-gt-a" });
+            let dir_b = temp_dir(if a_less_than_b { "p2b-i1-c-lt-b" } else { "p2b-i1-c-gt-b" });
+            let state_a = AppState::init(&dir_a).unwrap();
+            let state_b = AppState::init(&dir_b).unwrap();
+            let (_dev_a, _dev_b) = seed_pair_spaces(&dir_a, &dir_b, a_less_than_b);
+            seed_shared_mock_replica(&state_a, &state_b);
+            let shared = Arc::new(MockSyncAdapter::new("shared-rep"));
+
+            let read_ret = |d: &Path| {
+                settings::load(&d.join(SETTINGS_FILE_NAME))
+                    .file
+                    .values
+                    .transfer_history_retention_days
+            };
+
+            // A modifies to 45 at T=100 (does NOT push until later when wall clock is far past T=200!).
+            settings::patch(
+                &dir_a.join(SETTINGS_FILE_NAME),
+                &settings::SettingsPatch {
+                    transfer_history_retention_days: Some(45),
+                    ..Default::default()
+                },
+                100,
+            )
+            .unwrap();
+            // B modifies to 60 at T=200 (newer edit than A's T=100).
+            settings::patch(
+                &dir_b.join(SETTINGS_FILE_NAME),
+                &settings::SettingsPatch {
+                    transfer_history_retention_days: Some(60),
+                    ..Default::default()
+                },
+                200,
+            )
+            .unwrap();
+
+            // A pushes first (at real wall-clock "T=300+"), then B syncs, then A syncs.
+            // Remote entry MUST carry A's field_updated_at_unix_ms (100), NOT wall-clock now_ms!
+            // Therefore B's 60 (200) MUST win deterministically for BOTH UUID orders!
+            for st in [&state_a, &state_b, &state_a] {
+                sync_run_now_with_factory(st, None, |_| {
+                    let m = Arc::clone(&shared);
+                    async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                read_ret(&dir_b),
+                60,
+                "B (T=200) must beat A (T=100 pushed late) for a_less_than_b={a_less_than_b}"
+            );
+            assert_eq!(
+                read_ret(&dir_a),
+                60,
+                "A (T=100) must converge to B (T=200) for a_less_than_b={a_less_than_b}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        }
+    }
+
+    #[tokio::test]
+    async fn phase2b_i1_c_explicit_revert_to_default_30_wins_over_older_45() {
+        for a_less_than_b in [true, false] {
+            let dir_a = temp_dir(if a_less_than_b { "p2b-i1-rev-lt-a" } else { "p2b-i1-rev-gt-a" });
+            let dir_b = temp_dir(if a_less_than_b { "p2b-i1-rev-lt-b" } else { "p2b-i1-rev-gt-b" });
+            let state_a = AppState::init(&dir_a).unwrap();
+            let state_b = AppState::init(&dir_b).unwrap();
+            let (_dev_a, _dev_b) = seed_pair_spaces(&dir_a, &dir_b, a_less_than_b);
+            seed_shared_mock_replica(&state_a, &state_b);
+            let shared = Arc::new(MockSyncAdapter::new("shared-rep"));
+            let read_ret = |d: &Path| {
+                settings::load(&d.join(SETTINGS_FILE_NAME))
+                    .file
+                    .values
+                    .transfer_history_retention_days
+            };
+
+            // A sets 45 at T=100; B explicitly sets default 30 at T=200 (has_ts=true via patch!).
+            settings::patch(
+                &dir_a.join(SETTINGS_FILE_NAME),
+                &settings::SettingsPatch {
+                    transfer_history_retention_days: Some(45),
+                    ..Default::default()
+                },
+                100,
+            )
+            .unwrap();
+            settings::patch(
+                &dir_b.join(SETTINGS_FILE_NAME),
+                &settings::SettingsPatch {
+                    transfer_history_retention_days: Some(30),
+                    ..Default::default()
+                },
+                200,
+            )
+            .unwrap();
+
+            for st in [&state_a, &state_b, &state_a] {
+                sync_run_now_with_factory(st, None, |_| {
+                    let m = Arc::clone(&shared);
+                    async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                read_ret(&dir_a),
+                30,
+                "explicit default 30 (T=200) must beat older 45 (T=100) for a_less_than_b={a_less_than_b}"
+            );
+            assert_eq!(read_ret(&dir_b), 30);
+
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        }
+    }
+
+    #[tokio::test]
+    async fn phase2b_i1_d_older_explicit_local_loses_to_newer_remote_both_uuid_orders() {
+        for a_less_than_b in [true, false] {
+            let dir_a = temp_dir(if a_less_than_b { "p2b-i1-d-lt-a" } else { "p2b-i1-d-gt-a" });
+            let dir_b = temp_dir(if a_less_than_b { "p2b-i1-d-lt-b" } else { "p2b-i1-d-gt-b" });
+            let state_a = AppState::init(&dir_a).unwrap();
+            let state_b = AppState::init(&dir_b).unwrap();
+            let (_dev_a, _dev_b) = seed_pair_spaces(&dir_a, &dir_b, a_less_than_b);
+            seed_shared_mock_replica(&state_a, &state_b);
+            let shared = Arc::new(MockSyncAdapter::new("shared-rep"));
+            let read_ret = |d: &Path| {
+                settings::load(&d.join(SETTINGS_FILE_NAME))
+                    .file
+                    .values
+                    .transfer_history_retention_days
+            };
+
+            // A sets 45 at T=200 (newer); B explicitly sets 40 at T=100 (older, unindexed).
+            settings::patch(
+                &dir_a.join(SETTINGS_FILE_NAME),
+                &settings::SettingsPatch {
+                    transfer_history_retention_days: Some(45),
+                    ..Default::default()
+                },
+                200,
+            )
+            .unwrap();
+            settings::patch(
+                &dir_b.join(SETTINGS_FILE_NAME),
+                &settings::SettingsPatch {
+                    transfer_history_retention_days: Some(40),
+                    ..Default::default()
+                },
+                100,
+            )
+            .unwrap();
+
+            for st in [&state_a, &state_b, &state_a] {
+                sync_run_now_with_factory(st, None, |_| {
+                    let m = Arc::clone(&shared);
+                    async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                read_ret(&dir_b),
+                45,
+                "B explicit 40 (T=100) must yield to A 45 (T=200) for a_less_than_b={a_less_than_b}"
+            );
+            assert_eq!(read_ret(&dir_a), 45);
+
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        }
+    }
+
+    #[tokio::test]
+    async fn phase2b_i1_future_2099_timestamp_clamped_and_does_not_suppress_local_edit() {
+        let dir_a = temp_dir("p2b-i1-2099-a");
+        let dir_b = temp_dir("p2b-i1-2099-b");
+        let state_a = AppState::init(&dir_a).unwrap();
+        let state_b = AppState::init(&dir_b).unwrap();
+        let (_dev_a, _dev_b) = seed_pair_spaces(&dir_a, &dir_b, true);
+        seed_shared_mock_replica(&state_a, &state_b);
+        let shared = Arc::new(MockSyncAdapter::new("shared-rep"));
+        let year_2099_ms: u64 = 4_070_908_800_000;
+
+        // A pushes 45 with year-2099 timestamp.
+        settings::patch(
+            &dir_a.join(SETTINGS_FILE_NAME),
+            &settings::SettingsPatch {
+                transfer_history_retention_days: Some(45),
+                ..Default::default()
+            },
+            year_2099_ms,
+        )
+        .unwrap();
+        for st in [&state_a, &state_b] {
+            sync_run_now_with_factory(st, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+        }
+        let b_after_pull = settings::load(&dir_b.join(SETTINGS_FILE_NAME)).file;
+        assert_eq!(b_after_pull.values.transfer_history_retention_days, 45);
+        let stored_ts = b_after_pull
+            .field_updated_at_unix_ms
+            .get("transfer_history_retention_days")
+            .copied()
+            .unwrap_or(0);
+        let now_u64 = now_unix_ms_u128() as u64;
+        assert!(
+            stored_ts <= now_u64.saturating_add(MAX_SETTING_CLOCK_SKEW_MS),
+            "remote 2099 timestamp must be clamped: stored_ts={stored_ts}, now={now_u64}"
+        );
+
+        // Now B modifies locally to 60 at current wall clock -> MUST survive & push to A!
+        settings::patch(
+            &dir_b.join(SETTINGS_FILE_NAME),
+            &settings::SettingsPatch {
+                transfer_history_retention_days: Some(60),
+                ..Default::default()
+            },
+            now_u64,
+        )
+        .unwrap();
+        for st in [&state_b, &state_a] {
+            sync_run_now_with_factory(st, None, |_| {
+                let m = Arc::clone(&shared);
+                async move { Ok(Box::new(ArcMockAdapter(m)) as Box<dyn SyncReplicaAdapter>) }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            settings::load(&dir_b.join(SETTINGS_FILE_NAME))
+                .file
+                .values
+                .transfer_history_retention_days,
+            60
+        );
+        assert_eq!(
+            settings::load(&dir_a.join(SETTINGS_FILE_NAME))
+                .file
+                .values
+                .transfer_history_retention_days,
+            60
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn phase2b_s3_test_connection_saved_clear_session_token_override() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_tok = Arc::new(AtomicBool::new(false));
+        let saw_sigv4 = Arc::new(AtomicBool::new(false));
+        let saw_tok_srv = Arc::clone(&saw_tok);
+        let saw_sigv4_srv = Arc::clone(&saw_sigv4);
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("authorization: aws4-hmac-sha256 ") {
+                    saw_sigv4_srv.store(true, Ordering::Release);
+                }
+                if req.contains("x-amz-security-token") {
+                    saw_tok_srv.store(true, Ordering::Release);
+                }
+                let resp = if req.contains("space.enc") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = temp_dir("p2b-s3-saved-clear-tok");
+        let state = AppState::init(&dir).unwrap();
+        let saved = sync_replica_upsert_impl(
+            &state,
+            SyncReplicaUpsertRequestDto {
+                id: None,
+                display_name: String::from("S3Saved"),
+                kind: ReplicaKind::S3,
+                enabled: true,
+                endpoint_url: format!("http://127.0.0.1:{}", addr.port()),
+                path_prefix: String::new(),
+                auth_mode: ReplicaAuthMode::None,
+                allow_insecure_http_loopback: true,
+                username: None,
+                password: None,
+                region: Some(String::from("us-east-1")),
+                bucket: Some(String::from("test-bucket")),
+                path_style: Some(true),
+                access_key_id: Some(String::from("AKIATEST")),
+                secret_access_key: Some(String::from("SECRETTEST")),
+                session_token: Some(String::from("OLD_STS_TOK")),
+                clear_session_token: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(saved.has_session_token);
+
+        let probe = sync_replica_test_connection_impl(
+            &state,
+            SyncReplicaTestRequestDto {
+                replica_id: Some(saved.id.clone()),
+                kind: None,
+                endpoint_url: None,
+                path_prefix: None,
+                auth_mode: None,
+                allow_insecure_http_loopback: None,
+                username: None,
+                password: None,
+                region: None,
+                bucket: None,
+                path_style: None,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+                clear_session_token: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(probe.reachable, "expected reachable: {probe:?}");
+        assert!(saw_sigv4.load(Ordering::Acquire));
+        assert!(
+            !saw_tok.load(Ordering::Acquire),
+            "clear_session_token=true on saved non-inline test must NOT send x-amz-security-token"
+        );
+
+        // Disk config must remain untouched!
+        let persisted = sync_replicas_list_impl(&state).await.unwrap();
+        assert!(persisted.replicas[0].has_session_token);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -16,18 +16,17 @@
 //!   与未知/自定义 `Event::GeneralRef`；`<D:href>` 解码防双重编码、`%2f`/`%5c`/`%00`/`\`/`..`/`.`/禁用字符并强校验空间前缀。
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use percent_encoding::percent_decode_str;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use reqwest::header::{self, HeaderMap, HeaderValue};
-use reqwest::{Client, Method, Response, StatusCode, Url, redirect};
+use reqwest::{Client, Method, Response, StatusCode, Url};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -35,6 +34,21 @@ use zeroize::Zeroizing;
 
 use crate::fs_guard;
 use crate::sync::crypto::MAX_DEV_MANIFEST_BYTES;
+use crate::sync::http_client::{
+    append_encoded_segments, build_hardened_client, extract_etag, has_dangerous_encoded_sequence,
+    hex_lower, map_http_status, map_reqwest_error, read_body_bounded, resolve_allowed_general_ref,
+    url_origin, validate_rel_path, xml_local_name,
+};
+#[cfg(test)]
+use crate::sync::http_client::is_allowed_loopback_host;
+pub use crate::sync::http_client::{
+    CONNECT_TIMEOUT_SECS as WEBDAV_CONNECT_TIMEOUT_SECS, MAX_RECORD_ENVELOPE_BYTES,
+    MAX_REDIRECTS as WEBDAV_MAX_REDIRECTS, MAX_RETRY_AFTER_SECS,
+    MAX_XML_BYTES as MAX_PROPFIND_XML_BYTES, MAX_XML_DEPTH as MAX_PROPFIND_XML_DEPTH,
+    MAX_XML_NODES as MAX_PROPFIND_XML_NODES, PROBE_TIMEOUT_SECS as WEBDAV_PROBE_TIMEOUT_SECS,
+    REQUEST_TIMEOUT_SECS as WEBDAV_REQUEST_TIMEOUT_SECS, ensure_rustls_ring_provider,
+    normalize_path_prefix, parse_retry_after_secs, validate_endpoint_url,
+};
 use crate::sync::model::{DeviceId, MAX_MAN_ENVELOPE_BYTES, RecordKind};
 use crate::sync::replicas::{ReplicaAuthMode, ReplicaCredentials, compute_replica_fingerprint};
 use crate::sync::scheduler::{
@@ -42,50 +56,10 @@ use crate::sync::scheduler::{
     SyncAdapterError, SyncReplicaAdapter,
 };
 
-/// 连接超时（秒）。
-pub const WEBDAV_CONNECT_TIMEOUT_SECS: u64 = 10;
-/// 单请求超时（秒）。
-pub const WEBDAV_REQUEST_TIMEOUT_SECS: u64 = 30;
-/// `test_connection` 总超时（秒）。
-pub const WEBDAV_PROBE_TIMEOUT_SECS: u64 = 15;
-/// 手工重定向最大跳数。
-pub const WEBDAV_MAX_REDIRECTS: usize = 3;
 /// `WWW-Authenticate` 响应头长度硬上限（4 KiB）。
 pub const MAX_WWW_AUTH_HEADER_BYTES: usize = 4 * 1024;
 /// `WWW-Authenticate` 参数个数硬上限。
 pub const MAX_WWW_AUTH_PARAMS: usize = 16;
-/// `Retry-After` 最大截断秒数。
-pub const MAX_RETRY_AFTER_SECS: u64 = 300;
-/// `PROPFIND` XML 响应体硬上限（4 MiB）。
-pub const MAX_PROPFIND_XML_BYTES: usize = 4 * 1024 * 1024;
-/// `PROPFIND` XML 最大节点数。
-pub const MAX_PROPFIND_XML_NODES: usize = 50_000;
-/// `PROPFIND` XML 最大嵌套深度。
-pub const MAX_PROPFIND_XML_DEPTH: usize = 16;
-/// `TKREC1\0\0` 记录密文硬上限（16 MiB）。
-pub const MAX_RECORD_ENVELOPE_BYTES: usize = 16 * 1024 * 1024;
-
-/// RFC 3986 路径段安全编码集（保留 unreserved 字符）。
-const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'#')
-    .add(b'%')
-    .add(b'<')
-    .add(b'>')
-    .add(b'?')
-    .add(b'`')
-    .add(b'{')
-    .add(b'}')
-    .add(b'/')
-    .add(b'\\')
-    .add(b':')
-    .add(b'@');
-
-/// 幂等安装 `rustls` `ring` CryptoProvider（`reqwest` `rustls-no-provider` 必需）。
-pub fn ensure_rustls_ring_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
 
 /// WebDAV 适配器构建参数（秘密字段以 `Zeroizing` 包裹且 `Debug` 脱敏）。
 #[derive(Clone)]
@@ -111,115 +85,6 @@ impl std::fmt::Debug for WebDavAdapterConfig {
     }
 }
 
-/// 剥离 IPv6 方括号与 FQDN 尾部点号，用于严格回环主机白名单判定。
-fn normalize_host_for_policy(host: &str) -> String {
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    unbracketed.trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// 判断归一化主机是否属于允许的本机回环白名单。
-fn is_allowed_loopback_host(normalized_host: &str) -> bool {
-    matches!(normalized_host, "127.0.0.1" | "::1" | "localhost")
-}
-
-/// 归一化并严格校验用户路径前缀（拒绝 `..`/`.`/空段/`\`/`%`/控制与 Bidi 字符）。
-pub fn normalize_path_prefix(raw: &str) -> Result<String, SyncAdapterError> {
-    if raw.is_empty() {
-        return Ok(String::new());
-    }
-    if fs_guard::has_forbidden_path_chars(raw) || raw.contains('\\') || raw.contains('%') {
-        return Err(SyncAdapterError::Unsupported);
-    }
-    let trimmed = raw.trim_matches('/');
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    let mut parts = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') {
-            return Err(SyncAdapterError::Unsupported);
-        }
-        parts.push(seg);
-    }
-    Ok(parts.join("/"))
-}
-
-/// 解析与校验 WebDAV endpoint URL，返回 `(base_url, normalized_host, is_loopback_http)`。
-pub fn validate_endpoint_url(
-    raw_url: &str,
-    allow_insecure_http_loopback: bool,
-) -> Result<(Url, String, bool), SyncAdapterError> {
-    if raw_url.trim().is_empty() || raw_url.chars().any(|c| c.is_ascii_control()) {
-        return Err(SyncAdapterError::Unsupported);
-    }
-    let url = Url::parse(raw_url.trim()).map_err(|_| SyncAdapterError::Unsupported)?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(SyncAdapterError::Unsupported);
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(SyncAdapterError::Unsupported);
-    }
-    let host_raw = url.host_str().ok_or(SyncAdapterError::Unsupported)?;
-    if host_raw.is_empty() {
-        return Err(SyncAdapterError::Unsupported);
-    }
-    let normalized_host = normalize_host_for_policy(host_raw);
-    if normalized_host == "0.0.0.0" {
-        return Err(SyncAdapterError::Unsupported);
-    }
-    match url.scheme() {
-        "https" => Ok((url, normalized_host, false)),
-        "http" => {
-            if !allow_insecure_http_loopback || !is_allowed_loopback_host(&normalized_host) {
-                return Err(SyncAdapterError::Tls);
-            }
-            Ok((url, normalized_host, true))
-        }
-        _ => Err(SyncAdapterError::Unsupported),
-    }
-}
-
-/// 提取 URL 的规范源元组 `(scheme, normalized_host, effective_port)`。
-fn url_origin(url: &Url) -> Option<(String, String, u16)> {
-    let host = normalize_host_for_policy(url.host_str()?);
-    let port = url.port_or_known_default()?;
-    Some((url.scheme().to_ascii_lowercase(), host, port))
-}
-
-/// 将 `host`（如 `localhost` / `localhost.`）解析并验证全部返回 IP 均满足 `is_loopback()`。
-async fn resolve_verified_loopback_addrs(
-    clean_host: &str,
-    port: u16,
-) -> Result<Vec<SocketAddr>, SyncAdapterError> {
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        if !ip.is_loopback() {
-            return Err(SyncAdapterError::Tls);
-        }
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    let lookup = tokio::net::lookup_host((clean_host, port))
-        .await
-        .map_err(|_| SyncAdapterError::Network)?;
-    let addrs: Vec<SocketAddr> = lookup.collect();
-    if addrs.is_empty() {
-        return Err(SyncAdapterError::Network);
-    }
-    if !addrs.iter().all(|a| a.ip().is_loopback()) {
-        return Err(SyncAdapterError::Tls);
-    }
-    Ok(addrs)
-}
-
-/// 解析 `Retry-After` 响应头（仅接受非负整数秒，截断上限 `300s`）。
-pub fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
-    let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
-    let secs = raw.parse::<u64>().ok()?;
-    Some(secs.min(MAX_RETRY_AFTER_SECS))
-}
-
 /// RFC 7616 Digest Auth 挑战结构体（已做长度、控制字符、重复参数校验）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DigestChallenge {
@@ -229,15 +94,6 @@ pub struct DigestChallenge {
     pub qop: Option<String>,
     pub opaque: Option<String>,
     pub stale: bool,
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }
 
 /// 严格解析单条 `WWW-Authenticate: Digest ...` 挑战头。
@@ -513,15 +369,6 @@ fn build_basic_authorization(username: &str, password: &str) -> Result<Zeroizing
     Ok(Zeroizing::new(format!("Basic {}", *encoded)))
 }
 
-/// 检查原始或解码文本中是否存在禁止的百分比双重编码/穿越序列。
-fn has_dangerous_encoded_sequence(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("%2f")
-        || lower.contains("%5c")
-        || lower.contains("%00")
-        || lower.contains('\\')
-}
-
 /// 解码并严格校验 `<D:href>` 或重定向 `Location`，断言落在 `space_root_path` 前缀内。
 pub fn validate_and_resolve_href(
     raw_href: &str,
@@ -612,38 +459,6 @@ pub fn validate_and_resolve_href(
     Ok(normalized_decoded[root_prefix.len()..].to_string())
 }
 
-/// 严格校验 XML `GeneralRef`（仅允许 5 个标准预定义实体及合法非空数字字符引用）。
-fn resolve_allowed_general_ref(ent: &quick_xml::events::BytesRef<'_>) -> Result<String, SyncAdapterError> {
-    let raw: &str = ent.as_ref();
-    match raw {
-        "lt" => Ok(String::from("<")),
-        "gt" => Ok(String::from(">")),
-        "amp" => Ok(String::from("&")),
-        "quot" => Ok(String::from("\"")),
-        "apos" => Ok(String::from("'")),
-        _ if ent.is_char_ref() => {
-            let ch = ent
-                .resolve_char_ref()
-                .map_err(|_| SyncAdapterError::Corrupt)?
-                .ok_or(SyncAdapterError::Corrupt)?;
-            // 仅允许 XML 1.0 合法字符（拒绝 NUL 及除 \t / \r / \n 外的控制字符）。
-            let code = ch as u32;
-            if code == 0 || (code < 0x20 && !matches!(ch, '\t' | '\r' | '\n')) {
-                return Err(SyncAdapterError::Corrupt);
-            }
-            Ok(ch.to_string())
-        }
-        _ => Err(SyncAdapterError::Corrupt),
-    }
-}
-
-fn xml_local_name(raw_name: &str) -> &str {
-    match raw_name.rfind(':') {
-        Some(pos) => &raw_name[pos + 1..],
-        None => raw_name,
-    }
-}
-
 /// 使用 `quick-xml 0.42` 严格流式解析 `PROPFIND` 响应体，返回空间内相对路径列表。
 pub fn parse_propfind_hrefs(
     xml_bytes: &[u8],
@@ -720,93 +535,6 @@ pub fn parse_propfind_hrefs(
         buf.clear();
     }
     Ok(results)
-}
-
-/// 流式限流读取响应体（严禁信任 `Content-Length`）。
-async fn read_body_bounded(
-    mut response: Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, SyncAdapterError> {
-    let mut out = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| SyncAdapterError::Network)? {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(SyncAdapterError::Corrupt);
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
-
-fn map_reqwest_error(err: &reqwest::Error) -> SyncAdapterError {
-    if err.is_builder() {
-        return SyncAdapterError::Tls;
-    }
-    let msg = err.to_string().to_ascii_lowercase();
-    if msg.contains("certificate")
-        || msg.contains("tls")
-        || msg.contains("ssl")
-        || msg.contains("handshake")
-        || msg.contains("invalid peer")
-    {
-        SyncAdapterError::Tls
-    } else {
-        SyncAdapterError::Network
-    }
-}
-
-fn map_http_status(status: StatusCode) -> SyncAdapterError {
-    match status.as_u16() {
-        401 => SyncAdapterError::Auth,
-        403 => SyncAdapterError::Permission,
-        404 => SyncAdapterError::NotFound,
-        409 | 412 => SyncAdapterError::Conflict,
-        429 | 503 => SyncAdapterError::RateLimited,
-        _ => SyncAdapterError::Network,
-    }
-}
-
-fn extract_etag(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7F))
-}
-
-/// 校验对象相对路径无穿越/空段/禁用字符。
-fn validate_rel_path(rel_path: &str) -> Result<Vec<&str>, SyncAdapterError> {
-    if rel_path.is_empty()
-        || rel_path.starts_with('/')
-        || rel_path.contains('\\')
-        || rel_path.contains('\0')
-        || has_dangerous_encoded_sequence(rel_path)
-        || fs_guard::has_forbidden_path_chars(rel_path)
-    {
-        return Err(SyncAdapterError::Corrupt);
-    }
-    let mut segs = Vec::new();
-    for seg in rel_path.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(SyncAdapterError::Corrupt);
-        }
-        segs.push(seg);
-    }
-    Ok(segs)
-}
-
-fn append_encoded_segments(base: &Url, segments: &[&str], trailing_slash: bool) -> Result<Url, SyncAdapterError> {
-    let mut path = base.path().trim_end_matches('/').to_string();
-    for seg in segments {
-        path.push('/');
-        let encoded = utf8_percent_encode(seg, PATH_SEGMENT_ENCODE_SET).to_string();
-        path.push_str(&encoded);
-    }
-    if trailing_slash {
-        path.push('/');
-    }
-    let mut url = base.clone();
-    url.set_path(&path);
-    Ok(url)
 }
 
 fn request_uri_for_digest(url: &Url) -> String {
@@ -908,26 +636,7 @@ impl WebDavAdapter {
         is_loopback_http: bool,
         request_timeout: Duration,
     ) -> Result<Client, SyncAdapterError> {
-        ensure_rustls_ring_provider();
-        let mut builder = Client::builder()
-            .redirect(redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(WEBDAV_CONNECT_TIMEOUT_SECS))
-            .timeout(request_timeout);
-
-        if is_loopback_http {
-            // 防止系统代理劫持本机回环明文 HTTP 请求。
-            builder = builder.no_proxy();
-            let port = base_url
-                .port_or_known_default()
-                .ok_or(SyncAdapterError::Unsupported)?;
-            let addrs = resolve_verified_loopback_addrs(clean_host, port).await?;
-            // 传与 `url.host_str()` 完全一致的归一化主机名以匹配 `dns_overrides`。
-            if let Some(host_str) = base_url.host_str() {
-                builder = builder.resolve_to_addrs(host_str, &addrs);
-            }
-        }
-
-        builder.build().map_err(|e| map_reqwest_error(&e))
+        build_hardened_client(base_url, clean_host, is_loopback_http, request_timeout).await
     }
 
     /// 供测试或诊断验证条件写是否已自动降级。

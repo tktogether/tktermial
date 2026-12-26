@@ -6544,7 +6544,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--dim-strong);
 }
 
-/* —— Phase 2a：云端同步副本（WebDAV） —— */
+/* —— Phase 2a / 2b：云端同步副本（WebDAV / S3） —— */
 .sync-status-badge {
   display: inline-flex;
   align-items: center;
@@ -6674,4 +6674,13 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .sync-select {
   min-width: 180px;
+}
+.sync-subpanel .input:disabled {
+  background: var(--disabled-surface);
+  border-color: var(--line);
+  color: var(--disabled-text);
+  cursor: default;
+}
+.sync-check-row input[type='checkbox']:disabled {
+  cursor: default;
 }

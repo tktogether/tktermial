@@ -21,6 +21,7 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 # 两者均已由 russh (features = ["ring", "rsa"]) 锁定在 Cargo.lock，零新下载、零新锁文件包。
 data-encoding = "2.11"
 hkdf = "0.13"
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 log = "0.4"
 # Phase 2a：仅用于 RFC 7616 HTTP Digest Auth MD5/MD5-sess 兼容；严禁进入 content_hash/签名/完整性路径。
 md5 = "0.8"

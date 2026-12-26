@@ -1,11 +1,13 @@
-//! Phase 2a 设置页「云端同步副本（WebDAV）」面板组件（嵌入 `SyncAndBackupSection`）。
+//! Phase 2a / 2b 设置页「云端同步副本（WebDAV / S3）」面板组件（嵌入 `SyncAndBackupSection`）。
 //!
 //! 关键安全与交互约束：
-//! - 脱敏展示：`displayName`、`endpointUrl`、`pathPrefix`、`authMode`、`hasCredentials`、
-//!   `fingerprint`、`lastSyncAtUnixMs`、`lastErrorCode`、启用开关（`settings-switch-input`），永不回显密码；
-//! - 添加/编辑表单：`authMode=none` 隐藏/禁用账号密码并提示清除已保存凭据；编辑留空保持凭据不变；
-//!   半填单边字段即时校验；显式 `.checkbox-item` 开关控制回环明文 HTTP；
-//! - 锁屏 / 退出 / 保存 / 取消 / 卸载立即清空内存密码草稿与输入节点；
+//! - 脱敏展示：`kind` 徽章、`displayName`、`endpointUrl`、`pathPrefix`、`bucket`/`region`/`pathStyle`、
+//!   `authMode`、`hasCredentials`/`hasSessionToken`、`fingerprint`、`lastSyncAtUnixMs`、`lastErrorCode`、
+//!   启用开关（`settings-switch-input`），永不回显密码或 AK/SK/Session Token；
+//! - 添加/编辑表单：新增支持切换 `WebDAV` / `S3 兼容`（编辑态锁定类型）；WebDAV `authMode=none` 隐藏/禁用账号密码并提示清除；
+//!   S3 支持回环 HTTP 自动强制 `pathStyle=true`、含 `.` bucket TLS 通配证书提示、`clearSessionToken` 互斥清空、
+//!   四要素（origin / bucket / region / pathStyle）变更留空 AK/SK 阻断保存与探测；
+//! - 锁屏 / 退出 / 保存 / 取消 / 切换类型 / 勾选清除 token / 卸载立即清空内存敏感草稿与 DOM 输入节点；
 //! - 只读探测「测试连接」、应用内删除确认（明确提示仅删本机配置不删云端密文）、零原生弹窗；
 //! - 7 态调度徽章（`partial_success` 绝不显示「已同步」）、摘要计数、显式告警横幅；
 //! - `sync_replicas.json` 损坏态 `RESET`/`重置` 备份重置并展示 `backupFile` + 打开数据目录按钮；
@@ -193,6 +195,57 @@ function isLoopbackHttpUrl(raw: string): boolean {
   }
 }
 
+function isIpLiteralHost(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    const host = u.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
+    if (host.includes(':')) return true
+    return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)
+  } catch {
+    return false
+  }
+}
+
+function hasNonRootPath(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    return u.pathname.length > 0 && u.pathname !== '/'
+  } catch {
+    return false
+  }
+}
+
+function isValidS3Region(raw: string): boolean {
+  if (raw.length === 0 || raw.length > 64) return false
+  return /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,62}[a-zA-Z0-9])?$/.test(raw)
+}
+
+function isValidS3Bucket(raw: string, pathStyle: boolean): boolean {
+  if (raw.length < 3 || raw.length > 63) return false
+  if (/[\\/%?# :]/.test(raw) || raw.includes('..')) return false
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return false
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(raw)) return false
+  if (pathStyle) {
+    return /^[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$/.test(raw)
+  }
+  if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(raw)) return false
+  if (raw.includes('-.') || raw.includes('.-')) return false
+  for (const label of raw.split('.')) {
+    if (label.length === 0 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) {
+      return false
+    }
+  }
+  return true
+}
+
+function formatAuthSchemeLabel(scheme: string): string {
+  if (scheme.toLowerCase() === 'sigv4') return 'SigV4'
+  return scheme.toUpperCase()
+}
+
 function CapabilityTags({
   caps,
   testIdPrefix,
@@ -213,12 +266,15 @@ function CapabilityTags({
       {caps.supports_etag && (
         <span className="sync-badge">{t('syncBackup.replicaCapEtag')}</span>
       )}
+      {caps.supports_pagination && (
+        <span className="sync-badge">{t('syncBackup.replicaCapPagination')}</span>
+      )}
       {caps.supports_directory_listing && (
         <span className="sync-badge">{t('syncBackup.replicaCapDirListing')}</span>
       )}
       {caps.auth_schemes.map((scheme) => (
         <span key={scheme} className="sync-badge sync-mono">
-          {scheme.toUpperCase()}
+          {formatAuthSchemeLabel(scheme)}
         </span>
       ))}
     </div>
@@ -279,23 +335,38 @@ export default function WebDavReplicasPanel({
 
   // —— 添加 / 编辑表单草稿（敏感草稿严禁持久化，锁屏/保存/取消/卸载即清零） ——
   const [formOpen, setFormOpen] = useState(false)
+  const [formKind, setFormKind] = useState<'web_dav' | 's3'>('web_dav')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingEnabled, setEditingEnabled] = useState(true)
   const [editingOrigin, setEditingOrigin] = useState<string | null>(null)
+  const [editingBucket, setEditingBucket] = useState('')
+  const [editingRegion, setEditingRegion] = useState('')
+  const [editingPathStyle, setEditingPathStyle] = useState(false)
   const [editingHasCreds, setEditingHasCreds] = useState(false)
+  const [editingHasSessionToken, setEditingHasSessionToken] = useState(false)
   const [displayName, setDisplayName] = useState('')
   const [endpointUrl, setEndpointUrl] = useState('')
   const [pathPrefix, setPathPrefix] = useState('')
   const [authMode, setAuthMode] = useState<ReplicaAuthMode>('auto')
   const [allowLoopback, setAllowLoopback] = useState(false)
+  const [region, setRegion] = useState('')
+  const [bucket, setBucket] = useState('')
+  const [pathStyle, setPathStyle] = useState(false)
   const [usernameDraft, setUsernameDraft] = useState('')
   const [passwordDraft, setPasswordDraft] = useState('')
+  const [accessKeyIdDraft, setAccessKeyIdDraft] = useState('')
+  const [secretAccessKeyDraft, setSecretAccessKeyDraft] = useState('')
+  const [sessionTokenDraft, setSessionTokenDraft] = useState('')
+  const [clearSessionToken, setClearSessionToken] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [formTesting, setFormTesting] = useState(false)
   const [formProbe, setFormProbe] = useState<SyncReplicaProbeDto | null>(null)
 
   const passwordInputRef = useRef<HTMLInputElement>(null)
   const usernameInputRef = useRef<HTMLInputElement>(null)
+  const accessKeyIdInputRef = useRef<HTMLInputElement>(null)
+  const secretAccessKeyInputRef = useRef<HTMLInputElement>(null)
+  const sessionTokenInputRef = useRef<HTMLInputElement>(null)
   const mountedRef = useRef(true)
 
   // —— 列表中单副本探测结果 ——
@@ -311,22 +382,37 @@ export default function WebDavReplicasPanel({
   const wipeSensitiveInputs = useCallback((): void => {
     setUsernameDraft('')
     setPasswordDraft('')
+    setAccessKeyIdDraft('')
+    setSecretAccessKeyDraft('')
+    setSessionTokenDraft('')
     if (usernameInputRef.current !== null) usernameInputRef.current.value = ''
     if (passwordInputRef.current !== null) passwordInputRef.current.value = ''
+    if (accessKeyIdInputRef.current !== null) accessKeyIdInputRef.current.value = ''
+    if (secretAccessKeyInputRef.current !== null) secretAccessKeyInputRef.current.value = ''
+    if (sessionTokenInputRef.current !== null) sessionTokenInputRef.current.value = ''
   }, [])
 
   const resetAndCloseForm = useCallback((): void => {
     wipeSensitiveInputs()
     setFormOpen(false)
+    setFormKind('web_dav')
     setEditingId(null)
     setEditingEnabled(true)
     setEditingOrigin(null)
+    setEditingBucket('')
+    setEditingRegion('')
+    setEditingPathStyle(false)
     setEditingHasCreds(false)
+    setEditingHasSessionToken(false)
     setDisplayName('')
     setEndpointUrl('')
     setPathPrefix('')
     setAuthMode('auto')
     setAllowLoopback(false)
+    setRegion('')
+    setBucket('')
+    setPathStyle(false)
+    setClearSessionToken(false)
     setFormError(null)
     setFormTesting(false)
     setFormProbe(null)
@@ -371,15 +457,39 @@ export default function WebDavReplicasPanel({
     }
   }, [])
 
-  // 表单关闭 / 切换为无认证 / 组件卸载时，在 layout cleanup 中清空已捕获的 DOM 输入节点值
+  // Effect 1：仅在表单关闭 / 切换类型 / 组件卸载时，在 layout cleanup 中清空已捕获的全部 5 个 DOM 输入节点值
   useLayoutEffect(() => {
     const userEl = usernameInputRef.current
     const pwEl = passwordInputRef.current
+    const akEl = accessKeyIdInputRef.current
+    const skEl = secretAccessKeyInputRef.current
+    const tokEl = sessionTokenInputRef.current
     return () => {
       if (userEl !== null) userEl.value = ''
       if (pwEl !== null) pwEl.value = ''
+      if (akEl !== null) akEl.value = ''
+      if (skEl !== null) skEl.value = ''
+      if (tokEl !== null) tokEl.value = ''
     }
-  }, [formOpen, authMode])
+  }, [formOpen, formKind])
+
+  // Effect 2：仅在勾选「清除临时 Session Token」时清空 sessionToken DOM，绝不误清 AK/SK
+  useLayoutEffect(() => {
+    const tokEl = sessionTokenInputRef.current
+    if (clearSessionToken && tokEl !== null) {
+      tokEl.value = ''
+    }
+  }, [clearSessionToken])
+
+  // Effect 3：仅在 authMode 切换为 none 时清空用户名/密码 DOM，绝不误清 auto/basic/digest 间切换时的输入
+  useLayoutEffect(() => {
+    const userEl = usernameInputRef.current
+    const pwEl = passwordInputRef.current
+    if (authMode === 'none') {
+      if (userEl !== null) userEl.value = ''
+      if (pwEl !== null) pwEl.value = ''
+    }
+  }, [authMode])
 
   const refreshReplicas = useCallback(async (): Promise<void> => {
     if (!isMainWindowSyncAllowed()) return
@@ -437,18 +547,49 @@ export default function WebDavReplicasPanel({
     }
   }
 
+  const forcePathStyle = formKind === 's3' && allowLoopback
+  const effectivePathStyle = forcePathStyle ? true : pathStyle
+  const nextFormOrigin = normalizeEndpointOrigin(endpointUrl)
+  const isS3ScopeChanged =
+    editingId !== null &&
+    formKind === 's3' &&
+    (editingOrigin === null ||
+      nextFormOrigin === null ||
+      nextFormOrigin !== editingOrigin ||
+      bucket.trim() !== editingBucket ||
+      region.trim().toLowerCase() !== editingRegion.toLowerCase() ||
+      effectivePathStyle !== editingPathStyle)
+  const showS3ScopeChangedHint =
+    editingId !== null &&
+    formKind === 's3' &&
+    editingHasCreds &&
+    isS3ScopeChanged &&
+    accessKeyIdDraft.trim().length === 0 &&
+    secretAccessKeyDraft.trim().length === 0
+  const showFormBucketDotWarning =
+    formKind === 's3' && !effectivePathStyle && bucket.trim().includes('.')
+
   const openAddForm = (): void => {
     if (!canMutateReplicas || panelBusy || isRunning) return
     wipeSensitiveInputs()
+    setFormKind('web_dav')
     setEditingId(null)
     setEditingEnabled(true)
     setEditingOrigin(null)
+    setEditingBucket('')
+    setEditingRegion('')
+    setEditingPathStyle(false)
     setEditingHasCreds(false)
+    setEditingHasSessionToken(false)
     setDisplayName('')
     setEndpointUrl('')
     setPathPrefix('')
     setAuthMode('auto')
     setAllowLoopback(false)
+    setRegion('')
+    setBucket('')
+    setPathStyle(false)
+    setClearSessionToken(false)
     setFormError(null)
     setFormProbe(null)
     setFormOpen(true)
@@ -456,16 +597,26 @@ export default function WebDavReplicasPanel({
 
   const openEditForm = (replica: SyncReplicaDto): void => {
     if (!canMutateReplicas || panelBusy || isRunning) return
+    if (replica.kind !== 'web_dav' && replica.kind !== 's3') return
     wipeSensitiveInputs()
+    setFormKind(replica.kind)
     setEditingId(replica.id)
     setEditingEnabled(replica.enabled)
     setEditingOrigin(normalizeEndpointOrigin(replica.endpointUrl))
+    setEditingBucket(replica.bucket ?? '')
+    setEditingRegion((replica.region ?? '').toLowerCase())
+    setEditingPathStyle(replica.pathStyle)
     setEditingHasCreds(replica.hasCredentials)
+    setEditingHasSessionToken(replica.hasSessionToken)
     setDisplayName(replica.displayName)
     setEndpointUrl(replica.endpointUrl)
     setPathPrefix(replica.pathPrefix)
     setAuthMode(replica.authMode)
     setAllowLoopback(replica.allowInsecureHttpLoopback)
+    setRegion(replica.region ?? '')
+    setBucket(replica.bucket ?? '')
+    setPathStyle(replica.pathStyle)
+    setClearSessionToken(false)
     setFormError(null)
     setFormProbe(null)
     setFormOpen(true)
@@ -495,11 +646,63 @@ export default function WebDavReplicasPanel({
     return null
   }
 
+  const validateS3ConfigAndCreds = (requireFullForNew: boolean): string | null => {
+    const trimmedEp = endpointUrl.trim()
+    if (trimmedEp.startsWith('http://') && allowLoopback && isLoopbackHttpUrl(trimmedEp)) {
+      if (!effectivePathStyle) {
+        return t('syncBackup.replicaS3ValLoopbackPathStyle')
+      }
+    }
+    if (!effectivePathStyle) {
+      if (isIpLiteralHost(trimmedEp)) {
+        return t('syncBackup.replicaS3ValVirtualHostIp')
+      }
+      if (hasNonRootPath(trimmedEp)) {
+        return t('syncBackup.replicaS3ValVirtualHostBasePath')
+      }
+    }
+    const trimmedRegion = region.trim()
+    if (trimmedRegion.length === 0) {
+      return t('syncBackup.replicaS3ValRegionRequired')
+    }
+    if (!isValidS3Region(trimmedRegion)) {
+      return t('syncBackup.replicaS3ValRegionInvalid')
+    }
+    const trimmedBucket = bucket.trim()
+    if (trimmedBucket.length === 0) {
+      return t('syncBackup.replicaS3ValBucketRequired')
+    }
+    if (!isValidS3Bucket(trimmedBucket, effectivePathStyle)) {
+      return t('syncBackup.replicaS3ValBucketInvalid')
+    }
+    const ak = accessKeyIdDraft.trim()
+    const sk = secretAccessKeyDraft.trim()
+    const tok = sessionTokenDraft.trim()
+    if (clearSessionToken && tok.length > 0) {
+      return t('syncBackup.replicaS3ValTokenClearConflict')
+    }
+    if ((ak.length > 0) !== (sk.length > 0)) {
+      return t('syncBackup.replicaS3ValHalfCredentials')
+    }
+    if (editingId !== null && editingHasCreds && ak.length === 0 && sk.length === 0) {
+      if (isS3ScopeChanged) {
+        return t('syncBackup.replicaS3ValScopeChangedCreds')
+      }
+    }
+    const willHaveCreds =
+      (ak.length > 0 && sk.length > 0) || (editingId !== null && editingHasCreds)
+    if (requireFullForNew && !willHaveCreds) {
+      return t('syncBackup.replicaS3ValCredsRequired')
+    }
+    return null
+  }
+
   const validateEndpointInput = (): string | null => {
     const trimmed = endpointUrl.trim()
     if (trimmed.length === 0) return t('syncBackup.replicaValEndpointRequired')
-    if (trimmed.startsWith('https://')) return null
-    if (trimmed.startsWith('http://') && allowLoopback && isLoopbackHttpUrl(trimmed)) {
+    const lower = trimmed.toLowerCase()
+    if (lower.startsWith('https://')) return null
+    if (lower.startsWith('http://') && allowLoopback && isLoopbackHttpUrl(trimmed)) {
       return null
     }
     return t('syncBackup.replicaValEndpointScheme')
@@ -520,6 +723,54 @@ export default function WebDavReplicasPanel({
       setFormError(epErr)
       return
     }
+
+    const startEpoch = useSyncStore.getState().lockEpoch
+    if (formKind === 's3') {
+      const s3Err = validateS3ConfigAndCreds(true)
+      if (s3Err !== null) {
+        setFormError(s3Err)
+        return
+      }
+      const ak = accessKeyIdDraft.trim()
+      const sk = secretAccessKeyDraft.trim()
+      const tok = sessionTokenDraft.trim()
+      const shouldClearToken = editingId !== null && editingHasSessionToken && clearSessionToken
+      setPanelBusy(true)
+      try {
+        await syncReplicaUpsert({
+          id: editingId,
+          displayName: displayName.trim(),
+          kind: 's3',
+          enabled: editingId === null ? true : editingEnabled,
+          endpointUrl: endpointUrl.trim(),
+          pathPrefix: pathPrefix.trim(),
+          authMode: 'auto',
+          allowInsecureHttpLoopback: allowLoopback,
+          region: region.trim().toLowerCase(),
+          bucket: bucket.trim(),
+          pathStyle: effectivePathStyle,
+          accessKeyId: ak.length > 0 ? ak : null,
+          secretAccessKey: sk.length > 0 ? sk : null,
+          sessionToken: shouldClearToken ? null : tok.length > 0 ? tok : null,
+          clearSessionToken: shouldClearToken,
+        })
+        if (!isGuardValid(startEpoch) || !mountedRef.current) return
+        resetAndCloseForm()
+        setPanelNotice(t('syncBackup.replicaSavedNotice'))
+        await refreshReplicas()
+      } catch (error) {
+        if (!isGuardValid(startEpoch) || !mountedRef.current) return
+        if (!isAppLockedError(error)) {
+          setFormError(t(syncErrorMessageKey(parseSyncIpcError(error).code)))
+        }
+      } finally {
+        if (isGuardValid(startEpoch) && mountedRef.current) {
+          setPanelBusy(false)
+        }
+      }
+      return
+    }
+
     const credErr = validateCredentialsInput(true)
     if (credErr !== null) {
       setFormError(credErr)
@@ -528,7 +779,6 @@ export default function WebDavReplicasPanel({
 
     const u = authMode === 'none' ? '' : usernameDraft.trim()
     const p = authMode === 'none' ? '' : passwordDraft
-    const startEpoch = useSyncStore.getState().lockEpoch
     setPanelBusy(true)
     try {
       await syncReplicaUpsert({
@@ -568,6 +818,49 @@ export default function WebDavReplicasPanel({
       setFormError(epErr)
       return
     }
+
+    const startEpoch = useSyncStore.getState().lockEpoch
+    if (formKind === 's3') {
+      const s3Err = validateS3ConfigAndCreds(true)
+      if (s3Err !== null) {
+        setFormError(s3Err)
+        return
+      }
+      const ak = accessKeyIdDraft.trim()
+      const sk = secretAccessKeyDraft.trim()
+      const tok = sessionTokenDraft.trim()
+      const shouldClearToken = editingId !== null && editingHasSessionToken && clearSessionToken
+      setFormTesting(true)
+      try {
+        const res = await syncReplicaTestConnection({
+          replicaId: editingId,
+          kind: 's3',
+          endpointUrl: endpointUrl.trim(),
+          pathPrefix: pathPrefix.trim(),
+          allowInsecureHttpLoopback: allowLoopback,
+          region: region.trim().toLowerCase(),
+          bucket: bucket.trim(),
+          pathStyle: effectivePathStyle,
+          accessKeyId: ak.length > 0 ? ak : null,
+          secretAccessKey: sk.length > 0 ? sk : null,
+          sessionToken: shouldClearToken ? null : tok.length > 0 ? tok : null,
+          clearSessionToken: shouldClearToken,
+        })
+        if (!isGuardValid(startEpoch) || !mountedRef.current) return
+        setFormProbe(res)
+      } catch (error) {
+        if (!isGuardValid(startEpoch) || !mountedRef.current) return
+        if (!isAppLockedError(error)) {
+          setFormError(t(syncErrorMessageKey(parseSyncIpcError(error).code)))
+        }
+      } finally {
+        if (isGuardValid(startEpoch) && mountedRef.current) {
+          setFormTesting(false)
+        }
+      }
+      return
+    }
+
     const credErr = validateCredentialsInput(false)
     if (credErr !== null) {
       setFormError(credErr)
@@ -576,11 +869,11 @@ export default function WebDavReplicasPanel({
 
     const u = authMode === 'none' ? '' : usernameDraft.trim()
     const p = authMode === 'none' ? '' : passwordDraft
-    const startEpoch = useSyncStore.getState().lockEpoch
     setFormTesting(true)
     try {
       const res = await syncReplicaTestConnection({
         replicaId: editingId,
+        kind: 'web_dav',
         endpointUrl: endpointUrl.trim(),
         pathPrefix: pathPrefix.trim(),
         authMode,
@@ -1112,6 +1405,24 @@ export default function WebDavReplicasPanel({
                             ? t('syncBackup.replicaHasCredentials')
                             : t('syncBackup.replicaNoCredentials')}
                         </span>
+                        {replica.kind === 's3' && (
+                          <span
+                            className="sync-badge"
+                            data-testid={`sync-replica-path-style-${replica.id}`}
+                          >
+                            {replica.pathStyle
+                              ? t('syncBackup.replicaS3PathStyleBadge')
+                              : t('syncBackup.replicaS3VirtualHostBadge')}
+                          </span>
+                        )}
+                        {replica.kind === 's3' && replica.hasSessionToken && (
+                          <span
+                            className="sync-badge is-warn"
+                            data-testid={`sync-replica-session-token-${replica.id}`}
+                          >
+                            {t('syncBackup.replicaS3HasSessionToken')}
+                          </span>
+                        )}
                       </div>
                       <label className="settings-switch">
                         <input
@@ -1137,6 +1448,22 @@ export default function WebDavReplicasPanel({
                         <dt>{t('syncBackup.replicaEndpointLabel')}</dt>
                         <dd className="sync-mono">{replica.endpointUrl}</dd>
                       </div>
+                      {replica.kind === 's3' && replica.bucket !== null && (
+                        <div>
+                          <dt>{t('syncBackup.replicaS3BucketLabel')}</dt>
+                          <dd className="sync-mono" data-testid={`sync-replica-bucket-${replica.id}`}>
+                            {replica.bucket}
+                          </dd>
+                        </div>
+                      )}
+                      {replica.kind === 's3' && replica.region !== null && (
+                        <div>
+                          <dt>{t('syncBackup.replicaS3RegionLabel')}</dt>
+                          <dd className="sync-mono" data-testid={`sync-replica-region-${replica.id}`}>
+                            {replica.region}
+                          </dd>
+                        </div>
+                      )}
                       {replica.pathPrefix.length > 0 && (
                         <div>
                           <dt>{t('syncBackup.replicaPrefixLabel')}</dt>
@@ -1145,7 +1472,11 @@ export default function WebDavReplicasPanel({
                       )}
                       <div>
                         <dt>{t('syncBackup.replicaAuthLabel')}</dt>
-                        <dd>{t(authModeLabelKey(replica.authMode))}</dd>
+                        <dd>
+                          {replica.kind === 's3'
+                            ? t('syncBackup.replicaAuthSigV4')
+                            : t(authModeLabelKey(replica.authMode))}
+                        </dd>
                       </div>
                       <div>
                         <dt>{t('syncBackup.replicaFingerprintLabel')}</dt>
@@ -1156,6 +1487,17 @@ export default function WebDavReplicasPanel({
                         <dd>{syncTime ?? t('syncBackup.replicaNeverSynced')}</dd>
                       </div>
                     </dl>
+
+                    {replica.kind === 's3' &&
+                      !replica.pathStyle &&
+                      (replica.bucketContainsDot || (replica.bucket?.includes('.') ?? false)) && (
+                        <p
+                          className="sync-warning-text"
+                          data-testid={`sync-replica-bucket-dot-${replica.id}`}
+                        >
+                          {t('syncBackup.replicaS3BucketDotWarning')}
+                        </p>
+                      )}
 
                     {replica.lastCapabilities !== null && (
                       <CapabilityTags
@@ -1200,7 +1542,11 @@ export default function WebDavReplicasPanel({
                         type="button"
                         className="btn"
                         data-testid={`sync-replica-edit-${replica.id}`}
-                        disabled={panelBusy || isRunning}
+                        disabled={
+                          panelBusy ||
+                          isRunning ||
+                          (replica.kind !== 'web_dav' && replica.kind !== 's3')
+                        }
                         onClick={() => openEditForm(replica)}
                       >
                         {t('syncBackup.replicaEditButton')}
@@ -1258,6 +1604,29 @@ export default function WebDavReplicasPanel({
 
               <div className="sync-inline-fields">
                 <div className="field">
+                  <label className="field-label" htmlFor={`${idSeed}-rep-kind`}>
+                    {t('syncBackup.replicaKindLabel')}
+                  </label>
+                  <select
+                    id={`${idSeed}-rep-kind`}
+                    className="input sync-select"
+                    value={formKind}
+                    disabled={editingId !== null}
+                    data-testid="sync-replica-kind-select"
+                    onChange={(e) => {
+                      const nextKind = e.target.value as 'web_dav' | 's3'
+                      wipeSensitiveInputs()
+                      setFormKind(nextKind)
+                      setClearSessionToken(false)
+                      setFormError(null)
+                      setFormProbe(null)
+                    }}
+                  >
+                    <option value="web_dav">{t('syncBackup.replicaKindWebDav')}</option>
+                    <option value="s3">{t('syncBackup.replicaKindS3Option')}</option>
+                  </select>
+                </div>
+                <div className="field">
                   <label className="field-label" htmlFor={`${idSeed}-rep-name`}>
                     {t('syncBackup.replicaDisplayNameLabel')}
                   </label>
@@ -1271,6 +1640,14 @@ export default function WebDavReplicasPanel({
                     onChange={(e) => setDisplayName(e.target.value)}
                   />
                 </div>
+              </div>
+              {editingId !== null && (
+                <p className="settings-description" data-testid="sync-replica-kind-locked-hint">
+                  {t('syncBackup.replicaKindLockedHint')}
+                </p>
+              )}
+
+              {formKind === 'web_dav' && (
                 <div className="field">
                   <label className="field-label" htmlFor={`${idSeed}-rep-auth`}>
                     {t('syncBackup.replicaAuthLabel')}
@@ -1295,7 +1672,7 @@ export default function WebDavReplicasPanel({
                     <option value="none">{t('syncBackup.replicaAuthNone')}</option>
                   </select>
                 </div>
-              </div>
+              )}
 
               <div className="field">
                 <label className="field-label" htmlFor={`${idSeed}-rep-url`}>
@@ -1306,7 +1683,11 @@ export default function WebDavReplicasPanel({
                   className="input sync-mono"
                   type="url"
                   value={endpointUrl}
-                  placeholder={t('syncBackup.replicaEndpointPlaceholder')}
+                  placeholder={
+                    formKind === 's3'
+                      ? t('syncBackup.replicaS3EndpointPlaceholder')
+                      : t('syncBackup.replicaEndpointPlaceholder')
+                  }
                   data-testid="sync-replica-endpoint-input"
                   onChange={(e) => {
                     setEndpointUrl(e.target.value)
@@ -1314,6 +1695,45 @@ export default function WebDavReplicasPanel({
                   }}
                 />
               </div>
+
+              {formKind === 's3' && (
+                <div className="sync-inline-fields">
+                  <div className="field">
+                    <label className="field-label" htmlFor={`${idSeed}-rep-bucket`}>
+                      {t('syncBackup.replicaS3BucketLabel')}
+                    </label>
+                    <input
+                      id={`${idSeed}-rep-bucket`}
+                      className="input sync-mono"
+                      type="text"
+                      value={bucket}
+                      placeholder={t('syncBackup.replicaS3BucketPlaceholder')}
+                      data-testid="sync-replica-bucket-input"
+                      onChange={(e) => {
+                        setBucket(e.target.value)
+                        setFormError(null)
+                      }}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor={`${idSeed}-rep-region`}>
+                      {t('syncBackup.replicaS3RegionLabel')}
+                    </label>
+                    <input
+                      id={`${idSeed}-rep-region`}
+                      className="input sync-mono"
+                      type="text"
+                      value={region}
+                      placeholder={t('syncBackup.replicaS3RegionPlaceholder')}
+                      data-testid="sync-replica-region-input"
+                      onChange={(e) => {
+                        setRegion(e.target.value)
+                        setFormError(null)
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="field">
                 <label className="field-label" htmlFor={`${idSeed}-rep-prefix`}>
@@ -1330,13 +1750,49 @@ export default function WebDavReplicasPanel({
                 />
               </div>
 
+              {formKind === 's3' && (
+                <>
+                  <label className="checkbox-item sync-check-row">
+                    <input
+                      type="checkbox"
+                      checked={effectivePathStyle}
+                      disabled={forcePathStyle}
+                      data-testid="sync-replica-path-style-checkbox"
+                      onChange={(e) => {
+                        setPathStyle(e.target.checked)
+                        setFormError(null)
+                      }}
+                    />
+                    <span>{t('syncBackup.replicaS3PathStyleLabel')}</span>
+                  </label>
+                  {forcePathStyle && (
+                    <p
+                      className="settings-description"
+                      data-testid="sync-replica-path-style-forced-hint"
+                    >
+                      {t('syncBackup.replicaS3PathStyleForcedHint')}
+                    </p>
+                  )}
+                  {showFormBucketDotWarning && (
+                    <p
+                      className="sync-warning-text"
+                      role="note"
+                      data-testid="sync-replica-s3-bucket-dot-warning"
+                    >
+                      {t('syncBackup.replicaS3BucketDotWarning')}
+                    </p>
+                  )}
+                </>
+              )}
+
               <label className="checkbox-item sync-check-row">
                 <input
                   type="checkbox"
                   checked={allowLoopback}
                   data-testid="sync-replica-loopback-checkbox"
                   onChange={(e) => {
-                    setAllowLoopback(e.target.checked)
+                    const checked = e.target.checked
+                    setAllowLoopback(checked)
                     setFormError(null)
                   }}
                 />
@@ -1346,7 +1802,125 @@ export default function WebDavReplicasPanel({
                 {t('syncBackup.replicaAllowLoopbackHint')}
               </p>
 
-              {authMode === 'none' ? (
+              {formKind === 's3' ? (
+                <>
+                  <p className="settings-description">
+                    {t('syncBackup.replicaS3AuthSchemeHint')}
+                  </p>
+                  {editingId !== null && (
+                    <p className="settings-description" data-testid="sync-replica-creds-hint">
+                      {t('syncBackup.replicaS3CredentialsEditHint')}
+                    </p>
+                  )}
+                  {showS3ScopeChangedHint && (
+                    <p
+                      className="sync-warning-text"
+                      role="alert"
+                      data-testid="sync-replica-s3-scope-changed-hint"
+                    >
+                      {t('syncBackup.replicaS3ValScopeChangedCreds')}
+                    </p>
+                  )}
+                  <div className="sync-inline-fields">
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${idSeed}-rep-ak`}>
+                        {t('syncBackup.replicaS3AccessKeyIdLabel')}
+                      </label>
+                      <input
+                        ref={accessKeyIdInputRef}
+                        id={`${idSeed}-rep-ak`}
+                        className="input sync-mono"
+                        type="text"
+                        autoComplete="off"
+                        value={accessKeyIdDraft}
+                        placeholder={
+                          editingId !== null && editingHasCreds
+                            ? t('syncBackup.replicaS3AccessKeyIdPlaceholderKeep')
+                            : t('syncBackup.replicaS3AccessKeyIdPlaceholderNew')
+                        }
+                        data-testid="sync-replica-access-key-input"
+                        onChange={(e) => {
+                          setAccessKeyIdDraft(e.target.value)
+                          setFormError(null)
+                        }}
+                      />
+                    </div>
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${idSeed}-rep-sk`}>
+                        {t('syncBackup.replicaS3SecretAccessKeyLabel')}
+                      </label>
+                      <input
+                        ref={secretAccessKeyInputRef}
+                        id={`${idSeed}-rep-sk`}
+                        className="input sync-mono"
+                        type="password"
+                        autoComplete="new-password"
+                        value={secretAccessKeyDraft}
+                        placeholder={
+                          editingId !== null && editingHasCreds
+                            ? t('syncBackup.replicaS3SecretAccessKeyPlaceholderKeep')
+                            : t('syncBackup.replicaS3SecretAccessKeyPlaceholderNew')
+                        }
+                        data-testid="sync-replica-secret-key-input"
+                        onChange={(e) => {
+                          setSecretAccessKeyDraft(e.target.value)
+                          setFormError(null)
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor={`${idSeed}-rep-tok`}>
+                      {t('syncBackup.replicaS3SessionTokenLabel')}
+                    </label>
+                    <input
+                      ref={sessionTokenInputRef}
+                      id={`${idSeed}-rep-tok`}
+                      className="input sync-mono"
+                      type="password"
+                      autoComplete="new-password"
+                      disabled={clearSessionToken}
+                      value={sessionTokenDraft}
+                      placeholder={
+                        editingId !== null && editingHasSessionToken
+                          ? t('syncBackup.replicaS3SessionTokenPlaceholderKeep')
+                          : t('syncBackup.replicaS3SessionTokenPlaceholderNew')
+                      }
+                      data-testid="sync-replica-session-token-input"
+                      onChange={(e) => {
+                        setSessionTokenDraft(e.target.value)
+                        setFormError(null)
+                      }}
+                    />
+                  </div>
+                  {editingId !== null && editingHasCreds && editingHasSessionToken && (
+                    <>
+                      <label className="checkbox-item sync-check-row">
+                        <input
+                          type="checkbox"
+                          checked={clearSessionToken}
+                          data-testid="sync-replica-clear-session-token-checkbox"
+                          onChange={(e) => {
+                            const checked = e.target.checked
+                            setClearSessionToken(checked)
+                            if (checked) {
+                              setSessionTokenDraft('')
+                              if (sessionTokenInputRef.current !== null) {
+                                sessionTokenInputRef.current.value = ''
+                              }
+                            }
+                            setFormError(null)
+                          }}
+                        />
+                        <span>{t('syncBackup.replicaS3ClearSessionTokenLabel')}</span>
+                      </label>
+                      <p className="settings-description">
+                        {t('syncBackup.replicaS3ClearSessionTokenHint')}
+                      </p>
+                    </>
+                  )}
+                </>
+              ) : authMode === 'none' ? (
                 <p className="sync-warning-text" data-testid="sync-replica-auth-none-hint">
                   {t('syncBackup.replicaAuthNoneHint')}
                 </p>

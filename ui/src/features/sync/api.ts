@@ -1,4 +1,4 @@
-//! Phase 1b / 2a 同步空间、`.tkman` 清单、`.tksnap` 加密快照、冲突中心与云端同步副本（WebDAV）IPC 封装（24 个命令）。
+//! Phase 1b / 2a / 2b 同步空间、`.tkman` 清单、`.tksnap` 加密快照、冲突中心与云端同步副本（WebDAV / S3）IPC 封装（24 个命令）。
 //!
 //! 约束：
 //! - 与 `src-tauri/src/sync_commands.rs`（`camelCase` DTO）和
@@ -120,6 +120,7 @@ export type SyncIpcErrorCode =
   | 'rate_limited'
   | 'tls'
   | 'unsupported'
+  | 'clock_skew'
   | 'key_epoch_upgrade_required'
   | 'epoch_rollback'
   | 'device_revoked'
@@ -170,6 +171,7 @@ const SYNC_IPC_ERROR_CODES: ReadonlySet<string> = new Set<SyncIpcErrorCode>([
   'rate_limited',
   'tls',
   'unsupported',
+  'clock_skew',
   'key_epoch_upgrade_required',
   'epoch_rollback',
   'device_revoked',
@@ -302,7 +304,7 @@ export interface SyncConflictDto {
   detectedAtUnixMs: number
 }
 
-// —— Phase 2a 云端同步副本（WebDAV）与手动同步 DTO ——
+// —— Phase 2a / 2b 云端同步副本（WebDAV / S3）与手动同步 DTO ——
 
 /** 对应 `core/src/sync/scheduler.rs` 的 `ReplicaCapabilities`（`snake_case`）。 */
 export interface ReplicaCapabilitiesDto {
@@ -325,6 +327,11 @@ export interface SyncReplicaDto {
   authMode: ReplicaAuthMode
   allowInsecureHttpLoopback: boolean
   hasCredentials: boolean
+  region: string | null
+  bucket: string | null
+  pathStyle: boolean
+  hasSessionToken: boolean
+  bucketContainsDot: boolean
   fingerprint: string
   lastSyncAtUnixMs: number | null
   lastErrorCode: string | null
@@ -365,16 +372,31 @@ export interface SyncReplicaUpsertRequestDto {
   allowInsecureHttpLoopback: boolean
   username?: string | null
   password?: string | null
+  region?: string | null
+  bucket?: string | null
+  pathStyle?: boolean | null
+  accessKeyId?: string | null
+  secretAccessKey?: string | null
+  sessionToken?: string | null
+  clearSessionToken?: boolean
 }
 
 export interface SyncReplicaTestRequestDto {
   replicaId?: string | null
+  kind?: ReplicaKind | null
   endpointUrl?: string | null
   pathPrefix?: string | null
   authMode?: ReplicaAuthMode | null
   allowInsecureHttpLoopback?: boolean | null
   username?: string | null
   password?: string | null
+  region?: string | null
+  bucket?: string | null
+  pathStyle?: boolean | null
+  accessKeyId?: string | null
+  secretAccessKey?: string | null
+  sessionToken?: string | null
+  clearSessionToken?: boolean
 }
 
 export interface SyncReplicaProbeDto {
@@ -591,6 +613,8 @@ export function syncErrorMessageKey(code: SyncIpcErrorCode): string {
       return 'syncBackup.errTls'
     case 'unsupported':
       return 'syncBackup.errUnsupported'
+    case 'clock_skew':
+      return 'syncBackup.errClockSkew'
     case 'key_epoch_upgrade_required':
       return 'syncBackup.errKeyEpochUpgradeRequired'
     case 'epoch_rollback':
@@ -633,6 +657,8 @@ export function syncAdapterErrorMessageKey(code: string): string {
       return 'syncBackup.errTls'
     case 'unsupported':
       return 'syncBackup.errUnsupported'
+    case 'clock_skew':
+      return 'syncBackup.errClockSkew'
     case 'unsupported_version':
       return 'syncBackup.errUnsupportedVersion'
     case 'key_epoch_upgrade_required':
@@ -795,7 +821,7 @@ export function syncConflictResolve(
   return invoke<SyncStatusDto>('sync_conflict_resolve', { recordId, resolution })
 }
 
-// —— Phase 2a：8 条云端同步副本（WebDAV）与手动推拉 IPC 封装 ——
+// —— Phase 2a / 2b：8 条云端同步副本（WebDAV / S3）与手动推拉 IPC 封装 ——
 
 export function syncReplicasList(): Promise<SyncReplicasListDto> {
   return invoke<SyncReplicasListDto>('sync_replicas_list')
