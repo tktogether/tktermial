@@ -669,7 +669,7 @@ select.input {
 .host-cell { display: inline-flex; align-items: flex-start; gap: 4px; min-width: 0; max-width: 100%; }
 /* 主机地址完整显示（Round 5 续 显示完整第一原则）：overflow-wrap anywhere
  * 断行（比 break-all 更优：URL 在 ./:  等天然断点优先断行，避免词中碎断），
- * 列宽 220px 下常见地址单行放下。 */
+ * 列宽 200px 下常见地址单行放下。 */
 .host-cell .host-text { word-break: normal; overflow-wrap: anywhere; white-space: normal; line-height: 1.5; }
 .host-cell .copy-btn { width: 20px; height: 20px; visibility: hidden; }
 tr:hover .host-cell .copy-btn,
@@ -2953,6 +2953,10 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   align-items: stretch;
   background: var(--cell);
   border-top: 1px solid var(--line);
+  min-width: 0;
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: titleblock;
 }
 .tb-cell {
   display: flex;
@@ -3033,10 +3037,29 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   align-self: center;
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   padding: 0 16px;
   border-right: none;
 }
 .tb-action .btn { min-width: 120px; }
+@container titleblock (max-width: 760px) {
+  .tb-cell { padding: 8px 10px; }
+  .tb-cell.grow { flex: 1 1 100px; min-width: 80px; }
+  .tb-cell.host { flex: 1 1 100px; min-width: 80px; }
+  .tb-cell.last { flex: 0 1 76px; min-width: 56px; }
+  .tb-action { padding: 0 10px; }
+  .tb-action .btn { min-width: 88px; }
+}
+@container titleblock (max-width: 600px) {
+  .tb-cell.note,
+  .tb-cell.last,
+  .tb-cell.fingerprint { display: none; }
+  .tb-cell { padding: 6px 8px; }
+  .tb-cell.grow { flex: 1 1 0; min-width: 56px; }
+  .tb-cell.host { flex: 1.2 1 0; min-width: 72px; }
+  .tb-action { padding: 0 8px; }
+  .tb-action .btn { min-width: 0; padding: 0 10px; }
+}
 
 /* ===== 凭证库口令覆盖层（解锁前独占全屏） ===== */
 
