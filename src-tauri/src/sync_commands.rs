@@ -1012,14 +1012,14 @@ pub struct SyncRunResultDto {
 
 // —— Helpers ——
 
-fn now_unix_ms_i64() -> i64 {
+pub(crate) fn now_unix_ms_i64() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
 }
 
-fn now_unix_ms_u128() -> u128 {
+pub(crate) fn now_unix_ms_u128() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1037,11 +1037,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn sync_index_path(data_dir: &Path) -> PathBuf {
+pub(crate) fn sync_index_path(data_dir: &Path) -> PathBuf {
     data_dir.join(LOCAL_SYNC_INDEX_FILE_NAME)
 }
 
-fn sync_replicas_path(data_dir: &Path) -> PathBuf {
+pub(crate) fn sync_replicas_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SYNC_REPLICAS_FILE_NAME)
 }
 
@@ -1146,7 +1146,7 @@ fn bump_memory_replica_config_epoch(state: &AppState, store_epoch: u64) -> u64 {
     next
 }
 
-fn current_effective_replica_config_epoch(
+pub(crate) fn current_effective_replica_config_epoch(
     state: &AppState,
     store_epoch: u64,
     idx_epoch: u64,
@@ -1295,7 +1295,7 @@ fn ensure_index_missing_for_init(path: &Path) -> Result<(), SyncIpcError> {
     }
 }
 
-fn load_index_required(path: &Path) -> Result<LocalSyncIndex, SyncIpcError> {
+pub(crate) fn load_index_required(path: &Path) -> Result<LocalSyncIndex, SyncIpcError> {
     match LocalSyncIndex::load_strict(path)? {
         Some(idx) => Ok(idx),
         None => Err(SyncIpcError::new(SyncIpcErrorCode::NotInitialized)),
@@ -1319,7 +1319,7 @@ fn is_leave_confirm_valid(input: &str) -> bool {
     t.eq_ignore_ascii_case("LEAVE") || t == "退出"
 }
 
-fn is_reset_confirm_valid(input: &str) -> bool {
+pub(crate) fn is_reset_confirm_valid(input: &str) -> bool {
     let t = input.trim();
     t.eq_ignore_ascii_case("RESET") || t == "重置"
 }
@@ -1344,7 +1344,7 @@ fn current_vault_store_clone(
     }
 }
 
-fn unseal_root_key_for_epoch(
+pub(crate) fn unseal_root_key_for_epoch(
     index: &LocalSyncIndex,
     epoch: u64,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, SyncIpcError> {
@@ -1610,7 +1610,7 @@ fn setting_value_json(file: &SettingsFile, key: &str) -> serde_json::Value {
     }
 }
 
-fn apply_setting_value(file: &mut SettingsFile, key: &str, value: &serde_json::Value) -> bool {
+pub(crate) fn apply_setting_value(file: &mut SettingsFile, key: &str, value: &serde_json::Value) -> bool {
     match key {
         "theme" => match serde_json::from_value::<ThemeSetting>(value.clone()) {
             Ok(v) => {
@@ -1658,7 +1658,7 @@ fn apply_setting_value(file: &mut SettingsFile, key: &str, value: &serde_json::V
     }
 }
 
-fn ensure_settings_load_ok(state: SettingsLoadState) -> Result<(), SyncIpcError> {
+pub(crate) fn ensure_settings_load_ok(state: SettingsLoadState) -> Result<(), SyncIpcError> {
     match state {
         SettingsLoadState::Ok | SettingsLoadState::Missing => Ok(()),
         SettingsLoadState::Corrupt => Err(SyncIpcError::new(SyncIpcErrorCode::Corrupt)),
@@ -1673,7 +1673,7 @@ fn ensure_settings_load_ok(state: SettingsLoadState) -> Result<(), SyncIpcError>
     }
 }
 
-fn ensure_transfer_history_load_ok(state: TransferHistoryLoadState) -> Result<(), SyncIpcError> {
+pub(crate) fn ensure_transfer_history_load_ok(state: TransferHistoryLoadState) -> Result<(), SyncIpcError> {
     match state {
         TransferHistoryLoadState::Ok | TransferHistoryLoadState::Missing => Ok(()),
         TransferHistoryLoadState::Corrupt => Err(SyncIpcError::new(SyncIpcErrorCode::Corrupt)),
@@ -1690,7 +1690,7 @@ fn ensure_transfer_history_load_ok(state: TransferHistoryLoadState) -> Result<()
     }
 }
 
-fn ensure_command_history_load_ok(state: CommandHistoryLoadState) -> Result<(), SyncIpcError> {
+pub(crate) fn ensure_command_history_load_ok(state: CommandHistoryLoadState) -> Result<(), SyncIpcError> {
     match state {
         CommandHistoryLoadState::Ok | CommandHistoryLoadState::Missing => Ok(()),
         CommandHistoryLoadState::Corrupt => Err(SyncIpcError::new(SyncIpcErrorCode::Corrupt)),
@@ -1793,7 +1793,7 @@ fn build_local_summaries(
     Ok(out)
 }
 
-fn read_existing_file_snapshot(path: &Path) -> Result<(bool, Zeroizing<Vec<u8>>), SyncIpcError> {
+pub(crate) fn read_existing_file_snapshot(path: &Path) -> Result<(bool, Zeroizing<Vec<u8>>), SyncIpcError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -3951,16 +3951,16 @@ pub(crate) async fn sync_conflict_resolve_impl(
 
 // —— Phase 2a Live DB 采集、8 条副本/同步编排核心实现 ——
 
-struct LiveRecordState {
-    kind: RecordKind,
-    content_hash: [u8; 32],
-    plaintext: Zeroizing<Vec<u8>>,
-    is_host_owned: bool,
-    has_totp: bool,
-    remote_target_hint: Option<String>,
+pub(crate) struct LiveRecordState {
+    pub(crate) kind: RecordKind,
+    pub(crate) content_hash: [u8; 32],
+    pub(crate) plaintext: Zeroizing<Vec<u8>>,
+    pub(crate) is_host_owned: bool,
+    pub(crate) has_totp: bool,
+    pub(crate) remote_target_hint: Option<String>,
 }
 
-fn is_setting_default(values: &tk_core::settings::SettingsValues, key: &str) -> bool {
+pub(crate) fn is_setting_default(values: &tk_core::settings::SettingsValues, key: &str) -> bool {
     let def = tk_core::settings::SettingsValues::default();
     match key {
         "theme" => values.theme == def.theme,
@@ -3980,7 +3980,7 @@ fn is_setting_default(values: &tk_core::settings::SettingsValues, key: &str) -> 
 /// 远端 `Setting` 时间戳允许的最大未来时钟偏差（5 分钟）。
 const MAX_SETTING_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
 
-fn clamp_remote_setting_ts(remote_updated_at_unix_ms: i64, now_ms: u64) -> u64 {
+pub(crate) fn clamp_remote_setting_ts(remote_updated_at_unix_ms: i64, now_ms: u64) -> u64 {
     let raw = u64::try_from(remote_updated_at_unix_ms).unwrap_or(0);
     raw.min(now_ms.saturating_add(MAX_SETTING_CLOCK_SKEW_MS))
 }
@@ -3990,7 +3990,7 @@ fn clamp_remote_setting_ts(remote_updated_at_unix_ms: i64, now_ms: u64) -> u64 {
 /// - `is_unindexed == false`：远端时间戳明显超前（超过 `now + 5m`）时回退 Lamport `fallback_rev`，绝不让异常未来时钟压制本地正常新修改；
 ///   其余仅在并发同代 `counter` 或本地存在并发显式修改时采用 LWW 比较，防止退化为随机 UUID 掷硬币。
 #[allow(clippy::too_many_arguments)]
-fn resolve_setting_local_revision(
+pub(crate) fn resolve_setting_local_revision(
     key: &str,
     settings_field_updated_at: &BTreeMap<String, u64>,
     remote_rev: Revision,
@@ -4053,16 +4053,32 @@ fn resolve_setting_local_revision(
     }
 }
 
-struct LiveRecordsSnapshot {
-    records: Vec<engine::LocalLiveRecord>,
-    map: BTreeMap<RecordId, LiveRecordState>,
-    command_sync_active: bool,
-    settings_field_updated_at: BTreeMap<String, u64>,
-    settings_values: tk_core::settings::SettingsValues,
+pub(crate) struct LiveRecordsSnapshot {
+    pub(crate) records: Vec<engine::LocalLiveRecord>,
+    pub(crate) map: BTreeMap<RecordId, LiveRecordState>,
+    pub(crate) command_sync_active: bool,
+    pub(crate) settings_field_updated_at: BTreeMap<String, u64>,
+    pub(crate) settings_values: tk_core::settings::SettingsValues,
 }
 
-fn collect_live_records_snapshot(
+pub(crate) fn collect_live_records_snapshot(
     state: &AppState,
+    vault_store: Option<&tk_core::credentials::CredentialStore>,
+    include_credentials: bool,
+) -> Result<LiveRecordsSnapshot, SyncIpcError> {
+    collect_live_records_snapshot_parts(
+        &state.data_dir,
+        &state.bookmarks,
+        &state.groups,
+        vault_store,
+        include_credentials,
+    )
+}
+
+pub(crate) fn collect_live_records_snapshot_parts(
+    data_dir: &Path,
+    bookmarks: &tk_core::store::BookmarkStore,
+    groups: &tk_core::store::GroupStore,
     vault_store: Option<&tk_core::credentials::CredentialStore>,
     include_credentials: bool,
 ) -> Result<LiveRecordsSnapshot, SyncIpcError> {
@@ -4070,7 +4086,7 @@ fn collect_live_records_snapshot(
     let mut live_vec = Vec::new();
     let mut live_map: BTreeMap<RecordId, LiveRecordState> = BTreeMap::new();
 
-    for bm in state.bookmarks.list() {
+    for bm in bookmarks.list() {
         let id = format!("bookmark:{}", bm.id);
         let raw = Zeroizing::new(
             serde_json::to_vec(&bm).map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
@@ -4096,7 +4112,7 @@ fn collect_live_records_snapshot(
         );
     }
 
-    for grp in state.groups.list() {
+    for grp in groups.list() {
         let id = format!("group:{}", grp.id);
         let raw = Zeroizing::new(
             serde_json::to_vec(&grp).map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Internal))?,
@@ -4122,7 +4138,7 @@ fn collect_live_records_snapshot(
         );
     }
 
-    let s_res = settings::load(&state.data_dir.join(SETTINGS_FILE_NAME));
+    let s_res = settings::load(&data_dir.join(SETTINGS_FILE_NAME));
     ensure_settings_load_ok(s_res.state)?;
     let settings_field_updated_at = s_res.file.field_updated_at_unix_ms.clone();
     let settings_values = s_res.file.values.clone();
@@ -4160,7 +4176,7 @@ fn collect_live_records_snapshot(
         );
     }
 
-    let th_res = transfer_history::load(&state.data_dir.join(TRANSFER_HISTORY_FILE_NAME));
+    let th_res = transfer_history::load(&data_dir.join(TRANSFER_HISTORY_FILE_NAME));
     ensure_transfer_history_load_ok(th_res.state)?;
     for rec in th_res.file.records {
         let id = format!("transfer:{}", rec.history_key);
@@ -4188,7 +4204,7 @@ fn collect_live_records_snapshot(
         );
     }
 
-    let ch_res = command_history::load(&state.data_dir.join(COMMAND_HISTORY_FILE_NAME));
+    let ch_res = command_history::load(&data_dir.join(COMMAND_HISTORY_FILE_NAME));
     ensure_command_history_load_ok(ch_res.state)?;
     let command_sync_active = matches!(ch_res.state, CommandHistoryLoadState::Ok)
         && ch_res.file.config.enabled
@@ -4360,7 +4376,7 @@ fn extract_s3_credentials(
     }
 }
 
-fn unseal_device_keypair(index: &LocalSyncIndex) -> Result<DeviceKeypair, SyncIpcError> {
+pub(crate) fn unseal_device_keypair(index: &LocalSyncIndex) -> Result<DeviceKeypair, SyncIpcError> {
     let sealed = decode_base64_standard(&index.sealed_device_privkey_b64)
         .map_err(|_| SyncIpcError::new(SyncIpcErrorCode::Corrupt))?;
     let protector = platform_protector();
@@ -4397,7 +4413,7 @@ fn same_normalized_origin(a: &str, allow_lo_a: bool, b: &str, allow_lo_b: bool) 
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
-fn format_target_hint(cp: &CredentialPayload) -> Option<String> {
+pub(crate) fn format_target_hint(cp: &CredentialPayload) -> Option<String> {
     cp.remote_target_hint
         .as_ref()
         .map(|t| format!("{}@{}:{}", t.username, t.host, t.port))

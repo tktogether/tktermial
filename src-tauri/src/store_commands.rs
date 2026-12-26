@@ -207,7 +207,9 @@ pub fn bookmarks_list(state: State<'_, AppState>) -> Result<Vec<Bookmark>, AppEr
 #[tauri::command]
 pub fn bookmarks_upsert(bookmark: Bookmark, state: State<'_, AppState>) -> Result<(), AppError> {
     state.ensure_unlocked()?;
-    state.upsert_bookmark_validated(bookmark)
+    state.upsert_bookmark_validated(bookmark)?;
+    state.lan_sync.notify_local_change();
+    Ok(())
 }
 
 /// 守卫版书签写入（SEC-1 §8.3）：必要时经原生确认后“绑定先落盘、书签后写”。
@@ -217,7 +219,9 @@ pub async fn bookmarks_upsert_confirmed_target(
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     state.ensure_unlocked()?;
-    state.bookmarks_upsert_confirmed_target(bookmark).await
+    state.bookmarks_upsert_confirmed_target(bookmark).await?;
+    state.lan_sync.notify_local_change();
+    Ok(())
 }
 
 /// 按 id 删除书签（幂等）。
@@ -225,7 +229,9 @@ pub async fn bookmarks_upsert_confirmed_target(
 pub fn bookmarks_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
     state.ensure_unlocked()?;
     let _gate = state.read_credential_reference_gate();
-    state.bookmarks.delete(id).map_err(store_error)
+    state.bookmarks.delete(id).map_err(store_error)?;
+    state.lan_sync.notify_local_change();
+    Ok(())
 }
 
 // —— 分组 ——
@@ -242,7 +248,9 @@ pub fn groups_list(state: State<'_, AppState>) -> Result<Vec<Group>, AppError> {
 pub fn groups_upsert(group: Group, state: State<'_, AppState>) -> Result<(), AppError> {
     state.ensure_unlocked()?;
     let _gate = state.read_credential_reference_gate();
-    state.groups.upsert(group).map_err(store_error)
+    state.groups.upsert(group).map_err(store_error)?;
+    state.lan_sync.notify_local_change();
+    Ok(())
 }
 
 /// 按 id 删除分组（组内书签的 `group_id` 由 core 置空；幂等）。
@@ -250,7 +258,9 @@ pub fn groups_upsert(group: Group, state: State<'_, AppState>) -> Result<(), App
 pub fn groups_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
     state.ensure_unlocked()?;
     let _gate = state.read_credential_reference_gate();
-    state.groups.delete(id).map_err(store_error)
+    state.groups.delete(id).map_err(store_error)?;
+    state.lan_sync.notify_local_change();
+    Ok(())
 }
 
 // —— 快捷命令 ——
@@ -498,7 +508,7 @@ pub fn credentials_add(
             TotpUpdate::Replace(cfg) => Some(cfg),
         },
     };
-    state.vault_add(
+    let id = state.vault_add(
         Credential {
             id: uuid::Uuid::nil(),
             name: credential.name,
@@ -506,7 +516,9 @@ pub fn credentials_add(
             totp,
         },
         owner,
-    )
+    )?;
+    state.lan_sync.notify_local_change();
+    Ok(id)
 }
 
 /// 更新凭证（名称/材料/TOTP）；`kind` 缺省 = 保留原秘密，
@@ -532,7 +544,9 @@ pub fn credentials_update(
         kind.map(into_core_kind),
         clear_key_passphrase.unwrap_or(false),
         totp_update,
-    )
+    )?;
+    state.lan_sync.notify_local_change();
+    Ok(())
 }
 
 /// 按 id 删除凭证（幂等）。**仅供新建凭证失败回滚**（目标尚未绑定任何
@@ -541,7 +555,9 @@ pub fn credentials_update(
 #[tauri::command]
 pub fn credentials_delete(id: uuid::Uuid, state: State<'_, AppState>) -> Result<(), AppError> {
     state.ensure_unlocked()?;
-    state.vault_delete(id).map(|_removed| ())
+    state.vault_delete(id).map(|_removed| ())?;
+    state.lan_sync.notify_local_change();
+    Ok(())
 }
 
 /// 删除凭证并解除其全部书签引用（S2）：先清引用后删凭证；两步失败以
@@ -554,7 +570,9 @@ pub fn credentials_delete_with_cleanup(
     state: State<'_, AppState>,
 ) -> Result<CredentialDeleteResult, AppError> {
     state.ensure_unlocked()?;
-    state.vault_delete_with_cleanup(id)
+    let res = state.vault_delete_with_cleanup(id)?;
+    state.lan_sync.notify_local_change();
+    Ok(res)
 }
 
 /// 把仅被单台主机引用的共享凭证转为 host-owned（H2/SEC-1 §8.2）：三阶段 +
@@ -566,7 +584,9 @@ pub async fn credentials_convert_to_host(
     state: State<'_, AppState>,
 ) -> Result<CredentialSummary, AppError> {
     state.ensure_unlocked()?;
-    state.vault_convert_to_host(id, owner_bookmark_id).await
+    let res = state.vault_convert_to_host(id, owner_bookmark_id).await?;
+    state.lan_sync.notify_local_change();
+    Ok(res)
 }
 
 /// 删除某主机的 host-owned 凭证（H2b 删除主机后调用）：凭证、绑定一并删除
@@ -577,7 +597,11 @@ pub fn credentials_delete_owned_for_bookmark(
     state: State<'_, AppState>,
 ) -> Result<bool, AppError> {
     state.ensure_unlocked()?;
-    state.vault_delete_owned_for_bookmark(bookmark_id)
+    let removed = state.vault_delete_owned_for_bookmark(bookmark_id)?;
+    if removed {
+        state.lan_sync.notify_local_change();
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

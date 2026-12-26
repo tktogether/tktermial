@@ -90,6 +90,9 @@ const HKDF_INFO_RECOVERY_WRAP: &[u8] = b"tktermial/v1/recovery-wrap\0";
 const HKDF_INFO_SNAPSHOT: &[u8] = b"tktermial/v1/snapshot-v1\0";
 const HKDF_INFO_DEVICE_MANIFEST: &[u8] = b"tktermial/v1/device-manifest\0";
 const HKDF_INFO_GIST_BUNDLE: &[u8] = b"tktermial/v1/gist-bundle\0";
+const HKDF_INFO_LAN_DISCOVERY_TAG: &[u8] = b"tktermial/v1/lan-discovery-tag\0";
+const HKDF_INFO_LAN_SESSION_KEY: &[u8] = b"tktermial/v1/lan-session-key\0";
+const HKDF_INFO_LAN_PAIRING_SAS: &[u8] = b"tktermial/v1/lan-pairing-sas\0";
 const RECOVERY_CHECKSUM_PREFIX: &[u8] = b"tktermial/v1/recovery-checksum\0";
 
 /// `TKDEV1\0` 设备清单密文信封魔数（7 字节）。
@@ -445,6 +448,177 @@ pub fn derive_gist_bundle_key(
     )
     .map_err(|_| SyncCryptoError::Internal)?;
     Ok(out)
+}
+
+/// Phase 3 LAN 会话密钥阶段标识（HKDF #9）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LanSessionStage {
+    Handshake = 0x01,
+    App = 0x02,
+}
+
+/// Phase 3 LAN 会话方向标识（HKDF #9）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LanSessionDirection {
+    ClientToServer = 0x01,
+    ServerToClient = 0x02,
+}
+
+/// Phase 3 LAN 双向会话密钥（`Debug` 脱敏，`Zeroizing` 承载）。
+pub struct LanSessionKeys {
+    pub c2s: Zeroizing<[u8; KEY_LEN]>,
+    pub s2c: Zeroizing<[u8; KEY_LEN]>,
+}
+
+impl fmt::Debug for LanSessionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanSessionKeys")
+            .field("c2s", &"<redacted>")
+            .field("s2c", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Phase 3 LAN 配对派生密钥集合（HKDF #10，`Debug` 脱敏，`Zeroizing` 承载）。
+pub struct LanPairingKeys {
+    pub pair_c2s: Zeroizing<[u8; KEY_LEN]>,
+    pub pair_s2c: Zeroizing<[u8; KEY_LEN]>,
+    pub sas_bytes: Zeroizing<[u8; 16]>,
+    pub confirm_mac_key: Zeroizing<[u8; KEY_LEN]>,
+}
+
+impl fmt::Debug for LanPairingKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanPairingKeys")
+            .field("pair_c2s", &"<redacted>")
+            .field("pair_s2c", &"<redacted>")
+            .field("sas_bytes", &"<redacted>")
+            .field("confirm_mac_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// 冻结 HKDF-SHA256 #8：派生局域网发现信标与 `space_tag_proof` 密钥。
+///
+/// `salt = space_id(16B)`，`ikm = root_key(32B)`，
+/// `info = b"tktermial/v1/lan-discovery-tag\0" || space_id(16B) || key_epoch(u64 BE)`。
+pub fn derive_lan_discovery_key(
+    root_key: &[u8; KEY_LEN],
+    space_id: Uuid,
+    key_epoch: u64,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, SyncCryptoError> {
+    let hk = Hkdf::<Sha256>::new(Some(space_id.as_bytes().as_slice()), root_key);
+    let epoch_be = key_epoch.to_be_bytes();
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand_multi_info(
+        &[
+            HKDF_INFO_LAN_DISCOVERY_TAG,
+            space_id.as_bytes().as_slice(),
+            &epoch_be,
+        ],
+        &mut *out,
+    )
+    .map_err(|_| SyncCryptoError::Internal)?;
+    Ok(out)
+}
+
+/// 冻结 HKDF-SHA256 #9：派生局域网双向会话密钥（握手态 / 应用态）。
+///
+/// - 握手态（`Handshake`）：`salt = h1(32B)`，`ikm = dh_ss(32B)`，`root_key_for_app` 必须为 `None`；
+/// - 应用态（`App`）：`salt = h3(32B)`，`ikm = dh_ss(32B) || root_key(32B)`，`root_key_for_app` 必须为 `Some`；
+/// - `info = b"tktermial/v1/lan-session-key\0" || stage_u8(1B) || space_id(16B) || key_epoch(u64 BE) || dir_u8(1B)`。
+pub fn derive_lan_session_keys(
+    stage: LanSessionStage,
+    salt_hash: &[u8; 32],
+    dh_ss: &[u8; KEY_LEN],
+    root_key_for_app: Option<&[u8; KEY_LEN]>,
+    space_id: Uuid,
+    key_epoch: u64,
+) -> Result<LanSessionKeys, SyncCryptoError> {
+    let hk = match (stage, root_key_for_app) {
+        (LanSessionStage::Handshake, None) => {
+            Hkdf::<Sha256>::new(Some(salt_hash.as_slice()), dh_ss.as_slice())
+        }
+        (LanSessionStage::App, Some(root_key)) => {
+            let mut ikm = Zeroizing::new([0u8; KEY_LEN * 2]);
+            ikm[..KEY_LEN].copy_from_slice(dh_ss);
+            ikm[KEY_LEN..].copy_from_slice(root_key);
+            Hkdf::<Sha256>::new(Some(salt_hash.as_slice()), ikm.as_slice())
+        }
+        _ => return Err(SyncCryptoError::Internal),
+    };
+    let stage_byte = [stage as u8];
+    let epoch_be = key_epoch.to_be_bytes();
+    let dir_c2s = [LanSessionDirection::ClientToServer as u8];
+    let dir_s2c = [LanSessionDirection::ServerToClient as u8];
+
+    let mut c2s = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand_multi_info(
+        &[
+            HKDF_INFO_LAN_SESSION_KEY,
+            &stage_byte,
+            space_id.as_bytes().as_slice(),
+            &epoch_be,
+            &dir_c2s,
+        ],
+        &mut *c2s,
+    )
+    .map_err(|_| SyncCryptoError::Internal)?;
+
+    let mut s2c = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand_multi_info(
+        &[
+            HKDF_INFO_LAN_SESSION_KEY,
+            &stage_byte,
+            space_id.as_bytes().as_slice(),
+            &epoch_be,
+            &dir_s2c,
+        ],
+        &mut *s2c,
+    )
+    .map_err(|_| SyncCryptoError::Internal)?;
+
+    Ok(LanSessionKeys { c2s, s2c })
+}
+
+/// 冻结 HKDF-SHA256 #10：派生局域网配对隧道密钥、SAS 与确认 MAC 密钥。
+///
+/// `salt = pairing_hs_hash(32B)`，`ikm = dh_ss(32B)`，
+/// `info = b"tktermial/v1/lan-pairing-sas\0" || purpose_u8(1B)`：
+/// - `0x01`: `pair_c2s` (32B)
+/// - `0x02`: `pair_s2c` (32B)
+/// - `0x03`: `sas_bytes` (16B)
+/// - `0x04`: `confirm_mac_key` (32B)
+pub fn derive_lan_pairing_keys(
+    dh_ss: &[u8; KEY_LEN],
+    pairing_hs_hash: &[u8; 32],
+) -> Result<LanPairingKeys, SyncCryptoError> {
+    let hk = Hkdf::<Sha256>::new(Some(pairing_hs_hash.as_slice()), dh_ss.as_slice());
+
+    let mut pair_c2s = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand_multi_info(&[HKDF_INFO_LAN_PAIRING_SAS, &[0x01]], &mut *pair_c2s)
+        .map_err(|_| SyncCryptoError::Internal)?;
+
+    let mut pair_s2c = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand_multi_info(&[HKDF_INFO_LAN_PAIRING_SAS, &[0x02]], &mut *pair_s2c)
+        .map_err(|_| SyncCryptoError::Internal)?;
+
+    let mut sas_bytes = Zeroizing::new([0u8; 16]);
+    hk.expand_multi_info(&[HKDF_INFO_LAN_PAIRING_SAS, &[0x03]], &mut *sas_bytes)
+        .map_err(|_| SyncCryptoError::Internal)?;
+
+    let mut confirm_mac_key = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand_multi_info(&[HKDF_INFO_LAN_PAIRING_SAS, &[0x04]], &mut *confirm_mac_key)
+        .map_err(|_| SyncCryptoError::Internal)?;
+
+    Ok(LanPairingKeys {
+        pair_c2s,
+        pair_s2c,
+        sas_bytes,
+        confirm_mac_key,
+    })
 }
 
 /// 已解析的 `TKDEV1\0` 固定头部（61 字节）。
@@ -1188,6 +1362,80 @@ mod tests {
             *gist_bundle,
             *derive_gist_bundle_key(&root, &nonce24, space_id, 1, Uuid::from_bytes([0x56; 16])).unwrap()
         );
+
+        // HKDF #8 / #9 / #10 全 10 域两两分离。
+        let lan_disc = derive_lan_discovery_key(&root, space_id, 1).unwrap();
+        let hash32 = [0x66u8; 32];
+        let dh_ss = [0x77u8; KEY_LEN];
+        let lan_hs =
+            derive_lan_session_keys(LanSessionStage::Handshake, &hash32, &dh_ss, None, space_id, 1)
+                .unwrap();
+        let lan_app = derive_lan_session_keys(
+            LanSessionStage::App,
+            &hash32,
+            &dh_ss,
+            Some(&root),
+            space_id,
+            1,
+        )
+        .unwrap();
+        let lan_pair = derive_lan_pairing_keys(&dh_ss, &hash32).unwrap();
+
+        let all_ten = [
+            *r1,
+            *m,
+            *p,
+            *rec,
+            *snap,
+            *dev_man,
+            *gist_bundle,
+            *lan_disc,
+            *lan_hs.c2s,
+            *lan_hs.s2c,
+            *lan_app.c2s,
+            *lan_app.s2c,
+            *lan_pair.pair_c2s,
+            *lan_pair.pair_s2c,
+            *lan_pair.confirm_mac_key,
+        ];
+        for i in 0..all_ten.len() {
+            for j in (i + 1)..all_ten.len() {
+                assert_ne!(all_ten[i], all_ten[j], "hkdf 10-domain collision between {i} and {j}");
+            }
+        }
+
+        // HKDF #8 对 space_id / key_epoch / root_key 敏感。
+        assert_ne!(*lan_disc, *derive_lan_discovery_key(&root, Uuid::from_bytes([0x45; 16]), 1).unwrap());
+        assert_ne!(*lan_disc, *derive_lan_discovery_key(&root, space_id, 2).unwrap());
+        let mut root2 = root;
+        root2[0] ^= 1;
+        assert_ne!(*lan_disc, *derive_lan_discovery_key(&root2, space_id, 1).unwrap());
+
+        // HKDF #9 参数错配拒绝（Handshake 不接 root_key，App 必接 root_key）。
+        assert!(
+            derive_lan_session_keys(LanSessionStage::Handshake, &hash32, &dh_ss, Some(&root), space_id, 1)
+                .is_err()
+        );
+        assert!(
+            derive_lan_session_keys(LanSessionStage::App, &hash32, &dh_ss, None, space_id, 1)
+                .is_err()
+        );
+        assert_ne!(
+            *lan_app.c2s,
+            *derive_lan_session_keys(LanSessionStage::App, &hash32, &dh_ss, Some(&root2), space_id, 1)
+                .unwrap()
+                .c2s
+        );
+
+        // HKDF #10 对 dh_ss / pairing_hs_hash 敏感，且 Debug 脱敏。
+        let mut dh_ss2 = dh_ss;
+        dh_ss2[0] ^= 1;
+        let lan_pair2 = derive_lan_pairing_keys(&dh_ss2, &hash32).unwrap();
+        assert_ne!(*lan_pair.pair_c2s, *lan_pair2.pair_c2s);
+        assert_ne!(*lan_pair.sas_bytes, *lan_pair2.sas_bytes);
+        assert_ne!(*lan_pair.confirm_mac_key, *lan_pair2.confirm_mac_key);
+        assert!(format!("{lan_hs:?}").contains("<redacted>"));
+        assert!(format!("{lan_pair:?}").contains("<redacted>"));
     }
 
     #[test]

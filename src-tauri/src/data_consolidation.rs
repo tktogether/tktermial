@@ -1195,6 +1195,7 @@ pub async fn settings_patch(
     state
         .ensure_unlocked()
         .map_err(|_| DataStoreError::app_locked())?;
+    state.lan_sync.notify_local_change();
     Ok(res)
 }
 
@@ -1264,6 +1265,7 @@ pub async fn transfer_history_record_done(
     state
         .ensure_unlocked()
         .map_err(|_| DataStoreError::app_locked())?;
+    state.lan_sync.notify_local_change();
     Ok(res)
 }
 
@@ -1431,6 +1433,7 @@ pub async fn command_history_append(
     state
         .ensure_unlocked()
         .map_err(|_| DataStoreError::app_locked())?;
+    state.lan_sync.notify_local_change();
     Ok(res)
 }
 

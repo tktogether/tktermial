@@ -695,6 +695,10 @@ pub struct AppState {
     pub sync_runtime_state: Arc<Mutex<crate::sync_commands::SyncRuntimeState>>,
     /// Phase 2a 内存副本配置代数（独立于 `local_sync_index.json`，供 Phase C TOCTOU 复核）。
     pub replica_config_epoch: Arc<AtomicU64>,
+    /// Phase 3 局域网同步运行时控制器（含非阻塞 `on_app_lock()` 断连与敏感状态擦除）。
+    pub lan_sync: Arc<crate::lan_sync_commands::LanSyncRuntime>,
+    /// Phase 3 内存局域网配置代数（镜像 `lan_peers.json` 顶层 `lan_config_epoch`，供 Phase C TOCTOU 复核）。
+    pub lan_config_epoch: Arc<AtomicU64>,
     /// Phase 1b 挂起的快照导入预览（独立叶子同步短锁，含 `Instant` TTL 与 `vault_session_token`）。
     pub pending_snapshot_preview:
         Arc<Mutex<Option<crate::sync_commands::PendingSnapshotPreview>>>,
@@ -851,6 +855,8 @@ impl AppState {
                 crate::sync_commands::SyncRuntimeState::default(),
             )),
             replica_config_epoch: Arc::new(AtomicU64::new(0)),
+            lan_sync: Arc::new(crate::lan_sync_commands::LanSyncRuntime::new()),
+            lan_config_epoch: Arc::new(AtomicU64::new(0)),
             pending_snapshot_preview: Arc::new(Mutex::new(None)),
             sync_rotate_throttle: Mutex::new(crate::sync_commands::SyncRotateThrottle::default()),
             download_fingerprints: Arc::new(Mutex::new(HashMap::new())),
@@ -13634,6 +13640,7 @@ mod unlock_tests {
             "local_sync_index.json.bak-corrupt-1790000000000",
             "local_sync_index.json.bak-rotate-1790000000000",
             "sync_replicas.json.bak-corrupt-1790000000000",
+            "lan_peers.json.bak-corrupt-1790000000000",
         ] {
             assert!(
                 backup_kind_for(exempt).is_none(),
@@ -16841,6 +16848,8 @@ pub(crate) async fn perform_app_lock(
     let _transition = state.app_lock_transition.lock().await;
     let (newly_locked, lock_vault) = state.app_lock.mark_locked()?;
     if newly_locked {
+        // Phase 3：严格非阻塞锁屏断连与瞬态配对秘密擦除（严禁 await lan_lifecycle_lock 或 JoinHandle）。
+        state.lan_sync.on_app_lock();
         {
             let mut gate = state.emit_gate.lock().await;
             gate.enter_buffering();
@@ -16890,6 +16899,10 @@ async fn flush_emit_gate_and_notify(app: &AppHandle, state: &AppState) -> AppLoc
     };
     if flushed && !state.is_app_locked() {
         restore_popout_title(app).await;
+        // Phase 3：解锁完成后若已启用局域网同步，非阻塞恢复监听。
+        crate::lan_sync_commands::LanSyncRuntime::ensure_started_if_enabled(
+            crate::lan_sync_commands::LanSyncCtx::from_state(state),
+        );
     }
     sync_tray_lock_from_state(app, state);
     let status = state.app_lock_status_dto();
@@ -19480,6 +19493,7 @@ mod m3_b4_app_lock_integration_tests {
         let session_restore_rs = include_str!("session_restore.rs").replace("\r\n", "\n");
         let data_consolidation_rs = include_str!("data_consolidation.rs").replace("\r\n", "\n");
         let sync_commands_rs = include_str!("sync_commands.rs").replace("\r\n", "\n");
+        let lan_sync_commands_rs = include_str!("lan_sync_commands.rs").replace("\r\n", "\n");
 
         // 1. 7 个裸返回命令已升为 Result<..., AppError>
         for (src, sig) in [
@@ -19504,9 +19518,10 @@ mod m3_b4_app_lock_integration_tests {
             session_restore_rs.as_str(),
             data_consolidation_rs.as_str(),
             sync_commands_rs.as_str(),
+            lan_sync_commands_rs.as_str(),
         ]
         .join("\n");
-        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 149);
+        assert_eq!(crate::app_lock::APP_LOCK_GATED_COMMANDS.len(), 159);
         for cmd in crate::app_lock::APP_LOCK_GATED_COMMANDS {
             let sync_marker = format!("#[tauri::command]\npub fn {cmd}(");
             let async_marker = format!("#[tauri::command]\npub async fn {cmd}(");

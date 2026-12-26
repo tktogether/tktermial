@@ -57,7 +57,7 @@ pub const APP_LOCK_ALLOWLIST: &[&str] = &[
     "tray_set_enabled",
 ];
 
-/// 锁定态强制拒绝的 IPC 门禁清单（149 项 = 125 既有 + 16 Phase 1b + 8 Phase 2a 云端副本与同步编排）。
+/// 锁定态强制拒绝的 IPC 门禁清单（159 项 = 125 既有 + 16 Phase 1b + 8 Phase 2a + 10 Phase 3 局域网同步）。
 pub const APP_LOCK_GATED_COMMANDS: &[&str] = &[
     // 会话与 2FA/HostKey (7)
     "session_open",
@@ -227,6 +227,17 @@ pub const APP_LOCK_GATED_COMMANDS: &[&str] = &[
     "sync_run_now",
     "sync_set_paused",
     "sync_replicas_reset_corrupt",
+    // Phase 3 局域网自动发现与 6 位配对码直连同步 (10)
+    "lan_sync_status",
+    "lan_sync_set_config",
+    "lan_pairing_start",
+    "lan_pairing_join",
+    "lan_pairing_confirm",
+    "lan_pairing_cancel",
+    "lan_peer_revoke",
+    "lan_sync_now",
+    "lan_peers_reset_corrupt",
+    "lan_peers_prune_revoked",
 ];
 
 /// 新增 `app_lock_*` 命令统一错误码（design §3.2）。
@@ -1118,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn static_handler_classification_covers_all_159_commands() {
+    fn static_handler_classification_covers_all_169_commands() {
         let registered = parse_registered_commands_from_lib_rs();
         let allow: BTreeSet<String> = APP_LOCK_ALLOWLIST.iter().map(|s| (*s).to_owned()).collect();
         let gated: BTreeSet<String> = APP_LOCK_GATED_COMMANDS
@@ -1129,13 +1140,13 @@ mod tests {
         assert_eq!(allow.len(), APP_LOCK_ALLOWLIST.len(), "allowlist duplicates");
         assert_eq!(gated.len(), APP_LOCK_GATED_COMMANDS.len(), "gated duplicates");
         assert_eq!(allow.len(), 10, "expected 10 allowlisted commands");
-        assert_eq!(gated.len(), 149, "expected 149 gated commands");
+        assert_eq!(gated.len(), 159, "expected 159 gated commands");
 
         let overlap: Vec<_> = allow.intersection(&gated).collect();
         assert!(overlap.is_empty(), "commands in both lists: {overlap:?}");
 
         let combined: BTreeSet<String> = allow.union(&gated).cloned().collect();
-        assert_eq!(registered.len(), 159, "expected 159 registered IPC commands");
+        assert_eq!(registered.len(), 169, "expected 169 registered IPC commands");
 
         let unclassified: Vec<_> = registered.difference(&combined).collect();
         let ghosts: Vec<_> = combined.difference(&registered).collect();

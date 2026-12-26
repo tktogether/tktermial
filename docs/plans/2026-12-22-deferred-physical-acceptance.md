@@ -103,6 +103,13 @@
 - **待补测步骤**：
   - [ ] 与 WebDAV/S3 共用的物理桌面项：`sync_replicas.json` 损坏重置后「打开数据目录」人工目视 Explorer 前台聚焦。
 
+### 14. Phase 3 — 局域网自动发现与 6 位配对码直连同步物理桌面项
+- 关联报告：[2026-12-26-phase3-lan-sync-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-26-phase3-lan-sync-report.md)
+- 已通过部分：双隔离真实 WebView2 窗口回环验收 Round 2 已闭环全部 **`LAN-W1..LAN-W8`（8/8 PASS，已修复并复测闭环 `BUG-1`、`UI-1` 与 `key_epoch` 断词，25 张 PNG 独立目视通过）**。
+- **待补测步骤**：
+  - [ ] `lan_peers.json` 损坏重置后点击「打开数据目录」，人工目视确认 Windows Explorer 前台聚焦并可见 `.bak-corrupt-*`；
+  - [ ] 真人鼠标体验配对弹窗内点击 `IP:port`/`PIN` 输入框聚焦、选中复制 6 位配对码及双屏核验交互。
+
 ---
 
 ## 二、外部真实 OpenSSH 主机 B 补测项
@@ -178,6 +185,17 @@
   - [ ] 真实 GitHub REST API `GET`/`PATCH /gists/<id>`、`public: true` 拒绝、`truncated: true` 保护、`If-None-Match`/`304`、`403` rate-limit 与 `422` 映射验证；
   - [ ] 真实 >1 MiB 多分片包写入与缩包尾片 `null` 清理（确认不影响非 `tk_*` 用户文件）；
   - [ ] 两台独立物理机通过同一 Secret Gist 完成连续多轮增量推拉收敛、零明文抽检与 WebDAV/S3/Gist 三后端组合矩阵复核。
+
+### 9. Phase 3 — `LAN-EXT`（双独立物理 Windows 机器真实局域网联调）
+- 关联报告：[2026-12-26-phase3-lan-sync-report.md](file:///e:/Projects/TKtermial/docs/plans/2026-12-26-phase3-lan-sync-report.md)
+- 前置条件：两台处于同一物理局域网（Wi-Fi/有线路由器）的独立 Windows 10/11 机器，并可选准备带客户端隔离的访客 Wi-Fi 与 VPN/WSL2 多网卡环境。
+- **当前状态**：`BLOCKED`（无第二台物理 Windows 机器与真实无线路由器环境，绝不伪造 PASS）；Android 本地网络/组播权限、Doze/后台、二维码扫码配对与移动端 UI 归属 **Phase 4 / Phase 5**。
+- **待补测步骤**：
+  - [ ] 两台物理 Windows 机器跨真实 Wi-Fi/路由器自动发现（IPv4 `239.255.77.84:47890` 与 IPv6 `[ff02::746b:7379]:47890`）与手动 `IP:port` 兜底；
+  - [ ] 首次启用时 Windows 防火墙「专用网络」放行弹窗（确认无静默提权改规则、公共网络不放行）；
+  - [ ] 公共 Wi-Fi 客户端隔离下 `5s` 明确失败提示不挂死；
+  - [ ] 物理系统休眠 / Modern Standby 唤醒后组播与监听恢复；
+  - [ ] 真实双机配对、双向主动同步（含 `A -> B` 与 `B -> A`）、吊销强断与 `key_epoch` 提示复核。
 
 ---
 

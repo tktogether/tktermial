@@ -6,6 +6,7 @@ pub mod commands;
 pub mod data_consolidation;
 pub mod file_picker;
 pub mod import_export_commands;
+pub mod lan_sync_commands;
 pub mod local_fs;
 pub mod monitor;
 pub mod native_confirm;
@@ -65,6 +66,12 @@ pub fn run() {
       app.manage(tray::TrayLockItem::default());
       // 本地应用锁空闲巡检与状态广播句柄（M3 B4）。
       state.install_app_lock(app.handle().clone());
+      // Phase 3：若启动时未锁屏且 lan_peers.json 已启用，后台非阻塞恢复局域网监听。
+      if !state.is_app_locked() {
+        crate::lan_sync_commands::LanSyncRuntime::ensure_started_if_enabled(
+          crate::lan_sync_commands::LanSyncCtx::from_state(&state),
+        );
+      }
       app.manage(state);
       // 弹出窗口槽位（F1 Task 2）：固定标签窗口当前绑定的 sessionId。
       app.manage(commands::SftpPopoutSlot::default());
@@ -278,6 +285,17 @@ pub fn run() {
       sync_commands::sync_run_now,
       sync_commands::sync_set_paused,
       sync_commands::sync_replicas_reset_corrupt,
+      // Phase 3 局域网自动发现与 6 位配对码直连同步（10 命令，全门禁）
+      lan_sync_commands::lan_sync_status,
+      lan_sync_commands::lan_sync_set_config,
+      lan_sync_commands::lan_pairing_start,
+      lan_sync_commands::lan_pairing_join,
+      lan_sync_commands::lan_pairing_confirm,
+      lan_sync_commands::lan_pairing_cancel,
+      lan_sync_commands::lan_peer_revoke,
+      lan_sync_commands::lan_sync_now,
+      lan_sync_commands::lan_peers_reset_corrupt,
+      lan_sync_commands::lan_peers_prune_revoked,
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

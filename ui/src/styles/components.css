@@ -2676,7 +2676,7 @@ tr:hover .host-cell .copy-btn,
 .sftp-row.selected .sftp-row-actions { background: var(--sel); }
 
 /* 批量删除确认正文保留换行（逐路径列出）；其余确认对话框不受影响。 */
-.confirm-dialog .overlay-hint { white-space: pre-line; word-break: break-all; }
+.confirm-dialog .overlay-hint { white-space: pre-line; overflow-wrap: anywhere; }
 
 /* ===== 双栏布局（左本地、右远端，固定 50/50 v1，M2a Task 8） =====
  * 页签级文件栏内左右等分（flex 1 1 50%）；两栏间 1px --line。
@@ -6687,4 +6687,82 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .sync-check-row input[type='checkbox']:disabled {
   cursor: default;
+}
+
+/* —— Phase 3：局域网直连同步面板与双屏配对弹窗（仅复用 tokens.css 变量，零 hex、零 backdrop-filter） —— */
+.lan-status-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lan-advanced-details {
+  border: 1px solid var(--line);
+  background: var(--bg);
+  padding: 8px 10px;
+}
+.lan-advanced-summary {
+  font: 600 12px/1.4 var(--font-ui);
+  color: var(--text);
+  cursor: pointer;
+}
+.lan-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.lan-pin-display {
+  padding: 12px;
+  border: 2px solid var(--accent);
+  background: var(--bg);
+  color: var(--text);
+  font: 700 28px/1.2 var(--font-mono);
+  letter-spacing: 0.14em;
+  text-align: center;
+  user-select: all;
+}
+.lan-sas-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 2px solid var(--warn);
+  background: var(--bg);
+}
+.lan-sas-words {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.lan-sas-word {
+  padding: 6px 4px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  font: 600 13px/1.3 var(--font-mono);
+  text-align: center;
+}
+.lan-peer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.lan-peer-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.lan-port-input {
+  max-width: 140px;
+}
+.lan-pairing-dialog {
+  max-width: 480px;
 }

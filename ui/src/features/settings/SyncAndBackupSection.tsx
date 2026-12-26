@@ -18,6 +18,7 @@ import ConfirmDialog from '../../components/ConfirmDialog'
 import { APP_LOCK_UI_CLOSE_EVENT, isAppLockedError } from '../appLock/api'
 import { SyncTypedConfirmDialog } from './SyncTypedConfirmDialog'
 import WebDavReplicasPanel from './WebDavReplicasPanel'
+import LanSyncPanel from './LanSyncPanel'
 import { useAppLockStore } from '../appLock/appLockStore'
 import {
   dataStoreErrorMessageKey,
@@ -106,6 +107,7 @@ export default function SyncAndBackupSection() {
   const status = useSyncStore((s) => s.status)
   const conflicts = useSyncStore((s) => s.conflicts)
   const preview = useSyncStore((s) => s.preview)
+  const replicasSnapshot = useSyncStore((s) => s.replicasSnapshot)
   const pendingRecoveryCode = useSyncStore((s) => s.pendingRecoveryCode)
   const pendingRecoverySource = useSyncStore((s) => s.pendingRecoverySource)
   const busy = useSyncStore((s) => s.busy)
@@ -1419,6 +1421,15 @@ export default function SyncAndBackupSection() {
 
       {/* —— A2. 云端同步副本（WebDAV） —— */}
       <WebDavReplicasPanel
+        onAfterSyncRun={() => {
+          void refreshSyncState()
+        }}
+      />
+
+      {/* —— A3. 局域网直连同步（Phase 3） —— */}
+      <LanSyncPanel
+        spaceInitialized={status?.initialized === true && status.loadState === 'ok'}
+        globalPaused={replicasSnapshot?.paused === true}
         onAfterSyncRun={() => {
           void refreshSyncState()
         }}
