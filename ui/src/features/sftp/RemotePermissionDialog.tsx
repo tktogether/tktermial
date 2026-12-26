@@ -138,7 +138,9 @@ function PermissionBody({
     <div
       className="overlay-backdrop"
       style={{ zIndex }}
-      onMouseDown={(event) => event.preventDefault()}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) event.preventDefault()
+      }}
     >
       <form
         ref={panelRef}

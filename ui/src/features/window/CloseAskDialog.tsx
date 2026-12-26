@@ -160,9 +160,10 @@ export default function CloseAskDialog({
     <div
       className="overlay-backdrop"
       style={{ zIndex: lockOverlayActive ? Math.max(zIndex + CLOSE_ASK_Z_OFFSET, 75) : zIndex + CLOSE_ASK_Z_OFFSET }}
-      // 点击背板不转移焦点（焦点保持在对话框按钮上，Enter 语义稳定），
-      // 背板点击不关闭（显式按钮/Esc/X 三条路径）。
-      onMouseDown={(e) => e.preventDefault()}
+      // 仅点击背板本身时不转移焦点；背板点击不关闭（显式按钮/Esc/X 三条路径）。
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) e.preventDefault()
+      }}
     >
       <div
         ref={panelRef}

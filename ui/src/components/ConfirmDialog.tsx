@@ -71,8 +71,10 @@ export default function ConfirmDialog({
     <div
       className="overlay-backdrop"
       style={{ zIndex }}
-      // 点击背板不转移焦点（焦点保持在对话框按钮上，Enter 语义稳定）。
-      onMouseDown={(e) => e.preventDefault()}
+      // 仅点击背板本身时不转移焦点，避免阻塞弹窗内可选文本的拖选复制。
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) e.preventDefault()
+      }}
     >
       <div
         ref={panelRef}

@@ -408,14 +408,14 @@ export default function LedgerTable(props: LedgerTableProps) {
           <table className="ledger-table">
             <thead>
               <tr>
-                {/* 首列=名称（Round 5 续：编号系统移除）；min-width 保证完整显示。 */}
-                <th style={{ minWidth: 160 }}>{t('ledger.colName')}</th>
-                <th style={{ width: 180 }}>{t('ledger.colHost')}</th>
-                <th style={{ width: 72 }}>{t('ledger.colAuth')}</th>
-                <th style={{ width: 96 }}>{t('ledger.colLast')}</th>
-                <th style={{ width: 64 }}>{t('ledger.colStatus')}</th>
+                {/* 首列=名称（Round 5 续：编号系统移除）；宽度弹性分配。 */}
+                <th>{t('ledger.colName')}</th>
+                <th style={{ width: 200 }}>{t('ledger.colHost')}</th>
+                <th style={{ width: 76 }}>{t('ledger.colAuth')}</th>
+                <th style={{ width: 112 }}>{t('ledger.colLast')}</th>
+                <th style={{ width: 48 }}>{t('ledger.colStatus')}</th>
                 {/* 操作列无表头（§3） */}
-                <th style={{ width: 168 }} aria-hidden="true" />
+                <th style={{ width: 148 }} aria-hidden="true" />
               </tr>
             </thead>
             <tbody id="ledger-table-body">

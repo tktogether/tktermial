@@ -566,7 +566,7 @@ export default function TotpEditorSection({
                     <strong>{t('totp.parsedSummary')}</strong>
                     <span className="totp-badge">{parsedMeta.algorithm.toUpperCase()}</span>
                     <span className="totp-badge">
-                      {`TOTP ${parsedMeta.digits}位/${parsedMeta.period}s`}
+                      {t('totp.parsedBadge', { digits: parsedMeta.digits, period: parsedMeta.period })}
                     </span>
                     <span className="totp-badge">
                       {t('totp.parsedBitLength', { bits: parsedMeta.bitLength })}

@@ -3350,8 +3350,8 @@ describe('原生表单校验策略', () => {
 describe('CSS 规格', () => {
   it('面板尺寸、标题行 56px、内容滚动与 44px 关闭按钮', () => {
     const panel = cssRule('.overlay-panel.settings-dialog')
-    expect(panel).toContain('min(640px, calc(100vw - 48px))')
-    expect(panel).toContain('min(640px, calc(100vh - 96px))')
+    expect(panel).toContain('min(640px, calc(100% - 24px))')
+    expect(panel).toContain('max-height: calc(100% - 24px)')
     expect(panel).toContain('padding: 0')
     expect(panel).toContain('overflow: hidden')
 

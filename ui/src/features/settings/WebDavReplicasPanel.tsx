@@ -1780,7 +1780,7 @@ export default function WebDavReplicasPanel({
               )}
 
               <div className="sync-inline-fields">
-                <div className="field">
+                <div className="field sync-field-full">
                   <label className="field-label" htmlFor={`${idSeed}-rep-kind`}>
                     {t('syncBackup.replicaKindLabel')}
                   </label>
@@ -1804,7 +1804,7 @@ export default function WebDavReplicasPanel({
                     <option value="gist">{t('syncBackup.replicaKindGistOption')}</option>
                   </select>
                 </div>
-                <div className="field">
+                <div className="field sync-field-full">
                   <label className="field-label" htmlFor={`${idSeed}-rep-name`}>
                     {t('syncBackup.replicaDisplayNameLabel')}
                   </label>

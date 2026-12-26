@@ -36,6 +36,7 @@
   border: 1px solid var(--line-strong);
   border-radius: 0;
   font: 500 13px/1 var(--font-ui);
+  white-space: nowrap;
   cursor: pointer;
 }
 .btn:hover { background: var(--hover-step); }
@@ -71,17 +72,18 @@
 .hostkey-fingerprint {
   font: 12px/1.5 var(--font-mono);
   color: var(--dim-strong);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
   padding: 8px 10px;
   border: 1px solid var(--line);
   background: var(--bg);
 }
-.hostkey-dialog { min-width: 400px; max-width: 520px; }
+.hostkey-dialog { width: min(520px, calc(100vw - 32px)); min-width: 0; max-width: calc(100vw - 32px); }
 
 /* 指纹变更确认（S3）：两组完整指纹 + 风险说明 + 必选确认门。
  * 指纹文本可选择（核实时复制比对），不继承任何禁用选择的容器规则。
  * 宽度用双类选择器覆盖后置的 .overlay-panel/.confirm-dialog 约束。 */
-.overlay-panel.hostkey-dialog-changed { min-width: 520px; max-width: 640px; }
+.overlay-panel.hostkey-dialog-changed { width: min(640px, calc(100vw - 32px)); min-width: 0; max-width: calc(100vw - 32px); }
 .hostkey-fingerprint-group {
   display: flex;
   flex-direction: column;
@@ -157,7 +159,7 @@
 .icon-btn:active { background: var(--active-step); }
 .icon-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
 .icon-btn:disabled { color: var(--disabled-text); background: transparent; cursor: default; }
-.header-actions { margin-left: auto; display: flex; align-items: center; gap: 2px; }
+.header-actions { margin-left: auto; display: flex; align-items: center; gap: 2px; flex-shrink: 0; min-width: 0; }
 /* 视觉隐藏但保留给读屏/aria-describedby 的说明文本（M3）。 */
 .visually-hidden {
   position: absolute;
@@ -172,11 +174,12 @@
 }
 /* 标题栏可拖拽填充区（Round 7 自定义标题栏）：双击=最大化/还原由 Tauri
  * drag region 行为承载（data-tauri-drag-region）。 */
-.titlebar-drag { flex: 1; align-self: stretch; }
+.titlebar-drag { flex: 1; min-width: 0; align-self: stretch; }
 /* 窗口控制组：1px 分割竖线 + 三枚 44px 方形图标按钮；关闭 hover danger 底
  * + on-danger 文字（tokens 配对 ≥4.5:1）；直角语法与文件头同高。 */
 .window-controls {
   display: flex;
+  flex-shrink: 0;
   align-items: stretch;
   align-self: stretch;
   margin-left: 6px;
@@ -221,6 +224,12 @@
 /* 原生 select 统一自绘箭头（审计 §4.5）：去掉系统下拉钮，用两层 45°/
  * 135° 线性渐变拼 V 形，颜色随 --dim-strong 切主题。 */
 select.input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
   appearance: none;
   padding-right: 28px;
   background-image:
@@ -248,11 +257,14 @@ select.input {
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 12px;
+  overflow: auto;
   background: var(--scrim);
 }
 .overlay-panel {
-  min-width: 400px;
-  max-width: 560px;
+  width: min(560px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: calc(100vw - 32px);
   max-height: 82vh;
   overflow: auto;
   padding: 20px;
@@ -270,7 +282,7 @@ select.input {
 }
 .overlay-title { font: 500 15px/1.3 var(--font-ui); color: var(--text); margin: 0; }
 .overlay-hint { font: 12px/1.6 var(--font-ui); color: var(--note-text); margin: 0; }
-.overlay-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.overlay-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 .overlay-actions .test-spacer { margin-right: auto; }
 .overlay-error { font: 12px/1.5 var(--font-ui); color: var(--danger-text); margin: 0; }
 
@@ -306,7 +318,7 @@ select.input {
 
 /* 确认对话框（polish #3）：窄面板 + §6 语法（继承 .overlay-panel 直角/描边/
  * cell 底），挂载动效沿用 overlay-in 160ms（§8 ③）。 */
-.confirm-dialog { min-width: 360px; max-width: 440px; }
+.confirm-dialog { width: min(440px, calc(100vw - 32px)); min-width: 0; max-width: calc(100vw - 32px); }
 /* 焦点可见（复审 R2-2，R3 M5 修正说明）：初始焦点经 .focus() 落在取消按钮，
  * 程序化焦点不触发 :focus-visible 启发式——对话框内**所有**按钮一律 :focus
  * 即显 1px focus-ring 描边（spec §6 聚焦描边；复审像素扫描 accent=0 的问题
@@ -332,14 +344,19 @@ select.input {
 
 /* ===== 应用骨架（§3 布局） ===== */
 
-.app-root { display: flex; flex-direction: column; height: 100vh; }
+.app-root { display: flex; flex-direction: column; width: 100%; max-width: 100%; height: 100%; overflow: hidden; }
 .app-header {
   height: 52px;
   flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: app-header;
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 0 16px;
+  gap: clamp(6px, 1.2%, 16px);
+  padding: 0 clamp(8px, 1.5%, 16px);
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
@@ -347,19 +364,46 @@ select.input {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
   font: 500 15px/1 var(--font-ui);
   color: var(--text);
   letter-spacing: 1px;
 }
-.app-header .meta { font: 13px/1 var(--font-ui); color: var(--dim); }
+.app-header .meta {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 13px/1 var(--font-ui);
+  color: var(--dim);
+}
+.app-header .app-workspace {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
 /* 文件头日期走"机器的词"（Round 10 I 洁净项：等宽字体）。 */
 .app-header .app-meta-date { font-family: var(--font-mono); }
+@container app-header (max-width: 660px) {
+  .app-header .app-meta-date { display: none; }
+  .app-header .product { letter-spacing: 0.4px; font-size: 14px; }
+  .app-header .icon-btn,
+  .app-header .win-btn { width: 32px; }
+  .app-header .window-controls { margin-left: 2px; }
+}
+@container app-header (max-width: 560px) {
+  .app-header .titlebar-drag { display: none; }
+  .app-header .icon-btn,
+  .app-header .win-btn { width: 28px; }
+  .app-header .header-actions { gap: 1px; }
+}
 /* 品牌标识（design-spec §12）：图签印章小标识为装饰性图形，尺寸由所在位置固定。 */
 .brand-mark { display: block; flex-shrink: 0; }
 .brand-mark-18 { width: 18px; height: 18px; }
 .brand-mark-24 { width: 24px; height: 24px; }
 .brand-mark-28 { width: 28px; height: 28px; }
-.app-main { flex: 1; display: flex; min-height: 0; }
+.app-main { flex: 1; display: flex; min-width: 0; min-height: 0; overflow: hidden; }
 .content-area { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
 
 /* ===== 编号目录（200px 面板） ===== */
@@ -367,6 +411,8 @@ select.input {
 .tree-panel {
   /* 宽度内联承载（Round 5 续：可拖拽 180-400px，App tk-sidebar-width）。 */
   flex-shrink: 0;
+  min-width: 0;
+  max-width: min(400px, 42%);
   display: flex;
   flex-direction: column;
   background: var(--panel);
@@ -585,7 +631,7 @@ select.input {
  * Round 5 续：编号列移除，首列=名称（min-width 保证完整显示原则）。 */
 .ledger-table {
   width: 100%;
-  min-width: 860px;
+  min-width: 720px;
   table-layout: fixed;
   border-collapse: collapse;
 }
@@ -624,7 +670,7 @@ select.input {
 /* 主机地址完整显示（Round 5 续 显示完整第一原则）：overflow-wrap anywhere
  * 断行（比 break-all 更优：URL 在 ./:  等天然断点优先断行，避免词中碎断），
  * 列宽 220px 下常见地址单行放下。 */
-.host-cell .host-text { overflow-wrap: anywhere; white-space: normal; line-height: 1.5; }
+.host-cell .host-text { word-break: normal; overflow-wrap: anywhere; white-space: normal; line-height: 1.5; }
 .host-cell .copy-btn { width: 20px; height: 20px; visibility: hidden; }
 tr:hover .host-cell .copy-btn,
 .host-cell:hover .copy-btn { visibility: visible; }
@@ -996,7 +1042,8 @@ tr:hover .host-cell .copy-btn,
 .connect-error {
   font: 12px/1.5 var(--font-ui);
   color: var(--danger-text);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
   white-space: normal;
 }
 /* 终端容器（fix wave B2）：容器顶部 8px 留白，首行字形不再被上缘裁切
@@ -1135,7 +1182,8 @@ tr:hover .host-cell .copy-btn,
   background: var(--cell);
   color: var(--danger-text);
   font: 12px/1.5 var(--font-ui);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .sftp-panel-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .sftp-panel-content { flex: 1; min-width: 0; min-height: 0; display: flex; }
@@ -1421,7 +1469,8 @@ tr:hover .host-cell .copy-btn,
   background: var(--cell);
   color: var(--danger-text);
   font: 12px/1.5 var(--font-ui);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .transfer-history-toolbar {
   display: flex;
@@ -1702,8 +1751,11 @@ tr:hover .host-cell .copy-btn,
   color: var(--dim-strong);
 }
 .transfer-overview-select {
-  min-width: 200px;
+  min-width: 0;
+  width: min(280px, 100%);
   max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   height: 26px;
   padding: 0 28px 0 6px;
   background: var(--bg);
@@ -1765,13 +1817,14 @@ tr:hover .host-cell .copy-btn,
 
 /* 冲突对话框（覆盖/跳过/重命名）：沿用 confirm-dialog 窄面板语法；
  * 目标/候选路径等宽、可选中、长路径换行。 */
-.conflict-dialog { min-width: 400px; max-width: 520px; }
+.conflict-dialog { width: min(520px, calc(100vw - 32px)); min-width: 0; max-width: calc(100vw - 32px); }
 .conflict-row { display: flex; flex-direction: column; gap: 4px; }
 .conflict-label { font: 12px var(--font-ui); color: var(--dim-strong); }
 .conflict-path {
   font: 12px/1.5 var(--font-mono);
   color: var(--text);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
   user-select: text;
 }
 /* 批量冲突一次性选项：常规 12px 正文、复选框与文字同一行基线。 */
@@ -1926,7 +1979,8 @@ tr:hover .host-cell .copy-btn,
   padding: 6px 10px;
   color: var(--note-text);
   font: 12px/1.5 var(--font-ui);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .sftp-root-menu-state.error { color: var(--danger-text); }
 .sftp-root-menu-stale {
@@ -1969,7 +2023,8 @@ tr:hover .host-cell .copy-btn,
   background: var(--cell);
   color: var(--danger-text);
   font: 12px/1.5 var(--font-ui);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 
 /* ===== 名称过滤与隐藏文件开关（F5 Task 1） =====
@@ -2132,7 +2187,8 @@ tr:hover .host-cell .copy-btn,
   border-bottom: 1px solid var(--line);
   background: var(--cell);
   font: 12px/1.5 var(--font-ui);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
   white-space: pre-line;
 }
 .sftp-batch-notice.success { color: var(--green-text); }
@@ -2148,7 +2204,8 @@ tr:hover .host-cell .copy-btn,
   background: var(--cell);
   color: var(--danger-text);
   font: 12px/1.5 var(--font-ui);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 
 /* ===== 临时文件清理（F2b Task 2） =====
@@ -2164,7 +2221,8 @@ tr:hover .host-cell .copy-btn,
   border-bottom: 1px solid var(--line);
   background: var(--cell);
   font: 12px/1.5 var(--font-ui);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .sftp-cleanup-notice.success { color: var(--green-text); }
 .sftp-cleanup-notice.partial { color: var(--danger-text); }
@@ -2193,7 +2251,7 @@ tr:hover .host-cell .copy-btn,
   outline: 1px solid var(--focus-ring);
   outline-offset: 2px;
 }
-.part-cleanup-hint { word-break: break-all; }
+.part-cleanup-hint { word-break: normal; overflow-wrap: anywhere; }
 .part-cleanup-warning {
   margin: 0;
   padding: 8px 10px;
@@ -2232,7 +2290,8 @@ tr:hover .host-cell .copy-btn,
   margin: 0;
   color: var(--danger-text);
   font: 12px/1.5 var(--font-ui);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .part-cleanup-toolbar {
   display: flex;
@@ -2291,8 +2350,8 @@ tr:hover .host-cell .copy-btn,
 .part-cleanup-path {
   flex: 1;
   min-width: 0;
+  word-break: normal;
   overflow-wrap: anywhere;
-  word-break: break-all;
   user-select: text;
 }
 .part-cleanup-size {
@@ -2330,9 +2389,10 @@ tr:hover .host-cell .copy-btn,
 .part-cleanup-failure-name {
   color: var(--text);
   font-family: var(--font-mono);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
-.part-cleanup-failure-reason { color: var(--danger-text); word-break: break-all; }
+.part-cleanup-failure-reason { color: var(--danger-text); word-break: normal; overflow-wrap: anywhere; }
 .part-cleanup-dialog .overlay-actions { flex-wrap: wrap; }
 
 /* ===== 远端目录树（F4 Task 3） =====
@@ -2415,7 +2475,8 @@ tr:hover .host-cell .copy-btn,
   padding: 2px 8px;
   color: var(--note-text);
   font: 12px/1.6 var(--font-ui);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .sftp-tree-status.error { color: var(--danger-text); }
 .sftp-tree-retry {
@@ -2604,7 +2665,7 @@ tr:hover .host-cell .copy-btn,
   font: 12px/1.6 var(--font-ui);
   color: var(--note-text);
 }
-.sftp-error-text { max-width: 100%; word-break: break-all; }
+.sftp-error-text { max-width: 100%; word-break: normal; overflow-wrap: anywhere; }
 .sftp-retry { min-height: 32px; padding: 0 14px; }
 
 /* ===== 本地浏览器（双栏左列，M2a Task 8/T15） =====
@@ -2720,6 +2781,14 @@ tr:hover .host-cell .copy-btn,
   .remote-browser .sftp-row:hover .sftp-name,
   .remote-browser .sftp-row:focus-within .sftp-name { padding-right: 0; }
 }
+/* 临界窄容器（261–340px）：隐藏次要时间列并压缩列距，保障文件名可读宽度。 */
+@container file-pane (min-width: 261px) and (max-width: 340px) {
+  .sftp-row,
+  .local-browser .sftp-row { grid-template-columns: 16px minmax(0, 1fr) 56px; gap: 6px; }
+  .sftp-row.selecting,
+  .local-browser .sftp-row.selecting { grid-template-columns: 16px 16px minmax(0, 1fr) 56px; gap: 6px; }
+  .sftp-mtime { display: none; }
+}
 
 /* ===== 侧栏远端单栏（F5 Task 5b） =====
  * 主窗文件栏只挂远端浏览器：占满内容区、无本地栏/内部拖拽；外层保持
@@ -2787,12 +2856,12 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 
 /* 输入对话框（TextPromptDialog）：沿用 confirm-dialog 同族窄面板语法；
  * 输入框占满整行，聚焦 focus-ring 描边由 .input:focus 承载。 */
-.prompt-dialog { min-width: 360px; max-width: 440px; }
+.prompt-dialog { width: min(440px, calc(100vw - 32px)); min-width: 0; max-width: calc(100vw - 32px); }
 .prompt-dialog .input { width: 100%; box-sizing: border-box; }
 
 /* 远端权限对话框（F5 Task 4）：当前权限/属主只读展示 + 八进制/权限串输入。
  * 模式串与属主用等宽字体，路径可换行；窄窗口按视口收缩，不横向溢出。 */
-.permission-dialog { min-width: 360px; max-width: 480px; }
+.permission-dialog { width: min(480px, calc(100vw - 32px)); min-width: 0; max-width: calc(100vw - 32px); }
 .permission-meta {
   display: flex;
   flex-direction: column;
@@ -2809,7 +2878,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .permission-meta-row dd { margin: 0; min-width: 0; font: 12px/1.5 var(--font-ui); color: var(--text); }
 .permission-path {
   font-family: var(--font-mono);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
   user-select: text;
 }
 .permission-mode {
@@ -2827,7 +2897,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 
 /* 删除失败对账对话框（F5 Task 4）：错误摘要 + 剩余项列表（独立滚动）。
  * 剩余项按完整路径逐行展示，长路径换行；列表高度有上限，窄窗口按视口收缩。 */
-.delete-reconcile-dialog { min-width: 400px; max-width: 560px; }
+.delete-reconcile-dialog { width: min(560px, calc(100vw - 32px)); min-width: 0; max-width: calc(100vw - 32px); }
 .delete-reconcile-remaining { display: flex; flex-direction: column; gap: 6px; }
 .delete-reconcile-subtitle {
   margin: 0;
@@ -2847,7 +2917,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .delete-reconcile-item {
   font: 12px/1.6 var(--font-mono);
   color: var(--text);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
   user-select: text;
 }
 .delete-reconcile-status {
@@ -2940,7 +3011,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 /* 状态格翻转（fix wave A5，spec §8 状态变更提示；micro-fix 改 accent 首帧）：
  * 状态值变化时 React 挂 flash 类 200ms——keyframes 从 accent 底 200ms 回落
@@ -3028,10 +3100,10 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   height: 8px;
   border: 0 solid var(--dim);
 }
-.vault-tick.tl { top: -5px; left: -5px; border-top-width: 1px; border-left-width: 1px; }
-.vault-tick.tr { top: -5px; right: -5px; border-top-width: 1px; border-right-width: 1px; }
-.vault-tick.bl { bottom: -5px; left: -5px; border-bottom-width: 1px; border-left-width: 1px; }
-.vault-tick.br { bottom: -5px; right: -5px; border-bottom-width: 1px; border-right-width: 1px; }
+.vault-tick.tl { top: 0; left: 0; border-top-width: 1px; border-left-width: 1px; }
+.vault-tick.tr { top: 0; right: 0; border-top-width: 1px; border-right-width: 1px; }
+.vault-tick.bl { bottom: 0; left: 0; border-bottom-width: 1px; border-left-width: 1px; }
+.vault-tick.br { bottom: 0; right: 0; border-bottom-width: 1px; border-right-width: 1px; }
 .vault-annot {
   display: flex;
   justify-content: space-between;
@@ -3256,7 +3328,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 /* ===== 单选组（认证方式） ===== */
 
 .radio-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; min-height: 44px; }
-.radio-item { display: inline-flex; align-items: center; gap: 6px; font: 13px/1 var(--font-ui); color: var(--text); cursor: pointer; }
+.radio-item { display: inline-flex; align-items: center; gap: 6px; min-height: 20px; font: 13px/1.4 var(--font-ui); color: var(--text); cursor: pointer; }
 .radio-item input[type='radio'] { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
 .radio-item input[type='radio']:focus-visible { outline: 1px solid var(--focus-ring); }
 
@@ -3277,11 +3349,13 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
  * 标题行固定 56px，内容区单列滚动；0 圆角、1px 线、44px 控件。 */
 
 .overlay-panel.settings-dialog {
-  width: min(640px, calc(100vw - 48px));
-  max-width: 640px;
-  height: min(640px, calc(100vh - 96px));
-  max-height: calc(100vh - 96px);
+  width: min(640px, calc(100% - 24px));
+  max-width: calc(100% - 24px);
+  height: min(640px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
   min-width: 0;
+  display: flex;
+  flex-direction: column;
   padding: 0;
   gap: 0;
   overflow: hidden;
@@ -3614,8 +3688,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .settings-status-line.settings-status-warn { color: var(--warn); }
 .settings-status-path {
   font: 13px/1.5 var(--font-mono);
+  word-break: normal;
   overflow-wrap: anywhere;
-  word-break: break-all;
 }
 .settings-status-value { font-family: var(--font-mono); }
 
@@ -5684,12 +5758,12 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .terminal-enhance-bar {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  height: 28px;
+  gap: 4px 8px;
   min-height: 28px;
-  padding: 0 8px;
+  padding: 3px 8px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
   color: var(--text);
@@ -5782,11 +5856,17 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   font: 11px/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .enhance-log-warn-text {
   font: 11px/1 var(--font-ui);
   color: var(--warn);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .enhance-log-error-text {
@@ -5802,9 +5882,9 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   position: absolute;
   top: 28px;
   left: 8px;
-  z-index: 45;
+  z-index: 35;
   width: min(420px, calc(100vw - 32px));
-  max-height: min(360px, 60vh);
+  max-height: min(360px, calc(100% - 40px));
   display: flex;
   flex-direction: column;
   border: 1px solid var(--line);
@@ -5942,7 +6022,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   margin: 0;
   font: 12px/1.4 var(--font-ui);
   color: var(--note-text);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .enhance-file-list,
 .enhance-rule-list {
@@ -5991,6 +6072,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   border: 1px solid var(--danger-text);
   color: var(--danger-text);
   font: 11px/1 var(--font-ui);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 .enhance-corrupt-banner,
@@ -6023,7 +6105,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 .enhance-backup-text {
   font: 12px/1.4 var(--font-mono);
   color: var(--text);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
   flex: 1;
 }
 .enhance-rule-form {
@@ -6422,11 +6505,13 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   margin: 2px 0 0;
   font: 12px/1.4 var(--font-ui);
   color: var(--text);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .sync-mono {
   font-family: var(--font-mono);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .sync-recovery-panel {
   display: flex;
@@ -6445,15 +6530,21 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   font: 600 13px/1.3 var(--font-ui);
 }
 .sync-recovery-code {
-  display: block;
+  display: flex;
+  flex-wrap: wrap;
   padding: 10px 12px;
   border: 1px solid var(--line-strong);
   background: var(--panel);
   color: var(--text);
   font: 600 13px/1.5 var(--font-mono);
   letter-spacing: 0.04em;
-  word-break: break-all;
+  word-break: keep-all;
+  overflow-wrap: break-word;
   user-select: all;
+}
+.sync-recovery-group {
+  display: inline-block;
+  white-space: nowrap;
 }
 .sync-warning-text {
   margin: 0;
@@ -6554,6 +6645,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   background: var(--bg);
   color: var(--text);
   font: 600 11px/1.3 var(--font-ui);
+  white-space: nowrap;
 }
 .sync-status-badge.is-ok {
   border-color: var(--green-text);
@@ -6632,7 +6724,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   margin: 2px 0 0;
   font: 12px/1.35 var(--font-ui);
   color: var(--text);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .sync-replica-tags {
   display: flex;
@@ -6676,8 +6769,13 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
   color: var(--danger-text);
   font: 12px/1.4 var(--font-ui);
 }
+.sync-field-full {
+  grid-column: 1 / -1;
+}
 .sync-select {
-  min-width: 180px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 .sync-subpanel .input:disabled {
   background: var(--disabled-surface);
@@ -6732,7 +6830,7 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 }
 .lan-sas-words {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 6px;
 }
 .lan-sas-word {

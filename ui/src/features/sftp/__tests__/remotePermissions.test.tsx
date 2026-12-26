@@ -414,7 +414,7 @@ describe('远端链接不跟随（目录树/批量下载）', () => {
     }
     expect(css).not.toMatch(/font:\s*10px/)
     expect(css).toMatch(/\.sftp-readonly-badge\s*\{[^}]*cursor:\s*pointer/)
-    expect(css).toMatch(/\.permission-dialog\s*\{[^}]*min-width:\s*360px/)
+    expect(css).toMatch(/\.permission-dialog\s*\{[^}]*width:\s*min\(480px,\s*calc\(100vw\s*-\s*32px\)\)/)
     expect(css).toMatch(/\.delete-reconcile-list\s*\{[^}]*max-height:\s*160px[^}]*overflow:\s*auto/)
     // 动作按钮出现时为名称/权限串预留空间，不覆盖可读内容。
     expect(css).toMatch(

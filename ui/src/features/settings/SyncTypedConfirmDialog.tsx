@@ -64,7 +64,9 @@ export function SyncTypedConfirmDialog({
     <div
       className="overlay-backdrop"
       style={{ zIndex }}
-      onMouseDown={(e) => e.preventDefault()}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) e.preventDefault()
+      }}
     >
       <form
         ref={panelRef}

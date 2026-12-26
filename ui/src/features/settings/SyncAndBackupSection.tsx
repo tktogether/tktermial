@@ -865,7 +865,11 @@ export default function SyncAndBackupSection() {
           </div>
           <p className="sync-warning-text">{t('syncBackup.recoveryHonestWarning')}</p>
           <code className="sync-recovery-code" data-testid="sync-recovery-code">
-            {pendingRecoveryCode}
+            {pendingRecoveryCode.split('-').map((segment, index, parts) => (
+              <span key={`${index}-${segment}`} className="sync-recovery-group">
+                {index < parts.length - 1 ? `${segment}-` : segment}
+              </span>
+            ))}
           </code>
           <div className="sync-action-row">
             <button

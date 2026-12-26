@@ -3563,7 +3563,7 @@ function AppShell() {
           />
           {t('app.product')}
         </span>
-        <span className="meta" data-tauri-drag-region>
+        <span className="meta app-workspace" data-tauri-drag-region>
           {t('app.workspace')}
         </span>
         <span className="meta app-meta-date" data-tauri-drag-region>
@@ -4008,7 +4008,7 @@ function AppShell() {
               <div
                 className="overlay-error"
                 role="alert"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
+                style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, minWidth: 0, maxWidth: '100%' }}
               >
                 <span>
                   {t('credentials.refreshFailed', { reason: credentialRefreshError })}
@@ -4386,7 +4386,7 @@ function AppShell() {
             className="overlay-panel knownhost-panel"
             role="dialog"
             aria-label={t('knownHosts.title')}
-            style={{ minWidth: 520 }}
+            style={{ width: 'min(520px, calc(100vw - 32px))', minWidth: 0, maxWidth: '100%' }}
             onKeyDown={(e) => {
               // 覆盖层打开期间全局 Enter（图签动作位）不穿透。
               if (e.key === 'Enter' || e.ctrlKey || e.metaKey || e.altKey) e.stopPropagation()
@@ -4399,7 +4399,7 @@ function AppShell() {
                 <div
                   className="overlay-error"
                   role="alert"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
+                  style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, minWidth: 0, maxWidth: '100%' }}
                 >
                   <span>{t('knownHosts.loadFailed', { reason: knownHostsError })}</span>
                   <button type="button" className="row-btn" onClick={() => void refreshKnownHosts()}>
@@ -4480,7 +4480,7 @@ function AppShell() {
             className="overlay-panel fingerprint-detail"
             role="dialog"
             aria-label={t('knownHosts.detailTitle')}
-            style={{ minWidth: 440 }}
+            style={{ width: 'min(440px, calc(100vw - 32px))', minWidth: 0, maxWidth: '100%' }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.ctrlKey || e.metaKey || e.altKey) e.stopPropagation()
             }}
@@ -4937,7 +4937,7 @@ function GroupForm(props: {
         className="overlay-panel"
         role="form"
         aria-label={title}
-        style={{ minWidth: 360 }}
+        style={{ width: 'min(360px, calc(100vw - 32px))', minWidth: 0, maxWidth: '100%' }}
         noValidate
         onSubmit={(e) => {
           e.preventDefault()

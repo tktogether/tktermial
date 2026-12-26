@@ -84,8 +84,10 @@ function PromptBody({
   return (
     <div
       className="overlay-backdrop"
-      // 点击背板不转移焦点（与 ConfirmDialog 同一纪律）。
-      onMouseDown={(e) => e.preventDefault()}
+      // 仅点击背板本身时阻断焦点转移，避免阻塞子输入框聚焦与文本拖选。
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) e.preventDefault()
+      }}
     >
       <form
         role="dialog"
