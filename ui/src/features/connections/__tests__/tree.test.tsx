@@ -1030,3 +1030,40 @@ describe('H1 R4：虚拟行右键/键盘菜单（复审 M3 死区）', () => {
     expect(document.activeElement).toBe(ungroupedRow)
   })
 })
+
+describe('Track B B2.1：「最近」置顶虚拟节点', () => {
+  it('展示有连接记录的主机计数、激活态、roving tabindex 与右键归属固定 null', () => {
+    const onRecentActivate = vi.fn()
+    const onNewBookmark = vi.fn()
+    const withRecent: Bookmark[] = [
+      { ...BOOKMARKS[0], last_connected_at: 1_700_000_200 },
+      { ...BOOKMARKS[1], last_connected_at: null },
+      { ...BOOKMARKS[2], last_connected_at: 1_700_000_100 },
+    ]
+    renderTree({
+      bookmarks: withRecent,
+      contextGroupId: '__recent__',
+      onRecentActivate,
+      onNewBookmark,
+    })
+
+    const recentRow = screen.getByTestId('tree-recent')
+    expect(recentRow.textContent).toContain('最近')
+    expect(recentRow.textContent).toContain('(2)')
+    expect(recentRow.className).toContain('context')
+    expect(recentRow.tabIndex).toBe(-1)
+
+    fireEvent.click(recentRow)
+    expect(onRecentActivate).toHaveBeenCalledTimes(1)
+
+    // 底部新建主机不泄漏 __recent__ 哨兵（回落 null）。
+    fireEvent.click(screen.getByTestId('tree-new-bookmark'))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+
+    // 右键菜单与目录空白同源，归属固定 null。
+    fireEvent.contextMenu(recentRow)
+    const menu = screen.getByRole('menu', { name: '目录操作' })
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '新建主机' }))
+    expect(onNewBookmark).toHaveBeenLastCalledWith(null)
+  })
+})

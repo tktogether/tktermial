@@ -5,6 +5,8 @@
 //!   UI——链接打开失败属罕见环境问题，终端内无全局 toast 通道，不为此引入
 //!   新 UI 面；URL 也不进前端日志（CSP/日志纪律）。
 
+import { invoke } from '@tauri-apps/api/core'
+
 /**
  * 请求系统打开外部 URL；返回是否已受理（后端校验通过并接受打开请求）。
  * 非 Tauri 环境直接返回 false，不触碰 invoke。
@@ -12,7 +14,6 @@
 export async function openExternal(url: string): Promise<boolean> {
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return false
   try {
-    const { invoke } = await import('@tauri-apps/api/core')
     await invoke('open_external', { url })
     return true
   } catch {

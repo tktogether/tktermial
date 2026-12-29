@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import LedgerTable, { type LedgerStatus } from '../LedgerTable'
+import { useLatencyStore } from '../../../stores/latencyStore'
 import type { Bookmark, Group } from '../store'
 import '../../../i18n'
 
@@ -68,6 +69,7 @@ function Harness(props: {
 }
 
 afterEach(() => {
+  useLatencyStore.getState().clearAll()
   cleanup()
 })
 
@@ -407,10 +409,10 @@ describe('Round 9：双击连接 + 上次连接时间', () => {
   it('上次连接列：今日显示 HH:mm、空值显示"—"', () => {
     render(<Harness onConnect={vi.fn()} />)
     const b1Row = screen.getByTestId('ledger-b1')
-    const lastCell = b1Row.querySelectorAll('td')[3] as HTMLElement // 名称/主机/认证/上次连接
+    const lastCell = b1Row.querySelectorAll('td')[4] as HTMLElement // 复选框/名称/主机/认证/上次连接
     expect(lastCell.textContent!.trim()).toMatch(/^\d{2}:\d{2}$/)
     const b2Row = screen.getByTestId('ledger-b2')
-    expect((b2Row.querySelectorAll('td')[3] as HTMLElement).textContent!.trim()).toBe('—')
+    expect((b2Row.querySelectorAll('td')[4] as HTMLElement).textContent!.trim()).toBe('—')
   })
 })
 
@@ -679,9 +681,9 @@ describe('H1-R4-2 复审：行内按钮不冒泡行级手势', () => {
     fireEvent.doubleClick(row)
     expect(onConnect).toHaveBeenCalledTimes(1)
 
-    // 单元格（非按钮）仍属于行手势范围：右键/双击照常（守卫只排除按钮，
+    // 单元格（非按钮/复选框）仍属于行手势范围：右键/双击照常（守卫只排除行内控件，
     // 不退回 e.target===e.currentTarget 导致单元格失效）。
-    const nameCell = row.querySelector('td') as HTMLElement
+    const nameCell = row.querySelectorAll('td')[1] as HTMLElement
     expect(fireEvent.contextMenu(nameCell)).toBe(false)
     expect(screen.getByRole('menu', { name: '主机操作' })).toBeTruthy()
     fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
@@ -724,5 +726,276 @@ describe('H1-R4-2 复审：行内按钮不冒泡行级手势', () => {
     fireEvent.click(editButton)
     expect(onEdit).toHaveBeenCalledTimes(1)
     expect(document.querySelector('.ledger-table tbody tr.selected')).toBeNull()
+  })
+})
+
+describe('Track B B2.1/B2.2/B2.3：最近连接、多选批量接通与实测延迟徽标', () => {
+  it('B2.1 最近连接视图：仅显有记录主机、降序锁定、chip/空态/Esc 清除链，离开后恢复手动排序切换', () => {
+    const onClearGroupFilter = vi.fn()
+    const recentBookmarks: Bookmark[] = [
+      { ...BOOKMARKS[0], id: 'r1', name: 'beta', last_connected_at: 1_700_000_100 },
+      { ...BOOKMARKS[1], id: 'r2', name: 'alpha', last_connected_at: 1_700_000_300 },
+      { ...BOOKMARKS[2], id: 'r3', name: 'never', last_connected_at: null },
+      { ...BOOKMARKS[0], id: 'r4', name: 'aardvark', last_connected_at: 1_700_000_300 },
+    ]
+    const view = render(
+      <LedgerTable
+        bookmarks={recentBookmarks}
+        groups={GROUPS}
+        authLabels={new Map()}
+        selectedId={null}
+        statusByBookmark={new Map()}
+        recentOnly
+        groupFilterName="最近"
+        onClearGroupFilter={onClearGroupFilter}
+        onSelect={vi.fn()}
+        onConnect={vi.fn()}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    )
+
+    // 仅展示有连接记录的主机，且按 last_connected_at 降序（同秒按名称 tie-break）。
+    expect(screen.getByTestId('ledger-group-chip').textContent).toContain('当前组：最近')
+    const rowIds = Array.from(document.querySelectorAll<HTMLElement>('.ledger-table tbody tr')).map(
+      (r) => r.dataset.testid,
+    )
+    expect(rowIds).toEqual(['ledger-r4', 'ledger-r2', 'ledger-r1'])
+    expect(screen.queryByTestId('ledger-r3')).toBeNull()
+
+    // 「最近」视图锁定排序按钮与表头 aria-sort="descending"。
+    const sortBtn = screen.getByTestId('ledger-recent-sort-btn') as HTMLButtonElement
+    expect(sortBtn.disabled).toBe(true)
+    expect(sortBtn.getAttribute('aria-pressed')).toBe('true')
+    const thSortBtn = screen.getByTestId('ledger-th-last-sort') as HTMLButtonElement
+    expect(thSortBtn.disabled).toBe(true)
+    expect(thSortBtn.closest('th')!.getAttribute('aria-sort')).toBe('descending')
+
+    // Esc 解除最近连接过滤。
+    const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除')
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(onClearGroupFilter).toHaveBeenCalledTimes(1)
+
+    // 离开「最近」视图后恢复手动排序切换（默认目录顺序 ↔ 最近优先，无记录沉底）。
+    view.rerender(
+      <LedgerTable
+        bookmarks={recentBookmarks}
+        groups={GROUPS}
+        authLabels={new Map()}
+        selectedId={null}
+        statusByBookmark={new Map()}
+        recentOnly={false}
+        onClearGroupFilter={onClearGroupFilter}
+        onSelect={vi.fn()}
+        onConnect={vi.fn()}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    )
+    expect(sortBtn.disabled).toBe(false)
+    expect(sortBtn.getAttribute('aria-pressed')).toBe('false')
+    expect(thSortBtn.closest('th')!.getAttribute('aria-sort')).toBe('none')
+    expect(
+      Array.from(document.querySelectorAll<HTMLElement>('.ledger-table tbody tr')).map(
+        (r) => r.dataset.testid,
+      ),
+    ).toEqual(['ledger-r1', 'ledger-r2', 'ledger-r3', 'ledger-r4'])
+
+    fireEvent.click(sortBtn)
+    expect(sortBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(thSortBtn.closest('th')!.getAttribute('aria-sort')).toBe('descending')
+    expect(
+      Array.from(document.querySelectorAll<HTMLElement>('.ledger-table tbody tr')).map(
+        (r) => r.dataset.testid,
+      ),
+    ).toEqual(['ledger-r4', 'ledger-r2', 'ledger-r1', 'ledger-r3'])
+
+    // 无最近记录时的空态文案与清除筛选按钮。
+    cleanup()
+    const onClear2 = vi.fn()
+    render(
+      <LedgerTable
+        bookmarks={[{ ...BOOKMARKS[1], last_connected_at: null }]}
+        groups={GROUPS}
+        authLabels={new Map()}
+        selectedId={null}
+        statusByBookmark={new Map()}
+        recentOnly
+        groupFilterName="最近"
+        onClearGroupFilter={onClear2}
+        onSelect={vi.fn()}
+        onConnect={vi.fn()}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('暂无最近连接的主机')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '清除筛选' }))
+    expect(onClear2).toHaveBeenCalledTimes(1)
+  })
+
+  it('B2.2 多选、全选 indeterminate、Space/Ctrl+Click/Shift+Click 与复选框双击/右键守卫（C-3）', () => {
+    const onConnect = vi.fn()
+    const onBatchConnect = vi.fn((_targets: Bookmark[]) => true)
+    render(
+      <LedgerTable
+        bookmarks={BOOKMARKS}
+        groups={GROUPS}
+        authLabels={new Map()}
+        selectedId="b1"
+        statusByBookmark={new Map()}
+        onSelect={vi.fn()}
+        onConnect={onConnect}
+        onBatchConnect={onBatchConnect}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    )
+
+    const selectAll = screen.getByTestId('ledger-select-all') as HTMLInputElement
+    const check1 = screen.getByTestId('ledger-check-b1') as HTMLInputElement
+    const check2 = screen.getByTestId('ledger-check-b2') as HTMLInputElement
+    const check3 = screen.getByTestId('ledger-check-b3') as HTMLInputElement
+
+    // 快速双击复选框不误触发 onConnect（C-3）；复选框右键 preventDefault 不开行菜单。
+    fireEvent.doubleClick(check1)
+    expect(onConnect).not.toHaveBeenCalled()
+    expect(fireEvent.contextMenu(check1)).toBe(false)
+    expect(screen.queryByRole('menu')).toBeNull()
+
+    // 勾选单行 → 全选框进入 indeterminate，批量操作栏出现。
+    fireEvent.click(check1)
+    expect(check1.checked).toBe(true)
+    expect(selectAll.checked).toBe(false)
+    expect(selectAll.indeterminate).toBe(true)
+    expect(screen.getByTestId('ledger-batch-bar').textContent).toContain('已选 1 台主机')
+
+    // Shift+Click 第 3 行 → 连续范围勾选 b1..b3，全选框 checked=true 且 indeterminate=false。
+    fireEvent.click(check3, { shiftKey: true })
+    expect(check1.checked).toBe(true)
+    expect(check2.checked).toBe(true)
+    expect(check3.checked).toBe(true)
+    expect(selectAll.checked).toBe(true)
+    expect(selectAll.indeterminate).toBe(false)
+
+    // Ctrl+Click 第 2 行取消勾选 b2；Space 在聚焦行 b1 上切换取消勾选 b1。
+    fireEvent.click(screen.getByTestId('ledger-b2'), { ctrlKey: true })
+    expect(check2.checked).toBe(false)
+    const row1 = screen.getByTestId('ledger-b1')
+    row1.focus()
+    fireEvent.keyDown(row1, { key: ' ' })
+    expect(check1.checked).toBe(false)
+
+    // 行内 Enter 仍只连聚焦单行（不触发批量接通）。
+    fireEvent.keyDown(row1, { key: 'Enter' })
+    expect(onConnect).toHaveBeenCalledTimes(1)
+    expect(onBatchConnect).not.toHaveBeenCalled()
+
+    // 点击批量接通按钮提交当前勾选的可见行并清空选区。
+    fireEvent.click(screen.getByTestId('ledger-batch-connect'))
+    expect(onBatchConnect).toHaveBeenCalledTimes(1)
+    const batchArg = onBatchConnect.mock.calls[0]?.[0] ?? []
+    expect(batchArg.map((b: Bookmark) => b.id)).toEqual(['b3'])
+    expect(screen.queryByTestId('ledger-batch-bar')).toBeNull()
+  })
+
+  it('B2.2 「所见即所连」自动裁剪、Esc 分层清除与 >10 台上限拦截', () => {
+    const onClearGroupFilter = vi.fn()
+    const twelveBookmarks: Bookmark[] = Array.from({ length: 12 }, (_, idx) => ({
+      ...BOOKMARKS[0],
+      id: `m-${idx + 1}`,
+      name: idx < 2 ? `alpha-${idx + 1}` : `node-${idx + 1}`,
+      group_id: idx < 6 ? 'g1' : null,
+      host: `10.0.0.${idx + 1}`,
+    }))
+    render(
+      <LedgerTable
+        bookmarks={twelveBookmarks}
+        groups={GROUPS}
+        authLabels={new Map()}
+        selectedId={null}
+        statusByBookmark={new Map()}
+        groupFilterIds={new Set(['g1'])}
+        groupFilterName="生产机"
+        onClearGroupFilter={onClearGroupFilter}
+        onSelect={vi.fn()}
+        onConnect={vi.fn()}
+        onBatchConnect={vi.fn()}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    )
+
+    // 勾选可见 6 台中的第 1、3 台，筛选 "alpha" 后 node-3 被隐藏并自动裁剪。
+    fireEvent.click(screen.getByTestId('ledger-check-m-1'))
+    fireEvent.click(screen.getByTestId('ledger-check-m-3'))
+    expect(screen.getByTestId('ledger-batch-bar').textContent).toContain('已选 2 台主机')
+
+    const input = screen.getByLabelText('键入以筛选（名称/主机）· Esc 清除') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'alpha' } })
+    expect(screen.getByTestId('ledger-batch-bar').textContent).toContain('已选 1 台主机')
+
+    // 清空筛选词后，被裁剪掉的 m-3 不会复活。
+    fireEvent.change(input, { target: { value: '' } })
+    expect((screen.getByTestId('ledger-check-m-1') as HTMLInputElement).checked).toBe(true)
+    expect((screen.getByTestId('ledger-check-m-3') as HTMLInputElement).checked).toBe(false)
+
+    // Esc 分层清除（无筛选文本 + 有勾选 → 优先清勾选，保留分组过滤）。
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByTestId('ledger-batch-bar')).toBeNull()
+    expect(onClearGroupFilter).not.toHaveBeenCalled()
+    // 再次 Esc（无文本无勾选 → 解除分组过滤）。
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(onClearGroupFilter).toHaveBeenCalledTimes(1)
+
+    // >10 台拦截：全选 12 台后禁用批量接通并显示 role="alert"。
+    cleanup()
+    render(
+      <LedgerTable
+        bookmarks={twelveBookmarks}
+        groups={GROUPS}
+        authLabels={new Map()}
+        selectedId={null}
+        statusByBookmark={new Map()}
+        onSelect={vi.fn()}
+        onConnect={vi.fn()}
+        onBatchConnect={vi.fn()}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByTestId('ledger-select-all'))
+    const alert = screen.getByTestId('ledger-batch-limit-alert')
+    expect(alert.getAttribute('role')).toBe('alert')
+    expect(alert.textContent).toContain('10')
+    expect((screen.getByTestId('ledger-batch-connect') as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('B2.3 延迟徽标：仅在有实测样本时渲染三档徽标（.latency-warn 带指示点结构）', () => {
+    useLatencyStore.getState().recordLatency('b1', 28, 'connect')
+    useLatencyStore.getState().recordLatency('b2', 165, 'test')
+    useLatencyStore.getState().recordLatency('b3', 420, 'connect')
+
+    render(<Harness onConnect={vi.fn()} />)
+
+    const good = screen.getByTestId('latency-b1')
+    expect(good.className).toContain('latency-good')
+    expect(good.textContent).toBe('28ms')
+    expect(good.querySelector('.latency-dot')).toBeNull()
+
+    const warn = screen.getByTestId('latency-b2')
+    expect(warn.className).toContain('latency-warn')
+    expect(warn.textContent).toBe('165ms')
+    expect(warn.querySelector('.latency-dot')).toBeTruthy()
+
+    const slow = screen.getByTestId('latency-b3')
+    expect(slow.className).toContain('latency-slow')
+    expect(slow.textContent).toBe('420ms')
+
+    // 清除后不占位。
+    act(() => {
+      useLatencyStore.getState().clearBookmark('b1')
+    })
+    expect(screen.queryByTestId('latency-b1')).toBeNull()
   })
 })

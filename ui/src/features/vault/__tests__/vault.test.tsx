@@ -200,9 +200,9 @@ function presetDisconnectedPane(bookmarkId: string, sessionId = '7'): void {
 }
 
 
-/** 台账行认证列（第 3 列：名称/主机:端口/认证）文本。 */
+/** 台账行认证列（第 4 列：复选框/名称/主机:端口/认证）文本。 */
 function authCell(row: HTMLElement): string {
-  return row.querySelectorAll('td')[2]?.textContent ?? ''
+  return row.querySelectorAll('td')[3]?.textContent ?? ''
 }
 
 beforeAll(() => {

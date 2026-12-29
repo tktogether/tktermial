@@ -10,6 +10,7 @@ import {
   loadSidebarCollapsed,
   loadSidebarWidth,
   loadWorkspacePrefs,
+  RECENT_FILTER_ID,
   saveSidebarCollapsed,
   saveSidebarWidth,
   saveWorkspacePrefs,
@@ -124,6 +125,16 @@ describe('H1 主机单击分组过滤与 toggle', () => {
     const ungrouped = { groupFilterId: UNGROUPED_FILTER_ID, collapsedIds: [] }
     saveWorkspacePrefs(window.localStorage, ungrouped)
     expect(loadWorkspacePrefs(window.localStorage)).toEqual(ungrouped)
+
+    // Track B B2.1：RECENT_FILTER_ID 哨兵同样复用 tk-workspace-state，零新增键。
+    const recent = { groupFilterId: RECENT_FILTER_ID, collapsedIds: [] }
+    saveWorkspacePrefs(window.localStorage, recent)
+    expect(loadWorkspacePrefs(window.localStorage)).toEqual(recent)
+    expect(window.localStorage.length).toBe(1)
+    expect(toggleGroupFilterId(null, RECENT_FILTER_ID)).toBe(RECENT_FILTER_ID)
+    expect(toggleGroupFilterId(RECENT_FILTER_ID, RECENT_FILTER_ID)).toBeNull()
+    // 旧版降级兼容：不在真实 groups 中的哨兵会被 groups.some(...) 识别为非真实分组并平滑回退。
+    expect(GROUPS.some((g) => g.id === RECENT_FILTER_ID)).toBe(false)
   })
 })
 

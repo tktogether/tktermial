@@ -18,8 +18,9 @@
 //!   Ctrl/Cmd+\ 分屏（主区纵向二分）；输入框聚焦时仍生效，覆盖层打开时
 //!   不接管（表单优先）。
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import {
   ArrowRightLeft,
@@ -58,6 +59,7 @@ import TwoFactorPromptDialog from './features/totp/TwoFactorPromptDialog'
 import { formatTotpBadge } from './features/totp/api'
 import type { TwoFactorPromptPayload, TwoFactorResponder } from './features/totp/types'
 import OverlayBackdrop from './components/OverlayBackdrop'
+import OverlayErrorBoundary from './components/OverlayErrorBoundary'
 import {
   addCredential,
   cleanupOrphanHostBindings,
@@ -91,6 +93,7 @@ import {
 } from './features/connections/store'
 import {
   assertConnectable,
+  BATCH_CONNECT_MAX,
   type ConnectBlockReason,
 } from './features/connections/connect-precheck'
 import TitleBlock, { type TitlePhase } from './features/titleblock/TitleBlock'
@@ -117,6 +120,7 @@ import {
   rollbackAutoReconnectAttempt,
 } from './features/terminal/autoReconnect'
 import { useWorkspace, type Pane, type PaneInit } from './stores/workspace'
+import { useLatencyStore } from './stores/latencyStore'
 import {
   notifyTransferSessionClosed,
   registerTransferHostSession,
@@ -153,11 +157,11 @@ import { useSessionRestoreStore } from './features/sessionRestore/sessionRestore
 import { useDataConsolidationStore } from './features/dataConsolidation/settingsStore'
 import { useSyncStore } from './features/sync/syncStore'
 import { runDataConsolidationMigration } from './features/dataConsolidation/migrationCoordinator'
-import TransferOverview from './features/sftp/TransferOverview'
-import SettingsDialog from './features/settings/SettingsDialog'
-import QuickCommandManager from './features/quick-commands/QuickCommandManager'
-import QuickCommandPanel from './features/quick-commands/QuickCommandPanel'
-import ImportPreviewDialog from './features/import-export/ImportPreviewDialog'
+const TransferOverview = lazy(() => import('./features/sftp/TransferOverview'))
+const SettingsDialog = lazy(() => import('./features/settings/SettingsDialog'))
+const QuickCommandManager = lazy(() => import('./features/quick-commands/QuickCommandManager'))
+const QuickCommandPanel = lazy(() => import('./features/quick-commands/QuickCommandPanel'))
+const ImportPreviewDialog = lazy(() => import('./features/import-export/ImportPreviewDialog'))
 import {
   PAYLOAD_PARSE_FAILED_PHRASE,
   buildSuggestedExportFileName,
@@ -202,6 +206,7 @@ import {
 import { writeClipboardText } from './features/terminal/clipboard'
 import {
   FAVORITES_FILTER_ID,
+  RECENT_FILTER_ID,
   UNGROUPED_FILTER_ID,
   clampSidebarWidth,
   groupFilterForBookmark,
@@ -640,10 +645,12 @@ function AppShell() {
   // paletteFocusPaneRef 记录目标 pane，关闭后回焦该终端。
   const [paletteOpen, setPaletteOpen] = useState(false)
   const paletteFocusPaneRef = useRef<string | null>(null)
-  /** 打开命令面板前先通知三类右键菜单关闭并回焦来源（F1）；按钮与快捷键
-   * 共用，避免 60 层菜单覆盖 40 层面板或截获 Esc。 */
+  /** 打开命令面板前先通知三类右键菜单关闭并回焦来源（F1），并同步关闭非阻塞型
+   * overlay 与传输总览，避免命令面板与管理弹窗同屏重叠。 */
   const openPalette = useCallback((): void => {
     notifyQuickCommandPaletteOpen()
+    setOverlay(null)
+    setOverviewOpen(false)
     setPaletteOpen(true)
   }, [])
   // 待确认清理的遗留随主机凭证（H2b R3）：点击行内动作只打开确认，确认后
@@ -728,6 +735,15 @@ function AppShell() {
   const [pendingConnectBlock, setPendingConnectBlock] = useState<{
     bookmark: Bookmark
     reason: ConnectBlockReason
+  } | null>(null)
+  // 台账多选批量接通确认（Track B B2.2 / I-4）：混选跳过或全部不可连时暂存目标 id，
+  // 确认前按最新 bookmarks/credentials 二次 TOCTOU 复检；锁屏/锁库清零。
+  const [pendingBatchConnect, setPendingBatchConnect] = useState<{
+    targetIds: string[]
+    totalCount: number
+    connectableCount: number
+    blockedCount: number
+    firstBlockedId: string | null
   } | null>(null)
   // 主机指纹确认队列（Round 10/S3/S4）：后端握手挂起等待答复。同一时间只
   // 显示队首一条；当前条解决（接受/拒绝/超时/所属 pane 关闭）后显示下一条。
@@ -829,6 +845,7 @@ function AppShell() {
     setBookmarks(nextBookmarks)
     setGroups(nextGroups)
     setCredentials(nextCredentials)
+    useLatencyStore.getState().pruneMissing(nextBookmarks.map((b) => b.id))
     return { bookmarks: nextBookmarks, credentials: nextCredentials }
   }, [])
 
@@ -936,6 +953,8 @@ function AppShell() {
         if (picked === null) return
         const preview = await importBookmarksPreview(picked)
         setImportExportNotice(null)
+        setPaletteOpen(false)
+        setOverviewOpen(false)
         setOverlay({ type: 'importPreview', filePath: picked, preview })
       })
       .catch((raw: unknown) => {
@@ -1013,6 +1032,8 @@ function AppShell() {
           setPendingMissingDelete(null)
           setPendingInertCleanup(null)
           setPendingOrphanDiagCount(null)
+          setPendingBatchConnect(null)
+          useLatencyStore.getState().clearAll()
           setOverlay(null)
           const pending2fa = twoFactorQueueRef.current
           if (pending2fa.length > 0) {
@@ -1339,12 +1360,19 @@ function AppShell() {
   )
 
   // 本机 shell 探测（解锁后一次）：openLocal 用它填图签 hostPort。
+  // I-1：静态导入 invoke + 卸载守卫 + 异步 Promise 包装，兼容 Vitest vi.fn() 返回 undefined。
   useEffect(() => {
     if (vaultStatus !== 'unlocked') return
-    import('@tauri-apps/api/core')
-      .then(({ invoke }) => invoke<string>('shell_probe'))
-      .then((label) => setLocalShellLabel(label))
+    let active = true
+    void Promise.resolve()
+      .then(() => invoke<string>('shell_probe'))
+      .then((label) => {
+        if (active && typeof label === 'string') setLocalShellLabel(label)
+      })
       .catch(() => {})
+    return () => {
+      active = false
+    }
   }, [vaultStatus])
 
   /** 清除某 pane 的稳定窗口定时器但保留连续计数：意外 established closed /
@@ -1456,6 +1484,14 @@ function AppShell() {
         kind,
         (mark) => {
           useWorkspace.getState().appendPaneProgress(tabId, paneId, mark)
+          if (
+            'Ssh' in kind &&
+            mark.stage === 'dial' &&
+            openGenRef.current.get(paneId) === gen &&
+            paneExists(paneId)
+          ) {
+            useLatencyStore.getState().recordLatency(kind.Ssh.bookmark_id, mark.ms, 'connect')
+          }
         },
         (info, respond, token) => {
           // 已确认的指纹才写入图签（确认前不得提前显示服务器出示值，
@@ -1635,12 +1671,12 @@ function AppShell() {
     [credentials],
   )
 
-  const connectBookmark = useCallback(
-    (bookmark: Bookmark): void => {
-      if (!guardCredential(bookmark)) return
+  /** 打开单个已通过预检的主机会话页签（单连与批量接通共用）。 */
+  const openBookmarkTab = useCallback(
+    (bookmark: Bookmark, creds: CredentialSummary[]): void => {
       const kindLabel =
         bookmark.credential_id !== null
-          ? credentials.find((c) => c.id === bookmark.credential_id)?.kind
+          ? creds.find((c) => c.id === bookmark.credential_id)?.kind
           : undefined
       openConnection({
         kind: { Ssh: { bookmark_id: bookmark.id } },
@@ -1655,7 +1691,54 @@ function AppShell() {
               : t('ledger.authNone'),
       })
     },
-    [credentials, guardCredential, openConnection, t],
+    [openConnection, t],
+  )
+
+  const connectBookmark = useCallback(
+    (bookmark: Bookmark): void => {
+      if (!guardCredential(bookmark)) return
+      openBookmarkTab(bookmark, credentials)
+    },
+    [credentials, guardCredential, openBookmarkTab],
+  )
+
+  /** 台账多选批量接通（Track B B2.2 / I-4 / R-B2）：
+   * - 逐台 assertConnectable 预检；全部可连直接逐台 openConnection；
+   * - 单台不可连走既有 pendingConnectBlock；
+   * - 混选或多台全拦截弹 ConfirmDialog（确认前按最新状态二次 TOCTOU 复检）。 */
+  const batchConnectBookmarks = useCallback(
+    (targets: Bookmark[]): boolean => {
+      if (targets.length === 0 || targets.length > BATCH_CONNECT_MAX) return false
+      const connectable: Bookmark[] = []
+      const blocked: Array<{ bookmark: Bookmark; reason: ConnectBlockReason }> = []
+      for (const bookmark of targets) {
+        const check = assertConnectable(bookmark, credentials)
+        if (check.ok) {
+          connectable.push(bookmark)
+        } else {
+          blocked.push({ bookmark, reason: check.reason })
+        }
+      }
+      if (blocked.length === 0) {
+        for (const bookmark of connectable) {
+          openBookmarkTab(bookmark, credentials)
+        }
+        return true
+      }
+      if (connectable.length === 0 && blocked.length === 1) {
+        setPendingConnectBlock({ bookmark: blocked[0].bookmark, reason: blocked[0].reason })
+        return false
+      }
+      setPendingBatchConnect({
+        targetIds: targets.map((b) => b.id),
+        totalCount: targets.length,
+        connectableCount: connectable.length,
+        blockedCount: blocked.length,
+        firstBlockedId: blocked[0]?.bookmark.id ?? null,
+      })
+      return false
+    },
+    [credentials, openBookmarkTab],
   )
 
   /** 原 pane 原位换绑的统一连接流（重连/重试/自动重连共用）：接通前同样做
@@ -2119,12 +2202,15 @@ function AppShell() {
   )
 
   // 分组过滤（Round 4 续）：存档 id 失效（分组已删除）时视为未过滤；
-  // 收藏哨兵（Round 5）走 favoritesOnly 语义（虚拟组无分组子树）。
+  // 收藏/最近/未分组哨兵走各自虚拟过滤语义（虚拟组无分组子树）。
   const favoritesOnly = prefs.groupFilterId === FAVORITES_FILTER_ID
+  const recentOnly = prefs.groupFilterId === RECENT_FILTER_ID
   const ungroupedOnly = prefs.groupFilterId === UNGROUPED_FILTER_ID
   const effectiveGroupFilterId =
     prefs.groupFilterId !== null &&
     prefs.groupFilterId !== FAVORITES_FILTER_ID &&
+    prefs.groupFilterId !== RECENT_FILTER_ID &&
+    prefs.groupFilterId !== UNGROUPED_FILTER_ID &&
     groups.some((g) => g.id === prefs.groupFilterId)
       ? prefs.groupFilterId
       : null
@@ -2134,11 +2220,13 @@ function AppShell() {
   )
   const groupFilterName = favoritesOnly
     ? t('tree.favorites')
-    : ungroupedOnly
-      ? t('tree.ungrouped')
-      : effectiveGroupFilterId !== null
-        ? (groups.find((g) => g.id === effectiveGroupFilterId)?.name ?? '')
-        : ''
+    : recentOnly
+      ? t('tree.recent')
+      : ungroupedOnly
+        ? t('tree.ungrouped')
+        : effectiveGroupFilterId !== null
+          ? (groups.find((g) => g.id === effectiveGroupFilterId)?.name ?? '')
+          : ''
   // 侧栏持久化（状态变化即写）。
   useEffect(() => {
     saveSidebarCollapsed(window.localStorage, sidebarCollapsed)
@@ -2330,6 +2418,8 @@ function AppShell() {
   /** 打开主机指纹记录列表（S5 全局入口）：真实刷新缓存，错误在列表内显示。 */
   const openKnownHosts = useCallback((): void => {
     setKnownHostsActionError(null)
+    setPaletteOpen(false)
+    setOverviewOpen(false)
     setOverlay({ type: 'knownHosts' })
     void refreshKnownHosts()
   }, [refreshKnownHosts])
@@ -2428,6 +2518,12 @@ function AppShell() {
             note: '—',
           }
 
+  const latencySamples = useLatencyStore((s) => s.samples)
+  const titleBookmarkId =
+    activePane !== null ? activePane.bookmarkId : (selected?.id ?? null)
+  const titleLatencySample =
+    titleBookmarkId !== null ? (latencySamples[titleBookmarkId] ?? null) : null
+
   const titlePhase: TitlePhase = activePane !== null ? activePane.status : 'unverified'
   const titleStatusText =
     activePane !== null && activePane.status === 'established' && activePane.startedAt !== null
@@ -2508,6 +2604,8 @@ function AppShell() {
 
   const saveBookmark = useCallback(
     async (input: BookmarkFormInput): Promise<void> => {
+      // I-5：记录保存前 host/port，用于成功后判断地址是否变更以清除旧实测延迟样本。
+      const prevBookmark = bookmarks.find((b) => b.id === input.id)
       // S1/H2 显式保存：主机口令/密钥创建或更新 host-owned 凭证；书签 upsert
       // 失败回滚刚建凭证，切换到共享/暂不配置后清理旧 host-owned。
       // 失败错误上抛给表单（表单内错误行 + 保持覆盖层打开）。
@@ -2558,6 +2656,13 @@ function AppShell() {
       }
       // 重试保存成功（含清理成功）：清除同一主机的旧清理错误条。
       clearOwnedCleanupError(input.id)
+      // I-5：若编辑修改了 host 或 port，旧地址延迟样本立刻作废。
+      if (
+        prevBookmark !== undefined &&
+        (prevBookmark.host !== input.host || prevBookmark.port !== input.port)
+      ) {
+        useLatencyStore.getState().clearBookmark(input.id)
+      }
       setOverlay(null)
       const fresh = await refresh()
       // I1：本次编辑的主机若正处于凭证类失败态且已恢复可接通，清除失败态
@@ -2659,6 +2764,8 @@ function AppShell() {
   /** 打开凭证库覆盖层：真实刷新书签/凭证/诊断/状态，
    * 失败保留错误并提供重试，不静默丢弃。 */
   const openCredentials = useCallback((): void => {
+    setPaletteOpen(false)
+    setOverviewOpen(false)
     setOverlay({ type: 'credentials' })
     setConvertError(null)
     setConvertNotice(null)
@@ -3007,9 +3114,9 @@ function AppShell() {
       if (vaultStatus !== 'unlocked') return
       // 更新提示层打开时全局键位全部让出（Esc/Enter 归提示层）。
       if (updatePromptOpen) return
-      // 命令面板打开时背景快捷键不穿透（面板自身已阻断冒泡，此处以 DOM
-      // 兜底焦点逃逸到 body 的情况；不用渲染闭包，避免打开到 effect 重挂
-      // 之间的窗口穿透；Esc 只由面板关闭）。
+      // 命令面板打开时背景快捷键不穿透（I-2：同时以 paletteOpen 状态与 DOM
+      // 守卫双保险，封死 React.lazy 异步 chunk 尚未落地期间的快捷键穿透）。
+      if (paletteOpen) return
       if (document.querySelector('.quick-command-palette') !== null) return
       // 确认对话框打开时不接管全局键位（对话框内 Enter/Esc 归对话框；
       // 焦点意外落在层外时本守卫兜底）。焦点在对话框内时对话框已阻断
@@ -3059,6 +3166,7 @@ function AppShell() {
     openLocal,
     overlay,
     overviewOpen,
+    paletteOpen,
     runTitleAction,
     splitActive,
     updatePromptOpen,
@@ -3070,10 +3178,10 @@ function AppShell() {
   // 与既有 Ctrl+N/T/W/\ 不冲突。切换后由 TabBar 将活动页签滚入可见。
   // 监听只注册一次（页签状态与模态守卫在事件时读取），避免解锁重渲染的
   // 监听换装窗口漏掉按键。
-  const tabCycleGuardRef = useRef({ overlay, overviewOpen, updatePromptOpen })
+  const tabCycleGuardRef = useRef({ overlay, overviewOpen, updatePromptOpen, paletteOpen })
   useEffect(() => {
-    tabCycleGuardRef.current = { overlay, overviewOpen, updatePromptOpen }
-  }, [overlay, overviewOpen, updatePromptOpen])
+    tabCycleGuardRef.current = { overlay, overviewOpen, updatePromptOpen, paletteOpen }
+  }, [overlay, overviewOpen, updatePromptOpen, paletteOpen])
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Tab' || !e.ctrlKey || e.altKey || e.metaKey) return
@@ -3081,7 +3189,7 @@ function AppShell() {
       if (e.isComposing) return
       const state = useWorkspace.getState()
       const guard = tabCycleGuardRef.current
-      if (guard.updatePromptOpen || guard.overviewOpen) return
+      if (guard.updatePromptOpen || guard.overviewOpen || guard.paletteOpen) return
       // 命令面板打开时以事件时 DOM 为准（渲染闭包可能滞后一帧）。
       if (document.querySelector('.app-lock-overlay') !== null) return
       if (document.querySelector('.quick-command-palette') !== null) return
@@ -3222,6 +3330,7 @@ function AppShell() {
       useSessionRestoreStore.getState().clearOnLock()
       useDataConsolidationStore.getState().clearTransientOnLock()
       useSyncStore.getState().clearTransientOnLock()
+      useLatencyStore.getState().clearAll()
       void useAppLockStore.getState().clearOwnedSensitiveClipboardIfNeeded()
       setOverlay(null)
       setOverviewOpen(false)
@@ -3236,6 +3345,7 @@ function AppShell() {
       setPendingInertCleanup(null)
       setPendingOrphanDiagCount(null)
       setPendingConnectBlock(null)
+      setPendingBatchConnect(null)
 
       const pendingHostkeys = hostkeyQueueRef.current
       if (pendingHostkeys.length > 0) {
@@ -3507,23 +3617,31 @@ function AppShell() {
             dataNotice={importExportNoticeNode}
           />
           {overlay?.type === 'importPreview' && (
-            <ImportPreviewDialog
-              open
+            <OverlayErrorBoundary
+              resetKey={overlay.filePath}
               zIndex={52}
-              filePath={overlay.filePath}
-              preview={overlay.preview}
               onClose={() => setOverlay(null)}
-              onPreviewUpdated={(nextPreview) => {
-                setOverlay((prev) =>
-                  prev?.type === 'importPreview'
-                    ? { ...prev, preview: nextPreview }
-                    : prev,
-                )
-              }}
-              onImported={() => {
-                // 凭证库未解锁时暂不调 refresh（解锁后主流程自动刷新）。
-              }}
-            />
+            >
+              <Suspense fallback={null}>
+                <ImportPreviewDialog
+                  open
+                  zIndex={52}
+                  filePath={overlay.filePath}
+                  preview={overlay.preview}
+                  onClose={() => setOverlay(null)}
+                  onPreviewUpdated={(nextPreview) => {
+                    setOverlay((prev) =>
+                      prev?.type === 'importPreview'
+                        ? { ...prev, preview: nextPreview }
+                        : prev,
+                    )
+                  }}
+                  onImported={() => {
+                    // 凭证库未解锁时暂不调 refresh（解锁后主流程自动刷新）。
+                  }}
+                />
+              </Suspense>
+            </OverlayErrorBoundary>
           )}
         </div>
         {appLocked && <AppLockOverlay variant="main" />}
@@ -3585,7 +3703,11 @@ function AppShell() {
             aria-label={t('transfer.overviewOpen')}
             title={t('transfer.overviewOpen')}
             aria-haspopup="dialog"
-            onClick={() => setOverviewOpen(true)}
+            onClick={() => {
+              setPaletteOpen(false)
+              setOverlay(null)
+              setOverviewOpen(true)
+            }}
           >
             <ListChecks size={16} strokeWidth={1.5} />
           </button>
@@ -3607,7 +3729,11 @@ function AppShell() {
             aria-label={t('quickCommands.open')}
             title={t('quickCommands.open')}
             aria-haspopup="dialog"
-            onClick={() => setOverlay({ type: 'quickCommands' })}
+            onClick={() => {
+              setPaletteOpen(false)
+              setOverviewOpen(false)
+              setOverlay({ type: 'quickCommands' })
+            }}
           >
             <Zap size={16} strokeWidth={1.5} />
           </button>
@@ -3660,7 +3786,11 @@ function AppShell() {
             aria-label={t('app.settings')}
             title={t('app.settings')}
             aria-haspopup="dialog"
-            onClick={() => setOverlay({ type: 'settings' })}
+            onClick={() => {
+              setPaletteOpen(false)
+              setOverviewOpen(false)
+              setOverlay({ type: 'settings' })
+            }}
           >
             <Settings size={16} strokeWidth={1.5} />
           </button>
@@ -3726,6 +3856,7 @@ function AppShell() {
           onGroupActivate={(group) => toggleGroupFilter(group.id)}
           onAllActivate={clearGroupFilter}
           onFavoritesActivate={toggleGroupFilter.bind(null, FAVORITES_FILTER_ID)}
+          onRecentActivate={toggleGroupFilter.bind(null, RECENT_FILTER_ID)}
           onUngroupedActivate={toggleGroupFilter.bind(null, UNGROUPED_FILTER_ID)}
           collapsedIds={new Set(prefs.collapsedIds)}
           onToggleCollapse={toggleGroupCollapse}
@@ -3882,6 +4013,7 @@ function AppShell() {
                 groupFilterName={groupFilterName}
                 onClearGroupFilter={clearGroupFilter}
                 favoritesOnly={favoritesOnly}
+                recentOnly={recentOnly}
                 ungroupedOnly={ungroupedOnly}
                 onToggleFavorite={toggleFavorite}
                 newItemGroupId={effectiveGroupFilterId}
@@ -3889,6 +4021,7 @@ function AppShell() {
                 onNewGroup={(parentId) => setOverlay({ type: 'newGroup', parentId })}
                 onSelect={(bookmark) => setSelectedId(bookmark.id)}
                 onConnect={connectBookmark}
+                onBatchConnect={batchConnectBookmarks}
                 onEdit={(bookmark) => setOverlay({ type: 'editBookmark', bookmark })}
                 onDelete={(bookmark) => void removeBookmark(bookmark)}
               />
@@ -3900,6 +4033,7 @@ function AppShell() {
         fields={titleFields}
         phase={titlePhase}
         statusText={titleStatusText}
+        latencySample={titleLatencySample}
         onAction={runTitleAction}
         actionOverride={
           titleFailureRecovery === null
@@ -4564,80 +4698,120 @@ function AppShell() {
        * 渲染在指纹确认/确认对话框之前：alertdialog 覆盖其上并优先处理
        * Esc 与焦点。 */}
       {overlay?.type === 'settings' && (
-        <SettingsDialog
-          open
-          initialFocusSection={overlay.initialFocusSection}
+        <OverlayErrorBoundary
+          resetKey="settings"
           onClose={() => {
             setOverlay(null)
             void refreshVaultStatus()
           }}
-          onOpenQuickCommands={() => setOverlay({ type: 'quickCommands' })}
-          onExportHosts={() => {
-            setOverlay(null)
-            handleExportHosts()
-          }}
-          onImportHosts={() => {
-            setOverlay(null)
-            handleImportHosts()
-          }}
-          onRevealBackup={() => {
-            setOverlay(null)
-            handleRevealImportBackup()
-          }}
-        />
+        >
+          <Suspense fallback={null}>
+            <SettingsDialog
+              open
+              initialFocusSection={overlay.initialFocusSection}
+              onClose={() => {
+                setOverlay(null)
+                void refreshVaultStatus()
+              }}
+              onOpenQuickCommands={() => setOverlay({ type: 'quickCommands' })}
+              onExportHosts={() => {
+                setOverlay(null)
+                handleExportHosts()
+              }}
+              onImportHosts={() => {
+                setOverlay(null)
+                handleImportHosts()
+              }}
+              onRevealBackup={() => {
+                setOverlay(null)
+                handleRevealImportBackup()
+              }}
+            />
+          </Suspense>
+        </OverlayErrorBoundary>
       )}
       {overlay?.type === 'importPreview' && (
-        <ImportPreviewDialog
-          open
-          filePath={overlay.filePath}
-          preview={overlay.preview}
+        <OverlayErrorBoundary
+          resetKey={overlay.filePath}
           onClose={() => setOverlay(null)}
-          onPreviewUpdated={(nextPreview) => {
-            setOverlay((prev) =>
-              prev?.type === 'importPreview'
-                ? { ...prev, preview: nextPreview }
-                : prev,
-            )
-          }}
-          onImported={() => {
-            void refresh()
-          }}
-        />
+        >
+          <Suspense fallback={null}>
+            <ImportPreviewDialog
+              open
+              filePath={overlay.filePath}
+              preview={overlay.preview}
+              onClose={() => setOverlay(null)}
+              onPreviewUpdated={(nextPreview) => {
+                setOverlay((prev) =>
+                  prev?.type === 'importPreview'
+                    ? { ...prev, preview: nextPreview }
+                    : prev,
+                )
+              }}
+              onImported={() => {
+                void refresh()
+              }}
+            />
+          </Suspense>
+        </OverlayErrorBoundary>
       )}
       {/* 快捷命令管理（M2c Task 2）：文件头/设置页入口打开；列表、表单、
        * 删除确认与重排全部为应用内控件，无原生弹窗。 */}
       {overlay?.type === 'quickCommands' && (
-        <QuickCommandManager open onClose={() => setOverlay(null)} />
+        <OverlayErrorBoundary
+          resetKey="quickCommands"
+          onClose={() => setOverlay(null)}
+        >
+          <Suspense fallback={null}>
+            <QuickCommandManager open onClose={() => setOverlay(null)} />
+          </Suspense>
+        </OverlayErrorBoundary>
       )}
       {/* 命令面板（M2c Task 3）：搜索并发送到活动会话；变量解析、多行确认
        * 与发送契约在面板内完成。空态 CTA 切换到管理器覆盖层。发送成功后
        * 记录目标 pane，关闭后回焦该终端。 */}
       {paletteOpen && (
-        <QuickCommandPanel
-          open
+        <OverlayErrorBoundary
+          resetKey="palette"
           onClose={() => setPaletteOpen(false)}
-          onOpenManager={() => {
-            // 产品决策（T3 复审裁定）：空态 CTA 不返回面板——关闭面板后
-            // 打开管理器，管理器关闭时焦点回来源入口，与直接打开管理器
-            // 一致；本设计暂不实现"返回面板"。
-            setPaletteOpen(false)
-            setOverlay({ type: 'quickCommands' })
-          }}
-          onSent={(target) => {
-            paletteFocusPaneRef.current = target.paneId
-            setPaletteOpen(false)
-          }}
-        />
+        >
+          <Suspense fallback={null}>
+            <QuickCommandPanel
+              open
+              onClose={() => setPaletteOpen(false)}
+              onOpenManager={() => {
+                // 产品决策（T3 复审裁定）：空态 CTA 不返回面板——关闭面板后
+                // 打开管理器，管理器关闭时焦点回来源入口，与直接打开管理器
+                // 一致；本设计暂不实现"返回面板"。
+                setPaletteOpen(false)
+                setOverlay({ type: 'quickCommands' })
+              }}
+              onSent={(target) => {
+                paletteFocusPaneRef.current = target.paneId
+                setPaletteOpen(false)
+              }}
+            />
+          </Suspense>
+        </OverlayErrorBoundary>
       )}
-      {/* 全局传输总览（F3 Task 2）：所有主机的活动/历史 + 逐项动作；
-       * 打开时由 overview 队列挂载触发 reconcile；关闭不影响页签/传输。
+      {/* 全局传输总览（F3 Task 2 / B1）：所有主机的活动/历史 + 逐项动作；
+       * 条件挂载 + React.lazy 懒加载，关闭不影响页签/传输。
        * 渲染在指纹确认/确认对话框之前（F3 评审 M2）：同 z-index 下后渲染
        * 的异步指纹提示覆盖总览，且焦点归 alertdialog，不被总览抢回。 */}
-      <TransferOverview
-        open={overviewOpen}
-        onClose={() => setOverviewOpen(false)}
-        bookmarks={overviewBookmarks}
-      />
+      {overviewOpen && (
+        <OverlayErrorBoundary
+          resetKey="overview"
+          onClose={() => setOverviewOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <TransferOverview
+              open
+              onClose={() => setOverviewOpen(false)}
+              bookmarks={overviewBookmarks}
+            />
+          </Suspense>
+        </OverlayErrorBoundary>
+      )}
       {/* 更新提示与启动自动检查（Task 4）：仅在解锁后的主布局挂载；提示层
        * 位于总览/设置之上，主机指纹与确认对话框（alertdialog）仍在其上。 */}
       <UpdateAutoCheck />
@@ -4865,6 +5039,63 @@ function AppShell() {
           if (target !== null) setOverlay({ type: 'editBookmark', bookmark: target.bookmark })
         }}
         onCancel={() => setPendingConnectBlock(null)}
+      />
+      {/* 台账多选批量接通确认（Track B B2.2 / I-4）：
+       * - 混选：报告跳过 K 台，确认时按此刻最新 bookmarks/credentials 二次
+       *   assertConnectable TOCTOU 复检后逐台打开页签；
+       * - 多台全拦截：允许直接打开首台异常主机编辑表单。 */}
+      <ConfirmDialog
+        open={pendingBatchConnect !== null}
+        title={
+          pendingBatchConnect !== null && pendingBatchConnect.connectableCount > 0
+            ? t('connect.batchConfirmTitle')
+            : t('connect.precheckTitle')
+        }
+        message={
+          pendingBatchConnect === null
+            ? ''
+            : pendingBatchConnect.connectableCount > 0
+              ? t('connect.batchPartialMessage', {
+                  total: pendingBatchConnect.totalCount,
+                  blocked: pendingBatchConnect.blockedCount,
+                  connectable: pendingBatchConnect.connectableCount,
+                })
+              : t('connect.batchAllBlockedMessage', {
+                  total: pendingBatchConnect.totalCount,
+                })
+        }
+        danger={false}
+        confirmLabel={
+          pendingBatchConnect !== null && pendingBatchConnect.connectableCount > 0
+            ? t('connect.batchConfirmConnect', {
+                count: pendingBatchConnect.connectableCount,
+              })
+            : t('connect.precheckEditHost')
+        }
+        onConfirm={() => {
+          const snapshot = pendingBatchConnect
+          setPendingBatchConnect(null)
+          if (snapshot === null) return
+          if (snapshot.connectableCount > 0) {
+            // I-4 TOCTOU 二次复检：确认框等待期间若主机被删或凭证/绑定变更，
+            // 仅接通此刻仍可接通的主机。
+            for (const id of snapshot.targetIds) {
+              const current = bookmarks.find((b) => b.id === id)
+              if (current === undefined) continue
+              if (assertConnectable(current, credentials).ok) {
+                openBookmarkTab(current, credentials)
+              }
+            }
+            return
+          }
+          if (snapshot.firstBlockedId !== null) {
+            const firstBlocked = bookmarks.find((b) => b.id === snapshot.firstBlockedId)
+            if (firstBlocked !== undefined) {
+              setOverlay({ type: 'editBookmark', bookmark: firstBlocked })
+            }
+          }
+        }}
+        onCancel={() => setPendingBatchConnect(null)}
       />
       {/* 清除单条指纹记录确认（S5）：danger、初始焦点取消；正文说明下次
        * 接通将重新按首次连接确认。活动会话指纹不受影响（会话值来自 pane）。 */}

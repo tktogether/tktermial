@@ -440,6 +440,15 @@
     "confirmDelete": "删除",
     "ok": "确定"
   },
+  "overlayError": {
+    "title": "面板加载失败",
+    "message": "该面板未能正常加载或渲染，已保留当前会话与工作区。请关闭后重试。",
+    "close": "关闭"
+  },
+  "latency": {
+    "tooltipTest": "实测连接耗时：{{ms}}（连接测试）",
+    "tooltipConnect": "实测建连耗时：{{ms}}（SSH 建连）"
+  },
   "hostkey": {
     "title": "首次连接 · 主机指纹确认",
     "hint": "尚未记录该主机指纹。指纹由该主机公钥计算（SHA256）；核对无误后信任并连接，信任后写入本机记录。",
@@ -578,6 +587,7 @@
     "toggleGroup": "展开或折叠分组",
     "all": "全部",
     "favorites": "收藏",
+    "recent": "最近",
     "ungrouped": "未分组",
     "ctxNewBookmark": "新建主机",
     "ctxNewGroup": "新建分组",
@@ -619,7 +629,18 @@
     "colStatus": "状态",
     "empty": "键入以筛选，或新建主机（Ctrl+N）",
     "emptyFiltered": "没有匹配的主机",
+    "emptyRecent": "暂无最近连接的主机",
     "clearFilters": "清除筛选",
+    "sortRecent": "最近优先",
+    "sortRecentToggleTitle": "按上次连接时间降序切换",
+    "sortRecentLockedTitle": "当前「最近」视图已按最近连接排序",
+    "selectAllVisible": "全选当前可见主机",
+    "selectRow": "选择主机 {{name}}",
+    "batchBarLabel": "批量接通操作栏",
+    "batchSelectedCount": "已选 {{count}} 台主机",
+    "batchLimitExceeded": "单次最多同时接通 {{max}} 台主机，请缩减选择",
+    "batchConnectAction": "批量接通 {{count}} 台主机",
+    "batchClearSelection": "取消选择",
     "rowConnect": "连接",
     "rowMore": "更多操作",
     "menuRow": "主机操作",
@@ -725,7 +746,11 @@
     "precheckTargetMismatch": "主机「{{name}}」的目标与已绑定凭证不一致。请编辑主机核对目标并重新确认后再接通。",
     "precheckBindingMissing": "主机「{{name}}」的随主机凭证目标绑定缺失。请编辑主机更换凭证，或从凭证库诊断删除/恢复备份后再接通。",
     "precheckOwnerMismatch": "主机「{{name}}」引用的随主机凭证属于其他主机。请编辑主机并重新配置凭证后再接通。",
-    "precheckEditHost": "编辑主机"
+    "precheckEditHost": "编辑主机",
+    "batchConfirmTitle": "批量接通确认",
+    "batchPartialMessage": "所选 {{total}} 台主机中有 {{blocked}} 台凭证未配置或绑定异常，将跳过这些主机并接通其余 {{connectable}} 台主机。",
+    "batchConfirmConnect": "接通其余 {{count}} 台主机",
+    "batchAllBlockedMessage": "所选 {{total}} 台主机均凭证未配置或绑定异常，无法直接接通。是否打开首台异常主机进行编辑？"
   },
   "knownHosts": {
     "title": "主机指纹",

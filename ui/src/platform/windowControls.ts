@@ -8,6 +8,7 @@
 //! 只触碰窗口控制 API，不改会话/IPC 契约。
 
 import { useEffect, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 
 /** 取得当前 Tauri 窗口（非 Tauri 环境返回 null）。动态 import 保持
  * jsdom/浏览器测试不触碰原生 API。 */
@@ -74,7 +75,6 @@ export async function destroyWindow(): Promise<void> {
 export async function setTrayEnabled(enabled: boolean): Promise<boolean> {
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return true
   try {
-    const { invoke } = await import('@tauri-apps/api/core')
     await invoke('tray_set_enabled', { enabled })
     return true
   } catch {

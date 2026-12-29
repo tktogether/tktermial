@@ -22,6 +22,10 @@ export const WORKSPACE_PREFS_KEY = 'tk-workspace-state'
  * （虚拟分组不是真实 Group，不能走分组子树语义）。 */
 export const FAVORITES_FILTER_ID = '__favorites__'
 
+/** 最近连接虚拟组的过滤哨兵 id：groupFilterId = 本值时台账仅显示有连接记录的
+ * 主机并锁定按 last_connected_at 降序。 */
+export const RECENT_FILTER_ID = '__recent__'
+
 /** 未分组虚拟组的过滤哨兵 id（groupFilterId = 本值时台账按 group_id=null 过滤）。 */
 export const UNGROUPED_FILTER_ID = '__ungrouped__'
 

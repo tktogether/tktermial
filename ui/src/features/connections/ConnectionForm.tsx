@@ -19,6 +19,11 @@ import OverlayBackdrop from '../../components/OverlayBackdrop'
 import { useFormKeyboard } from './useFormKeyboard'
 import { bindingErrorI18nKey } from '../terminal/session'
 import type { Bookmark, CredentialInputKind, CredentialSummary, Group, TunnelRule } from './store'
+import {
+  classifyLatency,
+  formatLatencyMs,
+  useLatencyStore,
+} from '../../stores/latencyStore'
 import TotpEditorSection from '../totp/TotpEditorSection'
 import { formatTotpBadge, totpErrorMessageKey, validateTotpInput } from '../totp/api'
 import type { TotpInput } from '../totp/types'
@@ -367,17 +372,29 @@ export default function ConnectionForm({
   const runConnectionTest = (): void => {
     if (savingRef.current || testState.status === 'running' || testUnavailableNote !== null) return
     setTestState({ status: 'running' })
-    // 探测态随本次请求固化（结果返回前切换认证方式不应改变结果语义）。
+    // 探测态与测试目标随本次请求固化（结果返回前切换认证方式或改地址不应污染样本）。
     const noAuth = authMode === 'none'
+    const testedHost = host.trim()
+    const testedPort = Number(port)
     void invoke<ConnectionTestResult>('connection_test', {
       host,
-      port: Number(port),
+      port: testedPort,
       username,
       auth: authPayload(),
     })
       .then((result) => {
         if (result.ok) {
           setTestState({ status: 'ok', elapsedMs: result.elapsed_ms, hostKey: result.hostKey, noAuth })
+          // I-5：仅当测试目标 host/port 与已保存主机完全一致时写入 latencyStore；
+          // 编辑期改了未保存的新地址测试仅在表单内联展示，不污染原主机样本。
+          if (
+            bookmark !== null &&
+            testedHost === bookmark.host &&
+            testedPort === bookmark.port &&
+            typeof result.elapsed_ms === 'number'
+          ) {
+            useLatencyStore.getState().recordLatency(bookmark.id, result.elapsed_ms, 'test')
+          }
         } else {
           setTestState({
             status: 'fail',
@@ -907,6 +924,20 @@ export default function ConnectionForm({
                   : testState.hostKey?.state === 'unrecorded'
                     ? t('form.testOkUnrecorded', { seconds: ((testState.elapsedMs ?? 0) / 1000).toFixed(1) })
                     : t('form.testOk', { seconds: ((testState.elapsedMs ?? 0) / 1000).toFixed(1) }))}
+              {testState.status === 'ok' && testState.elapsedMs !== undefined && (() => {
+                const tier = classifyLatency(testState.elapsedMs)
+                const msText = formatLatencyMs(testState.elapsedMs)
+                return (
+                  <span
+                    className={`latency-badge latency-${tier}`}
+                    data-testid="form-test-latency"
+                    title={t('latency.tooltipTest', { ms: msText })}
+                  >
+                    {tier === 'warn' && <span className="latency-dot" aria-hidden="true" />}
+                    {msText}
+                  </span>
+                )
+              })()}
               {testState.status === 'ok' && testState.hostKey?.state === 'unrecorded' && !testState.noAuth && (
                 <span className="hostkey-note form-warning" role="note">
                   {t('form.testUnrecordedRisk')}

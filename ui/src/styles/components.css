@@ -606,7 +606,53 @@ select.input {
 
 .ledger-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .ledger-filter { flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
-.ledger-filter .input { width: 100%; min-height: 32px; flex: 1; }
+.ledger-filter .input { width: 100%; min-height: 32px; flex: 1; min-width: 0; }
+/* 台账排序切换按钮（Track B B2.1）：紧凑内联，进入「最近」视图锁定禁用态。 */
+.ledger-sort-btn {
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 0 8px;
+  gap: 4px;
+  font: 12px/1 var(--font-ui);
+}
+.ledger-sort-btn.active {
+  background: var(--sel);
+  border-color: var(--accent);
+  color: var(--text);
+}
+/* 台账批量接通操作栏（Track B B2.2）：有勾选主机时出现在筛选栏下方。 */
+.ledger-batch-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line-strong);
+  font: 12px/1.3 var(--font-ui);
+  color: var(--text);
+}
+.ledger-batch-count {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ledger-batch-limit {
+  color: var(--danger-text);
+  font-weight: 500;
+}
+.ledger-batch-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ledger-batch-connect-btn,
+.ledger-batch-clear-btn {
+  min-height: 28px;
+  padding: 0 10px;
+  font: 500 12px/1 var(--font-ui);
+}
 /* 分组过滤 chip（Round 4 续）：可移除的解除入口，与文本筛选叠加共存。 */
 .filter-chip {
   display: inline-flex;
@@ -664,6 +710,97 @@ select.input {
  * 列只有按钮、无文本，允许溢出——实心主按钮 focus-ring 外移 2px（环占
  * 按钮外 3px，行内垂直余量仅 2px），否则上下环被裁成仅左右两段。 */
 .ledger-table td.ledger-ops-cell { overflow: visible; }
+/* 复选框列（Track B B2.2 C-2）：32px 固定宽、6px 水平留白、overflow:visible
+ * 防裁切焦点环，居中后与行首 3px/2px inset 竖条留出清晰间隙。 */
+.ledger-table th.ledger-check-col,
+.ledger-table td.ledger-check-col {
+  padding: 0 6px;
+  overflow: visible;
+  text-align: center;
+}
+.ledger-checkbox {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.ledger-checkbox:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+/* 「上次连接」表头排序触发按钮（Track B B2.1）。 */
+.ledger-th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ledger-th-sort-btn:hover:not(:disabled) { color: var(--text); }
+.ledger-th-sort-btn:disabled { cursor: default; }
+.ledger-th-sort-btn:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.ledger-sort-indicator {
+  color: var(--accent);
+  font-family: var(--font-mono);
+}
+/* 状态/延迟列（Track B B2.2/B2.3 C-2）：80px 定宽、紧凑 6px 水平内边距。 */
+.ledger-table th.ledger-status-col,
+.ledger-table td.ledger-status-col {
+  padding: 0 6px;
+}
+.ledger-status-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+}
+/* 实测延迟徽标（Track B B2.3 C-4）：零硬编码色值，三档全部达标 WCAG AA。
+ * - .latency-good：<100ms，--green-text（暗/浅对四底色 >=4.5:1）；
+ * - .latency-warn：100–299ms，文字用 --text（>9:1）+ 左侧 6px --warn 指示点
+ *   与边框（暗色对 --sel 达 4.35:1 >=3:1 非文字阈值）；
+ * - .latency-slow：>=300ms，--danger-text（>=4.5:1，严禁 --danger 作文字色）。 */
+.latency-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px;
+  background: var(--cell);
+  border: 1px solid var(--line-strong);
+  font: 11px/1.2 var(--font-mono);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.latency-good {
+  color: var(--green-text);
+  border-color: var(--green);
+}
+.latency-warn {
+  color: var(--text);
+  border-color: var(--warn);
+}
+.latency-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  background: var(--warn);
+  flex-shrink: 0;
+}
+.latency-slow {
+  color: var(--danger-text);
+  border-color: var(--danger-text);
+}
 .ledger-table td.mono { font-family: var(--font-mono); color: var(--dim-strong); }
 /* 地址列复制（Round 5）：hover 浮现复制图标，点击后"已复制"1.5s。 */
 .host-cell { display: inline-flex; align-items: flex-start; gap: 4px; min-width: 0; max-width: 100%; }
@@ -3002,6 +3139,12 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 /* 窄窗图签压缩优先级（Round 10 F）：备注最先（1 行 ellipsis）→ 上次会话
  * 可收缩单行 ellipsis → 状态格永不截断（flex-shrink 0 + nowrap）。 */
 .tb-cell.status { flex-shrink: 0; }
+.tb-cell.status .tb-status-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
 .tb-cell.status .tb-value { white-space: nowrap; }
 .tb-cell.last { flex: 0 1 88px; min-width: 72px; }
 .tb-cell.note { flex: 1 4 140px; min-width: 0; }
@@ -3053,7 +3196,8 @@ body.tk-pointer-drag .sftp-row { cursor: grabbing; }
 @container titleblock (max-width: 600px) {
   .tb-cell.note,
   .tb-cell.last,
-  .tb-cell.fingerprint { display: none; }
+  .tb-cell.fingerprint,
+  .titleblock .latency-badge { display: none; }
   .tb-cell { padding: 6px 8px; }
   .tb-cell.grow { flex: 1 1 0; min-width: 56px; }
   .tb-cell.host { flex: 1.2 1 0; min-width: 72px; }

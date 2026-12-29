@@ -37,6 +37,7 @@ import { useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   ChevronRight,
+  Clock,
   Fingerprint,
   Folder,
   KeyRound,
@@ -51,7 +52,11 @@ import {
 import ConfirmDialog from '../../components/ConfirmDialog'
 import ContextMenu, { type ContextMenuEntry } from '../../components/ContextMenu'
 import type { Bookmark, Group } from './store'
-import { FAVORITES_FILTER_ID, UNGROUPED_FILTER_ID } from './workspace-prefs'
+import {
+  FAVORITES_FILTER_ID,
+  RECENT_FILTER_ID,
+  UNGROUPED_FILTER_ID,
+} from './workspace-prefs'
 import type { LedgerStatus } from './LedgerTable'
 
 /** 行内基础左 padding（px）与每级缩进（px）——与 CSS .tree-row padding 对应。 */
@@ -90,6 +95,8 @@ export interface BookmarkTreeProps {
   onAllActivate: () => void
   /** 点击「收藏」节点：favorites 过滤 toggle。 */
   onFavoritesActivate: () => void
+  /** 点击「最近」节点：recent 过滤 toggle（仅显示有连接记录的主机并降序）。 */
+  onRecentActivate?: () => void
   /** 点击「未分组」虚拟分组：ungrouped 过滤 toggle。 */
   onUngroupedActivate: () => void
   /** 折叠集合（App 持久化，tk-workspace-state.collapsedIds）。 */
@@ -152,6 +159,7 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
   }, [groups, bookmarks])
 
   const favoriteCount = bookmarks.filter((b) => b.favorite).length
+  const recentCount = bookmarks.filter((b) => b.last_connected_at !== null).length
 
   /** 删除确认（polish #3）：确认后仍上抛同一回调，语义不变。 */
   const confirmDeleteGroup = (group: Group): void => {
@@ -642,6 +650,15 @@ export default function BookmarkTree(props: BookmarkTreeProps) {
           count: favoriteCount,
           active: contextGroupId === FAVORITES_FILTER_ID,
           onActivate: props.onFavoritesActivate,
+        })}
+        {renderVirtual({
+          testid: 'tree-recent',
+          icon: <Clock size={14} strokeWidth={1.5} />,
+          iconActive: contextGroupId === RECENT_FILTER_ID,
+          label: t('tree.recent'),
+          count: recentCount,
+          active: contextGroupId === RECENT_FILTER_ID,
+          onActivate: () => props.onRecentActivate?.(),
         })}
         {childrenOf(null).map((group) => renderGroup(group, 0))}
         {renderUngrouped()}

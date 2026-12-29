@@ -13,6 +13,11 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import {
+  classifyLatency,
+  formatLatencyMs,
+  type HostLatencySample,
+} from '../../stores/latencyStore'
 
 /** 图签会话状态（§6 状态格着色语义）。 */
 export type TitlePhase = 'unverified' | 'negotiating' | 'established' | 'failed' | 'disconnected'
@@ -47,6 +52,8 @@ export interface TitleBlockProps {
    * Enter/Space 打开详情小面板（S5）。 */
   fingerprintInteractive?: boolean
   onFingerprintActivate?: () => void
+  /** 当前主机实测连接/建连延迟样本（纯内存，窄窗 @container 自动隐藏）。 */
+  latencySample?: HostLatencySample | null
 }
 
 const ACTION_KEY_BY_PHASE: Record<TitlePhase, string> = {
@@ -68,9 +75,11 @@ const STATUS_KEY_BY_PHASE: Record<TitlePhase, string> = {
 /** 状态格翻转闪落时长（ms，spec §8 状态变更提示）。 */
 const STATUS_FLASH_MS = 200
 
-export default function TitleBlock({ fields, phase, statusText, onAction, actionOverride, actionDisabled, fingerprintInteractive, onFingerprintActivate }: TitleBlockProps) {
+export default function TitleBlock({ fields, phase, statusText, onAction, actionOverride, actionDisabled, fingerprintInteractive, onFingerprintActivate, latencySample }: TitleBlockProps) {
   const { t } = useTranslation()
   const statusValue = statusText ?? t(STATUS_KEY_BY_PHASE[phase])
+  const latencyTier = latencySample != null ? classifyLatency(latencySample.ms) : null
+  const latencyText = latencySample != null ? formatLatencyMs(latencySample.ms) : null
 
   // 状态格翻转（A5）：仅 phase 变化时挂 flash 类，STATUS_FLASH_MS 后移除
   // （清理函数保证快速连续变化不叠加计时器）。首次挂载不闪。
@@ -147,7 +156,24 @@ export default function TitleBlock({ fields, phase, statusText, onAction, action
       {cell(t('titleblock.lastSession'), fields.lastSession, { kind: 'last' })}
       <div className={`tb-cell status${flash ? ' flash' : ''}`}>
         <span className="tb-label">{t('titleblock.status')}</span>
-        <span className={`tb-value ${phase}`}>{statusValue}</span>
+        <span className="tb-status-line">
+          <span className={`tb-value ${phase}`}>{statusValue}</span>
+          {latencySample != null && latencyTier !== null && latencyText !== null && (
+            <span
+              className={`latency-badge latency-${latencyTier}`}
+              data-testid="titleblock-latency"
+              title={t(
+                latencySample.source === 'test'
+                  ? 'latency.tooltipTest'
+                  : 'latency.tooltipConnect',
+                { ms: latencyText },
+              )}
+            >
+              {latencyTier === 'warn' && <span className="latency-dot" aria-hidden="true" />}
+              {latencyText}
+            </span>
+          )}
+        </span>
       </div>
       {cell(t('titleblock.note'), fields.note, {
         kind: 'note',

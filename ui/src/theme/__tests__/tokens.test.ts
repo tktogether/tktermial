@@ -354,6 +354,32 @@ describe('tokens.css（design-spec §4）', () => {
     expectContrastAtLeast(lightVars['--on-accent'], lightVars['--accent-strong-hover'], 4.5, 'on-accent/accent-hover(light)')
     expectContrastAtLeast(lightVars['--on-accent'], lightVars['--accent-strong-active'], 4.5, 'on-accent/accent-active(light)')
   })
+
+  it('Track B C-4：实测延迟徽标三档对比度（暗色 --warn 图形 ≥3.0，文字 token 四底色 ≥4.5）', () => {
+    const surfaces = ['--bg', '--panel', '--cell', '--sel'] as const
+    for (const bg of surfaces) {
+      // 暗色 .latency-warn 指示点与边框：--warn 对四底色（含最严 --sel）须 ≥3.0:1。
+      expectContrastAtLeast(darkVars['--warn'], darkVars[bg], 3.0, `dark warn/${bg}(图形/边框)`)
+      // 暗/浅文字色：--text、--green-text、--danger-text 对四底色均须 ≥4.5:1。
+      expectContrastAtLeast(darkVars['--text'], darkVars[bg], 4.5, `dark text/${bg}`)
+      expectContrastAtLeast(darkVars['--green-text'], darkVars[bg], 4.5, `dark green-text/${bg}`)
+      expectContrastAtLeast(darkVars['--danger-text'], darkVars[bg], 4.5, `dark danger-text/${bg}`)
+      expectContrastAtLeast(lightVars['--text'], lightVars[bg], 4.5, `light text/${bg}`)
+      expectContrastAtLeast(lightVars['--green-text'], lightVars[bg], 4.5, `light green-text/${bg}`)
+      expectContrastAtLeast(lightVars['--danger-text'], lightVars[bg], 4.5, `light danger-text/${bg}`)
+    }
+    // components.css 延迟徽标与多选样式零硬编码 #xxx 且零 backdrop-filter。
+    const componentsCss = readFileSync(
+      join(import.meta.dirname, '..', '..', 'styles', 'components.css'),
+      'utf-8',
+    ).replace(/\/\*[\s\S]*?\*\//g, '')
+    expect(componentsCss).not.toMatch(/backdrop-filter\s*:/)
+    const latencySection = componentsCss.match(/\.latency-badge\s*\{[\s\S]*?\.latency-slow\s*\{[^}]*\}/)
+    expect(latencySection).not.toBeNull()
+    expect(latencySection![0]).not.toMatch(/#[0-9a-fA-F]{3,8}/)
+    expect(latencySection![0]).toMatch(/\.latency-warn\s*\{[^}]*color:\s*var\(--text\)/)
+    expect(latencySection![0]).toMatch(/\.latency-dot\s*\{[^}]*background:\s*var\(--warn\)/)
+  })
 })
 
 // ===== 终端 ANSI 调色板（Round 3，机验锁定） =====

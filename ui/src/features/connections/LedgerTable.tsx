@@ -23,12 +23,18 @@
 //! Enter 阻断保持不变。"更多"按钮的 pointerdown+click 序列由 ContextMenu 的
 //! 触发元素排除保证最终关闭（不再 pointerdown 关闭后 click 重开）。
 
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Check, Copy, MoreHorizontal, Pencil, Star, X } from 'lucide-react'
+import { ArrowDownWideNarrow, Check, Copy, MoreHorizontal, Pencil, Star, X } from 'lucide-react'
 import ConfirmDialog from '../../components/ConfirmDialog'
 import ContextMenu, { type ContextMenuEntry } from '../../components/ContextMenu'
 import { writeClipboardText } from '../../features/terminal/clipboard'
+import {
+  classifyLatency,
+  formatLatencyMs,
+  useLatencyStore,
+} from '../../stores/latencyStore'
+import { BATCH_CONNECT_MAX } from './connect-precheck'
 import { formatLastConnected } from './time-format'
 import type { Bookmark, Group } from './store'
 
@@ -64,6 +70,8 @@ export interface LedgerTableProps {
   onClearGroupFilter?: () => void
   /** 收藏过滤（M1.1 吸收段：favoritesOnly=true 时仅显示 favorite 主机）。 */
   favoritesOnly?: boolean
+  /** 最近连接过滤（Track B B2.1：recentOnly=true 时仅显示有连接记录的主机并锁定降序）。 */
+  recentOnly?: boolean
   /** 未分组过滤（Round 5 裁定：ungroupedOnly=true 时仅显示 group_id=null 主机）。 */
   ungroupedOnly?: boolean
   /** 收藏星标 toggle（上抛完整书签，App 层 upsert 持久化）。 */
@@ -77,6 +85,8 @@ export interface LedgerTableProps {
   onSelect: (bookmark: Bookmark) => void
   /** 接通选中行（筛选框 Enter / 行 Enter；§7.1 键盘动线）。 */
   onConnect: (bookmark: Bookmark) => void
+  /** 批量接通勾选的可见主机（Track B B2.2）；返回 true 表示已立即发起并可清空选区。 */
+  onBatchConnect?: (bookmarks: Bookmark[]) => boolean | void
   onEdit: (bookmark: Bookmark) => void
   onDelete: (bookmark: Bookmark) => void
 }
@@ -84,7 +94,16 @@ export interface LedgerTableProps {
 export default function LedgerTable(props: LedgerTableProps) {
   const { t } = useTranslation()
   const { bookmarks, authLabels, selectedId, statusByBookmark } = props
+  const latencySamples = useLatencyStore((s) => s.samples)
   const [filter, setFilter] = useState('')
+  // 纯会话内存态：普通视图下的「最近优先」排序开关；「最近」视图下锁定为降序。
+  const [manualRecentSort, setManualRecentSort] = useState(false)
+  const effectiveRecentSort = props.recentOnly === true || manualRecentSort
+  // 多选批量接通（纯内存）：勾选的主机 id 集合与最近一次勾选锚点（供 Shift+Click）。
+  const [checkedIds, setCheckedIds] = useState<ReadonlySet<string>>(() => new Set())
+  const lastCheckedIdRef = useRef<string | null>(null)
+  const lastCheckboxShiftRef = useRef(false)
+  const selectAllRef = useRef<HTMLInputElement | null>(null)
   // 行元素引用表：键盘移动选中行后按 roving tabindex 跟随焦点。
   const rowRefs = useRef(new Map<string, HTMLTableRowElement>())
   // 待确认删除（polish #3，UI 层状态）：确认后执行原 onDelete 回调。
@@ -119,19 +138,119 @@ export default function LedgerTable(props: LedgerTableProps) {
         : bookmarks
     const favoritesScoped =
       props.favoritesOnly === true ? scoped.filter((b) => b.favorite) : scoped
+    const recentScoped =
+      props.recentOnly === true
+        ? favoritesScoped.filter((b) => b.last_connected_at !== null)
+        : favoritesScoped
     const ungroupedScoped =
       props.ungroupedOnly === true
-        ? favoritesScoped.filter((b) => b.group_id === null)
-        : favoritesScoped
-    if (needle === '') return ungroupedScoped
-    return ungroupedScoped.filter((b) => {
-      return (
-        b.name.toLowerCase().includes(needle) ||
-        `${b.host}:${b.port}`.toLowerCase().includes(needle) ||
-        groupNameOf(b.group_id).toLowerCase().includes(needle)
-      )
+        ? recentScoped.filter((b) => b.group_id === null)
+        : recentScoped
+    const filtered =
+      needle === ''
+        ? ungroupedScoped
+        : ungroupedScoped.filter((b) => {
+            return (
+              b.name.toLowerCase().includes(needle) ||
+              `${b.host}:${b.port}`.toLowerCase().includes(needle) ||
+              groupNameOf(b.group_id).toLowerCase().includes(needle)
+            )
+          })
+    if (!effectiveRecentSort) return filtered
+    return [...filtered].sort((a, b) => {
+      const aTs = a.last_connected_at
+      const bTs = b.last_connected_at
+      if (aTs === null && bTs === null) return a.name.localeCompare(b.name, 'zh-CN')
+      if (aTs === null) return 1
+      if (bTs === null) return -1
+      if (bTs !== aTs) return bTs - aTs
+      return a.name.localeCompare(b.name, 'zh-CN')
     })
-  }, [bookmarks, filter, props.groups, props.groupFilterIds, props.favoritesOnly, props.ungroupedOnly])
+  }, [
+    bookmarks,
+    filter,
+    props.groups,
+    props.groupFilterIds,
+    props.favoritesOnly,
+    props.recentOnly,
+    props.ungroupedOnly,
+    effectiveRecentSort,
+  ])
+
+  // 「所见即所连」自动裁剪：当筛选词/分组/虚拟视图或数据变化导致可见行变化时，
+  // 立即裁剪掉不可见的旧勾选，防止隐藏主机被带入批量接通，且恢复筛选后不复活。
+  const visibleRowKey = rows.map((b) => b.id).join('\u0001')
+  const [prevVisibleRowKey, setPrevVisibleRowKey] = useState(visibleRowKey)
+  if (prevVisibleRowKey !== visibleRowKey) {
+    setPrevVisibleRowKey(visibleRowKey)
+    if (checkedIds.size > 0) {
+      const visibleSet = new Set(rows.map((b) => b.id))
+      const pruned = new Set<string>()
+      for (const id of checkedIds) {
+        if (visibleSet.has(id)) pruned.add(id)
+      }
+      if (pruned.size !== checkedIds.size) {
+        setCheckedIds(pruned)
+      }
+    }
+  }
+
+  const effectiveCheckedRows = useMemo(
+    () => rows.filter((b) => checkedIds.has(b.id)),
+    [rows, checkedIds],
+  )
+  const effectiveCheckedSet = useMemo(
+    () => new Set(effectiveCheckedRows.map((b) => b.id)),
+    [effectiveCheckedRows],
+  )
+  const allVisibleChecked =
+    rows.length > 0 && effectiveCheckedRows.length === rows.length
+  const someVisibleChecked =
+    effectiveCheckedRows.length > 0 && effectiveCheckedRows.length < rows.length
+
+  useEffect(() => {
+    if (selectAllRef.current !== null) {
+      selectAllRef.current.indeterminate = someVisibleChecked
+    }
+  }, [someVisibleChecked])
+
+  const toggleRowCheck = (bookmarkId: string, shiftKey: boolean): void => {
+    setCheckedIds((prev) => {
+      const visibleSet = new Set(rows.map((b) => b.id))
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (visibleSet.has(id)) next.add(id)
+      }
+      if (shiftKey && lastCheckedIdRef.current !== null) {
+        const fromIdx = rows.findIndex((b) => b.id === lastCheckedIdRef.current)
+        const toIdx = rows.findIndex((b) => b.id === bookmarkId)
+        if (fromIdx !== -1 && toIdx !== -1) {
+          const start = Math.min(fromIdx, toIdx)
+          const end = Math.max(fromIdx, toIdx)
+          for (let i = start; i <= end; i += 1) {
+            next.add(rows[i].id)
+          }
+          lastCheckedIdRef.current = bookmarkId
+          return next
+        }
+      }
+      if (next.has(bookmarkId)) {
+        next.delete(bookmarkId)
+      } else {
+        next.add(bookmarkId)
+      }
+      lastCheckedIdRef.current = bookmarkId
+      return next
+    })
+  }
+
+  const toggleSelectAllVisible = (): void => {
+    if (allVisibleChecked) {
+      setCheckedIds(new Set())
+    } else {
+      setCheckedIds(new Set(rows.map((b) => b.id)))
+    }
+  }
 
   /** 行菜单条目（H1）：连接/编辑/收藏切换/删除；收藏或删除确认沿用既有回调。 */
   const rowMenuEntries = (bookmark: Bookmark): ContextMenuEntry[] => [
@@ -191,11 +310,11 @@ export default function LedgerTable(props: LedgerTableProps) {
     openRowMenuAt(bookmark, e.currentTarget, e.clientX, e.clientY, fromMore)
   }
 
-  /** 行级指针手势守卫（H1-R4-2 复审）：事件源自行内按钮（连接/编辑/收藏/
-   * 更多/复制）时不得冒泡成整行右键菜单或整行双击接通；单元格/文本等其余
-   * 行内区域保持行行为。 */
-  const fromInlineButton = (e: React.MouseEvent<HTMLElement>): boolean =>
-    e.target instanceof Element && e.target.closest('button') !== null
+  /** 行级指针手势守卫（H1-R4-2 / C-3）：事件源自行内控件（按钮/复选框/
+   * 标签）时不得冒泡成整行右键菜单、整行双击接通或整行选中；单元格/文本等
+   * 其余行内区域保持行行为。 */
+  const fromInlineControl = (e: React.MouseEvent<HTMLElement>): boolean =>
+    e.target instanceof Element && e.target.closest('button, input, label') !== null
 
   /** "更多"按钮：同钮再次点击关闭，其余情况切到该行菜单。pointerdown 与
    * click 都由 ContextMenu 的触发元素排除跳过，最终以本函数为准（I2）。 */
@@ -258,12 +377,15 @@ export default function LedgerTable(props: LedgerTableProps) {
       ? selectedId
       : (rows[0]?.id ?? null)
 
-  /** 任一过滤生效（文本/分组/收藏/未分组）：空态显示"清除筛选"入口。 */
-  const hasActiveFilter =
-    filter.trim() !== '' ||
+  /** 任一非文本组/虚拟视图过滤生效（分组/收藏/最近/未分组）。 */
+  const hasGroupOrVirtualFilter =
     (props.groupFilterIds !== undefined && props.groupFilterIds !== null) ||
     props.favoritesOnly === true ||
+    props.recentOnly === true ||
     props.ungroupedOnly === true
+
+  /** 任一过滤生效（文本/分组/收藏/最近/未分组）：空态显示"清除筛选"入口。 */
+  const hasActiveFilter = filter.trim() !== '' || hasGroupOrVirtualFilter
 
   /** 筛选结果内移动选中行（§7.1）：↑/↓ 相对当前选中行步进（无选中则
    * 分别取末行/首行，到边停住）；选中即上抛 onSelect（图签填充）。
@@ -305,17 +427,33 @@ export default function LedgerTable(props: LedgerTableProps) {
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
       moveSelection(-1, true)
+    } else if (e.key === ' ') {
+      // Space 切换当前聚焦行勾选（不触发页面滚动与连接）。
+      e.preventDefault()
+      e.stopPropagation()
+      toggleRowCheck(bookmark.id, false)
+    } else if (e.key === 'Escape') {
+      // Esc 分层清除（I-4）：有勾选优先清勾选；无勾选再清分组/最近过滤。
+      if (effectiveCheckedRows.length > 0) {
+        e.preventDefault()
+        e.stopPropagation()
+        setCheckedIds(new Set())
+      } else if (hasGroupOrVirtualFilter) {
+        e.preventDefault()
+        e.stopPropagation()
+        props.onClearGroupFilter?.()
+      }
     } else if (e.key === 'Enter') {
       e.preventDefault()
       // 阻断冒泡至 window 全局 Enter 处理器（App runTitleAction），避免
-      // 行内接通与图签动作双触发一次按键开两会话。
+      // 行内接通与图签动作双触发一次按键开两会话。Enter 始终只连聚焦单行。
       e.stopPropagation()
       props.onConnect(bookmark)
     }
   }
 
   /** 空白滚动区按键：焦点在容器本身时 Shift+F10/ContextMenu 打开空白菜单，
-   * ArrowDown 进入首行（行内 Arrow 仍按既有逻辑移动选中）。 */
+   * ArrowDown 进入首行（行内 Arrow 仍按既有逻辑移动选中）；Esc 清多选或过滤。 */
   const onScrollAreaKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
     if (e.target !== e.currentTarget) return
     if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
@@ -323,6 +461,16 @@ export default function LedgerTable(props: LedgerTableProps) {
       e.stopPropagation()
       const anchor = keyboardAnchor(e.currentTarget)
       openBlankMenuAt(e.currentTarget, anchor.x, anchor.y)
+    } else if (e.key === 'Escape') {
+      if (effectiveCheckedRows.length > 0) {
+        e.preventDefault()
+        e.stopPropagation()
+        setCheckedIds(new Set())
+      } else if (hasGroupOrVirtualFilter) {
+        e.preventDefault()
+        e.stopPropagation()
+        props.onClearGroupFilter?.()
+      }
     } else if (e.key === 'ArrowDown') {
       e.preventDefault()
       const first = rows[0]
@@ -332,6 +480,11 @@ export default function LedgerTable(props: LedgerTableProps) {
       }
     }
   }
+
+  const sortToggleTitle =
+    props.recentOnly === true
+      ? t('ledger.sortRecentLockedTitle')
+      : t('ledger.sortRecentToggleTitle')
 
   return (
     <div className="ledger-wrap">
@@ -346,9 +499,18 @@ export default function LedgerTable(props: LedgerTableProps) {
           onChange={(e) => setFilter(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
-              setFilter('')
-              // Esc 同时解除分组过滤（Round 4 续：Esc=恢复全表）。
-              props.onClearGroupFilter?.()
+              // Esc 分层清除（I-4）：
+              // 1. 有文本：清空文本并解除分组/最近过滤（保持既有 §7.1）；
+              // 2. 无文本但有多选勾选：优先清空多选勾选（保留分组/最近过滤）；
+              // 3. 无文本无勾选：解除分组/最近过滤。
+              if (filter.trim() !== '') {
+                setFilter('')
+                props.onClearGroupFilter?.()
+              } else if (effectiveCheckedRows.length > 0) {
+                setCheckedIds(new Set())
+              } else {
+                props.onClearGroupFilter?.()
+              }
             } else if (e.key === 'ArrowDown') {
               e.preventDefault()
               moveSelection(1, false)
@@ -360,10 +522,20 @@ export default function LedgerTable(props: LedgerTableProps) {
             }
           }}
         />
-        {/* 当前组面包屑（Round 5：可移除的解除入口；文本筛选叠加共存）。 */}
-        {(props.groupFilterIds !== undefined && props.groupFilterIds !== null) ||
-        props.favoritesOnly === true ||
-        props.ungroupedOnly === true ? (
+        <button
+          type="button"
+          className={`btn ledger-sort-btn${effectiveRecentSort ? ' active' : ''}`}
+          data-testid="ledger-recent-sort-btn"
+          aria-pressed={effectiveRecentSort}
+          disabled={props.recentOnly === true}
+          title={sortToggleTitle}
+          onClick={() => setManualRecentSort((prev) => !prev)}
+        >
+          <ArrowDownWideNarrow size={13} strokeWidth={1.5} aria-hidden="true" />
+          {t('ledger.sortRecent')}
+        </button>
+        {/* 当前组面包屑（Round 5 + B2.1 最近）：可移除的解除入口；文本筛选叠加共存。 */}
+        {hasGroupOrVirtualFilter ? (
           <span className="filter-chip" data-testid="ledger-group-chip">
             {t('ledger.currentGroup', { name: props.groupFilterName ?? '' })}
             <button
@@ -378,6 +550,55 @@ export default function LedgerTable(props: LedgerTableProps) {
           </span>
         ) : null}
       </div>
+      {effectiveCheckedRows.length > 0 && (
+        <div
+          className="ledger-batch-bar"
+          role="region"
+          aria-label={t('ledger.batchBarLabel')}
+          data-testid="ledger-batch-bar"
+        >
+          <span className="ledger-batch-count">
+            {t('ledger.batchSelectedCount', { count: effectiveCheckedRows.length })}
+          </span>
+          {effectiveCheckedRows.length > BATCH_CONNECT_MAX && (
+            <span
+              className="ledger-batch-limit"
+              role="alert"
+              data-testid="ledger-batch-limit-alert"
+            >
+              {t('ledger.batchLimitExceeded', { max: BATCH_CONNECT_MAX })}
+            </span>
+          )}
+          <div className="ledger-batch-actions">
+            <button
+              type="button"
+              className="btn btn-primary ledger-batch-connect-btn"
+              data-testid="ledger-batch-connect"
+              disabled={
+                effectiveCheckedRows.length === 0 ||
+                effectiveCheckedRows.length > BATCH_CONNECT_MAX ||
+                props.onBatchConnect === undefined
+              }
+              onClick={() => {
+                const launched = props.onBatchConnect?.(effectiveCheckedRows)
+                if (launched !== false) {
+                  setCheckedIds(new Set())
+                }
+              }}
+            >
+              {t('ledger.batchConnectAction', { count: effectiveCheckedRows.length })}
+            </button>
+            <button
+              type="button"
+              className="btn ledger-batch-clear-btn"
+              data-testid="ledger-batch-clear"
+              onClick={() => setCheckedIds(new Set())}
+            >
+              {t('ledger.batchClearSelection')}
+            </button>
+          </div>
+        </div>
+      )}
       <div
         className="ledger-scroll"
         // 空白区是明确的 Tab 停靠：Shift+F10/ContextMenu 打开空白菜单；
@@ -388,14 +609,20 @@ export default function LedgerTable(props: LedgerTableProps) {
       >
         {rows.length === 0 ? (
           <div className="ledger-empty">
-            <span>{hasActiveFilter ? t('ledger.emptyFiltered') : t('ledger.empty')}</span>
+            <span>
+              {props.recentOnly === true && filter.trim() === ''
+                ? t('ledger.emptyRecent')
+                : hasActiveFilter
+                  ? t('ledger.emptyFiltered')
+                  : t('ledger.empty')}
+            </span>
             {hasActiveFilter ? (
               <button
                 type="button"
                 className="btn ledger-empty-clear"
                 onClick={() => {
-                  // M4：一次清除文本筛选与分组/收藏/未分组过滤（父层同一
-                  // groupFilterId 状态承载三种虚拟/分组过滤）。
+                  // M4：一次清除文本筛选与分组/收藏/最近/未分组过滤（父层同一
+                  // groupFilterId 状态承载虚拟/分组过滤）。
                   setFilter('')
                   props.onClearGroupFilter?.()
                 }}
@@ -408,20 +635,65 @@ export default function LedgerTable(props: LedgerTableProps) {
           <table className="ledger-table">
             <thead>
               <tr>
-                {/* 首列=名称（Round 5 续：编号系统移除）；宽度弹性分配。 */}
+                {/* C-2 像素预算：32 + auto(名称) + 176 + 68 + 104 + 80 + 144 = 604px */}
+                <th className="ledger-check-col" style={{ width: 32 }}>
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    className="ledger-checkbox"
+                    data-testid="ledger-select-all"
+                    aria-label={t('ledger.selectAllVisible')}
+                    checked={allVisibleChecked}
+                    onChange={toggleSelectAllVisible}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                    }}
+                  />
+                </th>
                 <th>{t('ledger.colName')}</th>
-                <th style={{ width: 200 }}>{t('ledger.colHost')}</th>
-                <th style={{ width: 76 }}>{t('ledger.colAuth')}</th>
-                <th style={{ width: 112 }}>{t('ledger.colLast')}</th>
-                <th style={{ width: 48 }}>{t('ledger.colStatus')}</th>
+                <th style={{ width: 176 }}>{t('ledger.colHost')}</th>
+                <th style={{ width: 68 }}>{t('ledger.colAuth')}</th>
+                <th
+                  style={{ width: 104 }}
+                  aria-sort={effectiveRecentSort ? 'descending' : 'none'}
+                >
+                  <button
+                    type="button"
+                    className="ledger-th-sort-btn"
+                    data-testid="ledger-th-last-sort"
+                    aria-pressed={effectiveRecentSort}
+                    disabled={props.recentOnly === true}
+                    title={sortToggleTitle}
+                    onClick={() => setManualRecentSort((prev) => !prev)}
+                  >
+                    <span>{t('ledger.colLast')}</span>
+                    {effectiveRecentSort && (
+                      <span className="ledger-sort-indicator" aria-hidden="true">
+                        ↓
+                      </span>
+                    )}
+                  </button>
+                </th>
+                <th className="ledger-status-col" style={{ width: 80 }}>
+                  {t('ledger.colStatus')}
+                </th>
                 {/* 操作列无表头（§3） */}
-                <th style={{ width: 148 }} aria-hidden="true" />
+                <th style={{ width: 144 }} aria-hidden="true" />
               </tr>
             </thead>
             <tbody id="ledger-table-body">
               {rows.map((b) => {
                 const status = statusByBookmark.get(b.id) ?? 'unverified'
-                const rowClass = [selectedId === b.id ? 'selected' : '', status === 'failed' ? 'row-failed' : '']
+                const isChecked = effectiveCheckedSet.has(b.id)
+                const latency = latencySamples[b.id]
+                const latencyTier = latency !== undefined ? classifyLatency(latency.ms) : null
+                const latencyText = latency !== undefined ? formatLatencyMs(latency.ms) : null
+                const rowClass = [
+                  selectedId === b.id ? 'selected' : '',
+                  isChecked ? 'checked' : '',
+                  status === 'failed' ? 'row-failed' : '',
+                ]
                   .filter(Boolean)
                   .join(' ')
                 return (
@@ -437,20 +709,25 @@ export default function LedgerTable(props: LedgerTableProps) {
                     className={rowClass === '' ? undefined : rowClass}
                     data-testid={`ledger-${b.id}`}
                     tabIndex={b.id === rovingRowId ? 0 : -1}
-                    onClick={() => props.onSelect(b)}
-                    // 双击直接连接（Round 9）：与行内"连接"按钮/图签"接通"
-                    // 同一连接流（App connectBookmark 含代际守卫）。行内按钮
-                    // 双击不接通（H1-R4-2 复审：按钮自身动作优先）。
+                    onClick={(e) => {
+                      if (fromInlineControl(e)) return
+                      if (e.shiftKey) {
+                        toggleRowCheck(b.id, true)
+                      } else if (e.ctrlKey || e.metaKey) {
+                        toggleRowCheck(b.id, false)
+                      }
+                      props.onSelect(b)
+                    }}
+                    // 双击直接连接（Round 9 / C-3）：与行内"连接"按钮/图签"接通"
+                    // 同一连接流。行内控件（按钮/复选框/标签）双击彻底阻断，绝不误连。
                     onDoubleClick={(e) => {
-                      if (fromInlineButton(e)) return
+                      if (fromInlineControl(e)) return
                       props.onConnect(b)
                     }}
-                    // 行右键菜单（H1）：行内按钮右键不打开整行菜单，也不
-                    // 冒泡成空白区菜单。App 的原生右键抑制在 window 冒泡阶段
-                    // （App.tsx），本层 stopPropagation 会截断它，因此必须
-                    // 先 preventDefault 阻止 WebView2 原生菜单（H1-R4-2 复审）。
+                    // 行右键菜单（H1 / C-3）：行内控件右键不打开整行菜单，也不
+                    // 冒泡成空白区菜单；同时 preventDefault 阻止 WebView2 原生菜单。
                     onContextMenu={(e) => {
-                      if (fromInlineButton(e)) {
+                      if (fromInlineControl(e)) {
                         e.preventDefault()
                         e.stopPropagation()
                         return
@@ -459,6 +736,24 @@ export default function LedgerTable(props: LedgerTableProps) {
                     }}
                     onKeyDown={(e) => onRowKeyDown(e, b)}
                   >
+                    <td className="ledger-check-col">
+                      <input
+                        type="checkbox"
+                        className="ledger-checkbox"
+                        data-testid={`ledger-check-${b.id}`}
+                        aria-label={t('ledger.selectRow', { name: b.name })}
+                        checked={isChecked}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          lastCheckboxShiftRef.current = e.shiftKey
+                        }}
+                        onChange={() => {
+                          const shift = lastCheckboxShiftRef.current
+                          lastCheckboxShiftRef.current = false
+                          toggleRowCheck(b.id, shift)
+                        }}
+                      />
+                    </td>
                     <td title={b.name}>{b.name}</td>
                     <td className="mono">
                       <span className="host-cell" title={`${b.host}:${b.port}`}>
@@ -498,17 +793,36 @@ export default function LedgerTable(props: LedgerTableProps) {
                     <td className="mono" title={formatLastConnected(b.last_connected_at)}>
                       {formatLastConnected(b.last_connected_at)}
                     </td>
-                    <td>
-                      {/* 未校验=无有意义状态，不渲染占位方块（Round 5 裁定：
-                       * 状态点仅在协商中/已建立/失败/断开出现）。 */}
-                      {status !== 'unverified' && (
-                        <span
-                          className={`ledger-status-dot ${STATUS_DOT_CLASS[status]}`}
-                          role="img"
-                          aria-label={status}
-                          title={status}
-                        />
-                      )}
+                    <td className="ledger-status-col">
+                      <span className="ledger-status-cell">
+                        {/* 未校验=无有意义状态，不渲染占位方块（Round 5 裁定：
+                         * 状态点仅在协商中/已建立/失败/断开出现）。 */}
+                        {status !== 'unverified' && (
+                          <span
+                            className={`ledger-status-dot ${STATUS_DOT_CLASS[status]}`}
+                            role="img"
+                            aria-label={status}
+                            title={status}
+                          />
+                        )}
+                        {latency !== undefined && latencyTier !== null && latencyText !== null && (
+                          <span
+                            className={`latency-badge latency-${latencyTier}`}
+                            data-testid={`latency-${b.id}`}
+                            title={t(
+                              latency.source === 'test'
+                                ? 'latency.tooltipTest'
+                                : 'latency.tooltipConnect',
+                              { ms: latencyText },
+                            )}
+                          >
+                            {latencyTier === 'warn' && (
+                              <span className="latency-dot" aria-hidden="true" />
+                            )}
+                            {latencyText}
+                          </span>
+                        )}
+                      </span>
                     </td>
                     <td className="ledger-ops-cell">
                       <span className="ops ops-actions">

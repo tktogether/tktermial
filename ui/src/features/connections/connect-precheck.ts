@@ -13,6 +13,9 @@
 import type { Bookmark, CredentialSummary } from './store'
 import { matchBindingErrorPrefix } from '../terminal/session'
 
+/** 台账批量接通单次上限（R-B2 裁定：防止多签雪崩）。 */
+export const BATCH_CONNECT_MAX = 10
+
 /** 不可接通原因：未配置 / 引用的凭证已删除 / 绑定未确认 / 目标不一致 / 绑定缺失 / 跨主机归属不匹配。 */
 export type ConnectBlockReason =
   | 'missingCredential'
