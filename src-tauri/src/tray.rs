@@ -22,8 +22,10 @@
 //!   async 命令跑在 tokio 工作线程；sync 命令在 Windows 上随 IPC 在主线程
 //!   执行，会与主线程派发互相等待造成死锁。
 
+use tauri::{AppHandle, Runtime};
+#[cfg(desktop)]
 use tauri::{
-  AppHandle, Manager, Runtime,
+  Manager,
   menu::{Menu, MenuItem},
   tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -42,6 +44,7 @@ pub const MENU_LOCK_LABEL: &str = "锁定应用";
 pub const MENU_EXIT_LABEL: &str = "退出 TKtermial";
 
 /// 托盘悬浮提示。
+#[cfg(desktop)]
 const TRAY_TOOLTIP: &str = "TKtermial";
 
 /// 当前托盘状态与请求合并后的动作（[`sync_tray`] 的可测决策核心）。
@@ -74,6 +77,7 @@ pub fn lock_menu_enabled(app_lock_enabled: bool, app_locked: bool) -> bool {
 ///
 /// 创建托盘时使用调用方预先采集的 `app_lock_enabled` / `app_locked` 快照
 /// 初始化 `MENU_LOCK_ID` 的启用态；严禁在调用本函数时持有 `app_lock` 内部锁。
+#[cfg(desktop)]
 pub fn sync_tray(
   app: &AppHandle,
   enabled: bool,
@@ -95,9 +99,21 @@ pub fn sync_tray(
   }
 }
 
+/// 非桌面平台无系统托盘，显式返回 `unsupported-platform`。
+#[cfg(not(desktop))]
+pub fn sync_tray(
+  app: &AppHandle,
+  enabled: bool,
+  lock_enabled: bool,
+) -> Result<(), String> {
+  let _ = (app, enabled, lock_enabled);
+  Err(String::from("unsupported-platform"))
+}
+
 /// 动态更新托盘右键菜单中「锁定应用」的启用态（托盘不存在时安全 no-op）。
 ///
 /// 严禁在持有 `app_lock` 内部锁时调用本函数（避免与 `muda` 主线程派发死锁）。
+#[cfg(desktop)]
 pub fn sync_tray_lock_item(app: &AppHandle, lock_item_enabled: bool) {
   use tauri::Manager as _;
   if let Some(item) = app
@@ -108,11 +124,19 @@ pub fn sync_tray_lock_item(app: &AppHandle, lock_item_enabled: bool) {
   }
 }
 
+/// 非桌面平台无托盘菜单项，安全 no-op。
+#[cfg(not(desktop))]
+pub fn sync_tray_lock_item(app: &AppHandle, lock_item_enabled: bool) {
+  let _ = (app, lock_item_enabled);
+}
+
 /// 保存托盘「锁定应用」菜单项句柄供锁状态切换时动态置灰/恢复。
+#[cfg(desktop)]
 #[derive(Default)]
 pub struct TrayLockItem(std::sync::Mutex<Option<MenuItem<tauri::Wry>>>);
 
 /// 显示并聚焦主窗（托盘左键与「打开主窗口」共用；与单实例回调一致）。
+#[cfg(desktop)]
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
   if let Some(main) = app.get_webview_window("main") {
     // 与弹出窗口聚焦流程一致：先还原最小化，再显示并聚焦。
@@ -122,13 +146,21 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
   }
 }
 
+/// 非桌面平台无多窗口聚焦/最小化还原语义，安全 no-op。
+#[cfg(not(desktop))]
+pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+  let _ = app;
+}
+
 /// 「退出 TKtermial」菜单路径：先移除托盘再退出进程，不留幽灵图标。
+#[cfg(desktop)]
 pub fn exit_from_tray<R: Runtime>(app: &AppHandle<R>) {
   remove_tray(app);
   app.exit(0);
 }
 
 /// 移除托盘（存在才移除；释放返回的 TrayIcon 即销毁系统托盘图标）。
+#[cfg(desktop)]
 fn remove_tray<R: Runtime>(app: &AppHandle<R>) {
   if let Some(holder) = app.try_state::<TrayLockItem>()
     && let Ok(mut guard) = holder.0.lock()
@@ -141,6 +173,7 @@ fn remove_tray<R: Runtime>(app: &AppHandle<R>) {
 }
 
 /// 创建托盘（图标/菜单/事件绑定；调用方已保证当前无同 id 托盘）。
+#[cfg(desktop)]
 fn build_tray(app: &AppHandle, lock_item_enabled: bool) -> tauri::Result<()> {
   let open_item = MenuItem::with_id(app, MENU_OPEN_ID, MENU_OPEN_LABEL, true, None::<&str>)?;
   let lock_item = MenuItem::with_id(

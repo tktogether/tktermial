@@ -722,6 +722,7 @@ mod dpapi {
     }
 }
 
+#[cfg(windows)]
 pub(crate) use dpapi::{
     protect_with_entropy as dpapi_protect_with_entropy,
     unprotect_with_entropy as dpapi_unprotect_with_entropy,

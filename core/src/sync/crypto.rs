@@ -21,7 +21,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::credentials::{constant_time_eq, dpapi_protect_with_entropy, dpapi_unprotect_with_entropy};
+use crate::credentials::constant_time_eq;
+#[cfg(windows)]
+use crate::credentials::{dpapi_protect_with_entropy, dpapi_unprotect_with_entropy};
 use crate::fs_guard;
 
 /// Argon2id 算法标识。

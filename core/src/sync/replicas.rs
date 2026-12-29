@@ -18,7 +18,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::credentials::{dpapi_protect_with_entropy, dpapi_unprotect_with_entropy, write_atomic};
+use crate::credentials::write_atomic;
+#[cfg(windows)]
+use crate::credentials::{dpapi_protect_with_entropy, dpapi_unprotect_with_entropy};
 use crate::fs_guard::{self, FsGuardError};
 use crate::store::{SchemaProbe, format_unsupported_version, probe_schema_version_object};
 use crate::sync::crypto::SyncCryptoError;

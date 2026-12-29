@@ -63,6 +63,7 @@ pub fn run() {
       // 原生目标确认（SEC-1 Task 3）：Windows 装配 Win32 MessageBoxW，非 Windows fail closed。
       state.install_confirmation(app.handle().clone());
       // 托盘「锁定应用」菜单项句柄（M3 B4 I6）：与 app_lock 锁完全解耦。
+      #[cfg(desktop)]
       app.manage(tray::TrayLockItem::default());
       // 本地应用锁空闲巡检与状态广播句柄（M3 B4）。
       state.install_app_lock(app.handle().clone());

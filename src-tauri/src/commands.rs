@@ -48,7 +48,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(desktop)]
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 use tk_core::credentials::{
     ensure_upgrade_backup_with, CredError, Credential, CredentialKind, CredentialStore,
     CredentialTarget, HostBinding, HostBindingState, TotpUpdate, VaultDocument,
@@ -9445,18 +9447,27 @@ pub async fn remote_delete_parts(
 /// 弹出窗口固定标签（同一时间最多一个；capability/default.json 覆盖）。
 pub const SFTP_POPOUT_WINDOW_LABEL: &str = "sftp-popout";
 /// hostId（书签 uuid）最大字符数；异常/超长参数拒绝创建。
+#[cfg(desktop)]
 const SFTP_POPOUT_HOST_ID_MAX_CHARS: usize = 128;
 /// 注入/标题使用的 label 最大字符数（前端解析器同值；超长截断可展示）。
+#[cfg(any(desktop, test))]
 const SFTP_POPOUT_LABEL_MAX_CHARS: usize = 120;
 /// 默认窗口尺寸（brief 固定）。
+#[cfg(desktop)]
 const SFTP_POPOUT_WIDTH: f64 = 1200.0;
+#[cfg(desktop)]
 const SFTP_POPOUT_HEIGHT: f64 = 800.0;
+#[cfg(desktop)]
 const SFTP_POPOUT_MIN_WIDTH: f64 = 720.0;
+#[cfg(desktop)]
 const SFTP_POPOUT_MIN_HEIGHT: f64 = 480.0;
 /// 旧窗口销毁后等待固定标签释放的上限（评审 I2：有界轮询，不无限等待）。
+#[cfg(any(desktop, test))]
 const SFTP_POPOUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 首次退避间隔与最大退避间隔（短轮询，近似事件循环处理延迟）。
+#[cfg(any(desktop, test))]
 const SFTP_POPOUT_RELEASE_FIRST_DELAY: Duration = Duration::from_millis(20);
+#[cfg(any(desktop, test))]
 const SFTP_POPOUT_RELEASE_MAX_DELAY: Duration = Duration::from_millis(100);
 
 /// 弹出窗口原子元数据：同时保存 `session_id` 与清洗后的 `label`（C2 解锁恢复 OS 标题）。
@@ -9487,6 +9498,7 @@ impl SftpPopoutSlot {
 
 /// 标题/label 清洗：控制字符折叠为空格、去首尾空白、空值回退 `SFTP`、
 /// 超长按字符（非字节）截断——主机名中文/emoji 不被截半。
+#[cfg(any(desktop, test))]
 fn sftp_popout_label(raw: &str) -> String {
     let sanitized: String = raw
         .chars()
@@ -9508,6 +9520,7 @@ fn sftp_popout_title(label: &str) -> String {
 /// dev（http://localhost:5173）与生产（tauri://）加载路径一致，无 URL 编码
 /// 分支。JSON 由 serde_json 序列化；另外转义 U+2028/U+2029，避免脚本字符串
 /// 在这些行分隔符处被 JS 解析器截断。
+#[cfg(any(desktop, test))]
 fn sftp_popout_initialization_script(
     session_id: u64,
     host_id: Option<&str>,
@@ -9528,6 +9541,7 @@ fn sftp_popout_initialization_script(
 /// 有界轮询固定标签释放（评审 I2）：`destroy()` 由事件循环异步处理，立即
 /// `build()` 可能因标签仍占用而失败。首次 20ms、翻倍至最大 100ms，总上限
 /// 2s；超时返回可展示错误，不无限等待。
+#[cfg(any(desktop, test))]
 async fn wait_until_popout_released<F>(mut occupied: F) -> Result<(), String>
 where
     F: FnMut() -> bool,
@@ -9545,6 +9559,7 @@ where
 }
 
 /// 生产入口：固定标签是否仍被窗口管理器占用。
+#[cfg(desktop)]
 async fn wait_for_popout_release(app: &AppHandle) -> Result<(), String> {
     wait_until_popout_released(|| {
         app.get_webview_window(SFTP_POPOUT_WINDOW_LABEL).is_some()
@@ -9560,6 +9575,7 @@ async fn wait_for_popout_release(app: &AppHandle) -> Result<(), String> {
 /// - 同会话重复点击 → 聚焦既有窗口（窗口可能被最小化，先还原）；
 /// - 不同会话 → 销毁旧窗口后按固定标签重建（单实例、不累积窗口）；
 /// - 失败返回可展示错误（前端以 action-error 显示，不用原生弹窗）。
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn sftp_popout_open(
     app: AppHandle,
@@ -9641,6 +9657,23 @@ pub async fn sftp_popout_open(
     }
     *current = Some(PopoutWindowMeta { session_id, label });
     Ok(())
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+pub async fn sftp_popout_open(
+    app: AppHandle,
+    slot: State<'_, SftpPopoutSlot>,
+    state: State<'_, AppState>,
+    session_id: u64,
+    host_id: Option<String>,
+    label: String,
+) -> Result<(), String> {
+    state
+        .ensure_unlocked()
+        .map_err(|_| String::from("app_locked"))?;
+    let _ = (app, slot, session_id, host_id, label);
+    Err(String::from("unsupported-platform"))
 }
 
 #[cfg(test)]
@@ -16869,6 +16902,7 @@ pub(crate) async fn perform_app_lock(
 }
 
 /// 托盘右键菜单「锁定应用」入口（无 `State` 注入封装）。
+#[cfg(desktop)]
 pub(crate) async fn perform_app_lock_from_tray(
     app: &AppHandle,
     state: &AppState,
