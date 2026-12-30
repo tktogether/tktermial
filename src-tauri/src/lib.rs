@@ -51,8 +51,13 @@ pub fn run() {
         )?;
       }
       // 应用状态：书签/分组/凭证（口令覆盖层交互）落在应用数据目录；
+      // Android 11+ Zygote 应用数据隔离挂载命名空间中 `/data/user/0` 为指向 `/data/data` 的
+      // 系统符号链接，先规范化应用数据根目录再进入 `fs_guard` 祖先校验（不削弱目录内防链接守卫）。
       // 会话服务在凭证库解锁/创建后装配（Task 11）。
-      let state = AppState::init(&app.path().app_data_dir()?)?;
+      let data_dir = app.path().app_data_dir()?;
+      #[cfg(target_os = "android")]
+      let data_dir = std::fs::canonicalize(&data_dir).unwrap_or(data_dir);
+      let state = AppState::init(&data_dir)?;
       // 传输服务（M2a Task 4）：需要 AppHandle 转发 transfer:// 事件；钩子
       // 读取会话槽位，凭证库解锁后即可用。
       state.install_transfers(app.handle().clone());

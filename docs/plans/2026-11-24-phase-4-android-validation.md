@@ -1,7 +1,7 @@
 # Phase 4：Tauri Android 限时验证
 
-- 日期：2026-11-24
-- 状态：待启动
+- 日期：2026-11-24（2026-12-30 真机验证完成）
+- 状态：已完成真机验证 — **Conditional Go**（继续 Tauri 2 + Rust `core/`，Phase 5 必须独立重做移动端自适应 UI 绝不搬运 PC，并补齐 6 项 Android 原生桥接；详见 [2026-12-30-phase4-android-device-report.md](./2026-12-30-phase4-android-device-report.md)）
 - 前置：Phase 0 完成。
 - 目标：在投入 Android 大 UI 前，验证 Tauri + React + Rust 路线是否满足 SSH 终端与平台能力要求。
 
